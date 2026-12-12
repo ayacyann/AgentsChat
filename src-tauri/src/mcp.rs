@@ -176,10 +176,7 @@ fn save_at(path: &Path, servers: &[McpServerConfig]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    crate::providers::write_atomic(path, &bytes).context("保存 MCP 配置失败")
 }
 
 /// 转成 claude settings.json 的 mcpServers 单项格式。

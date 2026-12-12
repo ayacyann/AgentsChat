@@ -203,14 +203,19 @@ fn flush_title_summaries(app: &AppHandle, session_state: &SessionManager) {
     static LAST_NATIVE_TITLE_READ: AtomicU64 = AtomicU64::new(0);
     let now = automation::now_millis();
     let last = LAST_NATIVE_TITLE_READ.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= 3000 && LAST_NATIVE_TITLE_READ.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+    if now.saturating_sub(last) >= 3000 && LAST_NATIVE_TITLE_READ.compare_exchange(last, u64::MAX, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
         let state = session_state.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            for request in state.native_title_candidates() {
-                if let Ok(Some(title)) = native_session_titles::read(&request) {
-                    if let Err(error) = state.apply_title_request(&request, &title) { eprintln!("[crewvela] 保存原生 CLI 标题失败: {error:#}"); }
+            struct FinishScan;
+            impl Drop for FinishScan {
+                fn drop(&mut self) {
+                    LAST_NATIVE_TITLE_READ.store(automation::now_millis(), Ordering::Release);
                 }
             }
+            let _finish = FinishScan;
+            native_session_titles::read_batch(&state.native_title_candidates(), |request, title| {
+                if let Err(error) = state.apply_title_request(request, &title) { eprintln!("[crewvela] 保存原生 CLI 标题失败: {error:#}"); }
+            });
         });
     }
     for request in session_state.drain_summary_requests() {
@@ -637,18 +642,30 @@ fn write_pasted_files_to_temp(
     clipboard_image::write_pasted_files_to_temp(files).map_err(to_err)
 }
 
-#[tauri::command]
-fn codex_quota_monitor_status(
-    state: State<'_, CodexQuotaMonitor>,
-) -> Result<CodexQuotaMonitorStatus, String> {
-    state.status().map_err(to_err)
+// The optional quota database must not prevent the workspace from opening.
+// Failed initialization leaves the cell empty so a later request can retry.
+type QuotaState = tokio::sync::OnceCell<CodexQuotaMonitor>;
+
+async fn quota_monitor(state: &QuotaState) -> Result<CodexQuotaMonitor, String> {
+    state.get_or_try_init(|| blocking_command(|| {
+        CodexQuotaMonitor::new().map_err(|error| format!("{error:#}"))
+    })).await.cloned()
 }
 
 #[tauri::command]
-fn list_codex_quota_notifications(
-    state: State<'_, CodexQuotaMonitor>,
+async fn codex_quota_monitor_status(
+    state: State<'_, QuotaState>,
+) -> Result<CodexQuotaMonitorStatus, String> {
+    let monitor = quota_monitor(&state).await?;
+    blocking_command(move || monitor.status().map_err(to_err)).await
+}
+
+#[tauri::command]
+async fn list_codex_quota_notifications(
+    state: State<'_, QuotaState>,
 ) -> Result<Vec<StoredQuotaNotification>, String> {
-    state.notifications().map_err(to_err)
+    let monitor = quota_monitor(&state).await?;
+    blocking_command(move || monitor.notifications().map_err(to_err)).await
 }
 
 #[tauri::command]
@@ -706,9 +723,9 @@ async fn restart_codex_app() -> Result<String, String> {
 
 #[tauri::command]
 async fn check_codex_quota_updates(
-    state: State<'_, CodexQuotaMonitor>,
+    state: State<'_, QuotaState>,
 ) -> Result<CodexQuotaCheckReceipt, String> {
-    state.check().await.map_err(to_err)
+    quota_monitor(&state).await?.check().await.map_err(to_err)
 }
 
 #[tauri::command]
@@ -756,7 +773,7 @@ async fn runtime_upgrade(kind: AgentRuntimeKind) -> Result<RuntimeUpgradeReceipt
             let job = runtime_installation::status(kind).filter(|job| job.id == started.id).ok_or("安装状态丢失")?;
             match job.phase.as_str() {
                 "ready" => {
-                    let runtime = tauri::async_runtime::spawn_blocking(move || probe_all_runtimes().into_iter().find(|probe| probe.kind == kind)).await.map_err(to_err)?.ok_or("Runtime 检测结果缺失")?;
+                    let runtime = tauri::async_runtime::spawn_blocking(move || runtime::probe_runtime_kind(kind)).await.map_err(to_err)?.ok_or("Runtime 检测结果缺失")?;
                     return Ok(RuntimeUpgradeReceipt { kind, output: job.message, runtime });
                 }
                 "failed" | "cancelled" => return Err(job.error.unwrap_or(job.message)),
@@ -1338,7 +1355,7 @@ fn open_session(
     pty_state: &PtyManager,
     session_state: &SessionManager,
 ) -> Result<SessionRecord, String> {
-    let _admission = pty_state.admit_start().map_err(to_err)?;
+    let pty_state = &pty_state.admitted().map_err(to_err)?;
     worktree_management::verify_start(record, session_state).map_err(to_err)?;
     runtime_preferences::ensure_session_available(record).map_err(to_err)?;
 
@@ -1401,7 +1418,7 @@ fn open_terminal_session(
     pty_state: &PtyManager,
     session_state: &SessionManager,
 ) -> Result<SessionRecord, String> {
-    let _admission = pty_state.admit_start().map_err(to_err)?;
+    let pty_state = &pty_state.admitted().map_err(to_err)?;
     if let Some(pty_id) = record.pty_id {
         if pty_state.is_running(pty_id) {
             return Ok(record.clone());
@@ -1986,7 +2003,7 @@ fn open_runtime_session_with_resume_policy(
     launch_models: Option<&runtime::models::Selection>,
     require_original: bool,
 ) -> Result<SessionRecord, String> {
-    let _admission = pty_state.admit_start().map_err(to_err)?;
+    let pty_state = &pty_state.admitted().map_err(to_err)?;
     worktree_management::verify_start(record, session_state).map_err(to_err)?;
     let kind = standalone_runtime_kind(record)?;
     kind.ensure_available().map_err(to_err)?;
@@ -2478,7 +2495,10 @@ fn archive_project_sessions(
             session_state.mark_stopped(&session.id).map_err(to_err)?;
         }
     }
-    let count = session_state.archive_project_sessions(&project_id).map_err(to_err)?;
+    // A launch or restore may finish while the old processes are stopping.
+    // Only archive records whose lifecycle we actually checked.
+    let ids = sessions.iter().map(|record| record.id.clone()).collect();
+    let count = session_state.archive_project_batch(&project_id, &ids).map_err(to_err)?;
     let mut retained = Vec::new();
     for record in sessions.iter().filter(|record| record.worktree.is_some()) {
         let lifecycle = session_state.lifecycle_lock(&record.id);
@@ -2517,20 +2537,25 @@ fn delete_session(
     action_queue: State<'_, SessionActionQueue>,
     usage_state: State<'_, UsageTracker>,
 ) -> Result<(), String> {
-    delete_session_inner(&session_id, &pty_state, &session_state, &action_queue, Some(&usage_state))
+    delete_session_inner(&session_id, &pty_state, &session_state, &action_queue, &usage_state)
 }
 
 fn delete_session_inner(
     session_id: &str, pty_state: &PtyManager, session_state: &SessionManager,
-    action_queue: &SessionActionQueue, usage_state: Option<&UsageTracker>,
+    action_queue: &SessionActionQueue, usage_state: &UsageTracker,
 ) -> Result<(), String> {
-    let lifecycle = session_state.lifecycle_lock(&session_id);
+    let lifecycle = session_state.lifecycle_lock(session_id);
     let _lifecycle = lifecycle.lock().unwrap();
 
     if let Some(record) = session_state.get(session_id) {
         worktree_management::verify_process_owner(&record).map_err(to_err)?;
     }
-    let record = detach_session_runtime(&session_id, &pty_state, &session_state, &action_queue)?;
+    let record = detach_session_runtime(session_id, pty_state, session_state, action_queue)?;
+    // A later worktree protection check can refuse deletion. The surviving
+    // record must not point at a terminal that has already been stopped.
+    if record.pty_id.is_some() {
+        session_state.mark_stopped(session_id).map_err(to_err)?;
+    }
     // Worktree 有未提交改动时拒绝删除会话，避免静默丢掉 Agent 写入的代码。
     if let Some(worktree) = &record.worktree {
         if std::path::Path::new(&worktree.path).try_exists().map_err(to_err)? {
@@ -2542,8 +2567,8 @@ fn delete_session_inner(
             }).map_err(to_err)?;
         }
     }
-    if let Some(usage) = usage_state { usage.drop_session(session_id); }
     session_state.delete(session_id).map_err(to_err)?;
+    usage_state.drop_session(session_id);
     if action_queue.has_pending_work(session_id) { action_queue.discard(session_id); }
     Ok(())
 }
@@ -2568,14 +2593,14 @@ fn delete_all_sessions(
     pty_state: State<'_, PtyManager>,
     session_state: State<'_, SessionManager>,
     action_queue: State<'_, SessionActionQueue>,
+    usage_state: State<'_, UsageTracker>,
 ) -> Result<usize, String> {
     // Fixed batch: sessions attached/created after this snapshot belong to the
     // next user action. Each old record uses exactly the single-delete guard.
     let batch = session_state.list();
-    let result = delete_session_batch(batch, |id| {
-        delete_session_inner(id, &pty_state, &session_state, &action_queue, None)
-    });
-    result
+    delete_session_batch(batch, |id| {
+        delete_session_inner(id, &pty_state, &session_state, &action_queue, &usage_state)
+    })
 }
 
 fn ensure_session_message_target(target: &SessionRecord) -> Result<(), String> {
@@ -2603,12 +2628,12 @@ fn submit_session_prompt(session_id: String, text: String, sessions: State<'_, S
 }
 
 fn busy_automation_ids(automations: &AutomationManager, sessions: &SessionManager, queue: &SessionActionQueue) -> HashSet<String> {
-    automations.list().into_iter().filter(|item| item.recent_runs.iter().any(|r| automation::is_active_stage(r.stage.as_deref().unwrap_or("unconfirmed"))) || item.active_session_ids.iter().any(|id| {
+    automations.activity_snapshot().into_iter().filter(|(_, active, ids)| *active || ids.iter().any(|id| {
         if queue.has_pending_work(id) { return true; }
         let Some(session) = sessions.get(id) else { return false; };
-        if matches!(session.status, SessionStatus::Pending | SessionStatus::Waiting) || (session.status == SessionStatus::Running && !sessions.is_ready_for_prompt(id)) { return true; }
-        false
-    })).map(|item| item.id).collect()
+        matches!(session.status, SessionStatus::Pending | SessionStatus::Waiting)
+            || (session.status == SessionStatus::Running && !sessions.is_ready_for_prompt(id))
+    })).map(|(id, _, _)| id).collect()
 }
 
 fn dispatch_due_automations(
@@ -2617,6 +2642,9 @@ fn dispatch_due_automations(
     action_queue: &SessionActionQueue,
     automation_state: &AutomationManager,
 ) -> Result<(), String> {
+    // Leave due tasks in the scheduler while shutdown owns the managers.
+    let Ok(admitted) = pty_state.admitted() else { return Ok(()) };
+    let pty_state = &admitted;
     let now = automation::now_millis();
     automation_state.reconcile(action_queue, session_state, now).map_err(to_err)?;
     let mut report_error = None;
@@ -2685,6 +2713,10 @@ fn dispatch_session_event_automations(
     action_queue: &SessionActionQueue,
     automation_state: &AutomationManager,
 ) -> Result<(), String> {
+    // The exit poll can run during shutdown. Preserve events for a retry
+    // if shutdown is cancelled.
+    let Ok(admitted) = pty_state.admitted() else { return Ok(()) };
+    let pty_state = &admitted;
     let mut pending: Vec<_> = session_state
         .drain_transitions()
         .into_iter()
@@ -2742,6 +2774,7 @@ fn process_polled_session_exits(
     action_queue: &SessionActionQueue,
     automation_state: &AutomationManager,
 ) -> Result<(), String> {
+    let mut errors = Vec::new();
     for (pty_id, chunk) in chunks {
         if let Some(code) = chunk.code {
             let lifecycle = session_state.lifecycle_lock(&chunk.app_session_id);
@@ -2750,23 +2783,38 @@ fn process_polled_session_exits(
             if current.pty_id != Some(*pty_id) { continue; }
             // Root exit is only an observation, not proof that descendants are
             // gone. Never clear a restored B binding using a stale A chunk.
-            let stopped = pty_state.stop_for_exit(*pty_id).map_err(to_err)?;
+            let stopped = match pty_state.stop_for_exit(*pty_id) {
+                Ok(stopped) => stopped,
+                Err(error) => {
+                    errors.push(format!("终端 {pty_id} 清理失败：{error:#}"));
+                    continue;
+                }
+            };
             chunk.data.push_str(&stopped.data);
             if let Some(warning) = stopped.warning {
                 eprintln!("[crewvela] {warning}");
                 chunk.data.push_str(&format!("\r\n[输出警告] {warning}\r\n"));
             }
-            if session_state.mark_exit_if_pty(&chunk.app_session_id, *pty_id, code).map_err(to_err)?.is_some() {
-                action_queue.discard_on_stop(&chunk.app_session_id);
+            match session_state.mark_exit_if_pty(&chunk.app_session_id, *pty_id, code) {
+                Ok(Some(_)) => action_queue.discard_on_stop(&chunk.app_session_id),
+                Ok(None) => {}
+                Err(error) => {
+                    // The process tree has stopped even if saving its exit failed.
+                    action_queue.discard_on_stop(&chunk.app_session_id);
+                    errors.push(format!("终端 {pty_id} 退出状态保存失败：{error:#}"));
+                }
             }
         }
     }
-    dispatch_session_event_automations(
+    if let Err(error) = dispatch_session_event_automations(
         pty_state,
         session_state,
         action_queue,
         automation_state,
-    )
+    ) {
+        errors.push(error);
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
 }
 
 #[cfg(test)]
@@ -2902,9 +2950,9 @@ fn execute_automation_action_tracked(
 #[tauri::command(async)]
 fn run_automation_now(id: String, request_id: String, retry_of: Option<String>,
     pty: State<'_, PtyManager>, sessions: State<'_, SessionManager>, queue: State<'_, SessionActionQueue>,
-    state: State<'_, AutomationManager>, admission: State<'_, runtime_admission::RuntimeAdmission>,
+    state: State<'_, AutomationManager>,
 ) -> Result<Vec<Automation>, String> {
-    let _admission = admission.admit().map_err(to_err)?;
+    let pty = pty.admitted().map_err(to_err)?;
     state.reconcile(&queue, &sessions, automation::now_millis()).map_err(to_err)?;
     if let Some((run_id, action)) = state.begin_manual(&id, &request_id, retry_of.as_deref(), automation::now_millis()).map_err(to_err)? {
         let mut targets = Vec::new();
@@ -3068,17 +3116,47 @@ async fn cli_export_terminal_text(window: tauri::WebviewWindow, text: String) ->
 #[serde(rename_all = "camelCase")]
 struct PollResult {
     chunks: std::collections::HashMap<u32, pty::PtyChunk>,
-    sessions: Vec<SessionRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sessions: Option<Vec<SessionRecord>>,
+    session_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
     working_cli_pty_ids: Vec<u32>,
     communication_deliveries: Vec<messaging::CommunicationDelivery>,
     cli_attention: std::collections::HashMap<String, &'static str>,
+}
+
+// Compare the actual records, including changes in the same millisecond.
+// Keep the registry order for a linear comparison and sort only for delivery.
+#[derive(Default)]
+struct PollSessions {
+    records: std::sync::Arc<Vec<SessionRecord>>,
+    version: u64,
+}
+
+impl PollSessions {
+    fn refresh(&mut self, records: &[SessionRecord]) -> Self {
+        let visible = records.iter().filter(|record| record.archived_at.is_none());
+        if self.version == 0 || !visible.clone().eq(self.records.iter()) {
+            self.records = std::sync::Arc::new(visible.cloned().collect());
+            self.version += 1;
+        }
+        Self { records: self.records.clone(), version: self.version }
+    }
+
+    fn for_client(&self, known_version: Option<u64>) -> Option<Vec<SessionRecord>> {
+        if known_version == Some(self.version) { return None; }
+        let mut records = self.records.as_ref().clone();
+        records.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        Some(records)
+    }
 }
 
 fn mark_interactive_runtime_prompts(
     chunks: &std::collections::HashMap<u32, pty::PtyChunk>,
     session_state: &SessionManager,
 ) {
-    for (pty_id, chunk) in chunks.iter().filter(|(_, chunk)| chunk.code.is_none()) {
+    for (pty_id, chunk) in chunks.iter().filter(|(_, chunk)| chunk.code.is_none() && !chunk.data.is_empty()) {
         let lifecycle = session_state.lifecycle_lock(&chunk.app_session_id);
         let _guard = lifecycle.lock().unwrap();
         let Some(session) = session_state.get(&chunk.app_session_id) else {
@@ -3116,41 +3194,52 @@ fn open_runtime_session(
     open_runtime_session_with_yolo(record, pty_state, session_state, false)
 }
 
-#[tauri::command(async)]
-fn pty_poll_all(
-    app: AppHandle,
-    pty_state: State<'_, PtyManager>,
-    session_state: State<'_, SessionManager>,
-    action_queue: State<'_, SessionActionQueue>,
-    automation_state: State<'_, AutomationManager>,
-    approvals_state: State<'_, ApprovalAutoResponder>,
-) -> Result<PollResult, String> {
+#[tauri::command]
+async fn pty_poll_all(app: AppHandle, known_version: Option<u64>) -> Result<PollResult, String> {
+    blocking_command(move || poll_terminals(&app, known_version)).await
+}
+
+fn poll_terminals(app: &AppHandle, known_version: Option<u64>) -> Result<PollResult, String> {
+    let pty_state = app.state::<PtyManager>();
+    let session_state = app.state::<SessionManager>();
+    let action_queue = app.state::<SessionActionQueue>();
+    let automation_state = app.state::<AutomationManager>();
+    let approvals_state = app.state::<ApprovalAutoResponder>();
     session_state.ingest_events().map_err(to_err)?;
-    flush_title_summaries(&app, &session_state);
+    flush_title_summaries(app, &session_state);
     // Allow/Deny 审批策略的等待会话直接代答；Ask 的出卡片等人工（list_approval_cards）。
     approvals_state.flush(&pty_state, &session_state, &action_queue);
     // 到点自动化任务出列执行；消息/广播类动作随本轮 flush 一并投递。
-    dispatch_due_automations(
+    let dispatch = dispatch_due_automations(
         &pty_state,
         &session_state,
         &action_queue,
         &automation_state,
-    )?;
+    );
     let mut chunks = pty_state.poll_all();
     mark_interactive_runtime_prompts(&chunks, &session_state);
-    process_polled_session_exits(
+    // poll_all drains every terminal. A single cleanup or automation failure
+    // must not discard this batch, including output from unrelated terminals.
+    let exits = process_polled_session_exits(
         &mut chunks,
         &pty_state,
         &session_state,
         &action_queue,
         &automation_state,
-    )?;
+    );
+    let warning = match (dispatch, exits) {
+        (Err(first), Err(second)) => Some(format!("{first}；{second}")),
+        (Err(error), _) | (_, Err(error)) => Some(error),
+        _ => None,
+    };
     action_queue.flush_ready(&session_state, &pty_state);
     // 文本已投递的会话补发提交回车（延迟到达的在本轮生效）。
     action_queue.flush_pending_submits(&session_state, &pty_state);
     session_state.flush_peer_receipts();
-    let sessions = session_state.list();
-    let working_cli_pty_ids = session_state.working_cli_pty_ids(&sessions);
+    let cache = app.state::<std::sync::Mutex<PollSessions>>();
+    let snapshot = session_state.with_records(|records| cache.lock().unwrap().refresh(records));
+    let sessions = &snapshot.records;
+    let working_cli_pty_ids = session_state.working_cli_pty_ids(sessions);
     let communication_deliveries = action_queue.take_communication_deliveries();
     let blockers = session_state.interactive_cli_blockers();
     let awaiting_trust = pty_state.awaiting_workspace_trust();
@@ -3168,7 +3257,10 @@ fn pty_poll_all(
         } else { return None; };
         Some((record.id.clone(), reason))
     }).collect();
-    Ok(PollResult { chunks, sessions, working_cli_pty_ids, communication_deliveries, cli_attention })
+    Ok(PollResult {
+        chunks, sessions: snapshot.for_client(known_version), session_version: snapshot.version,
+        warning, working_cli_pty_ids, communication_deliveries, cli_attention,
+    })
 }
 
 #[tauri::command]
@@ -3182,12 +3274,9 @@ fn pty_input(
     // PermissionRequest 的 hook 文件一定先于终端中的确认操作产生。先摄取它，
     // 避免极快确认时出现“先恢复 running，下一轮又被旧 waiting 事件覆盖”的竞态。
     session_state.ingest_events().map_err(to_err)?;
-    let record = session_state
-        .list()
-        .into_iter()
-        .find(|record| record.pty_id == Some(session_id));
+    let record = active_pty_session(&session_state, session_id);
     if let Some(record) = record.as_ref() {
-        runtime_preferences::ensure_session_available(&record).map_err(to_err)?;
+        runtime_preferences::ensure_session_available(record).map_err(to_err)?;
     }
     pty_state.write(session_id, &bytes).map_err(to_err)?;
     if terminal_input_is_submit(&bytes) {
@@ -3211,6 +3300,12 @@ fn terminal_input_is_submit(bytes: &[u8]) -> bool {
     matches!(bytes, b"\r" | b"\n" | b"\r\n")
 }
 
+fn active_pty_session(sessions: &SessionManager, pty_id: u32) -> Option<SessionRecord> {
+    sessions.with_records(|records| records.iter()
+        .find(|record| record.archived_at.is_none() && record.pty_id == Some(pty_id))
+        .cloned())
+}
+
 #[tauri::command]
 fn pty_resize(
     session_id: u32,
@@ -3220,7 +3315,7 @@ fn pty_resize(
     sessions: State<'_, SessionManager>,
 ) -> Result<(), String> {
     state.resize(session_id, rows, cols).map_err(to_err)?;
-    if let Some(session) = sessions.list().into_iter().find(|session| session.pty_id == Some(session_id)) {
+    if let Some(session) = active_pty_session(&sessions, session_id) {
         sessions.resize_runtime_prompt(&session.id, rows, cols);
     }
     Ok(())
@@ -3340,7 +3435,7 @@ pub fn run() {
             app.manage(bots::BotStore::new(config_dir.join("bots.db")));
             app.manage(runtime_admission);
             app.manage(ApprovalAutoResponder::default());
-            if !test_profile::active() { browser_control::start_panel_request_service(app.handle(), &config_dir)?; }
+            if !test_profile::active() { browser_control::start_panel_request_service(app.handle(), &config_dir); }
             app.manage(
                 SessionActionQueue::open_at(config_dir.join("session-prompts.json"))
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?,
@@ -3350,10 +3445,8 @@ pub fn run() {
                     .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?,
             );
             app.manage(NotificationOverlayState::default());
-            app.manage(
-                CodexQuotaMonitor::new()
-                    .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?,
-            );
+            codex_quota::retire_legacy_token();
+            app.manage(QuotaState::new());
             app.manage(
                 NotificationHistoryStore::new()
                     .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?,
@@ -3368,9 +3461,14 @@ pub fn run() {
             }
             if !test_profile::active() { browser_control::refresh_installed_skill(app.handle()); }
             app.manage(UsageTracker::default());
+            app.manage(std::sync::Mutex::new(PollSessions::default()));
             app.manage(project_preview::LocalProjectServices::default());
             let session_manager = SessionManager::new()
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            let mailbox = session_manager.registry_directory().join(messaging::MAILBOX);
+            if let Err(error) = messaging::recover_incomplete_execution(&mailbox) {
+                eprintln!("[crewvela] 恢复上次会话消息回执失败：{error:#}");
+            }
             app.manage(session_manager);
             general_settings::apply_process_env(&general_settings::load_cached());
             keep_awake::start(app.handle().clone());
@@ -4099,6 +4197,98 @@ mod tests {
     }
 
     #[test]
+    fn poll_sessions_acknowledges_only_exact_visible_records_and_sends_empty_snapshots() {
+        let (root, sessions) = lifecycle_fixture();
+        let mut cache = PollSessions::default();
+        let first = cache.refresh(&[]);
+        assert_eq!(first.for_client(None), Some(vec![]));
+        let mut record = sessions.create_runtime(NewRuntimeSession {
+            runtime_kind: "codex".into(), cwd: root.display().to_string(), project_id: None,
+        }).unwrap();
+        record.updated_at = 1;
+        let mut newer = record.clone();
+        newer.id = "new".into();
+        newer.updated_at = 2;
+        let mut records = [record, newer];
+        let initial = cache.refresh(&records);
+        let sorted = initial.for_client(Some(first.version)).unwrap();
+        assert_eq!(sorted[0].id, "new");
+        let stable = cache.refresh(&records);
+        assert!(std::sync::Arc::ptr_eq(&stable.records, &initial.records));
+        assert!(stable.for_client(Some(initial.version)).is_none());
+        records[1].approval_policy = ApprovalPolicy::Deny;
+        let changed = cache.refresh(&records);
+        assert_eq!(changed.for_client(Some(initial.version)).unwrap()[0].approval_policy, ApprovalPolicy::Deny);
+        assert_eq!(initial.for_client(None).unwrap()[0].approval_policy, ApprovalPolicy::Ask);
+        for record in &mut records { record.archived_at = Some(3); }
+        let cleared = cache.refresh(&records);
+        assert_eq!(cleared.for_client(Some(changed.version)), Some(vec![]));
+        records[0].title = "archived edit".into();
+        assert!(cache.refresh(&records).for_client(Some(cleared.version)).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn poll_unchanged_workspace_omits_history_but_keeps_live_output() {
+        let (root, sessions) = lifecycle_fixture();
+        let mut seed = sessions.create_runtime(NewRuntimeSession {
+            runtime_kind: "codex".into(), cwd: ".".into(), project_id: None,
+        }).unwrap();
+        seed.title = "检查工作区".into();
+        let records: Vec<_> = (0..1000).map(|i| {
+            let mut record = seed.clone();
+            record.id = format!("session-{i:04}");
+            record
+        }).collect();
+        let mut cache = PollSessions::default();
+        let mut poll = |known| {
+            let snapshot = cache.refresh(&records);
+            serde_json::to_vec(&PollResult {
+                chunks: HashMap::from([(7, pty::PtyChunk {
+                    app_session_id: "session-0000".into(), data: "新输出".into(), running: true, code: None,
+                })]),
+                sessions: snapshot.for_client(known), session_version: snapshot.version,
+                warning: None, working_cli_pty_ids: vec![7], communication_deliveries: vec![],
+                cli_attention: HashMap::new(),
+            }).unwrap()
+        };
+        let full = poll(None);
+        let incremental = poll(Some(1));
+        let payload: serde_json::Value = serde_json::from_slice(&incremental).unwrap();
+        assert!(payload.get("sessions").is_none());
+        assert_eq!(payload["chunks"]["7"]["data"], "新输出");
+        assert_eq!(payload["workingCliPtyIds"][0], 7);
+        assert!(incremental.len() < 1024 && full.len() > 100 * incremental.len());
+        eprintln!("1000 sessions, full poll {} bytes, acknowledged poll {} bytes", full.len(), incremental.len());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn poll_exit_errors_preserve_output_and_report_each_failed_cleanup() {
+        let (root, sessions) = lifecycle_fixture();
+        let mut chunks = HashMap::new();
+        for pty_id in 1..=3 {
+            let record = sessions.create_runtime(NewRuntimeSession {
+                runtime_kind: "codex".into(), cwd: root.display().to_string(), project_id: None,
+            }).unwrap();
+            sessions.attach_runtime(&record.id, pty_id).unwrap();
+            assert_eq!(active_pty_session(&sessions, pty_id).unwrap().id, record.id);
+            chunks.insert(pty_id, pty::PtyChunk {
+                app_session_id: record.id, data: format!("output {pty_id}"),
+                running: pty_id == 3, code: (pty_id != 3).then_some(1),
+            });
+        }
+        let warning = process_polled_session_exits(
+            &mut chunks, &PtyManager::new(), &sessions, &SessionActionQueue::new(), &AutomationManager::new(),
+        ).unwrap_err();
+        assert!(warning.contains("终端 1") && warning.contains("终端 2"));
+        assert_eq!(chunks[&3].data, "output 3");
+        assert_eq!(chunks[&1].data, "output 1");
+        assert!(active_pty_session(&sessions, 1).is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn lifecycle_automation_direct_target_rechecks_retired_and_archived_at_creation_and_execution() {
         let (root, sessions) = lifecycle_fixture();
         let automations = AutomationManager::new();
@@ -4172,6 +4362,21 @@ mod tests {
             assert_eq!(record.cwd, project.path);
             assert_eq!(record.agent_runtime_kind.as_deref(), Some(runtime));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn closing_does_not_consume_automation_transitions() {
+        let (root, sessions) = lifecycle_fixture();
+        let record = sessions.create_runtime(NewRuntimeSession {
+            runtime_kind: "codex".into(), cwd: root.display().to_string(), project_id: None,
+        }).unwrap();
+        sessions.mark_exit(&record.id, 1).unwrap();
+        let admission = runtime_admission::RuntimeAdmission::default();
+        let ptys = PtyManager::with_admission(admission.clone());
+        let _closing = admission.begin_shutdown(std::time::Duration::from_secs(1)).unwrap();
+        dispatch_session_event_automations(&ptys, &sessions, &SessionActionQueue::new(), &AutomationManager::new()).unwrap();
+        assert!(sessions.drain_transitions().iter().any(|t| t.session_id == record.id && t.to == SessionStatus::Error));
         std::fs::remove_dir_all(root).unwrap();
     }
 

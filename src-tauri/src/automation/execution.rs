@@ -3,6 +3,7 @@ use super::*;
 
 impl AutomationManager {
 
+    #[cfg(test)]
     pub(super) fn report_legacy_result(
         &self,
         id: &str,
@@ -15,16 +16,22 @@ impl AutomationManager {
         let Some(item) = next.iter_mut().find(|a| a.id == id) else {
             return Ok(());
         };
-        let mut run = new_run(now, "legacy", None);
+        let dispatched = item.recent_runs.iter().rposition(|run| {
+            run.stage.as_deref() == Some("dispatching")
+        });
+        let mut run = dispatched.map(|index| item.recent_runs.remove(index))
+            .unwrap_or_else(|| new_run(now, "legacy", None));
+        let run_id = run.id.clone();
         run.ok = ok;
         run.stage = Some(if ok { "completed" } else { "failed" }.into());
         run.detail = detail;
+        run.updated_at = now;
         item.recent_runs.push(run);
         trim_history(item);
         settle_failure(item, ok);
         self.persist(&next)?;
         *items = next;
-        self.dispatching.lock().unwrap().remove(id);
+        self.dispatching_runs.lock().unwrap().remove(&run_id);
         Ok(())
     }
 
@@ -86,7 +93,7 @@ impl AutomationManager {
         trim_history(item);
         self.persist(&next)?;
         *items = next;
-        self.dispatching.lock().unwrap().insert(id.into());
+        self.dispatching_runs.lock().unwrap().insert(result.0.clone());
         // Manual execution does not consume schedule limits or change enabled/next_run_at.
         Ok(Some(result))
     }
@@ -145,7 +152,7 @@ impl AutomationManager {
             settle_failure(item, false);
         }
         let saved = self.persist(&next);
-        self.dispatching.lock().unwrap().remove(id);
+        self.dispatching_runs.lock().unwrap().remove(run_id);
         saved?;
         *items = next;
         Ok(())
@@ -159,15 +166,20 @@ impl AutomationManager {
         now: u64,
     ) -> Result<()> {
         let mut items = self.items.lock().unwrap();
+        let dispatching_runs = self.dispatching_runs.lock().unwrap();
+        let needs_reconciliation = |run: &AutomationRun| {
+            is_active_stage(run.stage.as_deref().unwrap_or("unconfirmed"))
+                && !dispatching_runs.contains(&run.id)
+        };
+        if !items.iter().flat_map(|item| &item.recent_runs).any(needs_reconciliation) {
+            return Ok(());
+        }
         let mut next = items.clone();
         let mut changed = false;
         for item in &mut next {
             let mut settlements = Vec::new();
             for run in &mut item.recent_runs {
-                if !is_active_stage(run.stage.as_deref().unwrap_or("unconfirmed"))
-                    || (run.stage.as_deref() == Some("dispatching")
-                        && self.dispatching.lock().unwrap().contains(&item.id))
-                {
+                if !needs_reconciliation(run) {
                     continue;
                 }
                 if run.targets.is_empty() {
@@ -179,7 +191,7 @@ impl AutomationManager {
                     }
                     continue;
                 }
-                let before = serde_json::to_value(&*run)?;
+                let before = run.clone();
                 for target in &mut run.targets {
                     if matches!(target.stage.as_str(), "completed" | "failed" | "cancelled") {
                         continue;
@@ -278,7 +290,7 @@ impl AutomationManager {
                             .count()
                     )
                 };
-                if before != serde_json::to_value(&*run)? {
+                if before != *run {
                     run.updated_at = now;
                     changed = true;
                     if matches!(stage, "completed" | "failed" | "cancelled") {
@@ -305,28 +317,25 @@ impl AutomationManager {
         run_id: &str,
         queue: &crate::session_input::SessionActionQueue,
     ) -> Result<()> {
-        let run = self
-            .list()
-            .into_iter()
-            .find(|a| a.id == id)
-            .and_then(|a| a.recent_runs.into_iter().find(|r| r.id == run_id))
-            .context("执行不存在")?;
-        if run.targets.is_empty() {
-            anyhow::bail!("本轮尚在派发或缺少身份，不能安全停止");
-        }
-        // Queue owns the delivery mutex. It atomically refuses the WHOLE batch if any target was already written/accepted.
-        queue.cancel_automation_messages(
-            &run.targets
-                .iter()
-                .map(|t| (t.session_id.clone(), t.message_id.clone()))
-                .collect::<Vec<_>>(),
-        )?;
         let mut items = self.items.lock().unwrap();
         let mut next = items.clone();
         let item = next
             .iter_mut()
             .find(|a| a.id == id).context("执行不存在")?;
         let run = item.recent_runs.iter_mut().find(|r| r.id == run_id).context("执行不存在")?;
+        if run.targets.is_empty() || run.stage.as_deref() == Some("dispatching") {
+            anyhow::bail!("本轮尚在派发或缺少身份，不能安全停止");
+        }
+        if !is_active_stage(run.stage.as_deref().unwrap_or("unconfirmed")) {
+            anyhow::bail!("本轮已经结束，请刷新查看结果");
+        }
+        // The queue atomically refuses the entire batch if any target was already submitted.
+        queue.cancel_automation_messages(
+            &run.targets
+                .iter()
+                .map(|target| (target.session_id.clone(), target.message_id.clone()))
+                .collect::<Vec<_>>(),
+        )?;
         run.stage = Some("cancelled".into());
         run.detail = "本轮未投递的消息已撤销；后续计划保持原状态".into();
         run.updated_at = now_millis();
@@ -347,24 +356,6 @@ impl AutomationManager {
         run_id: &str,
         queue: &crate::session_input::SessionActionQueue,
     ) -> Result<()> {
-        let run = self
-            .list()
-            .into_iter()
-            .find(|a| a.id == id)
-            .and_then(|a| a.recent_runs.into_iter().find(|r| r.id == run_id))
-            .context("执行不存在")?;
-        if run.stage.as_deref() != Some("unconfirmed") {
-            anyhow::bail!("仅结果未确认的记录可以人工核对");
-        }
-        for target in &run.targets {
-            // Remove any still-unsent exact mail; written/accepted mail cannot be removed here.
-            if queue.contains_message(&target.session_id, &target.message_id) {
-                queue.cancel_automation_messages(&[(
-                    target.session_id.clone(),
-                    target.message_id.clone(),
-                )])?;
-            }
-        }
         let mut items = self.items.lock().unwrap();
         let mut next = items.clone();
         let item = next
@@ -372,7 +363,16 @@ impl AutomationManager {
             .find(|a| a.id == id).context("执行不存在")?;
         let current = item.recent_runs.iter_mut().find(|r| r.id == run_id).context("执行不存在")?;
         if current.stage.as_deref() != Some("unconfirmed") {
-            anyhow::bail!("状态已变化，请刷新后重新核对");
+            anyhow::bail!("仅结果未确认的记录可以人工核对，请刷新查看最新状态");
+        }
+        // Remove the unsent targets together. If the queue has started sending
+        // any of them, it rejects the whole update.
+        let pending = current.targets.iter()
+            .filter(|target| queue.contains_message(&target.session_id, &target.message_id))
+            .map(|target| (target.session_id.clone(), target.message_id.clone()))
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            queue.cancel_automation_messages(&pending)?;
         }
         current.stage = Some("acknowledged".into());
         current.detail = "用户已核对原会话；实际结果仍未知，未计为成功，也未重发消息".into();

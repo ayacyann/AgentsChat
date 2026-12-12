@@ -166,10 +166,22 @@ mod tests {
     }
 
     #[test]
+    fn launch_url_accepts_full_colored_tokens_and_ignores_embedded_urls() {
+        let decoys = b"redirect=http://127.0.0.1:4444/ https://example.invalid/?next=http://127.0.0.1:5555/";
+        assert!(launch_url(decoys).is_none());
+        assert!(launch_url(b"http://127.0.0.1:4444/\x1b[0mredirect").is_none());
+        let logs = [
+            decoys.as_slice(),
+            b"\nLocal: \x1b[1m\x1b[36mhttp://127.0.0.1:5173/app\x1b[0m\n",
+        ].concat();
+        assert_eq!(launch_url(&logs).unwrap().as_str(), "http://127.0.0.1:5173/app");
+    }
+
+    #[test]
     fn local_project_services_run_and_stop_independently() {
         if which::which("node").is_err() { return; }
         let root = std::env::temp_dir().join(format!("crewvela-local-services-{}", uuid::Uuid::new_v4()));
-        let script = r#"const response = require('node:fs').readFileSync('marker', 'utf8'); const s = require('node:http').createServer((q,r) => r.end(response)); s.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + s.address().port));"#;
+        let script = r#"const response = require('node:fs').readFileSync('marker', 'utf8'); const s = require('node:http').createServer((q,r) => r.end(response)); s.listen(0, '127.0.0.1', () => { const url = 'http://127.0.0.1:' + s.address().port; if (response === 'media') { console.error('redirect=http://127.0.0.1:4444/ https://example.invalid/?next=http://127.0.0.1:5555/'); console.error('Local: \x1b[36m' + url + '\x1b[0m'); } else console.log(url); });"#;
         let registered = |id: &str, cwd: &str| {
             let dir = root.join(id);
             std::fs::create_dir_all(dir.join(cwd)).unwrap();
@@ -210,10 +222,6 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    struct GitFixture;
-    impl GitFixture {
-
-    }
 }
 
 #[derive(Clone, Serialize)]
@@ -242,6 +250,33 @@ struct Output {
     discovered_url: Option<Url>,
 }
 
+fn strip_color_codes(mut text: &str) -> &str {
+    while let Some(sequence) = text.strip_prefix("\x1b[") {
+        let Some(end) = sequence.bytes().position(|byte| !matches!(byte, b'0'..=b'9' | b';' | b':')) else {
+            break;
+        };
+        let Some(rest) = sequence[end..].strip_prefix('m') else { break; };
+        text = rest;
+    }
+    text
+}
+
+fn launch_url(bytes: &[u8]) -> Option<Url> {
+    String::from_utf8_lossy(bytes)
+        .split_whitespace()
+        .filter_map(|word| {
+            // Vite and similar tools wrap printed addresses in ANSI color codes.
+            let word = strip_color_codes(word);
+            let (candidate, suffix) = word.split_at(word.find('\x1b').unwrap_or(word.len()));
+            if candidate.starts_with("http://") && strip_color_codes(suffix).is_empty() {
+                local_url(candidate).ok()
+            } else {
+                None
+            }
+        })
+        .find(|url| url.port().is_some())
+}
+
 fn capture(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, discover_url: bool) {
     std::thread::spawn(move || {
         let mut reader = reader;
@@ -261,14 +296,17 @@ fn capture(reader: impl Read + Send + 'static, output: Arc<Mutex<Output>>, disco
                     .iter()
                     .rposition(|byte| byte.is_ascii_whitespace())
                     .map_or(0, |pos| pos + 1);
-                output.discovered_url = String::from_utf8_lossy(&pending[..end])
-                    .split_whitespace()
-                    .filter_map(|word| local_url(word).ok())
-                    .find(|url| url.port().is_some());
+                output.discovered_url = launch_url(&pending[..end]);
                 pending.drain(..end);
                 if pending.len() > 2048 {
                     pending.clear();
                 }
+            }
+        }
+        if discover_url && !pending.is_empty() {
+            let mut output = output.lock().unwrap();
+            if output.discovered_url.is_none() {
+                output.discovered_url = launch_url(&pending);
             }
         }
     });
@@ -312,7 +350,7 @@ impl Instance {
             crate::acp::spawn_owned_command(&mut command).context("启动项目失败")?;
         let output = Arc::new(Mutex::new(Output::default()));
         capture(child.stdout.take().expect("piped stdout"), output.clone(), fixed_url.is_none());
-        capture(child.stderr.take().expect("piped stderr"), output.clone(), false);
+        capture(child.stderr.take().expect("piped stderr"), output.clone(), fixed_url.is_none());
         Ok(Self {
             process: Some(PreviewProcess { child, _ownership: ownership }),
             output, fixed_url,
@@ -350,14 +388,21 @@ impl Instance {
         };
     }
 
-    fn poll(&mut self) -> bool {
+    fn probe_url(&self) -> Option<Url> {
+        if self.process.is_none() || self.status.state == "stopFailed" || self.status.url.is_some() {
+            return None;
+        }
+        self.fixed_url.clone().or_else(|| self.output.lock().unwrap().discovered_url.clone())
+    }
+
+    fn poll(&mut self, probe: Option<(Url, Option<u16>)>) -> bool {
         let Some(process) = self.process.as_mut() else {
             return false;
         };
         if self.status.state == "stopFailed" {
             return false;
         }
-        match process.child.try_wait() {
+        match crate::acp::try_wait_child_preserving_identity(&mut process.child) {
             Ok(Some(exit)) if !self.dynamic_port && self.fixed_url.is_none() && exit.success() => {
                 self.finish(None);
                 if self.status.state == "idle" { self.status.state = "completed"; }
@@ -375,23 +420,17 @@ impl Instance {
         }
         if self.fixed_url.is_none() && !self.dynamic_port {
             self.status.state = "running";
-            if self.status.url.is_none() {
-                let url = self.output.lock().unwrap().discovered_url.clone();
-                if let Some(url) = url.filter(|url| readiness(url).is_some_and(|code| (200..400).contains(&code))) {
-                    self.status.url = Some(url.into());
-                }
+            if let Some((url, Some(code))) = probe.filter(|(_, code)| code.is_some_and(|code| (200..400).contains(&code))) {
+                self.last_http_status = Some(code);
+                self.status.url = Some(url.into());
             }
             return true;
         }
         if self.status.state == "running" {
             return true;
         }
-        let url = self
-            .fixed_url
-            .clone()
-            .or_else(|| self.output.lock().unwrap().discovered_url.clone());
-        if let Some(url) = url {
-            self.last_http_status = readiness(&url).or(self.last_http_status);
+        if let Some((url, code)) = probe {
+            self.last_http_status = code.or(self.last_http_status);
             if self
                 .last_http_status
                 .is_some_and(|code| (200..400).contains(&code))
@@ -478,7 +517,14 @@ impl LocalProjectServices {
         instances.insert(project.id.clone(), entry);
         std::thread::spawn(move || {
             while let Some(entry) = observer.upgrade() {
-                if !entry.lock().unwrap().poll() { break; }
+                let url = entry.lock().unwrap().probe_url();
+                // A slow local HTTP response must not hold the service lock
+                // and delay logging, status reads or a user-requested stop.
+                let probe = url.map(|url| {
+                    let code = readiness(&url);
+                    (url, code)
+                });
+                if !entry.lock().unwrap().poll(probe) { break; }
                 drop(entry);
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -495,7 +541,7 @@ impl LocalProjectServices {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn has_active_services(&self) -> bool {
         self.instances.lock().unwrap().values()
-            .any(|entry| matches!(entry.lock().unwrap().status.state, "starting" | "running"))
+            .any(|entry| entry.lock().unwrap().process.is_some())
     }
 
     pub(crate) fn status(&self, id: &str) -> PreviewStatus {

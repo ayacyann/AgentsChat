@@ -61,11 +61,13 @@ pub fn projects_path() -> Result<PathBuf> {
 }
 
 fn load_from(path: &std::path::Path) -> Result<ProjectsFile> {
-    if !path.exists() {
-        return Ok(ProjectsFile::default());
-    }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("读取项目配置失败: {}", path.display()))?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectsFile::default());
+        }
+        Err(error) => return Err(error).with_context(|| format!("读取项目配置失败: {}", path.display())),
+    };
     serde_json::from_str(&raw).with_context(|| format!("解析项目配置失败: {}", path.display()))
 }
 

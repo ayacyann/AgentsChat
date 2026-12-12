@@ -179,6 +179,26 @@ fn external_file_metadata_and_unconfirmed_preparation_protect_the_checkout() {
     .is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn cleanup_accepts_inherited_windows_acl_and_refuses_explicit_permissions() {
+    let repo = Repo::new();
+    let file = repo.path().join("tracked.bin");
+    let snapshot = repo.snapshot().unwrap();
+    verify_snapshot_in(&repo.state, &snapshot).unwrap();
+
+    let output = hidden("icacls.exe")
+        .arg(&file)
+        .args(["/grant", "*S-1-5-18:(R)"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let error = verify_snapshot_in(&repo.state, &snapshot).unwrap_err();
+    assert!(error.to_string().contains("独立 Windows 权限"), "{error:#}");
+    assert!(matches!(repo.snapshot(), Err(error) if error.to_string().contains("独立 Windows 权限")));
+    assert_eq!(fs::read(file).unwrap(), b"\0\x01\r\noriginal");
+}
+
 #[test]
 fn setup_commands_are_bound_to_the_original_local_repository() {
     let repo = Repo::new();

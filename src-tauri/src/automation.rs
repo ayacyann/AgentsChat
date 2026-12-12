@@ -130,7 +130,7 @@ pub enum AutomationAction {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRun {
     #[serde(default)]
@@ -216,7 +216,7 @@ pub struct AutomationManager {
     historical_items: Vec<serde_json::Value>,
     items: Mutex<Vec<Automation>>,
     path: Option<PathBuf>,
-    dispatching: Mutex<std::collections::HashSet<String>>,
+    dispatching_runs: Mutex<std::collections::HashSet<String>>,
 }
 
 impl AutomationManager {
@@ -228,7 +228,17 @@ impl AutomationManager {
             run.stage.as_deref().is_some_and(|stage| {
                 stage != "unconfirmed" && is_active_stage(stage)
             })
-        }) || !self.dispatching.lock().unwrap().is_empty()
+        }) || !self.dispatching_runs.lock().unwrap().is_empty()
+    }
+
+    pub(crate) fn activity_snapshot(&self) -> Vec<(String, bool, Vec<String>)> {
+        self.items.lock().unwrap().iter().filter_map(|item| {
+            let active = item.recent_runs.iter().any(|run| {
+                is_active_stage(run.stage.as_deref().unwrap_or("unconfirmed"))
+            });
+            (active || !item.active_session_ids.is_empty())
+                .then(|| (item.id.clone(), active, item.active_session_ids.clone()))
+        }).collect()
     }
 }
 
@@ -495,6 +505,14 @@ fn watch_busy(item: &Automation, busy: &std::collections::HashSet<String>) -> bo
         .any(|run| is_active_stage(run.stage.as_deref().unwrap_or("unconfirmed")))
 }
 
+fn schedule_blocked(item: &Automation, busy: &std::collections::HashSet<String>) -> bool {
+    let active = item.recent_runs.iter()
+        .filter(|run| is_active_stage(run.stage.as_deref().unwrap_or("unconfirmed")))
+        .count();
+    active >= MAX_RECENT_RUNS
+        || (item.overlap_policy == OverlapPolicy::Skip && (active > 0 || busy.contains(&item.id)))
+}
+
 impl AutomationManager {
     #[cfg(test)]
     pub fn new() -> Self {
@@ -502,7 +520,7 @@ impl AutomationManager {
             historical_items: Vec::new(),
             items: Mutex::new(Vec::new()),
             path: None,
-            dispatching: Mutex::new(std::collections::HashSet::new()),
+            dispatching_runs: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -559,7 +577,7 @@ impl AutomationManager {
             historical_items,
             items: Mutex::new(items),
             path: Some(path),
-            dispatching: Mutex::new(std::collections::HashSet::new()),
+            dispatching_runs: Mutex::new(std::collections::HashSet::new()),
         };
         if migrate || recovered { manager.persist(&manager.items.lock().unwrap())?; }
         Ok(manager)
@@ -824,6 +842,9 @@ impl AutomationManager {
         }).collect();
         let mut due = Vec::new();
         let mut items = self.items.lock().unwrap();
+        if !items.iter().any(|item| is_due(item, now)) {
+            return Ok(due);
+        }
         let mut snapshot = items.clone();
         let mut changed = false;
         for item in snapshot.iter_mut() {
@@ -851,7 +872,7 @@ impl AutomationManager {
                 }
             }
             changed = true;
-            if item.recent_runs.iter().filter(|r| is_active_stage(r.stage.as_deref().unwrap_or("unconfirmed"))).count() >= MAX_RECENT_RUNS || (item.overlap_policy == OverlapPolicy::Skip && (busy.contains(&item.id) || self.dispatching.lock().unwrap().contains(&item.id))) {
+            if schedule_blocked(item, busy) {
                 item.next_run_at = advance_after_run(&item.trigger, now, item.run_count, item.max_runs);
                 append_skipped(item, now);
                 continue;
@@ -873,7 +894,7 @@ impl AutomationManager {
             self.persist(&snapshot)?;
             *items = snapshot;
         }
-        self.dispatching.lock().unwrap().extend(due.iter().map(|(id, _, _)| id.clone()));
+        self.dispatching_runs.lock().unwrap().extend(due.iter().map(|(_, run_id, _)| run_id.clone()));
         Ok(due)
     }
 
@@ -905,7 +926,7 @@ impl AutomationManager {
                 continue;
             }
             changed = true;
-            if item.recent_runs.iter().filter(|r| is_active_stage(r.stage.as_deref().unwrap_or("unconfirmed"))).count() >= MAX_RECENT_RUNS || (item.overlap_policy == OverlapPolicy::Skip && (busy.contains(&item.id) || self.dispatching.lock().unwrap().contains(&item.id))) { append_skipped(item, now); continue; }
+            if schedule_blocked(item, busy) { append_skipped(item, now); continue; }
             item.run_count += 1;
             item.last_run_at = Some(now);
             let run = new_run(now, "event", None);
@@ -916,31 +937,14 @@ impl AutomationManager {
             self.persist(&snapshot)?;
             *items = snapshot;
         }
-        self.dispatching.lock().unwrap().extend(fired.iter().map(|(id, _, _)| id.clone()));
+        self.dispatching_runs.lock().unwrap().extend(fired.iter().map(|(_, run_id, _)| run_id.clone()));
         Ok(fired)
     }
 
     /// 执行完成后回报结果：写历史（封顶 20 条），连续失败达阈值自动熔断停用。
+    #[cfg(test)]
     pub fn report_result(&self, id: &str, ok: bool, detail: String, now: u64) -> Result<()> {
         self.report_legacy_result(id, ok, detail, now)
-    }
-    pub fn report_dispatch_result(&self, id: &str, ok: bool, detail: String, now: u64, targets: Vec<String>) -> Result<()> {
-        let mut items = self.items.lock().unwrap();
-        let mut snapshot = items.clone();
-        let Some(item) = snapshot.iter_mut().find(|item| item.id == id) else {
-            return Ok(());
-        };
-        item.active_session_ids = targets;
-        let mut run = new_run(now, "legacy", None);
-        run.stage = Some(if ok { "queued" } else { "failed" }.into());
-        run.ok = ok; run.detail = detail;
-        item.recent_runs.push(run);
-        trim_history(item);
-        if !ok { settle_failure(item, false); }
-        self.persist(&snapshot)?;
-        *items = snapshot;
-        self.dispatching.lock().unwrap().remove(id);
-        Ok(())
     }
 
 }
@@ -1887,9 +1891,16 @@ mod tests {
         let mut new = input(AutomationTrigger::Interval { minutes: 1 }, AutomationAction::SendAgent { runtime_kind: crate::runtime::AgentRuntimeKind::Codex, session_id: "session".into(), project_id: None, agent_id: None, body: "inspect".into() });
         new.overlap_policy = OverlapPolicy::Skip;
         let task = manager.create(new, 1_000).unwrap();
-        assert_eq!(manager.collect_due(61_000).unwrap().len(), 1);
+        let due = manager.collect_due(61_000).unwrap();
+        assert_eq!(due.len(), 1);
+        let run = &due[0].1;
         assert!(manager.collect_due(121_000).unwrap().is_empty(), "dispatch still in flight");
-        manager.report_dispatch_result(&task.id, false, "queue failed".into(), 121_001, vec!["target".into()]).unwrap();
+        manager.register_target(run, AutomationTarget {
+            session_id: "target".into(), message_id: format!("automation-{run}-test"),
+            project_id: None, task_id: None, run_id: None,
+            stage: "queued".into(), detail: "waiting".into(),
+        }).unwrap();
+        manager.finish_dispatch(&task.id, run, false, "queue failed".into(), 121_001).unwrap();
         let busy = std::collections::HashSet::from([task.id.clone()]);
         assert!(manager.collect_due_with_busy(181_000, &busy).unwrap().is_empty());
         let stored = manager.list().remove(0);

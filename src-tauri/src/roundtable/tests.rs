@@ -1649,6 +1649,24 @@ fn frozen_evidence_includes_the_git_root_when_the_thread_uses_a_subdirectory() {
 }
 
 #[test]
+fn project_scope_checks_workspace_ancestors_and_git_pointer_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let nested = project.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    if std::env::var_os("GIT_DIR").is_none() && std::env::var_os("GIT_WORK_TREE").is_none()
+        && !dir.path().canonicalize().unwrap().ancestors().any(|parent| parent.join(".git").exists())
+    {
+        assert!(!may_have_worktree(&nested));
+    }
+    fs::write(project.join(".git"), "gitdir: ../checkout").unwrap();
+    assert!(may_have_worktree(&nested));
+    fs::remove_file(project.join(".git")).unwrap();
+    crate::git_source_control::run_git_bytes(&project, &["init", "-q"]).unwrap();
+    assert_eq!(Project::new(nested).git_root.unwrap(), project.canonicalize().unwrap());
+}
+
+#[test]
 fn automatic_handoff_omits_secret_paths_and_content_while_preserving_local_evidence() {
     const ENV_SECRET: &str = "FIXTURE_ENV_CONTENT";
     const SOURCE_SECRET: &str = "FIXTURE_INLINE_TOKEN";

@@ -3,7 +3,7 @@
 //! 去重（transcript 可能对同一条消息重写多行）。内存态——重启后全量重扫重建。
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -22,14 +22,15 @@ pub struct SessionUsage {
 
 impl SessionUsage {
     fn add(&mut self, other: &SessionUsage) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cache_creation_tokens += other.cache_creation_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_creation_tokens = self.cache_creation_tokens.saturating_add(other.cache_creation_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
     }
 
     pub fn total(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_creation_tokens + self.cache_read_tokens
+        self.input_tokens.saturating_add(self.output_tokens)
+            .saturating_add(self.cache_creation_tokens).saturating_add(self.cache_read_tokens)
     }
 }
 
@@ -37,6 +38,9 @@ impl SessionUsage {
 struct TrackedFile {
     path: Option<PathBuf>,
     offset: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    last_length: u64,
     seen_message_ids: HashSet<String>,
     usage: SessionUsage,
 }
@@ -56,8 +60,20 @@ fn project_slug(cwd: &str) -> String {
 
 /// 推导会话的 transcript 路径；终端会话（无 claude session id）返回 None。
 pub fn transcript_path(session: &SessionRecord) -> Option<PathBuf> {
-    let root = dirs::home_dir()?.join(".claude");
+    let root = claude_config_dir()?;
     claude_transcript_path(&root, &session.cwd, &session.claude_session_id)
+}
+
+pub(crate) fn claude_config_dir() -> Option<PathBuf> {
+    configured_claude_root(std::env::var_os("CLAUDE_CONFIG_DIR"), dirs::home_dir)
+}
+
+fn configured_claude_root(
+    override_path: Option<std::ffi::OsString>,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    override_path.filter(|value| !value.is_empty()).map(PathBuf::from)
+        .or_else(|| home().map(|home| home.join(".claude")))
 }
 
 pub(crate) fn claude_transcript_path(root: &Path, cwd: &str, session_id: &str) -> Option<PathBuf> {
@@ -77,17 +93,24 @@ pub(crate) fn claude_transcript_path(root: &Path, cwd: &str, session_id: &str) -
 }
 
 /// 从一行 transcript 提取 usage；非 assistant 消息或无 usage 返回 None。
-fn parse_usage_line(line: &str) -> Option<(Option<String>, SessionUsage)> {
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    if value.get("type")?.as_str()? != "assistant" {
+pub(crate) fn parse_usage_line(line: &str) -> Option<(Option<String>, SessionUsage)> {
+    // Skip tool payloads, attachments and conversation text without building
+    // a second in-memory copy of the entire JSON tree.
+    #[derive(Deserialize)]
+    struct Entry {
+        r#type: String,
+        message: Message,
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        id: Option<String>,
+        usage: serde_json::Value,
+    }
+    let entry: Entry = serde_json::from_str(line).ok()?;
+    if entry.r#type != "assistant" || !entry.message.usage.is_object() {
         return None;
     }
-    let message = value.get("message")?;
-    let usage = message.get("usage")?;
-    let message_id = message
-        .get("id")
-        .and_then(|id| id.as_str())
-        .map(str::to_string);
+    let Message { id: message_id, usage } = entry.message;
     let number = |key: &str| usage.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
     Some((
         message_id,
@@ -109,40 +132,54 @@ fn consume_increment(path: &std::path::Path, tracked: &mut TrackedFile) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
     };
-    let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    if length < tracked.offset {
+    let Ok(metadata) = file.metadata() else { return };
+    let length = metadata.len();
+    let modified = metadata.modified().ok();
+    let created = metadata.created().ok();
+    if length < tracked.last_length
+        || (length == tracked.last_length && modified != tracked.modified)
+        || (tracked.created.is_some() && created != tracked.created)
+    {
         tracked.offset = 0;
         tracked.seen_message_ids.clear();
         tracked.usage = SessionUsage::default();
     }
-    if length == tracked.offset {
+    let unchanged = length == tracked.last_length && modified.is_some() && modified == tracked.modified
+        && created == tracked.created;
+    tracked.created = created;
+    tracked.modified = modified;
+    tracked.last_length = length;
+    if length == tracked.offset || unchanged {
         return;
     }
-    let mut reader = std::io::BufReader::new(file);
-    if reader.seek(SeekFrom::Start(tracked.offset)).is_err() {
+    let mut file = file;
+    if file.seek(SeekFrom::Start(tracked.offset)).is_err() {
+        tracked.modified = None;
         return;
     }
-    let mut line = String::new();
+    // Limit this pass to the observed length even if the CLI keeps appending.
+    let mut reader = std::io::BufReader::new(file.take(length - tracked.offset));
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match reader.read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(n) => {
-                if !line.ends_with('\n') {
+                if !line.ends_with(b"\n") {
                     break;
                 }
                 tracked.offset += n as u64;
-                if let Some((message_id, usage)) = parse_usage_line(line.trim_end()) {
-                    let fresh = match &message_id {
-                        Some(id) => tracked.seen_message_ids.insert(id.clone()),
-                        None => true,
-                    };
+                if let Some((message_id, usage)) = std::str::from_utf8(&line).ok().and_then(parse_usage_line) {
+                    let fresh = message_id.is_none_or(|id| tracked.seen_message_ids.insert(id));
                     if fresh {
                         tracked.usage.add(&usage);
                     }
                 }
             }
-            Err(_) => break,
+            Err(_) => {
+                tracked.modified = None;
+                break;
+            }
         }
     }
 }
@@ -211,6 +248,13 @@ mod tests {
     }
 
     #[test]
+    fn claude_config_override_is_used_even_without_a_default_home() {
+        assert_eq!(configured_claude_root(Some("custom".into()), || None), Some(PathBuf::from("custom")));
+        assert_eq!(configured_claude_root(Some("".into()), || Some("home".into())),
+            Some(Path::new("home").join(".claude")));
+    }
+
+    #[test]
     fn claude_run_transcript_handles_windows_extended_paths_and_rejects_path_ids() {
         let root = Path::new(".claude");
         assert_eq!(
@@ -252,12 +296,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut tracked = TrackedFile {
-            path: None,
-            offset: 0,
-            seen_message_ids: HashSet::new(),
-            usage: SessionUsage::default(),
-        };
+        let mut tracked = TrackedFile::default();
         consume_increment(&path, &mut tracked);
         assert_eq!(tracked.usage.total(), 15);
         // 无新增时再读不变。
@@ -304,6 +343,25 @@ mod tests {
     }
 
     #[test]
+    fn increment_recovers_after_invalid_bytes_and_same_length_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let entry = |n: u64| format!("{{\"type\":\"assistant\",\"message\":{{\"id\":\"same\",\"usage\":{{\"input_tokens\":{n}}}}}}}\n");
+        let write = |n| std::fs::write(&path, [b"\xff\n".as_slice(), entry(n).as_bytes()].concat()).unwrap();
+        write(42);
+        let mut tracked = TrackedFile::default();
+        consume_increment(&path, &mut tracked);
+        assert_eq!(tracked.usage.total(), 42);
+        write(87);
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        consume_increment(&path, &mut tracked);
+        assert_eq!(tracked.usage.total(), 87);
+        consume_increment(&path, &mut tracked);
+        assert_eq!(tracked.usage.total(), 87);
+    }
+
+    #[test]
     fn truncated_file_resets_and_rescans() {
         let root =
             std::env::temp_dir().join(format!("crewvela-usage-reset-{}", uuid::Uuid::new_v4()));
@@ -315,12 +373,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut tracked = TrackedFile {
-            path: None,
-            offset: 0,
-            seen_message_ids: HashSet::new(),
-            usage: SessionUsage::default(),
-        };
+        let mut tracked = TrackedFile::default();
         consume_increment(&path, &mut tracked);
         assert_eq!(tracked.usage.input_tokens, 100);
 

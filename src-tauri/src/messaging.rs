@@ -183,11 +183,26 @@ pub(crate) fn claim(mailbox: &Path, target: &str) -> Result<Option<QueuedMessage
     if !mailbox.try_exists()? {
         return Ok(None);
     }
-    let db = open(mailbox)?;
-    let row: Option<(String,String,String)> = db.query_row(
+    let mut db = open(mailbox)?;
+    // Most polls have no mail. A read can confirm that without reserving the
+    // writer on a database shared with the Agent CLIs.
+    db.busy_timeout(Duration::ZERO)?;
+    let queued: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE target=?1 AND stage='queued')",
+        [target],
+        |row| row.get(0),
+    )?;
+    if !queued {
+        return Ok(None);
+    }
+    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String,String,String)> = transaction.query_row(
         "UPDATE messages SET stage='attempting' WHERE rowid=(
             SELECT rowid FROM messages WHERE target=?1 AND stage='queued' ORDER BY created,rowid LIMIT 1)
          RETURNING id,sender,body", [target], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    // RETURNING can produce a row before SQLite commits the write. Verify the
+    // commit before the desktop receives permission to touch the PTY.
+    transaction.commit()?;
     Ok(row.map(|(id, sender, body)| QueuedMessage {
         body: format!("[CrewVela 会话消息｜来自 {sender}｜消息 ID {id}]\n{body}\n—— 回复请通过 CrewVela send 发给 {sender}，replyTo / --reply-to 使用 {id}。"),
         id,
@@ -203,7 +218,9 @@ pub(crate) struct CommunicationDelivery {
 }
 
 pub(crate) fn submitted(mailbox: &Path, id: &str) -> Result<Option<CommunicationDelivery>> {
-    Ok(open(mailbox)?
+    let mut db = open(mailbox)?;
+    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let delivery = transaction
         .query_row(
             "UPDATE messages SET stage='submitted' WHERE id=?1 AND stage='attempting' RETURNING sender,target",
             [id],
@@ -213,7 +230,9 @@ pub(crate) fn submitted(mailbox: &Path, id: &str) -> Result<Option<Communication
                 to_session_id: row.get(1)?,
             }),
         )
-        .optional()?)
+        .optional()?;
+    transaction.commit()?;
+    Ok(delivery)
 }
 
 fn execution_stage(stage: &str) -> &str {
@@ -226,14 +245,19 @@ pub(crate) struct PeerExecutionReceipt {
     pub(crate) stage: &'static str,
 }
 
-pub(crate) fn store_execution(mailbox: &Path, receipt: &PeerExecutionReceipt) -> Result<()> {
+pub(crate) fn recover_incomplete_execution(mailbox: &Path) -> Result<()> {
+    if !mailbox.try_exists()? {
+        return Ok(());
+    }
     let db = open(mailbox)?;
-    db.busy_timeout(Duration::ZERO)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS message_execution (id TEXT PRIMARY KEY, state TEXT NOT NULL)")?;
-    db.execute("INSERT INTO message_execution(id,state)
-        SELECT id,?3 FROM messages WHERE id=?1 AND target=?2 AND stage='submitted'
-        ON CONFLICT(id) DO UPDATE SET state=excluded.state
-        WHERE message_execution.state NOT IN ('completed','unconfirmed')", params![receipt.id, receipt.target, receipt.stage])?;
+    if has_execution_table(&db)? {
+        // PTY bindings and the submission evidence collector are per process.
+        // A previous running/waiting receipt can no longer be followed here.
+        db.execute(
+            "UPDATE message_execution SET state='unconfirmed' WHERE state IN ('running', 'waiting')",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -297,10 +321,28 @@ impl PeerTurns {
     }
 
     pub(crate) fn flush(&mut self, mailbox: &Path) -> Result<()> {
-        while let Some(receipt) = self.receipts.front() {
-            store_execution(mailbox, receipt)?;
-            self.receipts.pop_front();
+        if self.receipts.is_empty() {
+            return Ok(());
         }
+        let mut db = open(mailbox)?;
+        db.busy_timeout(Duration::ZERO)?;
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS message_execution (id TEXT PRIMARY KEY, state TEXT NOT NULL)",
+        )?;
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO message_execution(id,state)
+                 SELECT id,?3 FROM messages WHERE id=?1 AND target=?2 AND stage='submitted'
+                 ON CONFLICT(id) DO UPDATE SET state=excluded.state
+                 WHERE message_execution.state NOT IN ('completed','unconfirmed')",
+            )?;
+            for receipt in &self.receipts {
+                statement.execute(params![receipt.id, receipt.target, receipt.stage])?;
+            }
+        }
+        transaction.commit()?;
+        self.receipts.clear();
         Ok(())
     }
 }
@@ -312,9 +354,16 @@ fn receipt_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "stage":stage,"executionStage":execution.as_deref().unwrap_or_else(|| execution_stage(&stage))}))
 }
 
+fn has_execution_table(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='message_execution' AND type='table')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 fn read_receipts(db: &Connection) -> Result<&'static str> {
-    let has_execution: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='message_execution' AND type='table')", [], |row| row.get(0))?;
-    Ok(if has_execution {
+    Ok(if has_execution_table(db)? {
         "SELECT id,sender,target,stage,(SELECT state FROM message_execution WHERE id=messages.id) FROM messages"
     } else {
         "SELECT id,sender,target,stage,NULL FROM messages"
@@ -386,6 +435,65 @@ mod live;
 #[cfg(test)]
 mod execution_tests {
     use super::*;
+
+    #[test]
+    fn claim_returns_a_message_only_after_its_reservation_commits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mailbox = root.path().join(MAILBOX);
+        let mut db = open(&mailbox)?;
+        db.execute_batch(
+            "CREATE TABLE messages(id TEXT, sender TEXT, target TEXT, body TEXT, stage TEXT, created INTEGER);
+             INSERT INTO messages VALUES ('peer-first','source','target','hello','queued',1);",
+        )?;
+        let reader = db.transaction()?;
+        let stage = || reader.query_row("SELECT stage FROM messages", [], |row| row.get::<_, String>(0));
+        assert_eq!(stage()?, "queued");
+        assert!(claim(&mailbox, "another-target")?.is_none());
+        assert!(claim(&mailbox, "target").is_err());
+        assert_eq!(stage()?, "queued");
+        reader.commit()?;
+        assert_eq!(claim(&mailbox, "target")?.unwrap().id, "peer-first");
+        assert!(claim(&mailbox, "target")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_peer_receipts_releases_stale_running_and_waiting_statuses() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mailbox = root.path().join(MAILBOX);
+        recover_incomplete_execution(&mailbox)?;
+        assert!(!mailbox.exists());
+        let db = open(&mailbox)?;
+        db.execute_batch(
+            "CREATE TABLE messages(id TEXT, sender TEXT, target TEXT, stage TEXT, created INTEGER);
+             INSERT INTO messages VALUES
+                ('peer-running','source','target','submitted',1),
+                ('peer-waiting','source','target','submitted',2),
+                ('peer-done','source','target','submitted',3),
+                ('peer-attempt','source','target','attempting',4),
+                ('peer-queued','source','target','queued',5);",
+        )?;
+        recover_incomplete_execution(&mailbox)?;
+        assert!(!has_execution_table(&db)?);
+        db.execute_batch(
+            "CREATE TABLE message_execution(id TEXT PRIMARY KEY, state TEXT NOT NULL);
+             INSERT INTO message_execution VALUES
+                ('peer-running','running'), ('peer-waiting','waiting'), ('peer-done','completed');",
+        )?;
+        recover_incomplete_execution(&mailbox)?;
+        for (id, execution, delivery) in [
+            ("peer-running", "unconfirmed", "submitted"),
+            ("peer-waiting", "unconfirmed", "submitted"),
+            ("peer-done", "completed", "submitted"),
+            ("peer-attempt", "attempting", "attempting"),
+            ("peer-queued", "queued", "queued"),
+        ] {
+            let receipt = status(&mailbox, "source", id)?;
+            assert_eq!(receipt["executionStage"], execution);
+            assert_eq!(receipt["stage"], delivery);
+        }
+        Ok(())
+    }
 
     #[test]
     fn execution_receipts_require_matching_prompt_pty_and_native_evidence() -> Result<()> {

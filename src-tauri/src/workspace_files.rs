@@ -1,6 +1,6 @@
 use std::fs;
 use std::collections::{HashSet, VecDeque};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -67,10 +67,14 @@ fn safe_relative_path(relative_path: &str) -> Result<PathBuf> {
 
 pub fn resolve_path(root: &str, relative_path: &str) -> Result<PathBuf> {
     let root = canonical_root(root)?;
+    resolve_path_in(&root, relative_path)
+}
+
+fn resolve_path_in(root: &Path, relative_path: &str) -> Result<PathBuf> {
     let relative = safe_relative_path(relative_path)?;
     let path = fs::canonicalize(root.join(relative))
         .with_context(|| format!("文件不存在: {relative_path}"))?;
-    if !path.starts_with(&root) {
+    if !path.starts_with(root) {
         return Err(anyhow!("文件路径不能超出当前工作区"));
     }
     Ok(path)
@@ -95,10 +99,11 @@ pub fn save_file_copy(root: &str, relative_path: &str, destination: &Path) -> Re
 }
 
 fn relative_string(root: &Path, path: &Path) -> Result<String> {
-    Ok(path
-        .strip_prefix(root)?
-        .to_string_lossy()
-        .replace('\\', "/"))
+    let relative = path.strip_prefix(root)?.to_string_lossy();
+    #[cfg(windows)]
+    return Ok(relative.replace('\\', "/"));
+    #[cfg(not(windows))]
+    return Ok(relative.into_owned());
 }
 
 fn reference_relative(root: &str, candidate: &str) -> Result<PathBuf> {
@@ -156,7 +161,7 @@ pub fn resolve_reference(root: &str, candidate: &str, menu: bool) -> Result<Work
         path.parent().ok_or_else(|| anyhow!("无法确定文件所在目录"))?
     });
     let copyable_text = menu && !directory && metadata.len() <= MAX_TEXT_BYTES
-        && read_text(root, &relative_path).is_ok_and(|text| !text.contains('\0'));
+        && read_text_file(&path, &relative_path).is_ok_and(|text| !text.contains('\0'));
     Ok(WorkspaceReference {
         absolute_path: desktop_path(&path),
         wsl: menu && wsl_available(&terminal_directory),
@@ -248,7 +253,7 @@ fn absolute_relative(root: &Path, candidate: &Path) -> Option<PathBuf> {
 
 pub fn list_directory(root: &str, relative_path: &str) -> Result<Vec<WorkspaceFileEntry>> {
     let root = canonical_root(root)?;
-    let directory = resolve_path(root.to_string_lossy().as_ref(), relative_path)?;
+    let directory = resolve_path_in(&root, relative_path)?;
     if !directory.is_dir() {
         return Err(anyhow!("目标不是目录: {relative_path}"));
     }
@@ -281,17 +286,16 @@ pub fn list_directory(root: &str, relative_path: &str) -> Result<Vec<WorkspaceFi
                 .map(|value| value.as_millis() as u64),
         });
     }
-    entries.sort_by(|left, right| {
-        right
-            .directory
-            .cmp(&left.directory)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|entry| (!entry.directory, entry.name.to_lowercase()));
     Ok(entries)
 }
 
 pub fn read_text(root: &str, relative_path: &str) -> Result<String> {
     let path = resolve_path(root, relative_path)?;
+    read_text_file(&path, relative_path)
+}
+
+fn read_text_file(path: &Path, relative_path: &str) -> Result<String> {
     let metadata = path.metadata()?;
     if !metadata.is_file() {
         return Err(anyhow!("目标不是文件: {relative_path}"));
@@ -299,7 +303,13 @@ pub fn read_text(root: &str, relative_path: &str) -> Result<String> {
     if metadata.len() > MAX_TEXT_BYTES {
         return Err(anyhow!("文本文件超过 2 MB，请使用系统应用打开"));
     }
-    fs::read_to_string(path).context("该文件不是可预览的 UTF-8 文本")
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_TEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("读取文本文件失败")?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_TEXT_BYTES, "文本文件超过 2 MB，请使用系统应用打开");
+    String::from_utf8(bytes).context("该文件不是可预览的 UTF-8 文本")
 }
 
 /// 覆盖保存工作区内的文本文件。resolve_path 要求目标已存在且在根内，
@@ -322,7 +332,13 @@ pub fn write_text(root: &str, relative_path: &str, contents: &str, expected_cont
         return Err(anyhow!("内容包含非法字符"));
     }
     let check_current = || -> Result<()> {
-        let current = fs::read(&path).context("读取当前文件失败")?;
+        // A concurrently replaced file may be much larger than the editor's
+        // original text. Only read enough to tell that it no longer matches.
+        let mut current = Vec::new();
+        fs::File::open(&path)?
+            .take(expected_contents.len() as u64 + 1)
+            .read_to_end(&mut current)
+            .context("读取当前文件失败")?;
         if current != expected_contents.as_bytes() {
             return Err(anyhow!("文件已被其他程序修改，未覆盖磁盘内容；请保留草稿并重新打开文件后合并修改。"));
         }
@@ -379,8 +395,9 @@ pub fn quick_open(root: &str, query: &str) -> Result<QuickOpenResults> {
         let entry = resolve_terminal_file(root, query)?;
         return Ok(QuickOpenResults { entries: vec![entry], truncated: false });
     }
+    #[cfg(windows)]
     let query = query.replace('\\', "/");
-    safe_relative_path(&query)?;
+    safe_relative_path(query.as_ref())?;
     let query = query.trim_start_matches("./");
     let exact = if query.contains('/') {
         resolve_terminal_file(root, query).ok()
@@ -390,6 +407,10 @@ pub fn quick_open(root: &str, query: &str) -> Result<QuickOpenResults> {
     let mut result = search_entries(root, query, true)?;
     if let Some(exact) = exact {
         if !result.entries.iter().any(|entry| entry.relative_path == exact.relative_path) {
+            if result.entries.len() == MAX_SEARCH_RESULTS {
+                result.entries.pop();
+                result.truncated = true;
+            }
             result.entries.insert(0, exact);
         }
     }
@@ -408,49 +429,69 @@ fn search_entries(root: &str, query: &str, files_only: bool) -> Result<QuickOpen
     let mut matched_paths = HashSet::new();
     let mut visited = 0;
     let mut matches = Vec::new();
-    while let Some(directory) = pending.pop_front() {
-        for entry in fs::read_dir(directory).context("搜索工作区失败")? {
-            let Ok(entry) = entry else { continue };
+    let mut truncated = false;
+    'scan: while let Some(directory) = pending.pop_front() {
+        let relative_directory = relative_string(&root, &directory)?;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if directory == root => return Err(error).context("搜索工作区失败"),
+            // A descendant may have disappeared or become inaccessible while
+            // searching. Keep the results from the rest of the workspace.
+            Err(_) => { truncated = true; continue; }
+        };
+        for entry in entries {
             visited += 1;
-            if visited > MAX_SEARCH_ENTRIES || matches.len() >= MAX_SEARCH_RESULTS {
-                break;
+            if visited > MAX_SEARCH_ENTRIES {
+                truncated = true;
+                break 'scan;
             }
-            let Ok(path) = fs::canonicalize(entry.path()) else { continue };
+            let Ok(entry) = entry else { truncated = true; continue; };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let relative_path = if relative_directory.is_empty() { name.clone() }
+                else { format!("{relative_directory}/{name}") };
+            let candidate = if files_only { &relative_path } else { &name };
+            let matched = candidate.to_lowercase().contains(&query);
+            let entry_type = entry.file_type().ok();
+            // Directories must still be traversed and link targets must still be
+            // validated. An ordinary file whose name cannot match needs no lookup.
+            if !matched && entry_type.is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let skip_directory = files_only && matches!(name.as_str(), ".git" | "node_modules" | "target" | ".scratch" | ".codegraph");
+            if skip_directory && entry_type.is_some_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(path) = fs::canonicalize(&entry_path) else { continue };
             if !path.starts_with(&root) {
                 continue;
             }
             let Ok(metadata) = path.metadata() else { continue };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if files_only && metadata.is_dir() && matches!(name.as_str(), ".git" | "node_modules" | "target" | ".scratch" | ".codegraph") {
+            if skip_directory && metadata.is_dir() {
                 continue;
             }
             if metadata.is_dir() && visited_directories.insert(path.clone()) {
                 pending.push_back(path.clone());
             }
             if files_only && !metadata.is_file() { continue; }
-            let relative_path = relative_string(&root, &entry.path())?;
-            let candidate = if files_only { &relative_path } else { &name };
-            if !candidate.to_lowercase().contains(&query) {
+            if !matched || !matched_paths.insert(path) {
                 continue;
             }
-            if !matched_paths.insert(path.clone()) {
-                continue;
+            if matches.len() == MAX_SEARCH_RESULTS {
+                truncated = true;
+                break 'scan;
             }
             matches.push(WorkspaceFileEntry {
                 relative_path,
-                extension: entry.path().extension().and_then(|value| value.to_str()).unwrap_or_default().to_lowercase(),
+                extension: entry_path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_lowercase(),
                 name,
                 directory: metadata.is_dir(),
                 size: if metadata.is_file() { metadata.len() } else { 0 },
                 modified_at: metadata.modified().ok().and_then(|value| value.duration_since(UNIX_EPOCH).ok()).map(|value| value.as_millis() as u64),
             });
         }
-        if visited > MAX_SEARCH_ENTRIES || matches.len() >= MAX_SEARCH_RESULTS {
-            break;
-        }
     }
     matches.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    let truncated = visited > MAX_SEARCH_ENTRIES || matches.len() >= MAX_SEARCH_RESULTS;
     Ok(QuickOpenResults { entries: matches, truncated })
 }
 
@@ -473,6 +514,37 @@ mod tests {
         assert!(quick_open(location, "../outside").is_err());
         assert_eq!(quick_open(location, root.join("src/main.rs").to_str().unwrap()).unwrap().entries.len(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quick_open_reports_truncation_only_when_it_omits_a_result() {
+        let root = tempfile::tempdir().unwrap();
+        let location = root.path().to_str().unwrap();
+        for index in 0..MAX_SEARCH_RESULTS {
+            fs::write(root.path().join(format!("needle-{index:03}.txt")), "").unwrap();
+        }
+        let exact_limit = quick_open(location, "needle-").unwrap();
+        assert_eq!(exact_limit.entries.len(), MAX_SEARCH_RESULTS);
+        assert!(!exact_limit.truncated);
+
+        fs::write(root.path().join("needle-extra.txt"), "").unwrap();
+        let over_limit = quick_open(location, "needle-").unwrap();
+        assert_eq!(over_limit.entries.len(), MAX_SEARCH_RESULTS);
+        assert!(over_limit.truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_paths_keep_literal_backslashes_on_unix() {
+        let root = tempfile::tempdir().unwrap();
+        let location = root.path().to_str().unwrap();
+        let name = "notes\\draft.txt";
+        fs::write(root.path().join(name), "draft").unwrap();
+
+        assert_eq!(list_directory(location, "").unwrap()[0].relative_path, name);
+        assert_eq!(quick_open(location, name).unwrap().entries[0].relative_path, name);
+        let entry = resolve_terminal_file(location, name).unwrap();
+        assert_eq!(read_text(location, &entry.relative_path).unwrap(), "draft");
     }
 
     fn workspace() -> PathBuf {

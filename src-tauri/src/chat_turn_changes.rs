@@ -168,18 +168,7 @@ impl WorktreeSnapshot {
         let mut result = TurnChanges { files: Vec::new(), checks, limited: self.limited || after.limited, new_artifacts };
         // An incomplete enumeration can make files look spuriously deleted.
         let paths = self.files.keys().chain(after.files.keys()).collect::<BTreeSet<_>>();
-        let mut patch_bytes = 0;
-        let scratch = std::env::temp_dir().join(format!("crewvela-turn-diff-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&scratch)?;
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(self.0.join("before"));
-                let _ = fs::remove_file(self.0.join("after"));
-                let _ = fs::remove_dir(&self.0);
-            }
-        }
-        let scratch = Scratch(scratch);
+        let mut changed = Vec::new();
         for path in paths {
             let before = self.files.get(path);
             let next = after.files.get(path);
@@ -187,25 +176,64 @@ impl WorktreeSnapshot {
                 || (self.limited && before.is_none()) || (after.limited && next.is_none()) {
                 continue;
             }
-            if result.files.len() == 32 { result.limited = true; break; }
-            fs::write(scratch.0.join("before"), before.and_then(Option::as_deref).unwrap_or(""))?;
-            fs::write(scratch.0.join("after"), next.and_then(Option::as_deref).unwrap_or(""))?;
-            let output = crate::git_source_control::run_git_allow_failure(
-                &scratch.0, &["-c", "core.safecrlf=false", "diff", "--no-index", "--no-textconv",
-                    "--no-ext-diff", "--no-color", "--unified=3", "--", "before", "after"],
-            )?;
-            ensure!(matches!(output.status.code(), Some(0 | 1)), "无法读取本轮文件差异");
-            let delta = String::from_utf8(output.stdout)?;
-            let patch = delta.lines().skip_while(|line| !line.starts_with("@@ "))
-                .collect::<Vec<_>>().join("\n");
+            if changed.len() == 32 { result.limited = true; break; }
+            changed.push((path, before.and_then(Option::as_deref).unwrap_or(""),
+                next.and_then(Option::as_deref).unwrap_or("")));
+        }
+        if changed.is_empty() { return Ok(result); }
+        let patches = diff_batch(&changed)?;
+        let mut patch_bytes = 0;
+        for ((path, before, next), patch) in changed.into_iter().zip(patches) {
             if patch_bytes + patch.len() > MAX_DIFF { result.limited = true; break; }
             patch_bytes += patch.len();
-            let private_material = before.and_then(Option::as_deref).is_some_and(crate::handoff_privacy::contains_secret)
-                || next.and_then(Option::as_deref).is_some_and(crate::handoff_privacy::contains_secret);
+            let private_material = crate::handoff_privacy::contains_secret(before)
+                || crate::handoff_privacy::contains_secret(next);
             result.files.push(TurnFile { path: path.clone(), patch, private_material });
         }
         Ok(result)
     }
+}
+
+/// Use one Git process for the whole turn. Only synthetic numbered paths enter
+/// the temporary tree. Match both sides of each header to the original pair,
+/// so skipped empty patches cannot shift evidence onto a different path.
+fn diff_batch(changed: &[(&String, &str, &str)]) -> Result<Vec<String>> {
+    let scratch = tempfile::Builder::new().prefix("crewvela-turn-diff-").tempdir()?;
+    let left = scratch.path().join("before");
+    let right = scratch.path().join("after");
+    fs::create_dir(&left)?;
+    fs::create_dir(&right)?;
+    let mut headers = BTreeMap::new();
+    for (index, (_, before, after)) in changed.iter().enumerate() {
+        let name = format!("{index:02}");
+        fs::write(left.join(&name), before)?;
+        fs::write(right.join(&name), after)?;
+        headers.insert(format!("diff --git a/before/{name} b/after/{name}"), index);
+    }
+    let output = crate::git_source_control::run_git_allow_failure(
+        scratch.path(), &["-c", "core.safecrlf=false", "diff", "--no-index", "--no-textconv",
+            "--no-ext-diff", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+            "--unified=3", "--", "before", "after"],
+    )?;
+    ensure!(matches!(output.status.code(), Some(0 | 1)), "无法读取本轮文件差异");
+    let mut patches = vec![String::new(); changed.len()];
+    let mut current = None;
+    let delta = std::str::from_utf8(&output.stdout)?;
+    for line in delta.lines() {
+        if line.starts_with("diff --git ") {
+            current = Some(headers.remove(line).context("无法匹配本轮文件差异")?);
+        } else if let Some(index) = current {
+            let patch = &mut patches[index];
+            if !patch.is_empty() {
+                patch.push('\n');
+            } else if !line.starts_with("@@ ") {
+                continue;
+            }
+            patch.push_str(line);
+        }
+    }
+    ensure!(output.status.success() || current.is_some(), "本轮差异缺少 Git 文件头");
+    Ok(patches)
 }
 
 fn read_file(root: &Path, relative: &Path, cap: usize) -> Result<Option<String>> {
@@ -260,6 +288,20 @@ pub(crate) fn test_checks(tools: impl Iterator<Item = Value>) -> Vec<TurnCheck> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_diff_keeps_file_identity_across_empty_pairs_and_header_like_text() {
+        let names = ["first", "empty", "last"].map(String::from);
+        let patches = diff_batch(&[
+            (&names[0], "first\n", ""),
+            (&names[1], "", ""),
+            (&names[2], "", "diff --git a/before/00 b/after/00\n最后一项\n"),
+        ]).unwrap();
+        assert!(patches[0].contains("-first"));
+        assert!(!patches[0].contains("最后一项"));
+        assert!(patches[1].is_empty());
+        assert!(patches[2].contains("+diff --git a/before/00 b/after/00\n+最后一项"));
+    }
 
     #[test]
     fn chat_turn_delta_excludes_preexisting_edits_and_reads_test_exit_evidence() {

@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -362,7 +362,7 @@ pub enum ApprovalPolicy {
     Deny,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRecord {
     /// Older ZCode CLI chats keep their structured history in the native ZCode store.
@@ -541,6 +541,7 @@ pub struct SessionManager {
     events_dir: PathBuf,
     event_ingest_lock: Arc<Mutex<()>>,
     data: Arc<Mutex<SessionsFile>>,
+    exit_save_retry_at: Arc<Mutex<Option<Instant>>>,
     ready_for_prompt: Arc<Mutex<HashSet<String>>>,
     runtime_prompt_buffers: Arc<Mutex<HashMap<String, RuntimePromptBuffer>>>,
     /// TUI dialogs/busy frames are independent of hook-level SessionStatus.
@@ -702,6 +703,7 @@ impl SessionManager {
             events_dir,
             event_ingest_lock: Arc::new(Mutex::new(())),
             data: Arc::new(Mutex::new(data)),
+            exit_save_retry_at: Arc::default(),
             ready_for_prompt: Arc::new(Mutex::new(HashSet::new())),
             runtime_prompt_buffers: Arc::new(Mutex::new(HashMap::new())),
             runtime_prompt_blockers: Arc::new(Mutex::new(HashMap::new())),
@@ -939,6 +941,11 @@ impl SessionManager {
         operation(&data.sessions)
     }
 
+    pub(crate) fn with_records<T>(&self, operation: impl FnOnce(&[SessionRecord]) -> T) -> T {
+        let data = self.data.lock().unwrap();
+        operation(&data.sessions)
+    }
+
     pub fn list(&self) -> Vec<SessionRecord> {
         let mut sessions = self
             .data
@@ -1004,14 +1011,25 @@ impl SessionManager {
         Ok(restored)
     }
 
-    pub fn archive_project_sessions(&self, project_id: &str) -> Result<usize> {
+    pub(crate) fn archive_project_batch(&self, project_id: &str, ids: &HashSet<String>) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let _approval_registry = self.approval_registry.write().unwrap();
         let mut stored = self.data.lock().unwrap();
+        let is_target = |session: &SessionRecord| {
+            ids.contains(&session.id)
+                && session.project_id.as_deref() == Some(project_id)
+                && session.archived_at.is_none()
+        };
+        if stored.sessions.iter().any(|session| is_target(session) && session.pty_id.is_some()) {
+            return Err(anyhow!("有会话已重新启动，未归档项目会话。请停止后重试"));
+        }
         let mut data = stored.clone();
         let now = now_millis();
         let mut archived_count = 0;
         for session in &mut data.sessions {
-            if session.project_id.as_deref() == Some(project_id) && session.archived_at.is_none() {
+            if is_target(session) {
                 session.archived_at = Some(now);
                 session.updated_at = now;
                 archived_count += 1;
@@ -1274,16 +1292,14 @@ impl SessionManager {
         let _approval_registry = self.approval_registry.read().unwrap();
         let approval_gate = self.approval_lock(id);
         let _approval_gate = approval_gate.lock().unwrap();
-        self.ready_for_prompt.lock().unwrap().remove(id);
-        self.runtime_prompt_buffers.lock().unwrap().remove(id);
-        self.runtime_prompt_blockers.lock().unwrap().remove(id);
-        self.active_background_sessions.lock().unwrap().remove(id);
-        let mut data = self.data.lock().unwrap();
+        let mut stored = self.data.lock().unwrap();
+        let mut data = stored.clone();
         let session = data
             .sessions
             .iter_mut()
             .find(|session| session.id == id)
             .ok_or_else(|| anyhow!("未找到会话: {id}"))?;
+        anyhow::ensure!(session.archived_at.is_none(), "会话已归档，恢复后才能启动");
         session.pty_id = Some(pty_id);
 
         session.status = if session.kind == SessionKind::Terminal {
@@ -1295,9 +1311,16 @@ impl SessionManager {
         session.permission_mode_revision = 0;
         session.exit_code = None;
         session.last_error = None;
+        session.waiting_reason = None;
+        session.waiting_since = None;
         session.updated_at = now_millis();
         let updated = session.clone();
-        self.save(&data)?;
+        self.persist_candidate(&mut stored, data)?;
+        self.ready_for_prompt.lock().unwrap().remove(id);
+        self.runtime_prompt_buffers.lock().unwrap().remove(id);
+        self.runtime_prompt_blockers.lock().unwrap().remove(id);
+        self.active_background_sessions.lock().unwrap().remove(id);
+        drop(stored);
         Ok(updated)
     }
 
@@ -1466,8 +1489,14 @@ impl SessionManager {
         }
         session.updated_at = now_millis();
         let updated = session.clone();
-        self.save(&data)?;
+        let saved = self.save(&data);
+        if saved.is_err() {
+            // The PTY has already stopped. Keep the fact in memory and let
+            // a later write persist the latest registry without replaying it.
+            *self.exit_save_retry_at.lock().unwrap() = Some(Instant::now());
+        }
         self.record_transition(&updated.id, previous_status, updated.status);
+        saved?;
         Ok(Some(updated))
     }
 
@@ -1908,16 +1937,20 @@ impl SessionManager {
         let Some(session_index) = session_index else {
             return Ok(None);
         };
+        let notification = event.get("notification_type").and_then(serde_json::Value::as_str);
         let waiting_generation = if event_name == "Notification"
-            && matches!(event.get("notification_type").and_then(serde_json::Value::as_str), Some("permission_prompt" | "agent_needs_input"))
+            && matches!(notification, Some("permission_prompt" | "agent_needs_input"))
             && !data.sessions[session_index].retired_agent_runtime
             && data.sessions[session_index].claude_session_id == claude_session_id
         {
             let record = &data.sessions[session_index];
             let id = record.id.clone();
-            let previous = data.approval_generations.get(&id).copied().unwrap_or(record.waiting_since.unwrap_or(record.updated_at));
+            let previous = data.approval_generations.get(&id).copied()
+                .into_iter().chain(record.waiting_since).max().unwrap_or(record.updated_at);
             let next = now_millis().max(previous.checked_add(1).ok_or_else(|| anyhow!("审批代次已耗尽"))?);
-            data.approval_generations.insert(id, next);
+            if notification == Some("permission_prompt") {
+                data.approval_generations.insert(id, next);
+            }
             Some(next)
         } else { None };
         let session = &mut data.sessions[session_index];
@@ -2071,10 +2104,7 @@ impl SessionManager {
                 );
                 Some(true)
             }
-            "Notification" => match event
-                .get("notification_type")
-                .and_then(|value| value.as_str())
-            {
+            "Notification" => match notification {
                 Some("permission_prompt") | Some("agent_needs_input") => {
                     session.status = SessionStatus::Waiting;
                     session.waiting_since = waiting_generation;
@@ -2133,6 +2163,7 @@ impl SessionManager {
 
     pub fn ingest_events(&self) -> Result<usize> {
         let _ingest_guard = self.event_ingest_lock.lock().unwrap();
+        self.retry_exit_persistence();
         let event_paths = fs::read_dir(&self.events_dir)
             .with_context(|| format!("读取会话事件目录失败: {}", self.events_dir.display()))?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -2143,8 +2174,9 @@ impl SessionManager {
             .collect::<Vec<_>>();
 
         let mut events = Vec::with_capacity(event_paths.len());
+        let mut invalid_events = Vec::new();
         for path in event_paths {
-            let raw = match fs::read_to_string(&path) {
+            let raw = match fs::read(&path) {
                 Ok(raw) => raw,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -2152,9 +2184,24 @@ impl SessionManager {
                         .with_context(|| format!("读取会话事件失败: {}", path.display()));
                 }
             };
-            let event: serde_json::Value = serde_json::from_str(&raw)
-                .with_context(|| format!("解析会话事件失败: {}", path.display()))?;
-            let event = crate::brand::normalize_hook(&event)?;
+            let parsed = serde_json::from_slice(&raw)
+                .map_err(anyhow::Error::from)
+                .and_then(|event| crate::brand::normalize_hook(&event));
+            let event = match parsed {
+                Ok(event) => event,
+                Err(error) => {
+                    // Producers publish by rename, so a visible invalid .json
+                    // is complete. Keep it for diagnosis outside the queue.
+                    let rejected = path.with_extension(format!("{}.invalid", uuid::Uuid::new_v4()));
+                    let issue = match fs::rename(&path, &rejected) {
+                        Ok(()) => format!("会话事件无效，已保留到 {}：{error:#}", rejected.display()),
+                        Err(rename) if rename.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(rename) => format!("会话事件无效，无法移出处理队列 {}：{error:#}，{rename}", path.display()),
+                    };
+                    invalid_events.push(issue);
+                    continue;
+                }
+            };
             let queued_at = event
                 .get("_crewvela_queued_at")
                 .and_then(|value| value.as_u64())
@@ -2215,7 +2262,11 @@ impl SessionManager {
             remove_ingested_event(&path)?;
             ingested += 1;
         }
-        Ok(ingested)
+        if invalid_events.is_empty() {
+            Ok(ingested)
+        } else {
+            Err(anyhow!("{}", invalid_events.join("\n")))
+        }
     }
 
     pub fn is_ready_for_prompt(&self, id: &str) -> bool {
@@ -2276,6 +2327,10 @@ impl SessionManager {
         self.approval_gates.lock().unwrap().entry(id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
+    pub(crate) fn permission_request_generation(&self, id: &str) -> Option<u64> {
+        self.data.lock().unwrap().approval_generations.get(id).copied()
+    }
+
     pub(crate) fn respond_waiting_approval(
         &self, id: &str, expected_pty_id: u32, expected_waiting_since: u64,
         allow: bool, writer: impl FnOnce(u32) -> Result<()>,
@@ -2291,6 +2346,7 @@ impl SessionManager {
             if !claude || session.archived_at.is_some() || session.retired_agent_runtime
                 || session.status != SessionStatus::Waiting || session.pty_id != Some(expected_pty_id)
                 || session.waiting_since != Some(expected_waiting_since)
+                || data.approval_generations.get(id) != Some(&expected_waiting_since)
                 || data.approval_consumed.get(id).is_some_and(|consumed| *consumed >= expected_waiting_since)
             { return Err(anyhow!("审批目标或等待代次已变化，请刷新当前会话")); }
         }
@@ -2648,9 +2704,28 @@ impl SessionManager {
         Ok(())
     }
 
+    fn retry_exit_persistence(&self) {
+        let retry_due = || self.exit_save_retry_at.lock().unwrap()
+            .is_some_and(|deadline| deadline <= Instant::now());
+        if !retry_due() {
+            return;
+        }
+        let data = self.data.lock().unwrap();
+        if retry_due() {
+            if let Err(error) = self.save(&data) {
+                *self.exit_save_retry_at.lock().unwrap() = Some(Instant::now() + Duration::from_secs(1));
+                tracing::debug!(%error, "重试保存终端退出状态失败");
+            }
+        }
+    }
+
+    // Every caller holds the session data lock. A successful write includes
+    // pending exits, including when a newer record replaced an exited binding.
     fn save(&self, data: &SessionsFile) -> Result<()> {
         save_sessions_at(&self.path, data)
-            .with_context(|| format!("写入会话配置失败: {}", self.path.display()))
+            .with_context(|| format!("写入会话配置失败: {}", self.path.display()))?;
+        *self.exit_save_retry_at.lock().unwrap() = None;
+        Ok(())
     }
 }
 
@@ -2663,7 +2738,6 @@ fn save_sessions_with(
     data: &SessionsFile,
     publish: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(data)?;
     let previous = match fs::metadata(path) {
         Ok(metadata) => Some(metadata.permissions()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -2680,6 +2754,7 @@ fn save_sessions_with(
         { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
         let mut file = options.open(&temporary).context("创建会话临时文件失败")?;
         if let Some(permissions) = previous { file.set_permissions(permissions).context("保留会话文件权限失败")?; }
+        let bytes = serde_json::to_vec_pretty(data)?;
         file.write_all(&bytes).context("写入会话临时文件失败")?;
         file.sync_all().context("同步会话临时文件失败")?;
         drop(file);
@@ -2762,6 +2837,32 @@ mod tests {
         manager.restore(&record.id).unwrap();
         {let mut data=manager.data.lock().unwrap();let record=data.sessions.iter_mut().find(|item|item.id==record.id).unwrap();record.kind=SessionKind::Terminal;record.agent_runtime_kind=Some("codex".into());}
         assert!(manager.respond_waiting_approval(&record.id,77,generation,true,|_|panic!("non-Claude approval wrote input")).is_err());fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn ordinary_input_wait_cannot_consume_a_previous_permission_request() {
+        let (manager, permission, path) = approval_fixture("permission-or-input");
+        let previous = permission.waiting_since.unwrap();
+        let notification = |kind| serde_json::json!({
+            "session_id": permission.claude_session_id,
+            APP_SESSION_ID_FIELD: permission.id,
+            "hook_event_name": "Notification",
+            "notification_type": kind,
+        });
+        let updated = manager.apply_hook_value(&notification("agent_needs_input")).unwrap().unwrap();
+        let input = updated.waiting_since.unwrap();
+        assert_eq!(updated.status, SessionStatus::Waiting);
+        assert!(input > previous);
+        assert_eq!(manager.permission_request_generation(&permission.id), Some(previous));
+        for generation in [previous, input] {
+            assert!(manager.respond_waiting_approval(&permission.id, 77, generation, true,
+                |_| panic!("普通提问不应收到审批按键")).is_err());
+        }
+        let updated = manager.apply_hook_value(&notification("permission_prompt")).unwrap().unwrap();
+        let current = updated.waiting_since.unwrap();
+        assert!(current > input);
+        manager.respond_waiting_approval(&permission.id, 77, current, true, |_| Ok(())).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -2937,8 +3038,13 @@ mod tests {
             "session_id": record.claude_session_id, APP_SESSION_ID_FIELD: record.id,
             crate::brand::LEGACY_APP_SESSION: "another-session", "hook_event_name": "SessionStart",
         })).unwrap()).unwrap();
+        let bytes = fs::read(&conflict).unwrap();
         assert!(manager.ingest_events().is_err());
-        assert!(conflict.exists(), "conflicting source must remain available for diagnosis");
+        assert!(!conflict.exists(), "unusable event must leave the queue");
+        let rejected = fs::read_dir(&events).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(rejected.extension().unwrap(), "invalid");
+        assert_eq!(fs::read(rejected).unwrap(), bytes, "retain the original event for diagnosis");
+        assert_eq!(manager.ingest_events().unwrap(), 0, "invalid event must not poison future polls");
         assert!(manager.is_ready_for_prompt(&record.id));
         assert!(path.parent().unwrap().canonicalize().unwrap().starts_with(std::env::temp_dir().canonicalize().unwrap()));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -2967,6 +3073,128 @@ mod tests {
         assert_eq!(serde_json::to_value(&*manager.data.lock().unwrap()).unwrap(), memory_before,
             "failed persistence must not publish the candidate in memory");
         assert_eq!(fs::read(&manager.path).unwrap(), disk_before);
+    }
+
+    #[test]
+    fn failed_runtime_binding_keeps_previous_record_and_readiness() {
+        let (path, events) = test_paths("failed-runtime-binding");
+        let manager = SessionManager::open_at(path.clone(), events).unwrap();
+        let record = manager.create_runtime(NewRuntimeSession {
+            runtime_kind: "claude_code".into(),
+            cwd: ".".into(),
+            project_id: None,
+        }).unwrap();
+        manager.attach_runtime(&record.id, 1).unwrap();
+        manager.apply_hook_value(&serde_json::json!({
+            "session_id": record.claude_session_id, APP_SESSION_ID_FIELD: record.id,
+            "hook_event_name": "SessionStart",
+        })).unwrap();
+        assert!(manager.is_ready_for_prompt(&record.id));
+        fail_session_write(&manager, || manager.attach_runtime(&record.id, 2));
+        assert_eq!(manager.get(&record.id).unwrap().pty_id, Some(1));
+        assert!(manager.is_ready_for_prompt(&record.id));
+
+        let attached = manager.attach_runtime(&record.id, 2).unwrap();
+        assert_eq!(attached.pty_id, Some(2));
+        assert!(!manager.is_ready_for_prompt(&record.id));
+        let disk: SessionsFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.sessions[0].pty_id, Some(2));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn exit_save_failure_keeps_one_transition_and_retries_the_latest_registry() {
+        let (path, events) = test_paths("exit-persistence-retry");
+        let manager = SessionManager::open_at(path.clone(), events).unwrap();
+        let record = manager.create_terminal(NewTerminalSession {
+            shell: TerminalShell::platform_default(),
+            cwd: ".".into(),
+            project_id: None,
+        }).unwrap();
+        let read_disk = || {
+            let store: SessionsFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            store.sessions.into_iter().find(|item| item.id == record.id).unwrap()
+        };
+        let fail_exit = |pty| {
+            let permissions = fs::metadata(&path).unwrap().permissions();
+            let mut readonly = permissions.clone();
+            readonly.set_readonly(true);
+            fs::set_permissions(&path, readonly).unwrap();
+            let result = manager.mark_exit_if_pty(&record.id, pty, 3);
+            assert!(result.is_err());
+            assert!(manager.exit_save_retry_at.lock().unwrap().is_some());
+            let latest = manager.get(&record.id).unwrap();
+            assert_eq!(latest.pty_id, None);
+            assert_eq!(latest.exit_code, Some(3));
+            assert_eq!(latest.status, SessionStatus::Error);
+            assert_eq!(read_disk().pty_id, Some(pty));
+            assert!(manager.mark_exit_if_pty(&record.id, pty, 3).unwrap().is_none());
+            let transitions = manager.drain_transitions();
+            assert_eq!(transitions.len(), 1);
+            assert_eq!(transitions[0].session_id, record.id);
+            assert_eq!(transitions[0].from, SessionStatus::Running);
+            assert_eq!(transitions[0].to, SessionStatus::Error);
+            permissions
+        };
+
+        manager.attach_runtime(&record.id, 1).unwrap();
+        let permissions = fail_exit(1);
+        let first_retry = Instant::now();
+        assert_eq!(manager.ingest_events().unwrap(), 0, "a failed retry must not block polling");
+        assert!((*manager.exit_save_retry_at.lock().unwrap()).unwrap() > first_retry);
+        assert_eq!(read_disk().pty_id, Some(1));
+        assert!(manager.predict_permission_mode_if_revision(&record.id, PermissionMode::Plan, 0).unwrap());
+        fs::set_permissions(&path, permissions).unwrap();
+        *manager.exit_save_retry_at.lock().unwrap() = Some(Instant::now());
+        let clone = manager.clone();
+        let (finished, wait) = std::sync::mpsc::channel();
+        let retry = std::thread::spawn(move || finished.send(clone.ingest_events()).unwrap());
+        assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap(), 0);
+        retry.join().unwrap();
+        assert_eq!(read_disk().exit_code, Some(3));
+        assert_eq!(read_disk().pty_id, None);
+        assert_eq!(read_disk().permission_mode, Some(PermissionMode::Plan));
+        assert!(manager.drain_transitions().is_empty());
+
+        manager.attach_runtime(&record.id, 2).unwrap();
+        let permissions = fail_exit(2);
+        fs::set_permissions(&path, permissions).unwrap();
+        manager.attach_runtime(&record.id, 3).unwrap();
+        assert_eq!(manager.ingest_events().unwrap(), 0);
+        assert_eq!(manager.get(&record.id).unwrap().pty_id, Some(3));
+        assert_eq!(read_disk().pty_id, Some(3));
+        assert_eq!(read_disk().exit_code, None);
+        assert!(manager.exit_save_retry_at.lock().unwrap().is_none());
+        assert!(manager.drain_transitions().is_empty());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn malformed_hook_does_not_block_a_valid_event_or_later_polls() {
+        for corrupt in [b"{ incomplete".as_slice(), b"{\"message\":\"\xff\"}".as_slice()] {
+            let (path, events) = test_paths("malformed-hook");
+            let manager = SessionManager::open_at(path.clone(), events.clone()).unwrap();
+            let record = manager.create_runtime(NewRuntimeSession {
+                runtime_kind: "claude_code".into(),
+                cwd: ".".into(),
+                project_id: None,
+            }).unwrap();
+            let invalid = events.join("malformed.json");
+            fs::write(&invalid, corrupt).unwrap();
+            queue_hook_event(&events, &serde_json::json!({
+                "session_id": record.claude_session_id, APP_SESSION_ID_FIELD: record.id,
+                "hook_event_name": "UserPromptSubmit", "prompt": "valid event",
+            })).unwrap();
+            let error = manager.ingest_events().unwrap_err();
+            assert!(format!("{error:#}").contains("会话事件无效"));
+            assert_eq!(manager.get(&record.id).unwrap().status, SessionStatus::Running);
+            assert!(!invalid.exists());
+            let rejected = fs::read_dir(&events).unwrap().next().unwrap().unwrap().path();
+            assert_eq!(rejected.extension().unwrap(), "invalid");
+            assert_eq!(fs::read(rejected).unwrap(), corrupt);
+            assert_eq!(manager.ingest_events().unwrap(), 0);
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
     }
 
     #[test]
@@ -3133,7 +3361,7 @@ mod tests {
                     "rename" => { manager.rename(&record.id, "Renamed")?; }
                     "archive" => { manager.archive(&record.id)?; }
                     "restore" => { manager.restore(&record.id)?; }
-                    "archive-project" => { manager.archive_project_sessions("project")?; }
+                    "archive-project" => { manager.archive_project_batch("project", &HashSet::from([record.id.clone()]))?; }
                     "clear-project" => { manager.clear_project("project")?; }
                     "worktree" => { manager.assign_worktree(&record.id, SessionWorktree {
                         repo_root: ".".into(), path: "isolated-worktree".into(), branch: "task".into(), binding: None,
@@ -3288,11 +3516,14 @@ mod tests {
     fn archiving_project_sessions_only_hides_matching_project_chats() {
         let (path, events_dir) = test_paths("archive-project-sessions");
         let manager = SessionManager::open_at(path.clone(), events_dir).unwrap();
+        let mut selected = HashSet::new();
+        let mut live = None;
         for (sequence, (title, project_id)) in [
             ("项目 A-1", Some("project-a")),
             ("项目 A-2", Some("project-a")),
             ("项目 B", Some("project-b")),
             ("未分组", None),
+            ("项目 A 新会话", Some("project-a")),
         ].into_iter().enumerate() {
             let created = manager
                 .create(NewSession {
@@ -3305,18 +3536,31 @@ mod tests {
                 })
                 .unwrap();
             manager.rename(&created.id, title).unwrap();
+            if sequence < 3 {
+                selected.insert(created.id.clone());
+            }
+            if sequence == 1 {
+                live = Some(created.id.clone());
+            }
             // The archive contract is independent of same-millisecond creation ties.
             manager.data.lock().unwrap().sessions.iter_mut().find(|session| session.id == created.id).unwrap().updated_at = sequence as u64;
         }
 
-        assert_eq!(manager.archive_project_sessions("project-a").unwrap(), 2);
+        let live = live.unwrap();
+        manager.attach_runtime(&live, 77).unwrap();
+        assert!(manager.archive_project_batch("project-a", &selected).is_err());
+        assert!(manager.list_archived().is_empty(), "a restarted session must reject the whole batch");
+        manager.mark_stopped(&live).unwrap();
+        assert_eq!(manager.archive_project_batch("project-a", &selected).unwrap(), 2);
+        assert_eq!(manager.archive_project_batch("project-a", &selected).unwrap(), 0);
+        assert!(manager.attach_runtime(&live, 78).is_err());
         assert_eq!(
             manager
                 .list()
                 .iter()
                 .map(|session| session.title.as_str())
                 .collect::<Vec<_>>(),
-            vec!["未分组", "项目 B"]
+            vec!["项目 A 新会话", "未分组", "项目 B"]
         );
         assert_eq!(
             manager

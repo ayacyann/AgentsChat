@@ -4,7 +4,8 @@ use crate::sessions::SummaryRequest;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{
-    io::BufRead,
+    collections::{HashMap, HashSet},
+    io::{BufRead, Read},
     path::{Path, PathBuf},
 };
 
@@ -19,21 +20,51 @@ fn home(variable: &str, fallback: &str) -> Result<PathBuf> {
         ))
 }
 
-fn exact_jsonl(path: &Path, id: &str, field: &str) -> Result<Option<Value>> {
-    let reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut found = None;
-    for line in reader.lines() {
-        let line = line?;
-        if let Ok(value) = serde_json::from_str::<Value>(&line) {
-            if value[field].as_str() == Some(id) {
-                found = Some(value);
+fn exact_jsonl(path: &Path, ids: &HashSet<&str>, field: &str) -> Result<HashMap<String, Value>> {
+    let file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut reader = std::io::BufReader::new(file.take(length));
+    let mut found = HashMap::new();
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+            if let Some(id) = value[field].as_str().filter(|id| ids.contains(*id)) {
+                found.insert(id.to_owned(), value);
             }
         }
+        line.clear();
     }
     Ok(found)
 }
 
 pub(crate) fn read(request: &SummaryRequest) -> Result<Option<String>> {
+    read_with_index(request, |root, id, field| {
+        Ok(exact_jsonl(&root.join("session_index.jsonl"), &HashSet::from([id]), field)?.remove(id))
+    })
+}
+
+/// Share only the index lookup during a scan. Per-session directory checks and
+/// the generated-title requirement still run independently for each request.
+pub(crate) fn read_batch(requests: &[SummaryRequest], mut apply: impl FnMut(&SummaryRequest, String)) {
+    let mut indexes = HashMap::new();
+    for request in requests {
+        let title = read_with_index(request, |root, id, field| {
+            let path = root.join("session_index.jsonl");
+            let index = indexes.entry((path.clone(), field)).or_insert_with(|| {
+                let ids = requests.iter().filter(|r| r.runtime_kind == request.runtime_kind)
+                    .filter_map(|r| r.upstream_locator.as_deref()).collect();
+                exact_jsonl(&path, &ids, field)
+            });
+            Ok(index.as_ref().ok().and_then(|entries| entries.get(id)).cloned())
+        });
+        if let Ok(Some(title)) = title { apply(request, title); }
+    }
+}
+
+fn read_with_index(
+    request: &SummaryRequest,
+    index_entry: impl FnOnce(&Path, &str, &'static str) -> Result<Option<Value>>,
+) -> Result<Option<String>> {
     let Some(id) = request
         .upstream_locator
         .as_deref()
@@ -44,12 +75,12 @@ pub(crate) fn read(request: &SummaryRequest) -> Result<Option<String>> {
     let value = match request.runtime_kind.as_deref() {
         Some("codex") => {
             let root = home("CODEX_HOME", ".codex")?;
-            exact_jsonl(&root.join("session_index.jsonl"), id, "id")?
+            index_entry(&root, id, "id")?
                 .and_then(|value| value["thread_name"].as_str().map(str::to_string))
         }
         Some("kimi_code") => {
             let root = home("KIMI_CODE_HOME", ".kimi-code")?;
-            let Some(index) = exact_jsonl(&root.join("session_index.jsonl"), id, "sessionId")?
+            let Some(index) = index_entry(&root, id, "sessionId")?
             else {
                 return Ok(None);
             };
@@ -123,11 +154,13 @@ mod tests {
     fn index_uses_last_exact_id_and_ignores_other_threads_and_broken_lines() {
         let path = std::env::temp_dir().join(format!("cc-title-index-{}", uuid::Uuid::new_v4()));
         std::fs::write(&path, "{\"id\":\"target\",\"thread_name\":\"old\"}\ninvalid\n{\"id\":\"other\",\"thread_name\":\"wrong\"}\n{\"id\":\"target\",\"thread_name\":\"new\"}\n").unwrap();
-        assert_eq!(
-            exact_jsonl(&path, "target", "id").unwrap().unwrap()["thread_name"],
-            "new"
-        );
-        assert!(exact_jsonl(&path, "missing", "id").unwrap().is_none());
+        let found = exact_jsonl(&path, &HashSet::from(["target", "missing"]), "id").unwrap();
+        assert_eq!(found["target"]["thread_name"], "new");
+        assert!(!found.contains_key("missing"));
+        assert!(!found.contains_key("other"));
+        let found = exact_jsonl(&path, &HashSet::from(["target", "other"]), "id").unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found["other"]["thread_name"], "wrong");
         std::fs::remove_file(path).unwrap();
     }
 }

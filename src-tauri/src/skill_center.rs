@@ -804,27 +804,57 @@ impl SkillCenter {
     }
 
     pub fn delete_asset(&self, skill_id: &str) -> Result<()> {
+        // Match update lock order so neither an import nor a Runtime deployment
+        // can start using this record while its files are isolated.
+        let _import_guard = self.import_lock.lock().unwrap();
         let _deployment_guard = self.deployment_lock.lock().unwrap();
-        if self.conn.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM skill_deployments WHERE skill_id=?1",
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let deployed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM skill_deployments WHERE skill_id=?1)",
             [skill_id],
-            |row| row.get::<_, i64>(0),
-        )? > 0
-        {
-            bail!("该 Skill 仍有 Runtime 部署，请先撤下");
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!deployed, "该 Skill 仍有 Runtime 部署，请先撤下");
+        let (name, stored_path): (String, String) = tx.query_row(
+            "SELECT name,central_path FROM skill_assets WHERE id=?1",
+            [skill_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or_else(|| anyhow!("Skill 不存在"))?;
+        let owned = central_directory_for_delete(&self.root, skill_id, &name, Path::new(&stored_path))?;
+        let isolation = match owned {
+            Some(path) if !central_directory_is_shared(&tx, skill_id, &path)? => {
+                Some(IsolatedSkill::stage(path)?)
+            }
+            _ => None,
+        };
+        let deleted = (|| -> Result<()> {
+            anyhow::ensure!(
+                tx.execute("DELETE FROM skill_assets WHERE id=?1", [skill_id])? == 1,
+                "Skill 记录未删除"
+            );
+            // Retain the transaction handle on a failed commit so rollback
+            // errors are observable before the original directory is restored.
+            tx.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        if let Err(error) = deleted {
+            let mut message = format!("删除 Skill 数据记录失败：{error:#}");
+            if let Err(rollback) = tx.finish() {
+                message.push_str(&format!("。回滚数据库事务失败：{rollback:#}"));
+            }
+            if let Some(isolation) = isolation {
+                if let Err(restore) = isolation.restore() {
+                    message.push_str(&format!("。{restore:#}"));
+                }
+            }
+            bail!("{message}");
         }
-        let asset = self
-            .asset(skill_id)?
-            .ok_or_else(|| anyhow!("Skill 不存在"))?;
-        let path = PathBuf::from(asset.central_path);
-        ensure_within(&path, &self.root.join("assets"))?;
-        if path.exists() {
-            fs::remove_dir_all(path)?;
+        drop(tx);
+        drop(conn);
+        if let Some(isolation) = isolation {
+            isolation.remove()?;
         }
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM skill_assets WHERE id=?1", [skill_id])?;
         Ok(())
     }
 
@@ -870,7 +900,7 @@ impl SkillCenter {
             .ok_or_else(|| anyhow!("Skill 不存在"))?;
         let root = PathBuf::from(asset.central_path);
         let skill_md_path = locate_skill_md(&root)?;
-        let skill_md = fs::read_to_string(skill_md_path)?;
+        let skill_md = read_preview_text(&root, &skill_md_path)?;
         let mut files = Vec::new();
         collect_file_entries(&root, &root, &mut files)?;
         Ok(SkillPreview {
@@ -886,12 +916,7 @@ impl SkillCenter {
             .ok_or_else(|| anyhow!("Skill 不存在"))?;
         let root = PathBuf::from(asset.central_path);
         let path = safe_join(&root, relative_path)?;
-        ensure_within(&path, &root)?;
-        let metadata = fs::metadata(&path)?;
-        if metadata.len() > MAX_PREVIEW_BYTES {
-            bail!("文件过大，无法预览");
-        }
-        fs::read_to_string(path).context("该文件不是可预览的 UTF-8 文本")
+        read_preview_text(&root, &path)
     }
 
     pub fn discover(&self, project_paths: &[String]) -> Result<Vec<DiscoveredSkill>> {
@@ -1740,6 +1765,143 @@ fn path_exists_no_follow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+fn metadata_is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn central_directory_for_delete(root: &Path, skill_id: &str, name: &str, path: &Path) -> Result<Option<PathBuf>> {
+    let id = Uuid::parse_str(skill_id).context("中央 Skill 标识无效")?.to_string();
+    let directory_name = path.file_name().and_then(|value| value.to_str())
+        .ok_or_else(|| anyhow!("无法验证中央 Skill 的目录名"))?;
+    // Initial imports use a slug and the Skill ID. Reviewed updates use a
+    // version UUID and keep the same Skill ID and display name.
+    let is_version = directory_name.strip_prefix("version-")
+        .is_some_and(|value| Uuid::parse_str(value).is_ok_and(|uuid| uuid.to_string() == value));
+    anyhow::ensure!(directory_name == format!("{}-{}", safe_slug(name), &id[..8]) || is_version,
+        "中央 Skill 目录名与登记不一致，已保留");
+    anyhow::ensure!(path.is_absolute() && !path.components().any(|part| part == Component::ParentDir),
+        "中央 Skill 路径无效，已保留");
+    let assets = root.join("assets");
+    let metadata = fs::symlink_metadata(&assets).context("无法访问中央 Skill 库，已保留记录")?;
+    anyhow::ensure!(metadata.is_dir() && !metadata_is_link(&metadata), "中央 Skill 库不是普通目录，已保留记录");
+    let assets = assets.canonicalize()?;
+    let parent = path.parent().ok_or_else(|| anyhow!("中央 Skill 缺少父目录"))?;
+    anyhow::ensure!(parent.canonicalize()? == assets, "中央 Skill 不在中央库的直接目录下，已保留");
+    let directory = assets.join(directory_name);
+    // Resolve the existing parent even when the final directory no longer exists.
+    // On Windows the resolved parent may use a verbatim path prefix.
+    match fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("无法读取中央 Skill 目录，已保留"),
+        Ok(metadata) => {
+            anyhow::ensure!(metadata.is_dir() && !metadata_is_link(&metadata),
+                "中央 Skill 不是普通目录，已保留");
+            let resolved = directory.canonicalize()?;
+            anyhow::ensure!(resolved.parent() == Some(assets.as_path()), "中央 Skill 目录已重定向，已保留");
+            Ok(Some(resolved))
+        }
+    }
+}
+
+fn central_directory_is_shared(conn: &Connection, skill_id: &str, directory: &Path) -> Result<bool> {
+    let mut query = conn.prepare(
+        "SELECT central_path FROM skill_assets WHERE id <> ?1
+         UNION ALL SELECT target_path FROM skill_deployments WHERE skill_id <> ?1
+         UNION ALL SELECT json_extract(asset, '$.centralPath') FROM skill_versions
+         UNION ALL SELECT json_extract(record, '$.candidate.centralPath') FROM skill_update_checks WHERE skill_id <> ?1",
+    )?;
+    let mut rows = query.query([skill_id])?;
+    while let Some(row) = rows.next()? {
+        let Some(reference) = row.get::<_, Option<String>>(0)? else { continue };
+        let path = Path::new(&reference);
+        match path.canonicalize() {
+            Ok(path) if directory.starts_with(&path) || path.starts_with(directory) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(error)
+                .with_context(|| format!("无法确认是否共用中央 Skill 目录，已保留：{reference}")),
+        }
+    }
+    Ok(false)
+}
+
+struct IsolatedSkill {
+    original: PathBuf,
+    folder: PathBuf,
+    recovery: PathBuf,
+}
+
+impl IsolatedSkill {
+    fn stage(original: PathBuf) -> Result<Self> {
+        validate_skill_removal_tree(&original)?;
+        let parent = original.parent().ok_or_else(|| anyhow!("中央 Skill 缺少父目录"))?;
+        let name = original.file_name().ok_or_else(|| anyhow!("中央 Skill 缺少目录名"))?;
+        // Reserve a unique empty folder on the same volume. Keep it manually
+        // so dropping a TempDir cannot delete an uncommitted Skill.
+        let folder = tempfile::Builder::new().prefix(".crewvela-delete-")
+            .tempdir_in(parent).context("无法创建 Skill 删除隔离目录")?.keep();
+        let recovery = folder.join(name);
+        if let Err(error) = fs::rename(&original, &recovery) {
+            if let Err(cleanup) = fs::remove_dir(&folder) {
+                bail!("无法隔离 Skill 目录：{error}。删除空隔离目录失败（{}）：{cleanup}", folder.display());
+            }
+            return Err(error).context("无法隔离 Skill 目录，未删除记录");
+        }
+        Ok(Self { original, folder, recovery })
+    }
+
+    fn restore(self) -> Result<()> {
+        let recovery_error = || format!("恢复中央 Skill 目录失败，文件保留在 {}", self.recovery.display());
+        match fs::symlink_metadata(&self.original) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(recovery_error),
+            Ok(_) => bail!("{}。原路径已被占用", recovery_error()),
+        }
+        fs::rename(&self.recovery, &self.original).with_context(recovery_error)?;
+        fs::remove_dir(&self.folder).with_context(|| {
+            format!("已恢复中央 Skill，删除空隔离目录失败：{}", self.folder.display())
+        })
+    }
+
+    fn remove(self) -> Result<()> {
+        fs::remove_dir_all(&self.folder).with_context(|| {
+            format!("Skill 记录已删除，清理隔离目录失败，剩余文件位于 {}", self.folder.display())
+        })
+    }
+}
+
+fn validate_skill_removal_tree(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let device = fs::metadata(root)?.dev();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path)?;
+        anyhow::ensure!(
+            !metadata_is_link(&metadata) && (metadata.is_dir() || metadata.is_file()),
+            "中央 Skill 含有链接或特殊文件，已保留：{}", path.display()
+        );
+        #[cfg(unix)]
+        anyhow::ensure!(metadata.dev() == device, "中央 Skill 含有其他文件系统上的路径，已保留：{}", path.display());
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn preflight_target(
     asset: &SkillAsset,
     target: &Path,
@@ -1955,6 +2117,19 @@ fn ensure_non_overlapping(source: &Path, target: &Path) -> Result<()> {
         bail!("中央 Skill 与部署目标路径重叠");
     }
     Ok(())
+}
+
+fn read_preview_text(root: &Path, path: &Path) -> Result<String> {
+    let path = path.canonicalize().context("无法定位 Skill 预览文件")?;
+    ensure_within(&path, root)?;
+    if !path.is_file() { bail!("只能预览普通文件"); }
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+        bail!("文件过大，无法预览");
+    }
+    String::from_utf8(bytes).context("该文件不是可预览的 UTF-8 文本")
 }
 
 fn ensure_within(path: &Path, root: &Path) -> Result<()> {
@@ -2744,6 +2919,22 @@ mod tests {
     }
 
     #[test]
+    fn skill_previews_share_size_and_directory_checks() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("asset");
+        fs::create_dir(&root).unwrap();
+        let manifest = root.join("SKILL.md");
+        fs::write(&manifest, "中文").unwrap();
+        assert_eq!(read_preview_text(&root, &manifest).unwrap(), "中文");
+        fs::write(&manifest, vec![b'x'; MAX_PREVIEW_BYTES as usize + 1]).unwrap();
+        assert!(read_preview_text(&root, &manifest).unwrap_err().to_string().contains("文件过大"));
+        assert!(read_preview_text(&root, &root).is_err());
+        let outside = sandbox.path().join("other.md");
+        fs::write(&outside, "outside").unwrap();
+        assert!(read_preview_text(&root, &outside).is_err());
+    }
+
+    #[test]
     fn import_and_project_deploy_are_real_and_scoped() {
         let sandbox = std::env::temp_dir().join(format!("crewvela-skill-test-{}", Uuid::new_v4()));
         let source = sandbox.join("source");
@@ -2849,6 +3040,133 @@ mod tests {
         #[cfg(unix)]
         fs::remove_file(&alias).unwrap();
         fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    fn skill_deletion_fixture() -> (tempfile::TempDir, SkillCenter, SkillAsset) {
+        let sandbox = tempfile::tempdir().unwrap();
+        let source = sandbox.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "---\nname: deletion-test\n---\n# Keep until commit").unwrap();
+        let center = SkillCenter::open_at(sandbox.path().join("center")).unwrap();
+        let asset = center.import(ImportSkillInput {
+            source_type: "local".into(),
+            source: source.display().to_string(),
+            branch: None,
+            subpath: None,
+            revision: None,
+        }).unwrap().remove(0);
+        (sandbox, center, asset)
+    }
+
+    #[test]
+    fn delete_asset_restores_directory_on_sqlite_delete_and_commit_failure() {
+        let (sandbox, center, asset) = skill_deletion_fixture();
+        let directory = Path::new(&asset.central_path);
+        let skill_file = directory.join("SKILL.md");
+        let expected = fs::read(&skill_file).unwrap();
+        for (guard, reason) in [
+            (
+                "CREATE TRIGGER fixture_delete_guard AFTER DELETE ON skill_assets
+                 BEGIN SELECT RAISE(ABORT,'fixture prevents deleting Skill'); END;",
+                "fixture prevents deleting Skill",
+            ),
+            (
+                "CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE fixture_child(parent_id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fixture_delete_guard AFTER DELETE ON skill_assets
+                 BEGIN INSERT INTO fixture_child VALUES(1); END;",
+                "FOREIGN KEY constraint failed",
+            ),
+        ] {
+            center.conn.lock().unwrap().execute_batch(guard).unwrap();
+            let error = center.delete_asset(&asset.id).unwrap_err();
+            assert!(error.to_string().contains(reason), "{error:#}");
+            assert!(center.asset(&asset.id).unwrap().is_some());
+            assert_eq!(fs::read(&skill_file).unwrap(), expected);
+            assert_eq!(fs::read_dir(directory.parent().unwrap()).unwrap().count(), 1);
+            center.conn.lock().unwrap().execute_batch("DROP TRIGGER fixture_delete_guard;").unwrap();
+        }
+        center.delete_asset(&asset.id).unwrap();
+        assert!(center.asset(&asset.id).unwrap().is_none());
+        assert!(!directory.exists());
+        assert!(sandbox.path().join("source/SKILL.md").is_file());
+        assert_eq!(fs::read_dir(directory.parent().unwrap()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn delete_asset_clears_record_when_the_owned_directory_was_moved() {
+        let (sandbox, center, asset) = skill_deletion_fixture();
+        let moved = sandbox.path().join("moved");
+        fs::rename(&asset.central_path, &moved).unwrap();
+        center.delete_asset(&asset.id).unwrap();
+        assert!(center.asset(&asset.id).unwrap().is_none());
+        assert!(moved.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn delete_asset_preserves_a_directory_used_by_skill_history() {
+        let (_sandbox, center, asset) = skill_deletion_fixture();
+        center.conn.lock().unwrap().execute(
+            "INSERT INTO skill_versions(id,skill_id,saved_at,asset) VALUES (?1,?2,?3,?4)",
+            params!["fixture-version", asset.id, now_ts(), serde_json::to_string(&asset).unwrap()],
+        ).unwrap();
+        center.delete_asset(&asset.id).unwrap();
+        assert!(center.asset(&asset.id).unwrap().is_none());
+        assert_eq!(center.versions(&asset.id).unwrap().len(), 1);
+        assert!(Path::new(&asset.central_path).join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn delete_asset_removes_current_updated_version_and_keeps_history() {
+        let (sandbox, center, asset) = skill_deletion_fixture();
+        fs::write(sandbox.path().join("source/SKILL.md"), "---\nname: deletion-test\n---\n# Updated source").unwrap();
+        let check = center.check_update(&asset.id, None).unwrap();
+        assert_eq!(check.status, "available", "{}", check.message);
+        let updated = center.apply_update(&asset.id, &check.id, true).unwrap();
+        assert_ne!(updated.central_path, asset.central_path);
+
+        center.delete_asset(&asset.id).unwrap();
+        assert!(center.asset(&asset.id).unwrap().is_none());
+        assert!(!Path::new(&updated.central_path).exists());
+        assert!(Path::new(&asset.central_path).join("SKILL.md").is_file());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn delete_asset_keeps_replacement_directory_links_and_their_targets() {
+        let (sandbox, center, asset) = skill_deletion_fixture();
+        let directory = Path::new(&asset.central_path);
+        let moved = sandbox.path().join("moved");
+        fs::rename(directory, &moved).unwrap();
+        let source = sandbox.path().join("source");
+        #[cfg(windows)]
+        junction::create(&source, directory).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source, directory).unwrap();
+
+        assert!(center.delete_asset(&asset.id).is_err());
+        assert!(center.asset(&asset.id).unwrap().is_some());
+        assert!(metadata_is_link(&fs::symlink_metadata(directory).unwrap()));
+        assert!(source.join("SKILL.md").is_file());
+        assert!(moved.join("SKILL.md").is_file());
+        #[cfg(windows)]
+        junction::delete(directory).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(directory).unwrap();
+    }
+
+    #[test]
+    fn skill_delete_reports_occupied_restore_destination_and_keeps_both_directories() {
+        let (_sandbox, _center, asset) = skill_deletion_fixture();
+        let directory = PathBuf::from(&asset.central_path).canonicalize().unwrap();
+        let isolated = IsolatedSkill::stage(directory.clone()).unwrap();
+        let recovery = isolated.recovery.clone();
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("replacement"), "separate contents").unwrap();
+        let error = isolated.restore().unwrap_err();
+        assert!(error.to_string().contains(&recovery.display().to_string()));
+        assert_eq!(fs::read_to_string(directory.join("replacement")).unwrap(), "separate contents");
+        assert!(recovery.join("SKILL.md").is_file());
     }
 
     #[test]

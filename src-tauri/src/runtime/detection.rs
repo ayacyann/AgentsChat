@@ -141,7 +141,25 @@ pub(crate) fn capabilities_for_runtime(kind: AgentRuntimeKind) -> Vec<String> {
 }
 
 pub fn probe_all_runtimes() -> Vec<RuntimeProbe> {
-    DEFINITIONS.iter().map(probe_runtime).collect()
+    probe_runtimes(probe_runtime)
+}
+
+fn probe_runtimes<T: Send>(probe: impl Fn(&RuntimeDefinition) -> T + Sync) -> Vec<T> {
+    const MAX_WORKERS: usize = 4;
+    let probe = &probe;
+    std::thread::scope(|scope| {
+        let batches = DEFINITIONS.chunks(DEFINITIONS.len().div_ceil(MAX_WORKERS))
+            .map(|batch| {
+                let run = move || batch.iter().map(probe).collect::<Vec<_>>();
+                std::thread::Builder::new().spawn_scoped(scope, run)
+                    .map_err(|_| run())
+            })
+            .collect::<Vec<_>>();
+        batches.into_iter().flat_map(|batch| match batch {
+            Ok(worker) => worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(results) => results,
+        }).collect()
+    })
 }
 
 pub(crate) fn probe_runtime_kind(kind: AgentRuntimeKind) -> Option<RuntimeProbe> {
@@ -149,41 +167,35 @@ pub(crate) fn probe_runtime_kind(kind: AgentRuntimeKind) -> Option<RuntimeProbe>
 }
 
 pub fn check_runtime_updates() -> Vec<RuntimeProbe> {
-    probe_all_runtimes()
-        .into_iter()
-        .map(|mut probe| {
-            if !probe.installed {
-                return probe;
-            }
-            let spec = update_spec(probe.kind);
-            let result = {
-                spec.package
-                    .ok_or_else(|| "该 Runtime 不支持在线版本查询".to_string())
-                    .and_then(npm_latest_version)
-                    .map(|latest| {
-                        let available = probe
-                            .version
-                            .as_deref()
-                            .and_then(version_number)
-                            .is_some_and(|current| version_is_newer(&latest, &current));
-                        (Some(latest), available)
-                    })
-            };
-            match result {
-                Ok((latest, available)) => {
-                    probe.latest_version = latest;
-                    probe.update_available = available;
-                    probe.update_status =
-                        if available { "available" } else { "up_to_date" }.to_string();
-                }
-                Err(error) => {
-                    probe.update_status = "error".to_string();
-                    probe.update_error = Some(error);
-                }
-            }
-            probe
-        })
-        .collect()
+    probe_runtimes(|definition| check_runtime_update(probe_runtime(definition), npm_latest_version))
+}
+
+fn check_runtime_update(
+    mut probe: RuntimeProbe,
+    lookup: impl FnOnce(&str) -> Result<String, String>,
+) -> RuntimeProbe {
+    if !probe.installed {
+        return probe;
+    }
+    let result = (|| {
+        let package = update_spec(probe.kind).package.ok_or("该 Runtime 不支持在线版本查询")?;
+        let current = probe.version.as_deref().and_then(version_number)
+            .ok_or("本地 Runtime 未返回可比较的版本，无法检查更新")?;
+        let latest = lookup(package)?;
+        Ok::<_, String>((version_is_newer(&latest, &current), latest))
+    })();
+    match result {
+        Ok((available, latest)) => {
+            probe.latest_version = Some(latest);
+            probe.update_available = available;
+            probe.update_status = if available { "available" } else { "up_to_date" }.into();
+        }
+        Err(error) => {
+            probe.update_status = "error".into();
+            probe.update_error = Some(error);
+        }
+    }
+    probe
 }
 
 pub fn upgrade_runtime(kind: AgentRuntimeKind) -> Result<RuntimeUpgradeReceipt, String> {
@@ -371,18 +383,26 @@ fn run_spawned_command(mut command: Command, timeout_seconds: u64) -> Result<Str
 pub(crate) fn version_number(value: &str) -> Option<String> {
     value
         .split(|ch: char| !ch.is_ascii_digit() && ch != '.')
-        .find(|part| part.contains('.') && part.chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
+        .map(|part| part.trim_matches('.'))
+        .find(|part| part.contains('.') && part.split('.').all(|number| number.parse::<u64>().is_ok()))
         .map(str::to_string)
 }
 
 pub(crate) fn version_is_newer(latest: &str, current: &str) -> bool {
     let parse = |value: &str| {
-        value
+        let mut parts = value
             .split('.')
-            .map(|part| part.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>().ok()?;
+        while parts.last() == Some(&0) {
+            parts.pop();
+        }
+        Some(parts)
     };
-    parse(latest) > parse(current)
+    match (parse(latest), parse(current)) {
+        (Some(latest), Some(current)) => latest > current,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +440,56 @@ mod update_tests {
         );
         assert!(version_is_newer("18.1.10", "17.3.5"));
         assert!(!version_is_newer("1.18.16", "1.18.16"));
+        assert_eq!(version_number("Checking...\nCLI version 1.2.3.").as_deref(), Some("1.2.3"));
+        assert!(version_number("No version. Did not understand 1..2.").is_none());
+        assert!(!version_is_newer("1.2.0", "1.2"));
+    }
+
+    #[test]
+    fn missing_local_version_cannot_report_up_to_date() {
+        let probe = RuntimeProbe {
+            kind: AgentRuntimeKind::Codex,
+            installed: true,
+            executable: Some("codex".into()),
+            version: Some("no release version".into()),
+            protocol: String::new(),
+            capabilities: vec![],
+            error: None,
+            latest_version: None,
+            update_available: false,
+            update_status: "unchecked".into(),
+            update_command: String::new(),
+            can_auto_update: true,
+            update_error: None,
+        };
+        let missing = check_runtime_update(probe.clone(), |_| panic!("cannot compare a missing version"));
+        assert_eq!(missing.update_status, "error");
+        assert!(missing.update_error.unwrap().contains("本地 Runtime 未返回可比较的版本"));
+        let valid = RuntimeProbe { version: Some("codex-cli 1.2.3".into()), ..probe };
+        let latest = check_runtime_update(valid.clone(), |_| Ok("1.2.4".into()));
+        assert!(latest.update_available);
+        assert_eq!(latest.latest_version.as_deref(), Some("1.2.4"));
+        assert_eq!(check_runtime_update(valid, |_| Ok("1.2.3".into())).update_status, "up_to_date");
+    }
+
+    #[test]
+    fn independent_probes_overlap_and_keep_runtime_order() {
+        use std::sync::{mpsc, Arc, Condvar, Mutex};
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let (started, observed) = mpsc::channel();
+        let worker = std::thread::spawn(move || probe_runtimes(|definition| {
+            started.send(definition.kind).unwrap();
+            drop(worker_gate.1.wait_while(worker_gate.0.lock().unwrap(), |open| !*open).unwrap());
+            definition.kind
+        }));
+        let concurrent = observed.recv_timeout(Duration::from_secs(3)).is_ok()
+            && observed.recv_timeout(Duration::from_secs(3)).is_ok();
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let probes = worker.join().unwrap();
+        assert!(concurrent, "a slow probe must not block all other runtimes");
+        assert_eq!(probes, DEFINITIONS.map(|definition| definition.kind));
     }
 
     #[test]

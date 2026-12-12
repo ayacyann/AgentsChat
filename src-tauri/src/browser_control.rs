@@ -119,13 +119,8 @@ fn save_settings_at(path: &Path, settings: &BrowserControlSettings) -> Result<()
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension("tmp");
-    std::fs::write(
-        &temp,
-        serde_json::to_vec_pretty(settings).context("序列化浏览器控制配置失败")?,
-    )?;
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(settings).context("序列化浏览器控制配置失败")?;
+    crate::providers::write_atomic(path, &bytes).context("保存浏览器控制配置失败")
 }
 
 // ---- 浏览器探测 ----
@@ -481,11 +476,13 @@ pub fn refresh_installed_skill(app: &AppHandle) {
     let outcome = (|| -> Result<()> {
         let config_dir = crate::providers::config_dir()?;
         let settings = load_settings_at(&settings_path_at(&config_dir))?;
-        if !settings.enabled {
+        if !settings.enabled && (!settings_path_at(&config_dir).try_exists()? || !has_browser_mcp(&mcp::load()?)) {
             return Ok(());
         }
         let path = config_dir.join(SKILL_DIR_NAME).join("SKILL.md");
-        let needs_sync = if settings.browser == BrowserChannel::EgoLite {
+        let needs_sync = if !settings.enabled {
+            true
+        } else if settings.browser == BrowserChannel::EgoLite {
             has_browser_mcp(&mcp::load()?) || ego_skill_needs_sync(&app.state::<SkillCenter>(), &config_dir)?
         } else {
             (cfg!(target_os = "macos") && settings.uses_panel() && native_panel_entry_drifted(&mcp::load()?, &config_dir))
@@ -631,9 +628,60 @@ pub(crate) fn sync_at(
     center: &SkillCenter,
     settings: &BrowserControlSettings,
 ) -> Result<SyncOutcome> {
+    sync_registration_at(config_dir, mcp_file, center, settings, false)
+}
+
+/// A failed registry update must not publish a switch that says the opposite.
+/// Preserve the original bytes (including fields added by other versions).
+fn save_with_registration(
+    path: &Path,
+    settings: &BrowserControlSettings,
+    update: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let previous = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("无法读取原浏览器配置"),
+    };
+    save_settings_at(path, settings)?;
+    if let Err(error) = update() {
+        let restored = match previous {
+            Some(bytes) => crate::providers::write_atomic(path, &bytes),
+            None => std::fs::remove_file(path).map_err(anyhow::Error::from),
+        };
+        if let Err(rollback) = restored {
+            bail!("浏览器 MCP 同步失败：{error:#}。恢复原配置也失败，请核对设置：{rollback:#}");
+        }
+        return Err(error).context("浏览器 MCP 同步失败，已恢复原配置");
+    }
+    Ok(())
+}
+
+fn sync_registration_at(
+    config_dir: &Path,
+    mcp_file: &Path,
+    center: &SkillCenter,
+    settings: &BrowserControlSettings,
+    persist: bool,
+) -> Result<SyncOutcome> {
+    let register = |server: Option<McpServerConfig>| {
+        let update = || -> Result<()> {
+            if let Some(server) = server {
+                mcp::upsert_builtin_server_at(mcp_file, BUILTIN_SOURCE_KEY, server)?;
+            } else {
+                mcp::remove_plugin_servers_at(mcp_file, BUILTIN_SOURCE_KEY)?;
+            }
+            Ok(())
+        };
+        if persist {
+            save_with_registration(&settings_path_at(config_dir), settings, update)
+        } else {
+            update()
+        }
+    };
     let mut warnings = Vec::new();
     if !settings.enabled {
-        mcp::remove_plugin_servers_at(mcp_file, BUILTIN_SOURCE_KEY)?;
+        register(None)?;
         if let Err(error) = undeploy_skill_everywhere(center, &skill_source_ref(config_dir)) {
             warnings.push(format!("撤下浏览器控制技能失败：{error:#}"));
         }
@@ -652,7 +700,7 @@ pub(crate) fn sync_at(
     }
 
     if settings.browser == BrowserChannel::EgoLite {
-        mcp::remove_plugin_servers_at(mcp_file, BUILTIN_SOURCE_KEY)?;
+        register(None)?;
         deploy_browser_skill(config_dir, center, settings.browser, &mut warnings)?;
         return Ok(ego_sync_outcome(warnings));
     }
@@ -678,7 +726,7 @@ pub(crate) fn sync_at(
         None
     };
     let config = build_mcp_config(settings, &resolved_browser, &engine, bridge_path.as_deref());
-    mcp::upsert_builtin_server_at(mcp_file, BUILTIN_SOURCE_KEY, config)?;
+    register(Some(config))?;
     deploy_browser_skill(config_dir, center, settings.browser, &mut warnings)?;
     if let Some(note) = &engine.note {
         warnings.push(note.clone());
@@ -1027,7 +1075,17 @@ fn authorized_panel_request(header: &str, token: &str) -> bool {
 
 /// 桥接专用 loopback 服务。只收到认证的实际工具请求才创建/激活面板。
 /// 单线程串行确保，不占用主线程，不复用协作服务或开放外网接口。
-pub fn start_panel_request_service(app: &AppHandle, config_dir: &Path) -> Result<()> {
+struct PanelStartupFailure(String);
+
+pub fn start_panel_request_service(app: &AppHandle, config_dir: &Path) {
+    if let Err(error) = try_start_panel_request_service(app, config_dir) {
+        let warning = format!("浏览器面板连接服务启动失败，请检查配置目录权限后重启应用：{error:#}");
+        eprintln!("[crewvela] {warning}");
+        app.manage(PanelStartupFailure(warning));
+    }
+}
+
+fn try_start_panel_request_service(app: &AppHandle, config_dir: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         crate::browser_panel_macos::start_service(app, config_dir)?;
@@ -1041,9 +1099,9 @@ pub fn start_panel_request_service(app: &AppHandle, config_dir: &Path) -> Result
         let token = uuid::Uuid::new_v4().to_string();
         let directory = config_dir.join("browser-control");
         std::fs::create_dir_all(&directory)?;
-        std::fs::write(
-            directory.join("panel-request.json"),
-            serde_json::to_vec(&serde_json::json!({ "port": port, "token": token }))?,
+        crate::providers::write_atomic(
+            &directory.join("panel-request.json"),
+            &serde_json::to_vec(&serde_json::json!({ "port": port, "token": token }))?,
         )?;
         refresh_bridge_materialization(config_dir);
         let app = app.clone();
@@ -1179,7 +1237,7 @@ fn status(app: &AppHandle) -> Result<BrowserControlStatus> {
     };
     if settings.enabled {
         // 自愈：条目缺失或被停用时按设置重建/恢复（浏览器/引擎参数取最新解析）。
-        let servers = mcp::load().unwrap_or_default();
+        let servers = mcp::load()?;
         let drifted = match servers
             .iter()
             .find(|server| server.source_plugin.as_deref() == Some(BUILTIN_SOURCE_KEY))
@@ -1222,8 +1280,8 @@ fn status_from(
     }
 }
 
-fn save(app: AppHandle, settings: BrowserControlSettings) -> Result<BrowserControlStatus> {
-    if settings.browser == BrowserChannel::Custom && settings.custom_path.trim().is_empty() {
+fn save(app: &AppHandle, settings: BrowserControlSettings) -> Result<BrowserControlStatus> {
+    if settings.enabled && settings.browser == BrowserChannel::Custom && settings.custom_path.trim().is_empty() {
         bail!("选择自定义浏览器时必须填写可执行文件路径");
     }
     let config_dir = crate::providers::config_dir()?;
@@ -1232,37 +1290,55 @@ fn save(app: AppHandle, settings: BrowserControlSettings) -> Result<BrowserContr
     } else {
         None
     };
-    if !settings.enabled {
-        // 关闭时不需要浏览器存在；仅做条目与技能清理。
-        save_settings_at(&settings_path_at(&config_dir), &settings)?;
-        let center = app.state::<SkillCenter>();
-        let outcome = sync(&settings, &center)?;
-        return Ok(status_from(&settings, &outcome, panel));
-    }
-    // 开启前先校验浏览器与引擎可解析，失败则不落盘（保持原状态）。
-    if settings.browser != BrowserChannel::EgoLite {
-        resolve_control_browser(&settings)?;
-        resolve_control_engine(&settings)?;
-    }
-    save_settings_at(&settings_path_at(&config_dir), &settings)?;
     let center = app.state::<SkillCenter>();
-    let outcome = sync(&settings, &center)?;
+    let outcome = sync_registration_at(
+        &config_dir, &config_dir.join("mcp-servers.json"), &center, &settings, true,
+    )?;
     Ok(status_from(&settings, &outcome, panel))
 }
 
 // ---- Tauri 命令 ----
 
-#[tauri::command]
-pub fn browser_control_get(app: AppHandle) -> Result<BrowserControlStatus, String> {
-    status(&app).map_err(|error| format!("{error:#}"))
+fn include_panel_failure(status: &mut BrowserControlStatus, failure: &PanelStartupFailure) {
+    if status.settings.enabled && status.settings.uses_panel() {
+        status.panel = None;
+        status.warning = Some(match status.warning.take() {
+            Some(warning) => format!("{warning}；{}", failure.0),
+            None => failure.0.clone(),
+        });
+    }
+}
+
+async fn control_command(
+    app: AppHandle, settings: Option<BrowserControlSettings>,
+) -> Result<BrowserControlStatus, String> {
+    // Both reads (which repair stale registrations) and writes can run CLI
+    // discovery and deployment. Keep them serialized off the window thread.
+    static CONTROL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    crate::blocking_command(move || {
+        let _guard = CONTROL.lock().map_err(|_| "浏览器配置锁异常".to_string())?;
+        let mut result = match settings {
+            Some(settings) => save(&app, settings),
+            None => status(&app),
+        }.map_err(|error| format!("{error:#}"))?;
+        if let Some(failure) = app.try_state::<PanelStartupFailure>() {
+            include_panel_failure(&mut result, &failure);
+        }
+        Ok(result)
+    }).await
 }
 
 #[tauri::command]
-pub fn browser_control_save(
+pub async fn browser_control_get(app: AppHandle) -> Result<BrowserControlStatus, String> {
+    control_command(app, None).await
+}
+
+#[tauri::command]
+pub async fn browser_control_save(
     app: AppHandle,
     settings: BrowserControlSettings,
 ) -> Result<BrowserControlStatus, String> {
-    save(app, settings).map_err(|error| format!("{error:#}"))
+    control_command(app, Some(settings)).await
 }
 
 #[tauri::command]
@@ -1342,6 +1418,22 @@ mod tests {
             label: String::new(),
             note: None,
         }
+    }
+
+    #[test]
+    fn panel_failure_is_visible_only_for_active_panel_control_and_preserves_warnings() {
+        let mut settings = BrowserControlSettings::default();
+        settings.enabled = true;
+        let failure = PanelStartupFailure("无法启动".into());
+        let outcome = ego_sync_outcome(vec!["已有提示".into()]);
+        let mut status = status_from(&settings, &outcome, Some("旧端口".into()));
+        include_panel_failure(&mut status, &failure);
+        assert!(status.panel.is_none());
+        assert_eq!(status.warning.as_deref(), Some("已有提示；无法启动"));
+        settings.prefer_panel = false;
+        let mut external = status_from(&settings, &outcome, None);
+        include_panel_failure(&mut external, &failure);
+        assert_eq!(external.warning.as_deref(), Some("已有提示"));
     }
 
     #[test]
@@ -1794,6 +1886,32 @@ mod tests {
         clash.source_plugin = None;
         assert!(mcp::upsert_builtin_server_at(&mcp_file, "other@builtin", clash).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_mcp_disable_keeps_the_previous_browser_switch_and_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let center = SkillCenter::open_at(dir.path().join("skill-center")).unwrap();
+        let registry = dir.path().join("mcp-servers.json");
+        let path = settings_path_at(dir.path());
+        let enabled = settings(true, BrowserChannel::Auto);
+        let disabled = settings(false, BrowserChannel::Auto);
+        save_settings_at(&path, &enabled).unwrap();
+        let browser = ResolvedBrowser { engine_args: vec![], label: "fixture".into() };
+        let entry = build_mcp_config(&enabled, &browser, &test_engine(), None);
+        mcp::upsert_builtin_server_at(&registry, BUILTIN_SOURCE_KEY, entry).unwrap();
+        let original = std::fs::metadata(&registry).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&registry, locked).unwrap();
+        let result = sync_registration_at(dir.path(), &registry, &center, &disabled, true);
+        std::fs::set_permissions(&registry, original).unwrap();
+        assert!(matches!(result, Err(error) if error.to_string().contains("已恢复原配置")));
+        assert!(load_settings_at(&path).unwrap().enabled);
+        assert!(has_browser_mcp(&mcp::load_at(&registry).unwrap()));
+        sync_registration_at(dir.path(), &registry, &center, &disabled, true).unwrap();
+        assert!(!load_settings_at(&path).unwrap().enabled);
+        assert!(!has_browser_mcp(&mcp::load_at(&registry).unwrap()));
     }
 
     #[test]

@@ -9,6 +9,8 @@ const subscribers = new Set<(sessions: SessionRecord[]) => void>();
 let timer: ReturnType<typeof setInterval> | null = null;
 let polling = false;
 let signature = "";
+let knownVersion: number | undefined;
+let lastWarning: string | undefined;
 let workingCliPtys = new Set<number>();
 const cliWorkListeners = new Set<() => void>();
 const attentionListeners = new Set<() => void>();
@@ -87,12 +89,16 @@ export function subscribePtyPolling(onSessions: (sessions: SessionRecord[]) => v
   subscribers.add(subscriber);
   if (timer === null) {
     signature = "";
+    knownVersion = undefined;
+    lastWarning = undefined;
     timer = setInterval(async () => {
       if (polling) return;
       polling = true;
       const revision = sessionSnapshotRevision();
       try {
-        const result = await invoke<PollResult>("pty_poll_all");
+        const result = await invoke<PollResult>("pty_poll_all", { knownVersion });
+        if (result.warning && result.warning !== lastWarning) console.error("终端后台任务失败", result.warning);
+        lastWarning = result.warning;
         if (result.communicationDeliveries?.length) {
           window.dispatchEvent(new CustomEvent("pty:communication-delivery", { detail: result.communicationDeliveries }));
         }
@@ -100,7 +106,10 @@ export function subscribePtyPolling(onSessions: (sessions: SessionRecord[]) => v
         // Keep this independent of the session snapshot's freshness.
         rememberRecentOutput(result.chunks);
         window.dispatchEvent(new CustomEvent("pty:chunk", { detail: result.chunks }));
-        if (revision !== sessionSnapshotRevision()) return;
+        if (revision !== sessionSnapshotRevision()) {
+          knownVersion = undefined;
+          return;
+        }
         setWorkingCliPtys(result.workingCliPtyIds ?? []);
         const attention = result.cliAttention ?? {};
         const attentionKeys = Object.keys(attention);
@@ -108,12 +117,16 @@ export function subscribePtyPolling(onSessions: (sessions: SessionRecord[]) => v
           cliAttention = attention;
           for (const listener of attentionListeners) listener();
         }
-        const next = result.sessions.map(session => [session.id, session.status, session.ptyId,
-          sessionDisplayTitle(session), session.updatedAt]).flat().join("|");
+        if (!result.sessions) return;
+        const next = result.sessionVersion === undefined
+          ? JSON.stringify(result.sessions.map(session => [session.id, session.status, session.ptyId,
+              sessionDisplayTitle(session), session.updatedAt]))
+          : String(result.sessionVersion);
         if (next !== signature) {
-          signature = next;
           for (const notify of subscribers) notify(result.sessions);
+          signature = next;
         }
+        knownVersion = result.sessionVersion;
       } catch (error) {
         console.error("poll_all 失败:", error);
       } finally {

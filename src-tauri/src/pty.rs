@@ -15,6 +15,7 @@ use crate::sessions::TerminalShell;
 use crate::workspace_trust::WorkspaceTrustDetector;
 
 const TRANSCRIPT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const PENDING_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -192,6 +193,7 @@ pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<u32, Arc<Mutex<Session>>>>>,
     next_id: Arc<AtomicU32>,
     admission: crate::runtime_admission::RuntimeAdmission,
+    start_guard: Option<Arc<crate::runtime_admission::StartGuard>>,
 }
 
 pub(crate) struct StoppedPtyOutput {
@@ -207,7 +209,7 @@ struct Session {
     _process_identity: Option<crate::acp::ProcessIdentityGuard>,
     #[cfg(windows)]
     _windows_job: Option<Arc<crate::acp::ProcessJob>>,
-    output: Arc<Mutex<Vec<u8>>>,
+    output: Arc<Mutex<PendingPtyOutput>>,
     output_decoder: Utf8OutputDecoder,
     reader_finished: Arc<AtomicBool>,
     transcript: Arc<Mutex<TranscriptBuffer>>,
@@ -236,24 +238,67 @@ impl Session {
 }
 
 #[derive(Default)]
+struct PendingPtyOutput {
+    bytes: VecDeque<u8>,
+    dropped: usize,
+}
+
+impl PendingPtyOutput {
+    fn append(&mut self, bytes: &[u8]) {
+        // Keep draining the process when polling stops (e.g. the window is
+        // hidden). A producer can write indefinitely, so retain only its tail.
+        let overflow = (self.bytes.len() + bytes.len()).saturating_sub(PENDING_OUTPUT_BYTES);
+        let old = overflow.min(self.bytes.len());
+        self.bytes.drain(..old);
+        self.bytes.extend(&bytes[overflow - old..]);
+        self.dropped = self.dropped.saturating_add(overflow);
+    }
+
+    fn into_text(mut self, decoder: &mut Utf8OutputDecoder, finished: bool) -> String {
+        if self.dropped == 0 {
+            let bytes = Vec::from(self.bytes);
+            return decoder.decode(&bytes, finished);
+        }
+        // Bytes before a gap cannot complete a UTF-8 code point after it.
+        decoder.pending.clear();
+        while self.bytes.front().is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000) {
+            self.bytes.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        let bytes = Vec::from(self.bytes);
+        // CAN cancels a pending terminal control sequence before displaying
+        // the notice. Reset styling so the notice remains legible.
+        let mut text = format!("\x18\x1b[0m\r\n[输出警告] 终端输出积压，已跳过较早的 {} 字节。\r\n", self.dropped);
+        text.push_str(&decoder.decode(&bytes, finished));
+        text
+    }
+}
+
+#[derive(Default)]
 struct Utf8OutputDecoder {
     pending: Vec<u8>,
 }
 
 impl Utf8OutputDecoder {
     fn decode(&mut self, bytes: &[u8], finished: bool) -> String {
-        self.pending.extend_from_slice(bytes);
+        if self.pending.is_empty() {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return text.to_owned();
+            }
+        }
+        let mut input = std::mem::take(&mut self.pending);
+        input.extend_from_slice(bytes);
         let mut decoded = String::new();
         let mut consumed = 0;
-        while consumed < self.pending.len() {
-            match std::str::from_utf8(&self.pending[consumed..]) {
+        while consumed < input.len() {
+            match std::str::from_utf8(&input[consumed..]) {
                 Ok(valid) => {
                     decoded.push_str(valid);
-                    consumed = self.pending.len();
+                    break;
                 }
                 Err(error) => {
                     let valid_end = consumed + error.valid_up_to();
-                    decoded.push_str(std::str::from_utf8(&self.pending[consumed..valid_end]).expect("UTF-8 valid prefix"));
+                    decoded.push_str(std::str::from_utf8(&input[consumed..valid_end]).expect("UTF-8 valid prefix"));
                     consumed = valid_end;
                     if let Some(invalid) = error.error_len() {
                         decoded.push('\u{fffd}');
@@ -262,15 +307,15 @@ impl Utf8OutputDecoder {
                         // A partial code point is not invalid until the reader
                         // reaches EOF; the next read/poll may complete it.
                         if finished {
-                            decoded.push_str(&String::from_utf8_lossy(&self.pending[consumed..]));
-                            consumed = self.pending.len();
+                            decoded.push_str(&String::from_utf8_lossy(&input[consumed..]));
+                        } else {
+                            self.pending.extend_from_slice(&input[consumed..]);
                         }
                         break;
                     }
                 }
             }
         }
-        self.pending.drain(..consumed);
         decoded
     }
 }
@@ -330,7 +375,16 @@ pub struct WorkspaceTrustConfirmation {
 impl PtyManager {
     #[cfg(test)]
     pub(crate) fn suppress_next_fixture_reader_eof() { SUPPRESS_READER_EOF.with(|value| value.set(true)); }
-    pub(crate) fn admit_start(&self) -> Result<crate::runtime_admission::StartGuard> { self.admission.admit() }
+    /// Pass this scoped handle down to the actual spawn. Once shutdown starts,
+    /// it waits for this dispatch to publish ownership and refuses unrelated
+    /// starts on the application handle. Never store this handle in app state.
+    pub(crate) fn admitted(&self) -> Result<Self> {
+        let mut handle = self.clone();
+        if handle.start_guard.is_none() {
+            handle.start_guard = Some(Arc::new(self.admission.admit()?));
+        }
+        Ok(handle)
+    }
     pub fn new() -> Self {
         Self::with_admission(crate::runtime_admission::RuntimeAdmission::default())
     }
@@ -340,6 +394,7 @@ impl PtyManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU32::new(1)),
             admission,
+            start_guard: None,
         }
     }
 
@@ -490,7 +545,7 @@ impl PtyManager {
         app_session_id: &str,
         auto_confirm_workspace_trust: bool,
     ) -> Result<u32> {
-        let _admission = self.admission.admit()?;
+        let _admission = self.admitted()?;
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -550,7 +605,7 @@ impl PtyManager {
         };
         let writer = Arc::new(Mutex::new(writer));
         let child = Arc::new(Mutex::new(child));
-        let output: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::new(Mutex::new(PendingPtyOutput::default()));
         let reader_finished = Arc::new(AtomicBool::new(false));
         let transcript = Arc::new(Mutex::new(TranscriptBuffer::default()));
         let exit_code: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
@@ -578,7 +633,7 @@ impl PtyManager {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        output_clone.lock().unwrap().extend_from_slice(&buf[..n]);
+                        output_clone.lock().unwrap().append(&buf[..n]);
                         transcript_clone.lock().unwrap().append(&buf[..n]);
                         if trust_detector.push(&buf[..n]) {
                             let _ = handle_detected_workspace_trust(
@@ -892,8 +947,8 @@ impl PtyManager {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let warning = (!finished.load(Ordering::Acquire)).then(|| format!("终端 {id} 已确认停止，但输出流未在截止时间内结束；尾部输出可能不完整。"));
-        let bytes = std::mem::take(&mut *output.lock().unwrap());
-        Ok(StoppedPtyOutput { data: decoder.decode(&bytes, true), warning })
+        let buffered = std::mem::take(&mut *output.lock().unwrap());
+        Ok(StoppedPtyOutput { data: buffered.into_text(&mut decoder, true), warning })
     }
 
     pub fn kill_all(&self) -> Result<()> {
@@ -921,9 +976,9 @@ impl PtyManager {
         for (id, session) in snapshots {
             let mut s = session.lock().unwrap();
             let finished = s.reader_finished.load(Ordering::Acquire);
-            let bytes = std::mem::take(&mut *s.output.lock().unwrap());
+            let buffered = std::mem::take(&mut *s.output.lock().unwrap());
             let code = s.process_exit_code();
-            let data = s.output_decoder.decode(&bytes, finished);
+            let data = buffered.into_text(&mut s.output_decoder, finished);
             out.insert(
                 id,
                 PtyChunk {
@@ -1271,7 +1326,7 @@ mod tests {
             _process_identity: None,
             #[cfg(windows)]
             _windows_job: None,
-            output: Arc::new(Mutex::new(b"readable output".to_vec())),
+            output: Arc::new(Mutex::new(PendingPtyOutput { bytes: VecDeque::from(b"readable output".to_vec()), dropped: 0 })),
             output_decoder: Utf8OutputDecoder::default(), reader_finished: Arc::new(AtomicBool::new(false)),
             transcript: Arc::new(Mutex::new(TranscriptBuffer::default())), exit_code: Arc::new(Mutex::new(None)),
             awaiting_workspace_trust: Arc::new(AtomicBool::new(true)), workspace_trust_resolved: Arc::new(AtomicBool::new(false)),
@@ -1394,24 +1449,26 @@ mod tests {
         let session = manager.session_arc(1).unwrap();
         {
             let session = session.lock().unwrap();
-            *session.output.lock().unwrap() = vec![0xe4, 0xb8];
+            let mut output = session.output.lock().unwrap();
+            *output = PendingPtyOutput::default();
+            output.append(&[0xe4, 0xb8]);
         }
         assert_eq!(manager.poll_all().remove(&1).unwrap().data, "");
         {
             let session = session.lock().unwrap();
-            session.output.lock().unwrap().push(0xad);
+            session.output.lock().unwrap().append(&[0xad]);
         }
         assert_eq!(manager.poll_all().remove(&1).unwrap().data, "中");
         {
             let session = session.lock().unwrap();
-            session.output.lock().unwrap().extend_from_slice(&[0xf0, 0x9f]);
+            session.output.lock().unwrap().append(&[0xf0, 0x9f]);
             // Exit status alone must not flush: the reader may still deliver bytes.
             *session.exit_code.lock().unwrap() = Some(0);
         }
         assert_eq!(manager.poll_all().remove(&1).unwrap().data, "");
         {
             let session = session.lock().unwrap();
-            session.output.lock().unwrap().extend_from_slice(&[0x99, 0x82, 0xe4]);
+            session.output.lock().unwrap().append(&[0x99, 0x82, 0xe4]);
             session.reader_finished.store(true, Ordering::Release);
         }
         assert_eq!(manager.poll_all().remove(&1).unwrap().data, "🙂�");
@@ -1420,11 +1477,53 @@ mod tests {
     }
 
     #[test]
+    fn pending_output_bounds_backlogs_and_recovers_at_a_utf8_boundary() {
+        let mut output = PendingPtyOutput::default();
+        let mut decoder = Utf8OutputDecoder::default();
+        assert!(decoder.decode(&[0xe4, 0xb8], false).is_empty());
+        output.append("开".as_bytes());
+        let mut rest = vec![b'x'; PENDING_OUTPUT_BYTES - 2];
+        let end = rest.len();
+        rest[end - "尾部🙂".len()..].copy_from_slice("尾部🙂".as_bytes());
+        output.append(&rest);
+        assert_eq!(output.bytes.len(), PENDING_OUTPUT_BYTES);
+        assert_eq!(output.dropped, 1);
+        let displayed = std::mem::take(&mut output).into_text(&mut decoder, false);
+        assert!(displayed.contains("已跳过较早的 3 字节"));
+        assert!(displayed.ends_with("尾部🙂"));
+        assert!(!displayed.contains('�'));
+
+        output.append(b"normal");
+        assert_eq!(output.into_text(&mut decoder, true), "normal");
+    }
+
+    #[test]
     fn next_id_increments() {
         let m = PtyManager::new();
         let a = m.next_id.fetch_add(1, Ordering::SeqCst);
         let b = m.next_id.fetch_add(1, Ordering::SeqCst);
         assert_eq!(a + 1, b);
+    }
+
+    #[test]
+    fn admitted_dispatch_keeps_its_start_permission_until_publication() {
+        let admission = crate::runtime_admission::RuntimeAdmission::default();
+        let manager = PtyManager::with_admission(admission.clone());
+        let dispatch = manager.admitted().unwrap();
+        let shutdown = std::thread::spawn(move || {
+            admission.begin_shutdown(std::time::Duration::from_secs(5)).unwrap().commit();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while manager.admitted().is_ok() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let spawn = dispatch.admitted().unwrap();
+        drop(dispatch);
+        assert!(!shutdown.is_finished());
+        drop(spawn);
+        shutdown.join().unwrap();
+        assert!(manager.admitted().is_err());
     }
 
     #[test]

@@ -760,7 +760,8 @@ fn portable_metadata(path: &Path, meta: &fs::Metadata) -> Result<()> {
     use std::os::windows::{ffi::OsStrExt, fs::MetadataExt, io::AsRawHandle};
     use std::ptr::{addr_of_mut, null_mut};
     use windows_sys::Win32::{
-        Foundation::{ERROR_HANDLE_EOF, INVALID_HANDLE_VALUE},
+        Foundation::{LocalFree, ERROR_HANDLE_EOF, ERROR_SUCCESS, INVALID_HANDLE_VALUE},
+        Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
         Security::*,
         Storage::FileSystem::*,
     };
@@ -818,41 +819,45 @@ fn portable_metadata(path: &Path, meta: &fs::Metadata) -> Result<()> {
             path.display()
         );
     }
-    let mut needed = 0;
-    unsafe {
-        GetFileSecurityW(
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    // GetFileSecurityW can omit INHERITED_ACE on ordinary files. Use the
+    // file object's security descriptor so inherited permissions remain identifiable.
+    let mut descriptor = Descriptor(null_mut());
+    let mut acl = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
             name.as_ptr(),
+            SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             null_mut(),
-            0,
-            &mut needed,
-        );
-    }
-    ensure!(needed > 0, "无法确认 Windows 文件权限，已保留");
-    let mut descriptor = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
-    let ptr = descriptor.as_mut_ptr().cast();
-    if unsafe {
-        GetFileSecurityW(
-            name.as_ptr(),
-            DACL_SECURITY_INFORMATION,
-            ptr,
-            needed,
-            &mut needed,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor.0,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32))
+            .with_context(|| format!("无法确认 Windows 文件权限，已保留：{}", path.display()));
     }
-    let (mut control, mut revision, mut present, mut defaulted) = (0, 0, 0, 0);
-    let mut acl = null_mut();
-    if unsafe { GetSecurityDescriptorControl(ptr, &mut control, &mut revision) } == 0
-        || unsafe { GetSecurityDescriptorDacl(ptr, &mut present, &mut acl, &mut defaulted) } == 0
-    {
-        return Err(io::Error::last_os_error().into());
+    ensure!(!descriptor.0.is_null(), "无法确认 Windows 文件权限，已保留：{}", path.display());
+    let (mut control, mut revision) = (0, 0);
+    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("无法确认 Windows 文件权限，已保留：{}", path.display()));
     }
     ensure!(
-        present != 0 && !acl.is_null() && control & SE_DACL_PROTECTED == 0,
-        "文件有独立 Windows 权限，已保留"
+        !acl.is_null() && control & SE_DACL_PROTECTED == 0,
+        "文件有独立 Windows 权限，已保留：{}",
+        path.display()
     );
     for i in 0..unsafe { (*acl).AceCount } {
         let mut ace = null_mut();
@@ -863,7 +868,8 @@ fn portable_metadata(path: &Path, meta: &fs::Metadata) -> Result<()> {
             !ace.is_null()
                 && u32::from(unsafe { (*(ace as *const ACE_HEADER)).AceFlags }) & INHERITED_ACE
                     != 0,
-            "文件有独立 Windows 权限，已保留"
+            "文件有独立 Windows 权限，已保留：{}",
+            path.display()
         );
     }
     Ok(())

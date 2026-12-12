@@ -427,6 +427,9 @@
 
 .session-project-head .session-project-open {
   min-width: 0;
+  /* Keep the click target on the label when hover actions replace the count. */
+  flex: 0 1 auto;
+  margin-inline-end: auto;
   padding: 0;
   color: inherit;
   text-align: left;

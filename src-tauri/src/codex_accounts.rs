@@ -100,9 +100,13 @@ fn validate_selector(selector: &str) -> Result<(), String> {
 fn run_cid(args: &[&str]) -> Result<(String, String), String> {
     let cid =
         resolve_cid().ok_or_else(|| "未找到 cid，请先安装 codex-id 并执行 cid init".to_string())?;
-    let output = cid_command(&cid, args)
-        .output()
-        .map_err(|error| format!("启动 cid 失败：{error}"))?;
+    run_cid_at(&cid, args)
+}
+
+fn run_cid_at(cid: &std::path::Path, args: &[&str]) -> Result<(String, String), String> {
+    let output = crate::title_summary::run_cli_with_timeout(
+        cid_command(cid, args), None, std::time::Duration::from_secs(90), 4 * 1024 * 1024, "cid",
+    ).map_err(|error| format!("执行 cid 失败：{error:#}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !output.status.success() {
@@ -240,15 +244,15 @@ fn parse_snapshot(stdout: &str, stderr: &str) -> CodexAccountSnapshot {
 }
 
 pub fn list() -> Result<CodexAccountSnapshot, String> {
-    if resolve_cid().is_none() {
+    let Some(cid) = resolve_cid() else {
         return Ok(CodexAccountSnapshot {
             installed: false,
             accounts: Vec::new(),
             warnings: Vec::new(),
             message: Some("未找到 cid，请先安装 codex-id".into()),
         });
-    }
-    let (stdout, stderr) = run_cid(&["list"])?;
+    };
+    let (stdout, stderr) = run_cid_at(&cid, &["list"])?;
     Ok(parse_snapshot(&stdout, &stderr))
 }
 
@@ -514,6 +518,22 @@ pub fn restart_codex_app() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_cid_preserves_output_and_surfaces_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(if cfg!(windows) { "cid.cmd" } else { "cid" });
+        #[cfg(windows)]
+        std::fs::write(&script, "@echo off\r\nif \"%1\"==\"list\" (echo fixture-list & exit /b 0)\r\necho fixture-error 1>&2\r\nexit /b 3\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, "#!/bin/sh\nif [ \"$1\" = list ]; then echo fixture-list; exit 0; fi\necho fixture-error >&2\nexit 3\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(run_cid_at(&script, &["list"]).unwrap().0, "fixture-list");
+        assert_eq!(run_cid_at(&script, &["fail"]).unwrap_err(), "fixture-error");
+    }
 
     #[test]
     fn cid_command_preserves_platform_launch_and_literal_arguments() {

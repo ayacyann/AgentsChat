@@ -181,7 +181,6 @@ fn panel_browser_args(port: u16) -> String {
 
 #[cfg(target_os = "windows")]
 fn write_panel_cdp_file(config_dir: &Path, port: u16) -> Result<(), String> {
-    use std::io::Write;
     let path = panel_cdp_file(config_dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -191,17 +190,8 @@ fn write_panel_cdp_file(config_dir: &Path, port: u16) -> Result<(), String> {
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or_default();
     let payload = serde_json::json!({ "port": port, "startedAt": started_at });
-    let temp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
-    file.write_all(
-        serde_json::to_vec_pretty(&payload)
-            .unwrap_or_default()
-            .as_slice(),
-    )
-    .map_err(|e| e.to_string())?;
-    drop(file);
-    std::fs::rename(&temp, &path).map_err(|e| e.to_string())?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(crate::to_err)?;
+    crate::providers::write_atomic(&path, &bytes).map_err(crate::to_err)
 }
 
 fn logical_rect(x: f64, y: f64, width: f64, height: f64) -> Rect {

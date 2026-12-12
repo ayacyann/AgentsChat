@@ -849,7 +849,11 @@ struct Project {
 
 impl Project {
     fn new(directory: PathBuf) -> Self {
-        let git_root = crate::git_source_control::validated_repo_root(&directory).ok();
+        let git_root = if may_have_worktree(&directory) {
+            crate::git_source_control::validated_repo_root(&directory).ok()
+        } else {
+            None
+        };
         let scope = normalize_directory(git_root.as_deref().unwrap_or(&directory));
         Self {
             directory,
@@ -857,6 +861,17 @@ impl Project {
             scope,
         }
     }
+}
+
+// A plain folder does not need a Git process per turn. A .git file (linked
+// worktrees/submodules), Git environment overrides or any uncertainty still
+// go through Git's own validation before assigning a shared execution scope.
+fn may_have_worktree(directory: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+        return true;
+    }
+    let Ok(directory) = directory.canonicalize() else { return true };
+    directory.ancestors().any(|dir| dir.join(".git").try_exists().unwrap_or(true))
 }
 
 impl State {
@@ -1211,11 +1226,21 @@ impl RoundtableManager {
     ) -> Result<Vec<ThreadSummary>> {
         let key = directory.map(Self::directory_lookup_key);
         let inner = self.lock()?;
-        let mut statement = inner.connection.prepare(
-            "SELECT summary FROM roundtable_threads WHERE summary <> '' AND id NOT LIKE 'bot:%' AND (?1 IS NULL OR directory_key = ?1)
-             ORDER BY updated_at DESC, id",
-        )?;
-        let rows = statement.query_map([key], |row| row.get::<_, String>(0))?;
+        // A separate directory-scoped query lets SQLite use the existing
+        // directory index instead of scanning all histories on every refresh.
+        let sql = if key.is_some() {
+            "SELECT summary FROM roundtable_threads
+             WHERE directory_key = ?1 AND summary <> '' AND id NOT LIKE 'bot:%'
+             ORDER BY updated_at DESC, id"
+        } else {
+            "SELECT summary FROM roundtable_threads
+             WHERE summary <> '' AND id NOT LIKE 'bot:%'
+             ORDER BY updated_at DESC, id"
+        };
+        let mut statement = inner.connection.prepare_cached(sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(key.iter()), |row| {
+            row.get::<_, String>(0)
+        })?;
         let mut summaries = Vec::new();
         for row in rows {
             let summary: ThreadSummary = serde_json::from_str(&row?)?;
@@ -2913,13 +2938,6 @@ fn parse_claude_transcript_lines(
     latest_usage.map(|usage| build_context_telemetry(&usage, fallback_model))
 }
 
-fn claude_config_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
-}
-
 #[derive(Default)]
 struct ClaudeLocalConfig {
     base_url: Option<String>,
@@ -2948,7 +2966,7 @@ fn parse_model_window_tag(model: &str) -> Option<u64> {
 }
 
 fn load_claude_local_config() -> ClaudeLocalConfig {
-    let settings: Option<serde_json::Value> = claude_config_dir()
+    let settings: Option<serde_json::Value> = crate::usage::claude_config_dir()
         .map(|dir| dir.join("settings.json"))
         .and_then(|path| std::fs::read(&path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -3283,7 +3301,7 @@ fn read_claude_transcript_telemetry(
     {
         return None;
     }
-    let config_dir = claude_config_dir()?;
+    let config_dir = crate::usage::claude_config_dir()?;
     let projects = config_dir.join("projects");
     let filename = format!("{session_id}.jsonl");
     for entry in std::fs::read_dir(projects).ok()?.flatten() {

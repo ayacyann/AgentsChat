@@ -7,8 +7,7 @@
 //   NO_PROXY/NODE_EXTRA_CA_CERTS 写进本进程 env —— 所有后续 spawn 的 ACP 适配器、
 //   PTY 会话、MCP 子进程自动继承（CLEAR_VARS 不含代理变量，pty.rs 不剥它们）。
 // - 未配置代理：不干预，沿用系统环境变量（保持既有行为不变）。
-// - 回滚语义：清空配置时只移除「仍是本应用上次写入值」的变量，
-//   避免误删用户自己在系统层设置的代理。
+// - 清空配置时恢复被覆盖的原始变量，保留其他组件之后写入的值。
 // - localhost/127.0.0.1/::1 永远直连：协作桥、ACP 控制面等本机回环
 //   绝不能被代理截走。
 
@@ -97,7 +96,7 @@ fn settings_path_at(config_dir: &Path) -> PathBuf {
 }
 
 pub(crate) fn load_settings_at(path: &Path) -> Result<GeneralSettings> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(GeneralSettings::default());
     }
     let raw = std::fs::read_to_string(path)
@@ -109,13 +108,8 @@ fn save_settings_at(path: &Path, settings: &GeneralSettings) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension("tmp");
-    std::fs::write(
-        &temp,
-        serde_json::to_vec_pretty(settings).context("序列化通用设置失败")?,
-    )?;
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(settings).context("序列化通用设置失败")?;
+    crate::providers::write_atomic(path, &bytes).context("保存通用设置失败")
 }
 
 fn load() -> GeneralSettings {
@@ -135,9 +129,7 @@ pub fn load_cached() -> Arc<GeneralSettings> {
     if let Some(cached) = CACHE.read().unwrap().clone() {
         return cached;
     }
-    let loaded = Arc::new(load());
-    *CACHE.write().unwrap() = Some(loaded.clone());
-    loaded
+    CACHE.write().unwrap().get_or_insert_with(|| Arc::new(load())).clone()
 }
 
 fn refresh_cache(settings: &GeneralSettings) {
@@ -147,6 +139,7 @@ fn refresh_cache(settings: &GeneralSettings) {
 // ---- 校验 ----
 
 pub(crate) fn validate_at(settings: &GeneralSettings) -> Result<()> {
+    validate_env_values(settings)?;
     let proxy = settings.http_proxy.trim();
     if !proxy.is_empty() {
         let parsed = reqwest::Url::parse(proxy).map_err(|_| {
@@ -285,29 +278,64 @@ pub(crate) fn plan_process_env(
     plan
 }
 
-static LAST_APPLIED_ENV: Mutex<Option<HashMap<&'static str, String>>> = Mutex::new(None);
+fn validate_env_values(settings: &GeneralSettings) -> Result<()> {
+    if [&settings.http_proxy, &settings.http_no_proxy, &settings.http_ca_cert_path]
+        .iter().any(|value| value.contains('\0'))
+    {
+        anyhow::bail!("代理地址、排除地址和证书路径不能包含空字符");
+    }
+    Ok(())
+}
 
-/// 把通用设置写进本进程 env（子进程继承面）。启动与保存时调用。
-pub fn apply_process_env(settings: &GeneralSettings) {
-    let mut guard = LAST_APPLIED_ENV.lock().unwrap();
-    let last = guard.clone().unwrap_or_default();
-    let plan = plan_process_env(settings, &last);
-    let mut next: HashMap<&'static str, String> = HashMap::new();
-    for (name, action) in plan {
-        match action {
-            EnvAction::Set(value) => {
-                std::env::set_var(name, &value);
-                next.insert(name, value);
-            }
-            EnvAction::RemoveIfValueIs(previous) => {
-                let still_ours = std::env::var(name).ok().as_deref() == Some(previous.as_str());
-                if still_ours {
-                    std::env::remove_var(name);
+#[derive(Default)]
+struct EnvOverrides {
+    applied: HashMap<&'static str, String>,
+    inherited: HashMap<&'static str, std::ffi::OsString>,
+}
+
+impl EnvOverrides {
+    fn changes(&mut self, settings: &GeneralSettings, read: impl Fn(&str) -> Option<std::ffi::OsString>)
+        -> Vec<(&'static str, Option<std::ffi::OsString>)>
+    {
+        let mut changes = Vec::new();
+        for (name, action) in plan_process_env(settings, &self.applied) {
+            let current = read(name);
+            match action {
+                EnvAction::Set(value) => {
+                    if self.applied.get(name).is_none_or(|last| current.as_deref() != Some(last.as_ref())) {
+                        self.inherited.remove(name);
+                        if let Some(previous) = current { self.inherited.insert(name, previous); }
+                    }
+                    changes.push((name, Some(value.clone().into())));
+                    self.applied.insert(name, value);
+                }
+                EnvAction::RemoveIfValueIs(previous) => {
+                    self.applied.remove(name);
+                    let original = self.inherited.remove(name);
+                    if current.as_deref() == Some(previous.as_ref()) {
+                        changes.push((name, original));
+                    }
                 }
             }
         }
+        changes
     }
-    *guard = Some(next);
+}
+
+/// 把通用设置写进本进程 env（子进程继承面）。启动与保存时调用。
+pub fn apply_process_env(settings: &GeneralSettings) {
+    static OVERRIDES: std::sync::LazyLock<Mutex<EnvOverrides>> = std::sync::LazyLock::new(Mutex::default);
+    if let Err(error) = validate_env_values(settings) {
+        eprintln!("[crewvela] 忽略无效网络环境设置：{error}");
+        return;
+    }
+    let mut guard = OVERRIDES.lock().unwrap();
+    for (name, value) in guard.changes(settings, |name| std::env::var_os(name)) {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
 }
 
 // ---- WebView2 硬件加速 ----
@@ -463,6 +491,28 @@ mod tests {
         )));
         // 从未写过 → 无动作（不动用户系统 env）。
         assert!(plan_process_env(&cleared, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn clearing_proxy_restores_inherited_values_after_multiple_edits_and_respects_other_writers() {
+        let mut state = EnvOverrides::default();
+        let mut env: HashMap<_, std::ffi::OsString> = HashMap::from([
+            ("HTTP_PROXY", "system".into()), ("NO_PROXY", "internal".into()),
+        ]);
+        let mut settings = GeneralSettings::default();
+        for proxy in ["http://proxy-a", "http://proxy-b"] {
+            settings.http_proxy = proxy.into();
+            for (name, value) in state.changes(&settings, |name| env.get(name).cloned()) {
+                env.insert(name, value.unwrap());
+            }
+        }
+        env.insert("NO_PROXY", "external".into());
+        let updates = state.changes(&GeneralSettings::default(), |name| env.get(name).cloned());
+        assert!(updates.contains(&("HTTP_PROXY", Some("system".into()))));
+        assert!(updates.contains(&("HTTPS_PROXY", None)));
+        assert!(!updates.iter().any(|(name, _)| *name == "NO_PROXY"));
+        settings.http_no_proxy = "localhost\0".into();
+        assert!(validate_at(&settings).is_err());
     }
 
     #[test]

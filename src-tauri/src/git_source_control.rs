@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
@@ -14,6 +15,8 @@ use crate::providers::ProviderConfig;
 const GIT_TIMEOUT: Duration = Duration::from_secs(90);
 const AI_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_AI_PATCH_CHARS: usize = 60_000;
+const MAX_UNTRACKED_DIFF_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DIFF_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 fn default_pull_strategy() -> String {
@@ -166,10 +169,9 @@ pub fn managed_branch_name(kind: &str, suffix: &str) -> String {
     format!("{prefix}{kind}-{suffix}")
 }
 
-pub fn status(cwd: &Path, compare_strategy: Option<&str>) -> Result<GitStatusSnapshot> {
-    let root = validated_repo_root(cwd)?;
+fn working_tree_status(root: &Path) -> Result<ParsedStatus> {
     let raw = run_git_bytes(
-        &root,
+        root,
         &[
             "status",
             "--porcelain=v2",
@@ -178,16 +180,25 @@ pub fn status(cwd: &Path, compare_strategy: Option<&str>) -> Result<GitStatusSna
             "--untracked-files=all",
         ],
     )?;
-    let mut parsed = parse_porcelain_v2(&raw)?;
-    let unstaged_stats = diff_numstat(&root, false, None)?;
-    let staged_stats = diff_numstat(&root, true, None)?;
+    parse_porcelain_v2(&raw)
+}
+
+pub fn status(cwd: &Path, compare_strategy: Option<&str>) -> Result<GitStatusSnapshot> {
+    let root = validated_repo_root(cwd)?;
+    let mut parsed = working_tree_status(&root)?;
+    let unstaged_stats = parsed.entries.iter().any(|entry| entry.unstaged)
+        .then(|| diff_numstat(&root, false, None)).transpose()?;
+    let staged_stats = parsed.entries.iter().any(|entry| entry.staged && !entry.unstaged)
+        .then(|| diff_numstat(&root, true, None)).transpose()?;
     for entry in &mut parsed.entries {
-        let stat = if entry.unstaged || entry.untracked {
-            unstaged_stats.get(&entry.path)
+        let stats = if entry.unstaged {
+            unstaged_stats.as_ref()
+        } else if entry.staged {
+            staged_stats.as_ref()
         } else {
-            staged_stats.get(&entry.path)
+            None
         };
-        if let Some((additions, deletions)) = stat {
+        if let Some((additions, deletions)) = stats.and_then(|stats| stats.get(&entry.path)) {
             entry.additions = *additions;
             entry.deletions = *deletions;
         }
@@ -197,14 +208,23 @@ pub fn status(cwd: &Path, compare_strategy: Option<&str>) -> Result<GitStatusSna
     let default_base = default_remote_branch(&root, upstream.as_deref());
     let configured = load_settings().unwrap_or_default().compare_strategy;
     let strategy = compare_strategy.unwrap_or(&configured);
-    let compare_base = if strategy == "branch_upstream" {
+    let selected_base = if strategy == "branch_upstream" {
         upstream.clone().or_else(|| default_base.clone())
     } else {
         default_base.clone().or_else(|| upstream.clone())
     };
-    let committed_entries = match compare_base.as_deref() {
-        Some(base) if git_ref_exists(&root, base) => committed_entries(&root, base)?,
-        _ => Vec::new(),
+    let (compare_base, committed_entries) = match (selected_base, parsed.head.as_deref()) {
+        (Some(base), Some(head)) if git_ref_exists(&root, &base) => {
+            match comparison_merge_base(&root, &base, head)? {
+                Some(ancestor) if ancestor != head => {
+                    let range = format!("{ancestor}..{head}");
+                    (Some(base), committed_entries(&root, &range)?)
+                }
+                Some(_) => (Some(base), Vec::new()),
+                None => (None, Vec::new()),
+            }
+        }
+        _ => (None, Vec::new()),
     };
     Ok(GitStatusSnapshot {
         cwd: cwd.display().to_string(),
@@ -243,21 +263,10 @@ pub fn diff(cwd: &Path, path: Option<&str>, area: &str, base: Option<&str>) -> R
             );
             anyhow::ensure!(path.is_none(), "整份交付差异不接受路径筛选");
             let object = format!("{commit}^{{commit}}");
-            let output = run_git(&root, &[
+            return git_preview(&root, &[
                 "--no-replace-objects", "show", "--format=", "--patch", "--diff-merges=first-parent",
                 "--no-ext-diff", "--no-textconv", "--no-color", "--end-of-options", &object, "--",
-            ])?;
-            let mut diff = String::from_utf8_lossy(&output.stdout);
-            const PREVIEW_LIMIT: usize = 128 * 1024;
-            if diff.len() > PREVIEW_LIMIT {
-                let mut end = PREVIEW_LIMIT;
-                while !diff.is_char_boundary(end) {
-                    end -= 1;
-                }
-                diff.to_mut().truncate(end);
-                diff.to_mut().push_str("\n… 差异预览已截断\n");
-            }
-            return Ok(diff.into_owned());
+            ], 128 * 1024);
         }
         "unstaged" => {}
         "untracked" => {
@@ -267,14 +276,45 @@ pub fn diff(cwd: &Path, path: Option<&str>, area: &str, base: Option<&str>) -> R
         }
         _ => return Err(anyhow!("未知 Diff 类型：{area}")),
     }
+    args.push("--");
     let owned;
     if let Some(path) = path {
         owned = validated_relative_path(&root, path, false)?;
-        args.push("--");
         args.push(owned.as_str());
     }
-    let output = run_git(&root, &args)?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    git_preview(&root, &args, MAX_DIFF_PREVIEW_BYTES)
+}
+
+// Only display/summary paths may use a prefix. Index, status, merge and
+// worktree decisions must always consume the complete Git response.
+fn git_preview(root: &Path, args: &[&str], limit: usize) -> Result<String> {
+    let mut command = git_command(root);
+    command.args(args);
+    let mut prefix = Vec::new();
+    let (send, receive) = std::sync::mpsc::channel();
+    let output = crate::title_summary::run_cli_with_stdout(
+        command, None, GIT_TIMEOUT, 0, "读取 Git 差异", None,
+        Some(Box::new(move |chunk| {
+            if chunk.is_empty() {
+                let _ = send.send(std::mem::take(&mut prefix));
+            } else {
+                let keep = (limit + 4 - prefix.len()).min(chunk.len());
+                prefix.extend_from_slice(&chunk[..keep]);
+            }
+        })),
+    )?;
+    if !output.status.success() {
+        return Err(anyhow!("Git 差异读取失败（{}）：{}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let bytes = receive.recv().context("Git 差异输出中断")?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.len() > limit {
+        let mut end = limit;
+        while !text.is_char_boundary(end) { end -= 1; }
+        text.truncate(end);
+        text.push_str("\n… 差异预览已截断\n");
+    }
+    Ok(text)
 }
 
 // These entry points receive exact file entries, never caller-authored pathspecs.
@@ -290,19 +330,32 @@ pub fn stage(cwd: &Path, paths: &[String]) -> Result<GitStatusSnapshot> {
 
 pub fn unstage(cwd: &Path, paths: &[String]) -> Result<GitStatusSnapshot> {
     mutate_paths(cwd, paths, |root, paths| {
-        let mut args = if git_ref_exists(root, "HEAD") {
+        let baseline = working_tree_status(root)?;
+        let mut original_paths = Vec::new();
+        for entry in baseline.entries {
+            if entry.staged && entry.status.starts_with('R') && paths.contains(&entry.path) {
+                if let Some(original) = entry.original_path {
+                    let original = validated_relative_path(root, &original, false)?;
+                    if !paths.contains(&original) {
+                        original_paths.push(original);
+                    }
+                }
+            }
+        }
+        let mut args = if baseline.head.is_some() {
             vec!["--literal-pathspecs", "restore", "--staged", "--"]
         } else {
             vec!["--literal-pathspecs", "rm", "--cached", "--"]
         };
         args.extend(paths.iter().map(String::as_str));
+        args.extend(original_paths.iter().map(String::as_str));
         run_git(root, &args).map(|_| ())
     })
 }
 
 pub fn discard(cwd: &Path, paths: &[String]) -> Result<GitStatusSnapshot> {
     let root = validated_repo_root(cwd)?;
-    let snapshot = status(&root, None)?;
+    let snapshot = working_tree_status(&root)?;
     let mut tracked = Vec::new();
     let mut untracked = Vec::new();
     for path in validated_paths(&root, paths, false)? {
@@ -349,7 +402,7 @@ pub fn commit(cwd: &Path, message: &str, push_after: bool) -> Result<GitActionRe
     if message.is_empty() {
         return Err(anyhow!("提交信息不能为空"));
     }
-    let snapshot = status(&root, None)?;
+    let snapshot = working_tree_status(&root)?;
     if !snapshot.entries.iter().any(|entry| entry.staged) {
         return Err(anyhow!("没有已暂存的变更"));
     }
@@ -526,7 +579,7 @@ pub fn generate_commit_message(
     if summary.trim().is_empty() {
         return Err(anyhow!("没有已暂存的变更，无法生成提交信息"));
     }
-    let patch = git_text(&root, &["diff", "--cached", "--no-color", "--unified=2"])?;
+    let patch = git_preview(&root, &["diff", "--cached", "--no-color", "--unified=2"], MAX_AI_PATCH_CHARS * 4)?;
     let prompt = format!(
         "根据以下已暂存变更生成一条 Git commit message。\n要求：{}\n只输出一行提交信息，不要解释、引号或 Markdown。\n\n变更摘要：\n{}\n\n补丁：\n{}",
         instruction.trim(),
@@ -661,14 +714,16 @@ fn validated_relative_path(root: &Path, value: &str, must_exist: bool) -> Result
     {
         return Err(anyhow!("Git 文件路径无效：{value}"));
     }
-    let normalized = path.to_string_lossy().replace('\\', "/");
     if is_git_metadata_path(path) {
         return Err(anyhow!("禁止操作 Git 元数据路径"));
     }
     if must_exist && !root.join(path).exists() {
         return Err(anyhow!("文件不存在：{value}"));
     }
-    Ok(normalized)
+    #[cfg(windows)]
+    return Ok(value.replace('\\', "/"));
+    #[cfg(not(windows))]
+    return Ok(value.to_owned());
 }
 
 fn is_git_metadata_path(path: &Path) -> bool {
@@ -802,11 +857,22 @@ fn validate_ref(reference: &str) -> Result<()> {
     }
 }
 
-fn committed_entries(root: &Path, base: &str) -> Result<Vec<GitCommittedEntry>> {
-    validate_ref(base)?;
-    let range = format!("{base}...HEAD");
-    let output = run_git_bytes(root, &["diff", "--name-status", "-z", &range])?;
-    let stats = diff_numstat(root, false, Some(&range))?;
+fn comparison_merge_base(root: &Path, base: &str, head: &str) -> Result<Option<String>> {
+    let output = run_git_allow_failure(root, &["merge-base", "--", base, head])?;
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())),
+        // Unrelated histories and shallow clones may have no visible ancestor.
+        Some(1) => Ok(None),
+        _ => Err(anyhow!("无法计算 Git 比较基准：{}", String::from_utf8_lossy(&output.stderr).trim())),
+    }
+}
+
+fn committed_entries(root: &Path, range: &str) -> Result<Vec<GitCommittedEntry>> {
+    let output = run_git_bytes(root, &["diff", "--name-status", "-z", range, "--"])?;
+    if output.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stats = diff_numstat(root, false, Some(range))?;
     let parts = output
         .split(|byte| *byte == 0)
         .filter(|part| !part.is_empty())
@@ -856,6 +922,7 @@ fn diff_numstat(
     if let Some(range) = range {
         args.push(range);
     }
+    args.push("--");
     let raw = run_git_bytes(root, &args)?;
     let mut map = HashMap::new();
     let mut records = raw.split(|byte| *byte == 0);
@@ -988,7 +1055,19 @@ fn untracked_diff(root: &Path, path: &str) -> Result<String> {
     let target = root.join(path).canonicalize().context("解析未跟踪文件失败")?;
     let relative = target.strip_prefix(root).map_err(|_| anyhow!("拒绝读取仓库之外的文件"))?;
     if is_git_metadata_path(relative) { return Err(anyhow!("禁止读取 Git 元数据路径")); }
-    let bytes = std::fs::read(&target)?;
+    let metadata = target.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "未跟踪的路径不是普通文件：{path}");
+    let oversized = || format!("文件超过 2 MB，请使用编辑器查看：{path}");
+    if metadata.len() > MAX_UNTRACKED_DIFF_BYTES {
+        return Ok(oversized());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&target)?
+        .take(MAX_UNTRACKED_DIFF_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_UNTRACKED_DIFF_BYTES {
+        return Ok(oversized());
+    }
     if bytes.contains(&0) {
         return Ok(format!("Binary file: {path}"));
     }
@@ -1092,6 +1171,18 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
     #[test]
+    fn bounded_git_preview_drains_large_patches_without_splitting_unicode_or_masking_errors() {
+        let repo = TestRepo::new("bounded-preview");
+        fs::write(repo.root.join("tracked.txt"), "中文".repeat(200_000)).unwrap();
+        let args = ["diff", "--no-color", "--", "tracked.txt"];
+        let full = git(&repo.root, &args);
+        let index = full.find("中文").unwrap();
+        let preview = git_preview(&repo.root, &args, index + 1).unwrap();
+        assert_eq!(preview, format!("{}\n… 差异预览已截断\n", &full[..index]));
+        assert!(git_preview(&repo.root, &["diff", "--invalid-crewvela-option"], 20).is_err());
+    }
+
+    #[test]
     fn delivery_diff_reads_the_saved_commit_after_the_worktree_moves() {
         let repo = TestRepo::new("delivery-diff");
         fs::write(repo.root.join("tracked.txt"), "one\ndelivered\n").unwrap();
@@ -1124,6 +1215,67 @@ mod tests {
         assert!(!patch.contains("base-only.txt"));
         assert_eq!(diff(&repo.root, Some("tracked.txt"), "committed", Some("comparison-base")).unwrap(), patch);
         assert!(diff(&repo.root, Some("base-only.txt"), "committed", Some("comparison-base")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn git_actions_still_work_before_first_commit_and_without_a_common_ancestor() {
+        let repo = TestRepo::new("unrelated-default");
+        git(&repo.root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&repo.root, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        git(&repo.root, &["symbolic-ref", "HEAD", "refs/heads/unrelated"]);
+        fs::write(repo.root.join("local.txt"), "new history\n").unwrap();
+
+        let snapshot = stage(&repo.root, &["local.txt".into()]).unwrap();
+        assert!(snapshot.head.is_none());
+        assert_eq!(snapshot.default_base.as_deref(), Some("origin/main"));
+        assert!(snapshot.compare_base.is_none());
+        assert!(snapshot.entries.iter().any(|entry| entry.path == "local.txt" && entry.staged));
+
+        let receipt = commit(&repo.root, "unrelated history", false).unwrap();
+        assert!(receipt.status.head.is_some());
+        assert_eq!(receipt.status.default_base.as_deref(), Some("origin/main"));
+        assert!(receipt.status.compare_base.is_none());
+        assert!(receipt.status.committed_entries.is_empty());
+    }
+
+    #[test]
+    fn unstage_rename_restores_both_index_paths_and_preserves_worktree() {
+        let repo = TestRepo::new("unstage-rename");
+        git(&repo.root, &["mv", "tracked.txt", "renamed.txt"]);
+        fs::write(repo.root.join("unrelated.txt"), "separate change\n").unwrap();
+        git(&repo.root, &["add", "unrelated.txt"]);
+
+        let snapshot = unstage(&repo.root, &["renamed.txt".into()]).unwrap();
+        assert!(snapshot.entries.iter().any(|entry| entry.path == "tracked.txt" && entry.unstaged && !entry.staged));
+        assert!(snapshot.entries.iter().any(|entry| entry.path == "renamed.txt" && entry.untracked));
+        assert_eq!(git(&repo.root, &["diff", "--cached", "--name-only"]), "unrelated.txt");
+        assert!(!repo.root.join("tracked.txt").exists());
+        assert_eq!(fs::read_to_string(repo.root.join("renamed.txt")).unwrap().replace("\r\n", "\n"), "one\n");
+    }
+
+    #[test]
+    fn untracked_diff_does_not_load_oversized_files() {
+        let repo = TestRepo::new("untracked-preview-limit");
+        let file = fs::File::create(repo.root.join("large.log")).unwrap();
+        file.set_len(MAX_UNTRACKED_DIFF_BYTES + 1).unwrap();
+        drop(file);
+        let summary = diff(&repo.root, Some("large.log"), "untracked", None).unwrap();
+        assert!(summary.contains("超过 2 MB"));
+        assert!(summary.contains("large.log"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_stage_targets_a_literal_backslash_on_unix() {
+        let repo = TestRepo::new("backslash-path");
+        let name = "folder\\name.txt";
+        fs::write(repo.root.join(name), "literal path\n").unwrap();
+        fs::create_dir(repo.root.join("folder")).unwrap();
+        fs::write(repo.root.join("folder/name.txt"), "different file\n").unwrap();
+
+        let snapshot = stage(&repo.root, &[name.into()]).unwrap();
+        assert!(snapshot.entries.iter().any(|entry| entry.path == name && entry.staged));
+        assert!(snapshot.entries.iter().any(|entry| entry.path == "folder/name.txt" && entry.untracked));
     }
 
     #[test]

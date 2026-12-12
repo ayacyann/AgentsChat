@@ -108,18 +108,16 @@ impl SessionActionQueue {
     }
     pub fn evidence(&self, session: &str, id: &str) -> Option<&'static str> {
         let state = self.state.lock().unwrap();
+        if !state.items.get(session)?.iter().any(|message| message.id == id) {
+            return None;
+        }
         if state.held.contains(id) {
             return Some("unconfirmed");
         }
         if state.pending.get(session).is_some_and(|p| p.id == id) {
             return Some("submitted");
         }
-        state
-            .items
-            .get(session)?
-            .iter()
-            .any(|m| m.id == id)
-            .then_some("queued")
+        Some("queued")
     }
     pub fn cancel_automation_messages(&self, targets: &[(String, String)]) -> Result<()> {
         let mut state = self.state.lock().unwrap();
@@ -137,7 +135,11 @@ impl SessionActionQueue {
                 .context("指令已提交或已撤销")?;
             prompts.remove(at);
         }
-        self.save(&mut state, items)
+        self.save(&mut state, items)?;
+        for (_, id) in targets {
+            state.held.remove(id);
+        }
+        Ok(())
     }
     fn finish(&self, state: &mut InputState, session: &str, id: &str) -> bool {
         let mut next = state.items.clone();
@@ -175,9 +177,20 @@ impl SessionActionQueue {
     pub fn discard(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
         let mut next = state.items.clone();
-        next.remove(id);
-        if let Err(error) = self.save(&mut state, next) {
-            eprintln!("[crewvela] 清理会话指令失败：{error:#}");
+        if let Some(removed) = next.remove(id) {
+            match self.save(&mut state, next) {
+                Ok(()) => {
+                    for prompt in removed {
+                        state.held.remove(&prompt.id);
+                    }
+                }
+                Err(error) => {
+                    // A failed discard cannot turn an interrupted paste or a
+                    // cancelled request into a deliverable prompt on restart.
+                    state.held.extend(removed.into_iter().map(|prompt| prompt.id));
+                    eprintln!("[crewvela] 清理会话指令失败，剩余指令待核对：{error:#}");
+                }
+            }
         }
         state.pending.remove(id);
     }
@@ -186,8 +199,13 @@ impl SessionActionQueue {
     }
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();
-        if let Err(error) = self.save(&mut state, Items::new()) {
-            eprintln!("[crewvela] 清理会话指令失败：{error:#}");
+        match self.save(&mut state, Items::new()) {
+            Ok(()) => state.held.clear(),
+            Err(error) => {
+                let InputState { items, held, .. } = &mut *state;
+                held.extend(items.values().flatten().map(|prompt| prompt.id.clone()));
+                eprintln!("[crewvela] 清理会话指令失败，剩余指令待核对：{error:#}");
+            }
         }
         state.pending.clear();
     }
@@ -244,13 +262,24 @@ impl SessionActionQueue {
         if poll_peers {
             state.next_peer_poll = Some(now + Duration::from_millis(400));
         }
-        for session in sessions.list() {
+        if !poll_peers && state.items.is_empty() {
+            return sent;
+        }
+        let mut candidates = sessions.with_records(|records| {
+            records.iter().filter(|session| {
+                session.archived_at.is_none()
+                    && session.pty_id.is_some()
+                    && !state.pending.contains_key(&session.id)
+                    && (state.items.contains_key(&session.id)
+                        || (poll_peers && crate::messaging::is_agent(session)))
+            }).cloned().collect::<Vec<_>>()
+        });
+        candidates.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        for session in candidates {
             let Some(pty) = session.pty_id else {
                 continue;
             };
-            if state.pending.contains_key(&session.id)
-                || crate::runtime_preferences::ensure_session_available(&session).is_err()
-            {
+            if crate::runtime_preferences::ensure_session_available(&session).is_err() {
                 continue;
             }
             let mut prompt = state
@@ -431,6 +460,58 @@ impl SessionActionQueue {
 mod tests {
     use super::*;
     use crate::sessions::{NewRuntimeSession, SessionManager};
+
+    #[test]
+    fn discarded_prompts_cannot_replay_after_a_queue_write_failure() {
+        for clear_all in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("prompts.json");
+            let saved = root.path().join("previous.json");
+            let sessions = SessionManager::open_at(
+                root.path().join("sessions.json"),
+                root.path().join("events"),
+            ).unwrap();
+            let create = |pty| {
+                let id = sessions.create_runtime(NewRuntimeSession {
+                    runtime_kind: "codex".into(), cwd: ".".into(), project_id: None,
+                }).unwrap().id;
+                sessions.attach_runtime(&id, pty).unwrap();
+                sessions.mark_runtime_prompt_ready(&id);
+                id
+            };
+            let restarted = create(1);
+            let unrelated = create(2);
+            let queue = SessionActionQueue::open_at(path.clone()).unwrap();
+            let first = QueuedMessage::new("cancelled".into());
+            let other = QueuedMessage::new("keep separate".into());
+            queue.enqueue_message(&restarted, first.clone());
+            queue.enqueue_message(&unrelated, other.clone());
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+
+            if clear_all { queue.clear(); } else { queue.discard(&restarted); }
+
+            assert_eq!(queue.evidence(&restarted, &first.id), Some("unconfirmed"));
+            assert_eq!(queue.evidence(&unrelated, &first.id), None);
+            assert_eq!(queue.evidence(&unrelated, &other.id), Some(if clear_all { "unconfirmed" } else { "queued" }));
+            sessions.mark_stopped(&restarted).unwrap();
+            sessions.attach_runtime(&restarted, 3).unwrap();
+            sessions.mark_runtime_prompt_ready(&restarted);
+            let mut writes = Vec::new();
+            queue.flush_ready_with_writer_at(&sessions, Instant::now(), |id, _| {
+                writes.push(id);
+                Ok(())
+            });
+            assert_eq!(writes, if clear_all { vec![] } else { vec![2] });
+
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&saved, &path).unwrap();
+            if clear_all { queue.clear(); } else { queue.discard(&restarted); }
+            assert_eq!(queue.evidence(&restarted, &first.id), None);
+            assert!(!queue.state.lock().unwrap().held.contains(&first.id));
+        }
+    }
+
     #[test]
     fn peer_messages_wait_for_the_selected_terminal_and_preserve_bidirectional_receipts() {
         let root =

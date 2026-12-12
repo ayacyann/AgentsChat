@@ -6,9 +6,34 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
-    io::BufRead,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
+
+const MAX_HISTORY_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_history_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool> {
+    line.clear();
+    // Allow the full content plus CRLF and one extra byte to detect overflow.
+    let read = reader
+        .take((MAX_HISTORY_LINE_BYTES + 3) as u64)
+        .read_until(b'\n', line)?;
+    let content = line.strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line);
+    anyhow::ensure!(content.len() <= MAX_HISTORY_LINE_BYTES, "原生历史单行超出读取上限");
+    Ok(read != 0)
+}
+
+fn parse_live_history_line(line: &[u8]) -> Result<Option<Value>> {
+    match serde_json::from_slice(line) {
+        Ok(value) => Ok(Some(value)),
+        // CLI sessions append to the file while the history window is open.
+        // An unfinished final record will become visible on the next read.
+        Err(err) if !line.ends_with(b"\n") && err.is_eof() => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
 
 pub(crate) fn read(
     record: &SessionRecord,
@@ -39,39 +64,65 @@ pub(crate) fn read(
 }
 
 fn codex(expected_cwd: &str, locator: &str, home: &Path) -> Result<Vec<TranscriptMessage>> {
-    let mut pending = vec![home.join("sessions")];
+    let mut directories = vec![home.join("sessions")];
+    let suffix = format!("-{locator}.jsonl");
+    let mut fallback = Vec::new();
     let mut visited = 0;
-    while let Some(path) = pending.pop() {
-        visited += 1;
-        if visited > 100000 {
-            bail!("Codex 历史目录超出读取上限");
-        }
-        if path.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                pending.push(entry?.path());
-            }
-        } else if path.extension().is_some_and(|ext| ext == "jsonl") {
-            // Until session_meta proves identity, a broken neighbor is not
-            // evidence that this exact session is corrupt.
-            let Ok(file) = std::fs::File::open(&path) else { continue; };
-            let reader = std::io::BufReader::new(file);
-            if let Some(Ok(line)) = reader.lines().next() {
-                let Ok(value) = serde_json::from_str::<Value>(&line) else { continue; };
-                if value["type"] == "session_meta" && value["payload"]["id"] == locator {
-                    let cwd = value["payload"]["cwd"]
-                        .as_str()
-                        .context("Codex 历史缺少目录")?;
-                    if Path::new(cwd).canonicalize()?
-                        != Path::new(expected_cwd).canonicalize()?
-                    {
-                        bail!("Codex 历史目录身份不匹配");
+    if !directories[0].exists() {
+        bail!("精确 Codex 原生历史不存在");
+    }
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            visited += 1;
+            anyhow::ensure!(visited <= 100_000, "Codex 历史目录超出读取上限");
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+                directories.push(path);
+            } else if (kind.is_file() || (kind.is_symlink() && path.is_file()))
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+            {
+                // Codex rollout files end in the session ID. Imported files may
+                // use another name, and still require the same metadata proof.
+                if entry.file_name().to_string_lossy().ends_with(&suffix) {
+                    if let Some(messages) = codex_candidate(&path, expected_cwd, locator)? {
+                        return Ok(messages);
                     }
-                    return jsonl(&path);
+                } else {
+                    fallback.push(path);
                 }
             }
         }
     }
+    for path in fallback {
+        if let Some(messages) = codex_candidate(&path, expected_cwd, locator)? {
+            return Ok(messages);
+        }
+    }
     bail!("精确 Codex 原生历史不存在");
+}
+
+fn codex_metadata(path: &Path) -> Option<Value> {
+    // Until session_meta proves identity, an unreadable neighbor says nothing
+    // about the requested session.
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = Vec::new();
+    read_history_line(&mut BufReader::new(file), &mut line).ok()?;
+    serde_json::from_slice(&line).ok()
+}
+
+fn codex_candidate(path: &Path, expected_cwd: &str, locator: &str) -> Result<Option<Vec<TranscriptMessage>>> {
+    let Some(meta) = codex_metadata(path) else { return Ok(None); };
+    if meta["type"] != "session_meta" || meta["payload"]["id"] != locator {
+        return Ok(None);
+    }
+    let cwd = meta["payload"]["cwd"].as_str().context("Codex 历史缺少目录")?;
+    anyhow::ensure!(
+        Path::new(cwd).canonicalize()? == Path::new(expected_cwd).canonicalize()?,
+        "Codex 历史目录身份不匹配"
+    );
+    jsonl(path).map(Some)
 }
 
 /// A Codex notify command is also inherited by ephemeral title/subagent
@@ -104,9 +155,7 @@ pub(crate) fn codex_interactive_identity(
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(&suffix) {
-                let reader = std::io::BufReader::new(std::fs::File::open(entry.path())?);
-                let Some(line) = reader.lines().next().transpose()? else { continue; };
-                let Ok(meta) = serde_json::from_str::<Value>(&line) else { continue; };
+                let Some(meta) = codex_metadata(&entry.path()) else { continue; };
                 if meta["type"] == "session_meta"
                     && meta["payload"]["id"] == locator
                     && meta["payload"]["source"] == "cli"
@@ -194,15 +243,14 @@ fn kimi_at(record: &SessionRecord, locator: Option<&str>, root: &Path, marker: O
             if let (Some(id), Some(dir)) =
                 (value["sessionId"].as_str(), value["sessionDir"].as_str())
             {
-                entries.insert(id.to_owned(), dir.to_owned());
+                if locator.is_none_or(|expected| expected == id) {
+                    entries.insert(id.to_owned(), dir.to_owned());
+                }
             }
         }
     }
     let mut found = Vec::new();
     for (id, dir) in entries {
-        if locator.is_some_and(|expected| expected != id) {
-            continue;
-        }
         let candidate = (|| -> Result<(PathBuf, Value)> {
             let directory = PathBuf::from(&dir).canonicalize()?;
             anyhow::ensure!(directory.starts_with(&canonical_root), "Kimi 历史位于原生目录之外");
@@ -237,10 +285,15 @@ fn kimi_wire(path: &Path, marker: Option<&str>, mut known_target: bool) -> Resul
         Err(error) if known_target => return Err(error.into()),
         Err(_) => return Ok(None),
     };
-    for line in std::io::BufReader::new(file).lines() {
-        let parsed = line.map_err(anyhow::Error::from).and_then(|line| Ok(serde_json::from_str::<Value>(&line)?));
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        let parsed = read_history_line(&mut reader, &mut line).and_then(|read| {
+            if read { parse_live_history_line(&line) } else { Ok(None) }
+        });
         let value = match parsed {
-            Ok(value) => value,
+            Ok(Some(value)) => value,
+            Ok(None) => break,
             Err(error) if known_target => return Err(error.context("已确认 Kimi 历史损坏")),
             Err(_) => return Ok(None),
         };
@@ -274,14 +327,27 @@ fn sqlite_agent(record: &SessionRecord, locator: Option<&str>) -> Result<(String
     sqlite_history(&db(&path)?, record, Some(locator.context("此会话没有保存 OpenCode 原生 ID")?), None)
 }
 fn sqlite_history(connection: &rusqlite::Connection, record: &SessionRecord, locator: Option<&str>, marker: Option<&str>) -> Result<(String, Vec<TranscriptMessage>)> {
+    if let Some(id) = locator {
+        use rusqlite::OptionalExtension;
+        let cwd: Option<String> = connection.query_row(
+            "SELECT directory FROM session WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        ).optional()?;
+        anyhow::ensure!(
+            cwd.is_some_and(|cwd| same_cwd(&cwd, record)),
+            "无法核实 OpenCode 原生会话及其工作区"
+        );
+        return Ok((id.to_owned(), opencode_messages(connection, id)?));
+    }
     let mut query = connection.prepare("SELECT id,directory FROM session")?;
     let rows = query.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
         .collect::<std::result::Result<Vec<_>,_>>()?;
     let mut found = Vec::new();
     for (id,cwd) in rows {
-        if locator.is_some_and(|expected| expected != id) || !same_cwd(&cwd,record) { continue; }
+        if !same_cwd(&cwd, record) { continue; }
         let messages = opencode_messages(connection,&id)?;
-        if locator.is_some() || marker.is_some_and(|marker| messages.iter().any(|m| m.role=="user" && marker_message(&m.text,marker))) { found.push((id,messages)); }
+        if marker.is_some_and(|marker| messages.iter().any(|m| m.role=="user" && marker_message(&m.text,marker))) { found.push((id,messages)); }
     }
     unique(found.iter().map(|(id,_)| id.clone()).collect())?;
     Ok(found.remove(0))
@@ -336,14 +402,11 @@ fn text(value: &Value) -> String {
     String::new()
 }
 fn jsonl(path: &Path) -> Result<Vec<TranscriptMessage>> {
-    let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut line = Vec::new();
     let mut messages = VecDeque::new();
-    for line in reader.lines() {
-        let line = line?;
-        if line.len() > 8 * 1024 * 1024 {
-            bail!("原生历史单行超出读取上限");
-        }
-        let value: Value = serde_json::from_str(&line)?;
+    while read_history_line(&mut reader, &mut line)? {
+        let Some(value) = parse_live_history_line(&line)? else { break; };
         let message = value
             .get("message")
             .or_else(|| value.get("payload"))
@@ -480,6 +543,35 @@ mod tests {
         assert!(messages[1].text.ends_with("[此条截断]"));
         std::fs::remove_file(file).unwrap();
     }
+
+    #[test]
+    fn native_history_preserves_complete_messages_while_last_record_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let history = root.path().join("session.jsonl");
+        let first = serde_json::json!({"message":{"role":"user","content":"原始输入"}}).to_string();
+        let second = serde_json::json!({"message":{"role":"assistant","content":"追加内容🙂"}}).to_string();
+        std::fs::write(&history, format!("{first}\r\n{}", &second[..second.len() - 2])).unwrap();
+        let messages = jsonl(&history).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "原始输入");
+        std::fs::write(&history, format!("{first}\r\n{second}")).unwrap();
+        assert_eq!(jsonl(&history).unwrap()[1].text, "追加内容🙂");
+        std::fs::write(&history, format!("{first}\r\n{}\n", &second[..second.len() - 2])).unwrap();
+        assert!(jsonl(&history).is_err(), "a malformed complete record remains an error");
+
+        let first = serde_json::json!({"type":"turn_begin","userInput":"Kimi 输入"}).to_string();
+        std::fs::write(&history, format!("{first}\n{{")).unwrap();
+        assert_eq!(kimi_wire(&history, None, true).unwrap().unwrap()[0].text, "Kimi 输入");
+    }
+
+    #[test]
+    fn native_history_line_limit_stops_before_reading_the_entire_input() {
+        let mut reader = BufReader::new(std::io::repeat(b'a'));
+        let mut line = Vec::new();
+        let error = read_history_line(&mut reader, &mut line).unwrap_err();
+        assert!(error.to_string().contains("原生历史单行超出读取上限"));
+        assert_eq!(line.len(), MAX_HISTORY_LINE_BYTES + 3);
+    }
     #[test]
     fn sqlite_lookup_requires_exact_input_marker_and_matching_workspace() {
         let root = std::env::temp_dir().join(format!("cc-handoff-db-{}", uuid::Uuid::new_v4()));
@@ -522,6 +614,10 @@ mod tests {
         assert_eq!(id, "exact");
         assert!(messages[0].text.starts_with(marker));
         assert!(sqlite_history(&connection, &record, None, Some("missing-marker")).is_err());
+        connection.execute("INSERT INTO session VALUES('unrelated',x'87')", []).unwrap();
+        let (id, messages) = sqlite_history(&connection, &record, Some("exact"), None).unwrap();
+        assert_eq!(id, "exact");
+        assert!(messages[0].text.starts_with(marker));
         let mut wrong = record;
         wrong.cwd = root.join("wrong").display().to_string();
         assert!(sqlite_history(&connection, &wrong, Some("exact"), Some(marker)).is_err());

@@ -388,7 +388,10 @@ export interface PollResult {
   cliAttention?: Record<string, "trust" | "update" | "dialog">;
   workingCliPtyIds?: number[];
   chunks: Record<string, PtyChunk>;
-  sessions: SessionRecord[];
+  // An acknowledged, unchanged snapshot is omitted. [] explicitly clears it.
+  sessions?: SessionRecord[];
+  sessionVersion?: number;
+  warning?: string;
 }
 
 export interface ChatTurnChanges {

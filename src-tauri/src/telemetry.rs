@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -87,7 +87,7 @@ fn parse_claude_statusline_payload(payload: &str) -> Option<ParsedClaudeStatusli
             .map(clamp_percent)
             .map(round_one)
     };
-    let current = window.get("current_usage").filter(|value| !value.is_null());
+    let current = window.get("current_usage").filter(|value| value.is_object());
     let current_number = |name: &str| {
         current
             .and_then(|usage| usage.get(name))
@@ -96,19 +96,15 @@ fn parse_claude_statusline_payload(payload: &str) -> Option<ParsedClaudeStatusli
     };
     let last_turn = current.map(|_| TokenBreakdown {
         input_tokens: current_number("input_tokens"),
-        output_tokens: current_number("output_tokens")
-            .max(number("total_output_tokens").unwrap_or(0)),
+        output_tokens: current_number("output_tokens"),
         cache_read_tokens: current_number("cache_read_input_tokens"),
         cache_write_tokens: current_number("cache_creation_input_tokens"),
         reasoning_tokens: None,
     });
-    let used_tokens =
-        number("total_input_tokens").or_else(|| last_turn.as_ref().map(context_tokens));
-    let max_tokens = number("context_window_size");
+    let used_tokens = last_turn.as_ref().map(context_tokens).or_else(|| number("total_input_tokens"));
+    let max_tokens = number("context_window_size").filter(|size| *size > 0);
     let used_percent = percent("used_percentage").or_else(|| {
-        Some(used_tokens? as f64 / max_tokens? as f64 * 100.0)
-            .map(clamp_percent)
-            .map(round_one)
+        Some(round_one(clamp_percent(used_tokens? as f64 / max_tokens? as f64 * 100.0)))
     });
     let remaining_percent = percent("remaining_percentage")
         .or_else(|| used_percent.map(|used| round_one(clamp_percent(100.0 - used))));
@@ -394,34 +390,24 @@ fn latest_claude_usage_at(path: &Path) -> Option<TokenBreakdown> {
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let start = length.saturating_sub(TELEMETRY_TRANSCRIPT_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut reader = BufReader::new(file);
-    if start > 0 {
-        // The byte tail can start inside a UTF-8 character; discard the partial line as bytes.
-        let mut partial = Vec::new();
-        reader.read_until(b'\n', &mut partial).ok()?;
-    }
-    let mut latest = None;
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(usage) = parse_claude_usage_line(&line) {
-            latest = Some(usage);
-        }
-    }
-    latest
+    // One preceding byte distinguishes a complete first line from a fragment.
+    let offset = start.saturating_sub(1);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::with_capacity((length - offset) as usize);
+    file.take(length - offset).read_to_end(&mut bytes).ok()?;
+    let lines = bytes.split(|byte| *byte == b'\n');
+    let mut lines = lines.rev();
+    if start > 0 { lines.next_back(); }
+    lines.filter_map(|line| std::str::from_utf8(line).ok()).find_map(parse_claude_usage_line)
 }
 
 fn parse_claude_usage_line(line: &str) -> Option<TokenBreakdown> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    if value.get("type")?.as_str()? != "assistant" {
-        return None;
-    }
-    let usage = value.pointer("/message/usage")?;
-    let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (_, usage) = crate::usage::parse_usage_line(line)?;
     Some(TokenBreakdown {
-        input_tokens: number("input_tokens"),
-        output_tokens: number("output_tokens"),
-        cache_read_tokens: number("cache_read_input_tokens"),
-        cache_write_tokens: number("cache_creation_input_tokens"),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_creation_tokens,
         reasoning_tokens: None,
     })
 }
@@ -458,7 +444,7 @@ fn merge_context(
 }
 
 fn context_tokens(usage: &TokenBreakdown) -> u64 {
-    usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
+    usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens)
 }
 
 fn parse_terminal_context(raw: &[u8]) -> Option<ContextTelemetry> {
@@ -566,9 +552,9 @@ fn parse_human_tokens(value: &str) -> Option<u64> {
 }
 
 fn cache_hit_percent(usage: &TokenBreakdown) -> Option<f64> {
-    let denominator = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
-    (denominator > 0).then_some(round_one(
-        usage.cache_read_tokens as f64 / denominator as f64 * 100.0,
+    let denominator = usage.input_tokens as f64 + usage.cache_read_tokens as f64 + usage.cache_write_tokens as f64;
+    (denominator > 0.0).then(|| round_one(
+        usage.cache_read_tokens as f64 / denominator * 100.0,
     ))
 }
 
@@ -629,6 +615,17 @@ mod tests {
         .unwrap();
         assert_eq!(context_tokens(&usage), 1_000);
         assert_eq!(usage.output_tokens, 50);
+    }
+
+    #[test]
+    fn current_turn_usage_is_not_replaced_by_session_totals() {
+        let parsed = parse_claude_statusline_payload(r#"{"context_window":{
+            "total_input_tokens":75000,"total_output_tokens":4200,"context_window_size":10000,
+            "current_usage":{"input_tokens":700,"cache_read_input_tokens":300,"output_tokens":18}
+        }}"#).unwrap();
+        assert_eq!(parsed.context.used_tokens, Some(1000));
+        assert_eq!(parsed.context.used_percent, Some(10.0));
+        assert_eq!(parsed.last_turn.unwrap().output_tokens, 18);
     }
 
     #[test]
@@ -704,6 +701,20 @@ mod tests {
         let output = format!("context 25% x{}", "中".repeat(100));
         assert!(!output.is_char_boundary(180));
         assert_eq!(parse_terminal_context(output.as_bytes()).unwrap().used_percent, Some(25.0));
+    }
+
+    #[test]
+    fn telemetry_does_not_skip_first_complete_tail_line_or_stop_at_invalid_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let line = br#"{"type":"assistant","message":{"usage":{"input_tokens":88}}}"#;
+        let mut content = b"previous\n".to_vec();
+        content.extend_from_slice(line);
+        content.resize(9 + TELEMETRY_TRANSCRIPT_TAIL_BYTES as usize, b'\n');
+        fs::write(&path, content).unwrap();
+        assert_eq!(latest_claude_usage_at(&path).unwrap().input_tokens, 88);
+        fs::write(&path, [b"\xff\n".as_slice(), line, b"\n\xff\n"].concat()).unwrap();
+        assert_eq!(latest_claude_usage_at(&path).unwrap().input_tokens, 88);
     }
 
     #[test]

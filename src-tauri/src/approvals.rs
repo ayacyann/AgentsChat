@@ -12,7 +12,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::pty::PtyManager;
-use crate::sessions::{ApprovalPolicy, SessionKind, SessionManager, SessionStatus};
+use crate::sessions::{ApprovalPolicy, SessionKind, SessionManager, SessionRecord, SessionStatus};
 
 /// 对权限提示的决定：允许选提示的第 1 项（Yes），拒绝用 Esc 退回。
 /// `1\r` 与 pty.rs trust 对话框自动确认同一先例（选 Yes + 回车，末尾回车落在
@@ -48,27 +48,34 @@ pub struct ApprovalCard {
     pub approval_policy: ApprovalPolicy,
 }
 
+fn approval_target(session: &SessionRecord, sessions: &SessionManager) -> Option<(u32, u64)> {
+    let claude = session.kind == SessionKind::Claude
+        || session.agent_runtime_kind.as_deref() == Some("claude_code");
+    if !claude || session.status != SessionStatus::Waiting
+        || session.archived_at.is_some() || session.retired_agent_runtime
+    {
+        return None;
+    }
+    let since = session.waiting_since?;
+    (sessions.permission_request_generation(&session.id) == Some(since))
+        .then_some((session.pty_id?, since))
+}
+
 pub fn collect_approval_cards(sessions: &SessionManager) -> Vec<ApprovalCard> {
-    sessions
-        .list()
-        .into_iter()
-        .filter(|session| {
-            session.status == SessionStatus::Waiting
-                && session.kind == SessionKind::Claude
-                && session.pty_id.is_some()
-        })
-        .map(|session| ApprovalCard {
+    sessions.list().into_iter().filter_map(|session| {
+        let (pty_id, waiting_since) = approval_target(&session, sessions)?;
+        Some(ApprovalCard {
             session_id: session.id,
-            pty_id: session.pty_id.unwrap_or_default(),
+            pty_id,
             title: session.title,
             provider_name: session.provider_name,
             cwd: session.cwd,
             project_id: session.project_id,
-            waiting_since: session.waiting_since.unwrap_or(session.updated_at),
+            waiting_since,
             waiting_reason: session.waiting_reason.or(session.last_error),
             approval_policy: session.approval_policy,
         })
-        .collect()
+    }).collect()
 }
 
 /// Allow/Deny 策略的自动代答器。内存态去重：session_id -> 已处理的 waiting_since。
@@ -80,8 +87,10 @@ pub struct ApprovalAutoResponder {
 impl ApprovalAutoResponder {
     /// pty_poll_all 每轮调用：对策略非 Ask 且本轮等待尚未处理过的会话写键。
     pub fn flush(&self, pty: &PtyManager, sessions: &SessionManager, queue: &crate::session_input::SessionActionQueue) {
-        let snapshot = sessions.list();
-        for session in snapshot.iter().filter(|session| session.status == SessionStatus::Waiting) {
+        let snapshot = sessions.with_records(|records| records.iter()
+            .filter(|session| session.archived_at.is_none() && session.status == SessionStatus::Waiting)
+            .cloned().collect::<Vec<_>>());
+        for session in &snapshot {
             queue.hold_pending_submit_for_blocker(&session.id);
         }
         // Keep the same snapshot, and acquire no queue locks while the session
@@ -103,13 +112,10 @@ impl ApprovalAutoResponder {
     fn flush_snapshot_with(&self, sessions: &SessionManager, snapshot: Vec<crate::sessions::SessionRecord>, writer: &mut dyn FnMut(&str, u32, &[u8]) -> Result<()>) -> Vec<(u32, ApprovalDecision)> {
         let mut responses = Vec::new();
         for session in snapshot {
-            if session.status != SessionStatus::Waiting
-                || session.kind != SessionKind::Claude
-                || session.yolo
-            {
+            if session.yolo {
                 continue;
             }
-            let Some(since) = session.waiting_since else {
+            let Some((pty_id, since)) = approval_target(&session, sessions) else {
                 continue;
             };
             {
@@ -123,9 +129,6 @@ impl ApprovalAutoResponder {
                 // Ask：登记「已见」即可，本轮等人工卡片决定；
                 // 策略中途切换不追溯已在卡片里挂着的这次等待。
                 ApprovalPolicy::Ask => continue,
-            };
-            let Some(pty_id) = session.pty_id else {
-                continue;
             };
             if let Err(error) = sessions.respond_waiting_approval(&session.id, pty_id, since, decision == ApprovalDecision::Allow, |pty| writer(&session.id, pty, decision.keys())) {
                 eprintln!(
@@ -154,7 +157,7 @@ impl ApprovalAutoResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::{NewSession, SessionRecord};
+    use crate::sessions::{NewRuntimeSession, NewSession};
     use std::cell::RefCell;
 
     fn waiting_session(name: &str) -> (SessionManager, String) {
@@ -347,6 +350,55 @@ mod tests {
         manager.mark_terminal_submission(cards[0].pty_id).unwrap();
         assert!(collect_approval_cards(&manager).is_empty());
 
+        cleanup(&root);
+    }
+
+    #[test]
+    fn ordinary_input_wait_does_not_create_a_card_or_write_approval_keys() {
+        let (manager, root) = waiting_session("question");
+        let original = manager.list().remove(0);
+        manager.set_approval_policy(&original.id, ApprovalPolicy::Allow).unwrap();
+        manager.apply_hook_value(&serde_json::json!({
+            "session_id": original.claude_session_id,
+            "hook_event_name": "Notification",
+            "notification_type": "agent_needs_input",
+            "message": "请选择任务范围"
+        })).unwrap();
+        let waiting = manager.get(&original.id).unwrap();
+        assert_eq!(waiting.status, SessionStatus::Waiting);
+        let since = waiting.waiting_since.expect("ordinary input keeps its waiting timestamp");
+        assert!(collect_approval_cards(&manager).is_empty());
+        assert!(ApprovalAutoResponder::default().flush_with(&manager, &mut |_, _, _| {
+            panic!("an ordinary question cannot receive approval keys");
+        }).is_empty());
+        assert!(manager.respond_waiting_approval(&waiting.id, 7, since, true, |_| {
+            panic!("manual approval cannot answer an ordinary question");
+        }).is_err());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn directly_managed_claude_has_a_card_for_its_current_permission_request() {
+        let (manager, root) = waiting_session("local-claude");
+        let local = manager.create_runtime(NewRuntimeSession {
+            runtime_kind: "claude_code".into(), cwd: root.clone(), project_id: None,
+        }).unwrap();
+        manager.attach_runtime(&local.id, 8).unwrap();
+        manager.apply_hook_value(&serde_json::json!({
+            crate::brand::APP_SESSION: local.id,
+            "session_id": "local-claude-identity",
+            "hook_event_name": "SessionStart",
+        })).unwrap();
+        manager.apply_hook_value(&serde_json::json!({
+            crate::brand::APP_SESSION: local.id,
+            "session_id": "local-claude-identity",
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+        })).unwrap();
+        let card = collect_approval_cards(&manager).into_iter()
+            .find(|card| card.session_id == local.id).unwrap();
+        assert_eq!(card.pty_id, 8);
+        assert_eq!(card.waiting_since, manager.get(&local.id).unwrap().waiting_since.unwrap());
         cleanup(&root);
     }
 

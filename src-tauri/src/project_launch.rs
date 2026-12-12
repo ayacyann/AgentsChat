@@ -22,17 +22,36 @@ fn read_project_file(root: &Path, path: &Path, limit: usize) -> Result<Option<Ve
     Ok(Some(bytes))
 }
 
-fn package_entries(root: &Path, directory: &Path) -> Result<Vec<PreviewConfig>> {
-    let Some(raw) = read_project_file(root, &directory.join("package.json"), 256 * 1024)? else { return Ok(Vec::new()); };
-    let metadata: Value = serde_json::from_slice(&raw).context("package.json 格式无效")?;
+fn read_package(root: &Path, directory: &Path) -> Result<Option<Value>> {
+    read_project_file(root, &directory.join("package.json"), 256 * 1024)?
+        .map(|raw| serde_json::from_slice(&raw).with_context(|| format!("{} 格式无效", directory.join("package.json").display())))
+        .transpose()
+}
+
+fn package_manager(metadata: &Value) -> Option<&str> {
+    metadata["packageManager"].as_str().and_then(|value| value.split('@').next())
+}
+
+fn validate_manager(manager: &str) -> Result<&str> {
+    ensure!(matches!(manager, "npm" | "pnpm" | "yarn" | "bun"), "项目指定了暂不支持的包管理器");
+    Ok(manager)
+}
+
+fn package_entries(root: &Path, directory: &Path, root_package: Option<&Value>) -> Result<Vec<PreviewConfig>> {
+    let nested;
+    let metadata = if directory == root {
+        root_package
+    } else {
+        nested = read_package(root, directory)?;
+        nested.as_ref()
+    };
+    let Some(metadata) = metadata else { return Ok(Vec::new()); };
     let script = ["dev", "start"].into_iter().find(|name| {
         metadata["scripts"][*name].as_str().is_some_and(|value| !value.trim().is_empty())
     });
     let Some(script) = script else { return Ok(Vec::new()); };
-    let manager = metadata["packageManager"].as_str().and_then(|name| name.split('@').next());
-    let managers = if let Some(manager) = manager {
-        ensure!(matches!(manager, "npm" | "pnpm" | "yarn" | "bun"), "项目指定了暂不支持的包管理器");
-        vec![manager]
+    let managers = if let Some(manager) = package_manager(metadata) {
+        vec![validate_manager(manager)?]
     } else {
         let locks: [(&str, &[&str]); 4] = [
             ("npm", &["package-lock.json", "npm-shrinkwrap.json"]), ("pnpm", &["pnpm-lock.yaml"]),
@@ -41,7 +60,12 @@ fn package_entries(root: &Path, directory: &Path) -> Result<Vec<PreviewConfig>> 
         let detect = |dir: &Path| locks.iter().filter_map(|(manager, files)|
             files.iter().any(|file| dir.join(file).is_file()).then_some(*manager)).collect::<Vec<_>>();
         let mut found = detect(directory);
-        if found.is_empty() && directory != root { found = detect(root); }
+        if found.is_empty() && directory != root {
+            found = match root_package.and_then(package_manager) {
+                Some(manager) => vec![validate_manager(manager)?],
+                None => detect(root),
+            };
+        }
         if found.is_empty() { found.push("npm"); }
         found
     };
@@ -53,18 +77,19 @@ fn package_entries(root: &Path, directory: &Path) -> Result<Vec<PreviewConfig>> 
 }
 
 fn detect_entries(root: &Path) -> Result<Vec<PreviewConfig>> {
-    let root_entries = package_entries(root, root)?;
+    let root_package = read_package(root, root)?;
+    let root_entries = package_entries(root, root, root_package.as_ref())?;
     if !root_entries.is_empty() { return Ok(root_entries); }
     let mut entries = Vec::new();
     for base in ["apps", "packages", "services", "frontend", "backend", "web", "server"] {
         let directory = root.join(base);
         if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) || !directory.canonicalize()?.starts_with(root) { continue; }
-        entries.extend(package_entries(root, &directory)?);
+        entries.extend(package_entries(root, &directory, root_package.as_ref())?);
         if !matches!(base, "apps" | "packages" | "services") { continue; }
         for child in fs::read_dir(&directory)?.take(128) {
             let child = child?;
             if child.file_type()?.is_dir() && child.path().canonicalize()?.starts_with(root) {
-                entries.extend(package_entries(root, &child.path())?);
+                entries.extend(package_entries(root, &child.path(), root_package.as_ref())?);
             }
         }
     }
@@ -126,5 +151,23 @@ mod tests {
         assert_eq!(config.args, ["run", "dev"]);
         assert_eq!(Path::new(&config.working_directory), Path::new("apps/web"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_package_manager_inherits_root_declaration_without_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("apps/web");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(root.join("package.json"), r#"{"packageManager":"pnpm@10.26.0","workspaces":["apps/*"]}"#).unwrap();
+        let package = workspace.join("package.json");
+        fs::write(&package, r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        let config = single_entry(detect_entries(&root).unwrap()).unwrap();
+        assert_eq!(config.program, "pnpm");
+        assert_eq!(config.args, ["run", "dev"]);
+
+        fs::write(package, r#"{"packageManager":"yarn@4.12.0","scripts":{"dev":"vite"}}"#).unwrap();
+        let config = single_entry(detect_entries(&root).unwrap()).unwrap();
+        assert_eq!(config.program, "yarn");
     }
 }

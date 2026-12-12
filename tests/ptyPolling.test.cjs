@@ -6,7 +6,7 @@ const ts = require('typescript');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../src/ptyPolling.ts'), 'utf8');
 function mountPolling() {
-  const calls = [], events = [], timers = new Set();
+  const calls = [], versions = [], events = [], timers = new Set();
   let resolvePoll;
   let snapshotRevision = 0;
   let time = 0;
@@ -15,7 +15,7 @@ function mountPolling() {
   vm.runInNewContext(output, {
     exports: module.exports,
     require: name => name === 'react' ? { useEffect() {}, useSyncExternalStore: (subscribe, get) => ({ subscribe, get }) } : name.includes('core')
-      ? { invoke: command => { calls.push(command); return new Promise(resolve => { resolvePoll = resolve; }); } }
+      ? { invoke: (command, args) => { calls.push(command); versions.push(args?.knownVersion); return new Promise(resolve => { resolvePoll = resolve; }); } }
       : name === './sessionSnapshot' ? { sessionSnapshotRevision: () => snapshotRevision }
       : { sessionDisplayTitle: session => session.title },
     window: { dispatchEvent: event => events.push(event) },
@@ -24,9 +24,38 @@ function mountPolling() {
     setInterval: fn => { timers.add(fn); return fn; }, clearInterval: fn => timers.delete(fn), console,
   });
   return { subscribe: module.exports.subscribePtyPolling, observeWork: module.exports.useCliPtyWorking,
-    recentOutput: module.exports.recentPtyOutput, advance: milliseconds => { time += milliseconds; }, calls, events, timers,
+    recentOutput: module.exports.recentPtyOutput, advance: milliseconds => { time += milliseconds; }, calls, versions, events, timers,
     tick: () => [...timers][0]?.(), resolve: result => resolvePoll(result), completeLaunch() { ++snapshotRevision; } };
 }
+test('only acknowledge delivered snapshots and keep handling output, work and explicit clears', async () => {
+  const p = mountPolling(), received = [];
+  let stop = p.subscribe(s => received.push(s));
+  const publish = async result => {
+    const pending = p.tick();
+    p.resolve({ chunks: {}, ...result });
+    await pending;
+  };
+  const session = { id: 'cli', updatedAt: 1, ptyId: 7, title: 'T', status: 'running' };
+  await publish({ sessionVersion: 1, sessions: [session] });
+  await publish({ sessionVersion: 1, chunks: { 7: { data: 'line', running: true } }, workingCliPtyIds: [7] });
+  assert.equal(p.recentOutput(7), 'line');
+  assert.equal(p.observeWork(7).get(), true);
+  assert.equal(received.length, 1);
+  const pending = p.tick();
+  p.completeLaunch();
+  p.resolve({ chunks: {}, sessionVersion: 2, sessions: [] });
+  await pending;
+  await publish({ sessionVersion: 3, sessions: [{ ...session, approvalPolicy: 'deny' }] });
+  assert.equal(received[1][0].approvalPolicy, 'deny');
+  await publish({ sessionVersion: 4, sessions: [] });
+  assert.deepEqual(received[2], []);
+  stop();
+  stop = p.subscribe(s => received.push(s));
+  await publish({ sessionVersion: 4, sessions: [] });
+  assert.deepEqual(p.versions, [undefined, 1, 1, undefined, 3, undefined]);
+  assert.equal(received.length, 4);
+  stop();
+});
 test('主网格和多个侧栏终端共享一次消费，隐藏终端仍收到完整分发', async () => {
   const p = mountPolling(); const snapshots = [[], [], []];
   const stops = snapshots.map(list => p.subscribe(sessions => list.push(sessions)));

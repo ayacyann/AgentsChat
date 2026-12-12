@@ -21,7 +21,7 @@ const X_BROWSER_USER_AGENT: &str =
 #[derive(Clone)]
 pub struct CodexQuotaMonitor {
     connection: Arc<Mutex<Connection>>,
-    client: Client,
+    checking: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,12 +145,17 @@ impl SourceFetch {
     }
 }
 
+pub(crate) fn retire_legacy_token() {
+    let _ = crate::secrets::delete(LEGACY_TOKEN_ACCOUNT);
+}
+
 impl CodexQuotaMonitor {
     pub fn new() -> Result<Self> {
-        // X API 监控已废弃；顺手清理旧版本留在系统凭据管理器中的 Token。
-        let _ = crate::secrets::delete(LEGACY_TOKEN_ACCOUNT);
-        let path = crate::providers::config_dir()?.join("notifications.db");
-        let connection = Connection::open(&path)
+        Self::open_at(&crate::providers::config_dir()?.join("notifications.db"))
+    }
+
+    fn open_at(path: &std::path::Path) -> Result<Self> {
+        let connection = Connection::open(path)
             .with_context(|| format!("打开通知数据库失败: {}", path.display()))?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -221,13 +226,9 @@ impl CodexQuotaMonitor {
             "codex_quota_free_notifications",
             "event_url TEXT",
         )?;
-        let client = crate::general_settings::configure_http_client(Client::builder())
-            .timeout(Duration::from_secs(18))
-            .user_agent("CrewVela/0.1 Codex quota monitor")
-            .build()?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
-            client,
+            checking: Arc::default(),
         })
     }
 
@@ -252,7 +253,9 @@ impl CodexQuotaMonitor {
             "SELECT event_id FROM codex_quota_free_notifications ORDER BY notified_at DESC LIMIT 1",
             [],
             |row| row.get(0),
-        ).ok();
+        ).optional()?;
+        let source_diagnostics = load_source_diagnostics(&connection)?;
+        drop(connection);
         Ok(MonitorStatus {
             cid_installed: crate::codex_accounts::is_installed(),
             tracked_accounts,
@@ -262,7 +265,7 @@ impl CodexQuotaMonitor {
             last_event_id,
             last_error,
             matched_events,
-            source_diagnostics: load_source_diagnostics(&connection)?,
+            source_diagnostics,
         })
     }
 
@@ -299,10 +302,17 @@ impl CodexQuotaMonitor {
                 url,
             })
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub async fn check(&self) -> Result<CheckReceipt> {
+        // Two overlapping snapshots can advance the baseline out of order and
+        // generate two recovery notifications for one reset.
+        let _check = self.checking.try_lock().context("额度检查正在进行，请稍后刷新")?;
+        let client = crate::general_settings::configure_http_client(Client::builder())
+            .timeout(Duration::from_secs(18))
+            .user_agent("CrewVela/0.1 Codex quota monitor")
+            .build()?;
         let now = now_millis();
         let account_baseline_exists = {
             let connection = self.connection.lock().unwrap();
@@ -336,9 +346,9 @@ impl CodexQuotaMonitor {
         }
 
         let (primary, secondary, tibo) = tokio::join!(
-            self.fetch_primary_source(),
-            self.fetch_secondary_source(),
-            self.fetch_tibo_source()
+            Self::fetch_public_source(&client, PRIMARY_SOURCE, PRIMARY_URL, parse_primary_source),
+            Self::fetch_public_source(&client, SECONDARY_SOURCE, SECONDARY_URL, parse_secondary_source),
+            Self::fetch_tibo_source(&client)
         );
         let mut sources_online = 0_i64;
         let mut sources_parsed = 0_i64;
@@ -373,20 +383,18 @@ impl CodexQuotaMonitor {
         now: i64,
         events: &mut Vec<QuotaEvent>,
     ) -> Result<()> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
         let previous = {
-            let connection = self.connection.lock().unwrap();
             let mut statement =
-                connection.prepare("SELECT account,used_percent FROM codex_quota_account_state")?;
+                transaction.prepare("SELECT account,used_percent FROM codex_quota_account_state")?;
             let rows = statement
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Option<f64>>(1)?))
                 })?
-                .filter_map(Result::ok)
-                .collect::<HashMap<_, _>>();
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
             rows
         };
-        let mut connection = self.connection.lock().unwrap();
-        let transaction = connection.transaction()?;
         for account in snapshot.accounts {
             // cid 输出的是“剩余额度百分比”。数据库列名 used_percent 为兼容旧版本保留，
             // 其中存储的原始数值无需迁移，只需按剩余额度语义判断。
@@ -424,19 +432,8 @@ impl CodexQuotaMonitor {
         Ok(())
     }
 
-    async fn fetch_primary_source(&self) -> SourceFetch {
-        self.fetch_public_source(PRIMARY_SOURCE, PRIMARY_URL, parse_primary_source)
-            .await
-    }
-
-    async fn fetch_secondary_source(&self) -> SourceFetch {
-        self.fetch_public_source(SECONDARY_SOURCE, SECONDARY_URL, parse_secondary_source)
-            .await
-    }
-
-    async fn fetch_tibo_source(&self) -> SourceFetch {
-        let direct = self
-            .client
+    async fn fetch_tibo_source(client: &Client) -> SourceFetch {
+        let direct = client
             .get(TIBO_URL)
             .header(reqwest::header::USER_AGENT, X_BROWSER_USER_AGENT)
             .send()
@@ -457,7 +454,7 @@ impl CodexQuotaMonitor {
             Err(error) => Some(error.to_string()),
         };
 
-        let fallback = self.client.get(TIBO_FALLBACK_URL).send().await;
+        let fallback = client.get(TIBO_FALLBACK_URL).send().await;
         match fallback {
             Ok(response) => match response.error_for_status() {
                 Ok(response) => match response.text().await {
@@ -501,12 +498,12 @@ impl CodexQuotaMonitor {
     }
 
     async fn fetch_public_source(
-        &self,
+        client: &Client,
         source: &'static str,
         url: &'static str,
         parser: fn(&str) -> Option<PublicReset>,
     ) -> SourceFetch {
-        let response = match self.client.get(url).send().await {
+        let response = match client.get(url).send().await {
             Ok(response) => response,
             Err(error) => return SourceFetch::http_error(source, error.to_string()),
         };
@@ -1169,6 +1166,25 @@ mod tests {
     }
 
     #[test]
+    fn damaged_quota_database_is_reported_and_can_be_reopened_after_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.db");
+        std::fs::write(&path, b"invalid database").unwrap();
+        assert!(CodexQuotaMonitor::open_at(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid database");
+        std::fs::remove_file(&path).unwrap();
+        let monitor = CodexQuotaMonitor::open_at(&path).unwrap();
+        assert!(monitor.notifications().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_checks_do_not_overwrite_an_inflight_baseline() {
+        let monitor = in_memory_public_monitor();
+        let _guard = monitor.checking.lock().await;
+        assert!(monitor.clone().check().await.unwrap_err().to_string().contains("正在进行"));
+    }
+
+    #[test]
     fn account_reset_requires_both_quota_windows_to_recover() {
         let monitor = in_memory_public_monitor();
         monitor.connection.lock().unwrap().execute_batch(
@@ -1211,7 +1227,7 @@ mod tests {
             .unwrap();
         CodexQuotaMonitor {
             connection: Arc::new(Mutex::new(connection)),
-            client: Client::new(),
+            checking: Arc::default(),
         }
     }
 

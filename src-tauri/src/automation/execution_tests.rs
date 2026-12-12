@@ -65,7 +65,7 @@ impl Fixture {
             _cleanup,
         }
     }
-    fn enqueue(&self) -> (String, String) {
+    fn enqueue_before_finish(&self) -> (String, String) {
         let (run, _) = self
             .manager
             .begin_manual(&self.id, &uuid::Uuid::new_v4().to_string(), None, 2)
@@ -90,10 +90,14 @@ impl Fixture {
         self.queue
             .enqueue_messages_durable(vec![(self.session.clone(), message.clone())])
             .unwrap();
+        (run, message.id)
+    }
+    fn enqueue(&self) -> (String, String) {
+        let (run, message) = self.enqueue_before_finish();
         self.manager
             .finish_dispatch(&self.id, &run, true, "queued".into(), 3)
             .unwrap();
-        (run, message.id)
+        (run, message)
     }
     fn stage(&self) -> String {
         self.manager.list()[0]
@@ -347,6 +351,80 @@ fn automation_stop_refuses_entire_batch_when_one_message_already_delivered() {
         .cancel_automation_messages(&[(f.session.clone(), message)])
         .is_err());
     assert_eq!(f.queue.peek_next(&f.session).unwrap().body, "other");
+}
+
+#[test]
+fn automation_activity_snapshot_keeps_live_runs_and_previous_targets() {
+    let f = Fixture::new();
+    assert!(f.manager.activity_snapshot().is_empty());
+    let (run, _) = f.enqueue_before_finish();
+    assert_eq!(f.manager.activity_snapshot(), vec![(f.id.clone(), true, vec![])]);
+    f.manager.finish_dispatch(&f.id, &run, true, "queued".into(), 3).unwrap();
+    assert_eq!(f.manager.activity_snapshot(), vec![(f.id.clone(), true, vec![f.session.clone()])]);
+    f.manager.cancel_queued_run(&f.id, &run, &f.queue).unwrap();
+    assert_eq!(f.manager.activity_snapshot(), vec![(f.id.clone(), false, vec![f.session.clone()])]);
+}
+
+#[test]
+fn automation_stop_during_dispatch_leaves_the_message_for_normal_settlement() {
+    let f = Fixture::new();
+    let (run, message) = f.enqueue_before_finish();
+    assert!(f.manager.cancel_queued_run(&f.id, &run, &f.queue).is_err());
+    assert!(f.queue.contains_message(&f.session, &message));
+    f.manager.finish_dispatch(&f.id, &run, true, "queued".into(), 3).unwrap();
+    f.manager.cancel_queued_run(&f.id, &run, &f.queue).unwrap();
+    assert_eq!(f.stage(), "cancelled");
+    assert!(!f.queue.contains_message(&f.session, &message));
+    assert!(!f.manager.has_live_execution());
+}
+
+#[test]
+fn automation_overlapping_dispatches_are_tracked_individually() {
+    let f = Fixture::new();
+    f.manager.update(
+        &f.id,
+        NewAutomation {
+            name: "events".into(),
+            trigger: AutomationTrigger::OnSessionEvent { event: SessionEventKind::Completed },
+            action: f.manager.list()[0].action.clone(),
+            max_runs: None,
+            max_consecutive_failures: Some(3),
+            overlap_policy: OverlapPolicy::Allow,
+        },
+        1,
+    ).unwrap();
+    let event = SessionEventKind::Completed;
+    let first = f.manager.collect_event(event, 2).unwrap().remove(0).1;
+    let second = f.manager.collect_event(event, 3).unwrap().remove(0).1;
+    f.manager.finish_dispatch(&f.id, &first, false, "no target".into(), 4).unwrap();
+    f.reconcile();
+    assert_eq!(f.stage(), "dispatching");
+    f.manager.finish_dispatch(&f.id, &second, false, "no target".into(), 5).unwrap();
+    assert_eq!(f.stage(), "failed");
+    assert!(!f.manager.has_live_execution());
+}
+
+#[test]
+fn automation_skip_uses_current_receipts_even_when_busy_snapshot_is_stale() {
+    let f = Fixture::new();
+    f.manager.update(
+        &f.id,
+        NewAutomation {
+            name: "events".into(),
+            trigger: AutomationTrigger::OnSessionEvent { event: SessionEventKind::Completed },
+            action: f.manager.list()[0].action.clone(),
+            max_runs: None,
+            max_consecutive_failures: Some(3),
+            overlap_policy: OverlapPolicy::Skip,
+        },
+        1,
+    ).unwrap();
+    let (run, message) = f.enqueue();
+    assert!(f.manager.collect_event(SessionEventKind::Completed, 5).unwrap().is_empty());
+    assert_eq!(f.stage(), "skipped");
+    assert!(f.queue.contains_message(&f.session, &message));
+    f.manager.cancel_queued_run(&f.id, &run, &f.queue).unwrap();
+    assert_eq!(f.manager.collect_event(SessionEventKind::Completed, 6).unwrap().len(), 1);
 }
 
 #[test]
