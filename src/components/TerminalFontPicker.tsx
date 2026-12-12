@@ -1,7 +1,7 @@
 import { useTranslation } from "../useInterfaceLanguage";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { CaretDown } from "@phosphor-icons/react";
+import { CaretDownIcon as CaretDown } from "@phosphor-icons/react/dist/csr/CaretDown";
 import { missingTerminalFonts, replacePrimaryTerminalFont, splitTerminalFontFamilies, terminalFontName, type InstalledTerminalFont } from "../terminalFonts";
 
 const sampleFonts: InstalledTerminalFont[] = [
@@ -50,7 +50,9 @@ export function TerminalFontPicker({ value, onChange, preview }: { value: string
       const below = Math.min(window.innerHeight, viewport?.bottom ?? Infinity) - rect.bottom - 8;
       const above = rect.top - Math.max(0, viewport?.top ?? 0) - 8;
       const displayAbove = below < 220 && above > below;
-      setPlacement({ above: displayAbove, height: Math.max(54, Math.min(220, displayAbove ? above : below)) });
+      const height = Math.max(54, Math.min(220, displayAbove ? above : below));
+      setPlacement(previous => previous.above === displayAbove && previous.height === height
+        ? previous : { above: displayAbove, height });
     };
     place();
     scroller?.addEventListener("scroll", place, { passive: true });

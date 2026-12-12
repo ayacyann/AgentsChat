@@ -12,6 +12,7 @@ const state = {
   starts: 0,
   calls: [] as Array<{ command: string; args: any }>,
   job: null as any, holdStart: false, releaseStart: null as null | (() => void),
+  holdStatus: false, releaseStatus: null as null | (() => void),
   fail: false, unknownTotal: false, installed: params.get('installed') === '1', auth: 'unverified',
   environmentError: params.get('scenario') === 'offline', loginError: params.get('scenario') === 'login-error',
   zcodePath: null as string | null, selectedFile: null as string | null, rejectPath: false,
@@ -78,7 +79,14 @@ Object.assign(window, { isTauri: true });
     if (params.get('update-fails') === '1') throw new Error('fixture official version unavailable');
     return versions[args.kind];
   }
-  if (command === 'runtime_install_status') return state.job?.kind === args.kind ? state.job : null;
+  if (command === 'runtime_install_status') {
+    const snapshot = state.job?.kind === args.kind ? state.job : null;
+    if (state.holdStatus) {
+      state.holdStatus = false;
+      await new Promise<void>(resolve => { state.releaseStatus = resolve; });
+    }
+    return snapshot;
+  }
   if (command === 'runtime_install_start') {
     if (state.holdStart) await new Promise<void>(resolve => { state.releaseStart = resolve; });
     state.job = { id: crypto.randomUUID(), kind: args.kind, phase: 'downloading', message: '正在下载并校验官方安装文件…', downloaded: 64, total: state.unknownTotal ? null : 100, version: versions[args.kind], executable: null, error: null };
@@ -88,7 +96,10 @@ Object.assign(window, { isTauri: true });
     if (params.get('scenario') === 'unknown-size') state.job.total = null;
     return state.job;
   }
-  if (command === 'runtime_install_cancel') { state.finish('cancelled'); return; }
+  if (command === 'runtime_install_cancel') {
+    if (!params.has('defer-cancel')) state.finish('cancelled');
+    return;
+  }
   if (command === 'runtime_open_login') { if (state.loginError) throw Error('fixture login window failed'); state.auth = 'authenticated'; return; }
   if (command === 'plugin:event|listen') return 1;
   if (command === 'plugin:event|unlisten') return;

@@ -7,12 +7,29 @@ import {
   modalStackSnapshot,
   pushModal,
   removeModal,
+  subscribeModalVisibility,
 } from "../src/components/ui/modalStack.ts";
 
 test("empty stack starts closed", () => {
   assert.equal(hasOpenModal(), false);
   assert.equal(modalStackSize(), 0);
   assert.deepEqual(modalStackSnapshot(), []);
+});
+
+test("native surfaces are notified synchronously only for the first open and last close", () => {
+  const transitions = [];
+  const stop = subscribeModalVisibility(open => transitions.push([open, hasOpenModal()]));
+  const parent = pushModal();
+  assert.deepEqual(transitions, [[true, true]]);
+  const child = pushModal();
+  removeModal(parent);
+  removeModal(parent);
+  assert.deepEqual(transitions, [[true, true]]);
+  removeModal(child);
+  removeModal(child);
+  stop();
+  removeModal(pushModal());
+  assert.deepEqual(transitions, [[true, true], [false, false]]);
 });
 
 test("push assigns increasing ids and top is the last pushed", () => {

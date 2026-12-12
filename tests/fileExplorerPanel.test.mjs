@@ -3,6 +3,25 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { knownFilePreviewKind } from "../src/fileTypes.ts";
 
+test("大文件编辑器和依赖的原始许可随桌面应用分发", () => {
+  const read = path => readFileSync(new URL("../" + path, import.meta.url), "utf8").replaceAll("\r", "");
+  const notice = "THIRD_PARTY_NOTICES/codemirror-LICENSES.txt";
+  const text = read(notice);
+  const { packages } = JSON.parse(read("package-lock.json"));
+  const pending = new Set(["@codemirror/commands", "@codemirror/state", "@codemirror/view"]);
+  for (const name of pending) {
+    const dir = "node_modules/" + name;
+    const { version, dependencies } = packages[dir];
+    assert.ok(text.includes(name + "@" + version + "\n"), name);
+    assert.ok(text.includes(read(dir + "/LICENSE").trim()), name);
+    for (const child of Object.keys(dependencies ?? {})) pending.add(child);
+  }
+  for (const config of ["tauri.conf.json", "tauri.windows.conf.json"]) {
+    const { bundle } = JSON.parse(read("src-tauri/" + config));
+    assert.equal(bundle.resources["../" + notice], "licenses/codemirror-LICENSES.txt");
+  }
+});
+
 const panel = readFileSync(new URL("../src/components/FileExplorerPanel.tsx", import.meta.url), "utf8");
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 const tools = readFileSync(new URL("../src/components/WorkspaceToolPanel.tsx", import.meta.url), "utf8");
@@ -69,7 +88,8 @@ test("预览面板支持文本编辑保存与打开所在目录", () => {
 test("进入编辑前重新读取所选文件，读取失败不能进入编辑", () => {
   const enterEdit = panel.split("const enterEdit = async () => {")[1].split("const cancelEdit =")[0];
   assert.match(enterEdit, /const text = await invoke<string>\("workspace_read_text"/);
-  assert.match(enterEdit, /setDraft\(text\);\s*setEditing\(true\)/);
+  assert.match(enterEdit, /setDraft\(text\);\s*setEditingEntry\(selected\)/);
+  assert.match(panel, /const editing = !!selected && editingEntry === selected/);
   assert.doesNotMatch(enterEdit, /setDraft\(content\)/);
 });
 
@@ -81,7 +101,7 @@ test("关闭文件只清空当前预览，不关闭侧栏或清空文件树", ()
   assert.match(closePreview, /setMediaUrl\(""\)/);
   assert.match(closePreview, /setCodeQuery\(""\)/);
   assert.match(closePreview, /setZoom\(1\)/);
-  assert.match(closePreview, /setEditing\(false\)/);
+  assert.match(closePreview, /setEditingEntry\(null\)/);
   assert.match(closePreview, /setDraft\(""\)/);
   assert.doesNotMatch(closePreview, /setChildren|setExpanded|setQuery|setSearchResults/);
 });
@@ -97,7 +117,7 @@ test("关闭文件保护未保存草稿并阻止关闭后的文件读取结果�
 });
 
 test("文件树自动加载每个 root 只尝试一次，刷新按钮仍可重试", () => {
-  const effects = panel.split("const loadDirectory = useCallback")[1].split("const visibleChildren =")[0];
+  const effects = panel.split("const loadDirectory = useCallback")[1].split("const toggleDirectory =")[0];
   assert.match(effects, /if \(lastRootRef\.current !== root\) \{\s*lastRootRef\.current = root;\s*autoLoadedRootRef\.current = null;\s*\}[\s\S]*?if \(root && active && autoLoadedRootRef\.current !== root\) \{\s*autoLoadedRootRef\.current = root;\s*void loadDirectory\("", true\)/);
   assert.match(effects, /autoLoadedRootRef\.current !== root && !children\[""\] && !loading\.has\(""\)\) \{\s*autoLoadedRootRef\.current = root;\s*void loadDirectory\(""\)/);
   assert.match(panel, /aria-label="刷新文件树"[^>]*onClick=\{\(\) => void loadDirectory\("", true\)\}/);

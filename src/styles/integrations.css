@@ -1,8 +1,4 @@
 /* ---- CC Switch 风格 Skill 市场与 skills.sh 搜索 ---- */
-.skill-center-scopebar.hidden {
-  display: none;
-}
-
 .skill-market {
   min-height: 0;
   display: flex;
@@ -95,9 +91,23 @@
 
 .skill-market-toolbar-actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: var(--space-6);
 }
+
+.skill-market-toolbar-actions > .icon-btn {
+  display: grid;
+  place-items: center;
+  min-width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+}
+.skill-market-toolbar-actions > .icon-btn:hover:not(:disabled) { background: var(--bg-hover); }
 
 .skill-market-toolbar-actions .btn svg,
 .skill-market-toolbar > .btn svg,
@@ -144,6 +154,7 @@
 }
 
 .skill-market-grid {
+  --deferred-columns: 2;
   min-height: 0;
   display: grid;
   flex: 1;
@@ -153,6 +164,8 @@
   padding: 16px;
   overflow: auto;
 }
+
+.skill-market-grid > [data-deferred-spacer] { grid-column: 1 / -1; }
 
 .skill-market-card {
   min-width: 0;
@@ -458,11 +471,7 @@
 
 @media (max-width: 1120px) {
   .skill-market-toolbar {
-    grid-template-columns: auto minmax(220px, 1fr) minmax(150px, 210px) auto;
-  }
-
-  .skill-market-toolbar > select:last-of-type {
-    display: none;
+    grid-template-columns: auto minmax(140px, 1fr) minmax(120px, 180px) 112px auto;
   }
 }
 
@@ -476,6 +485,7 @@
   }
 
   .skill-market-grid {
+    --deferred-columns: 1;
     grid-template-columns: 1fr;
   }
 }
@@ -532,14 +542,12 @@
   align-items: center;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 20px;
-  background:
-    radial-gradient(circle at 84% 45%, rgba(255, 142, 43, 0.09), transparent 30%),
-    rgba(20, 20, 21, 0.96);
-  box-shadow:
-    0 16px 42px rgba(0, 0, 0, 0.42),
-    inset 0 1px 0 rgba(255, 255, 255, 0.035);
-  backdrop-filter: blur(18px);
-  animation: notification-overlay-enter 220ms cubic-bezier(0.2, 0.85, 0.25, 1) both;
+  background: #161517;
+  box-shadow: 0 2px 0 rgb(0 0 0 / 18%);
+}
+
+.notification-overlay-card:has(button:disabled) {
+  border-color: #fd963e;
 }
 
 .notification-overlay-copy {
@@ -573,7 +581,6 @@
 .notification-overlay-title svg {
   flex: none;
   color: #fd963e;
-  filter: drop-shadow(0 0 8px rgba(255, 139, 47, 0.28));
 }
 
 .notification-overlay-copy p {
@@ -600,12 +607,15 @@
   font-size: var(--text-lg);
   font-weight: 700;
   cursor: pointer;
-  transition: color 140ms ease, transform 140ms ease;
+  transition: color var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 
 .notification-overlay-copy button:hover {
   color: #ffb56f;
-  transform: translateX(2px);
+}
+
+.notification-overlay-copy button:disabled {
+  cursor: wait;
 }
 
 .notification-overlay-copy button:focus-visible {
@@ -626,7 +636,6 @@
   object-fit: contain;
   border-radius: 50%;
   clip-path: circle(49% at 50% 50%);
-  filter: drop-shadow(0 10px 16px rgba(233, 102, 19, 0.24));
   user-select: none;
   pointer-events: none;
 }
@@ -648,20 +657,9 @@
   width: 100%;
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, #ff7b1c, #ffb160);
+  background: #fd963e;
   transform-origin: left center;
   animation: notification-overlay-countdown 6500ms linear forwards;
-}
-
-@keyframes notification-overlay-enter {
-  from {
-    opacity: 0;
-    transform: translateY(12px) scale(0.975);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
 }
 
 @keyframes notification-overlay-countdown {
@@ -671,7 +669,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .notification-overlay-card,
   .notification-overlay-progress::after {
     animation: none;
   }
@@ -824,7 +821,7 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg-elev);
-  transition: border-color 0.15s ease, transform 0.15s ease;
+  transition: border-color var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 
 .plugin-card:hover {
@@ -1011,7 +1008,7 @@
   background: var(--bg);
   color: var(--muted);
   cursor: pointer;
-  transition: color 0.15s ease, border-color 0.15s ease;
+  transition: color var(--control-feedback) ease, border-color var(--control-feedback) ease;
 }
 
 .file-preview-header-actions button:hover {

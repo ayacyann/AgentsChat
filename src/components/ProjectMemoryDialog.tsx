@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createLocalSearch } from "../localSearch";
 import { BookmarkSimple, X } from "@phosphor-icons/react";
 import { Modal } from "./ui/Modal";
 import { useTranslation } from "../useInterfaceLanguage";
@@ -36,6 +37,7 @@ export function ProjectMemoryDialog({ target, initialDraft, onClose, onSaved, on
   const t = useTranslation();
   const [status, setStatus] = useState<ProjectMemoryStatus | null>();
   const [query, setQuery] = useState("");
+  const [searchNotes] = useState(createLocalSearch);
   const [notes, setNotes] = useState<ProjectMemoryNote[]>();
   const [draft, setDraft] = useState(initialDraft);
   const [remove, setRemove] = useState<ProjectMemoryNote>();
@@ -57,13 +59,11 @@ export function ProjectMemoryDialog({ target, initialDraft, onClose, onSaved, on
 
   useEffect(() => {
     if (!status?.enabled || draft) return;
-    let current = true;
-    const timer = window.setTimeout(() => {
-      void projectMemory.search(status.scope, query).then(result => { if (current) setNotes(result); },
-        reason => { if (current) setError(String(reason)); });
-    }, 120);
-    return () => { current = false; window.clearTimeout(timer); };
-  }, [status, query, draft, revision]);
+    return searchNotes(
+      () => projectMemory.search(status.scope, query), setNotes,
+      reason => setError(String(reason)), query.trim() ? undefined : 0,
+    );
+  }, [searchNotes, status, query, draft, revision]);
 
   async function run(action: () => Promise<void>) {
     if (busy) return;

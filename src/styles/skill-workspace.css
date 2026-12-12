@@ -95,6 +95,14 @@
 .skill-workspace .skill-set-list article { border-width: 0 0 1px; border-radius: 0; background: transparent; }
 .skill-workspace .skill-preview-layout { grid-template-columns: 200px minmax(0, 1fr); min-height: 420px; border-top: 1px solid var(--border); }
 .skill-workspace .skill-preview-main { padding: 16px 0 0 20px; }
+.skill-workspace .skill-asset-list { max-height:clamp(300px, calc(100dvh - 356px), 720px); }
+@media (max-width: 1080px) {
+  /* The compact preview strip scrolls horizontally, one 180px button per asset. */
+  .skill-workspace .skill-asset-list > [data-deferred-spacer] {
+    --deferred-height: auto;
+    width: calc(var(--deferred-count) * 180px);
+  }
+}
 .skill-workspace .skill-preview-main > header { flex-wrap: wrap; }
 .skill-workspace .skill-risk-strip { gap: 8px 16px; font-size: 12px; overflow-wrap: anywhere; }
 .skill-workspace .skill-risk-strip span { min-width: 0; }
@@ -112,6 +120,7 @@
 @container (max-width: 920px) {
   .skill-workspace .skill-center-callout { width: 100%; margin-left: 0; }
   .skill-workspace .skill-market-toolbar { display: flex; flex-wrap: wrap; }
+  .skill-workspace .skill-market-toolbar > select { flex:1 1 132px; min-width:110px; }
   .skill-workspace .skill-market-search { flex: 1 1 220px; }
   .skill-workspace .skill-preview-columns { grid-template-columns: minmax(0, 1fr); height: auto; }
   .skill-workspace .skill-preview-code { min-height: 300px; max-height: 480px; }

@@ -184,9 +184,7 @@
 .agent-diagnostic-sonar-hero {
   border-radius: 14px;
   border: 1px solid color-mix(in srgb, var(--sonar-teal) 28%, var(--border));
-  background:
-    radial-gradient(circle at 18% 50%, color-mix(in srgb, var(--sonar-teal) 12%, transparent), transparent 54%),
-    linear-gradient(180deg, color-mix(in srgb, var(--sonar-teal) 4%, #0c1417), #091013);
+  background: #0c191c;
   padding: 16px 18px;
   display: grid;
   grid-template-columns: 176px minmax(0, 1fr);
@@ -197,9 +195,7 @@
 }
 
 :root[data-theme="light"] .agent-diagnostic-sonar-hero {
-  background:
-    radial-gradient(circle at 18% 50%, color-mix(in srgb, var(--sonar-teal) 10%, transparent), transparent 54%),
-    linear-gradient(180deg, #f0fbf9, #e6f4f1);
+  background: #eaf8f5;
   color: #0e2a28;
 }
 
@@ -231,7 +227,7 @@
 .agent-sonar-blip-core {
   transform-box: fill-box;
   transform-origin: center;
-  transition: transform 140ms ease;
+  transition: transform var(--control-feedback) ease;
 }
 
 .agent-sonar-blip:hover .agent-sonar-blip-core {
@@ -370,7 +366,7 @@
   align-items: center;
   gap: 5px;
   cursor: pointer;
-  transition: border-color 130ms ease, background-color 130ms ease;
+  transition: border-color var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 
 :root[data-theme="light"] .agent-sonar-chip {
@@ -391,24 +387,21 @@
   flex: none;
   display: inline-block;
   background: var(--sonar-ok);
-  box-shadow: 0 0 6px color-mix(in srgb, var(--sonar-ok) 65%, transparent);
 }
 
 .agent-sonar-dot[data-health="warn"] {
   background: var(--sonar-warn);
-  box-shadow: 0 0 6px color-mix(in srgb, var(--sonar-warn) 65%, transparent);
 }
 
 .agent-sonar-dot[data-health="err"] {
   background: var(--sonar-err);
-  box-shadow: 0 0 6px color-mix(in srgb, var(--sonar-err) 65%, transparent);
 }
 
 /* 声呐模式：异常回波故障卡 */
 .agent-diagnostics.is-sonar-bench .agent-diagnostic-incident {
   border-left: 3px solid var(--sonar-teal);
   background: color-mix(in srgb, var(--sonar-teal) 2.5%, var(--bg-hover));
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 
 .agent-diagnostics.is-sonar-bench .agent-diagnostic-incident[data-tone="error"] {
@@ -472,7 +465,8 @@
   border-radius: 10px;
   background: var(--bg-hover);
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  /* Reusing the classic list must not animate every newly introduced border. */
+  transition: background-color var(--control-feedback) ease;
 }
 
 .agent-diagnostics.is-sonar-bench .agent-diagnostic-cli-list li:hover {

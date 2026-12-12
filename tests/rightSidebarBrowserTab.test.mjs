@@ -10,7 +10,7 @@ const bar = fs.readFileSync(
 );
 
 test("活动栏注册浏览器标签", () => {
-  assert.match(bar, /\["browser", "浏览器"\]/);
+  assert.match(bar, /\["browser", t\("浏览器"\)\]/);
   assert.match(bar, /GlobeIcon/);
 });
 

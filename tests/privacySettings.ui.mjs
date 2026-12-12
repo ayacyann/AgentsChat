@@ -13,7 +13,26 @@ try{
   assert.equal(await settings.getByRole('heading',{name:'隐私',exact:true}).count(),1);assert.equal(await privacy.locator('.privacy-data-row').count(),3);assert.equal(await privacy.getByRole('switch').count(),0);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true,'No root horizontal overflow');
   await page.evaluate(()=>document.activeElement?.blur());await page.screenshot({path:`${out}/${theme}-${size.width}.png`});if(size.width===1515)await settings.screenshot({path:`${out}/${theme}-dialog.png`});
-  await privacy.getByRole('button',{name:'数据保存在哪里',exact:true}).click();const storage=page.getByRole('dialog',{name:'数据保存在哪里',exact:true});await storage.waitFor();assert.match(await storage.innerText(),/本机应用记录/);assert.match(await storage.innerText(),/不同记录与服务的删除范围不同/);await page.keyboard.press('Escape');assert.equal(await settings.isVisible(),true);
+  await privacy.getByRole('button',{name:'数据保存在哪里',exact:true}).click();
+  const storage=page.getByRole('dialog',{name:'数据保存在哪里',exact:true});
+  await storage.waitFor();
+  assert.match(await storage.innerText(),/本机应用记录/);
+  assert.match(await storage.innerText(),/不同记录与服务的删除范围不同/);
+  await storage.locator('.privacy-dialog-content').evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const readable = await storage.evaluate(dialog => {
+    const content = dialog.querySelector('.privacy-dialog-content');
+    const paragraphs = content.querySelectorAll('p');
+    const end = paragraphs[paragraphs.length - 1]?.getBoundingClientRect();
+    const frame = dialog.getBoundingClientRect();
+    const body = content.getBoundingClientRect();
+    const footer = dialog.querySelector('footer').getBoundingClientRect();
+    return Boolean(end && frame.top >= 0 && frame.bottom <= innerHeight + 1 &&
+      content.scrollWidth <= content.clientWidth + 1 && end.bottom <= body.bottom + 1 &&
+      end.bottom > body.top && body.bottom <= footer.top + 1 && footer.bottom <= frame.bottom + 1);
+  });
+  assert.ok(readable, 'The final paragraph must be reachable above the fixed footer');
+  await page.keyboard.press('Escape');
+  assert.equal(await settings.isVisible(),true);
   await privacy.getByRole('button',{name:'Agent 与外部服务',exact:false}).click();const services=page.getByRole('dialog',{name:'Agent 与外部服务',exact:true});await services.waitFor();assert.match(await services.innerText(),/没有统一控制/);await services.getByRole('button',{name:'关闭',exact:true}).click();
   const location=privacy.getByRole('button',{name:'应用数据目录：查看位置',exact:true});await location.click();const directory=page.getByRole('dialog',{name:'应用数据目录',exact:true});await directory.getByText('C:/fixture/CrewVela',{exact:true}).waitFor();
   await page.evaluate(()=>window.__privacyFixture.copyFails=true);await directory.getByRole('button',{name:'复制路径',exact:true}).click();await directory.getByRole('alert').waitFor();assert.match(await directory.getByRole('alert').innerText(),/复制路径失败/);

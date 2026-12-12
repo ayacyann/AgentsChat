@@ -2,6 +2,7 @@ import {
   ArrowsClockwise, ArrowLeft, ArrowSquareOut, CaretDown, CaretUp, ChatCircleText, ClockCounterClockwise, FolderSimple, GitBranch, MagnifyingGlass, Plus, TerminalWindow, X,
 } from "@phosphor-icons/react";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { keepIfUnchanged } from "../stablePollState";
 import { RoundtableSkillDraftDialog, type SkillDraftSource } from "./RoundtableSkillDraftDialog";
 import {
   PROJECT_MEMORY_CHANGED, projectMemory, sameProjectMemoryScope,
@@ -415,7 +416,7 @@ function RoundtableWorkspace({
     setLoadError("");
     client.list(project?.path).then(list => {
       if (!live || requestedVersion !== workspaceStore.snapshot().version) return;
-      setThreads(list);
+      setThreads(current => keepIfUnchanged(current, list));
       if (fixedThreadId) return;
       onThreadsChangeRef.current?.(list);
       const lastView = workspaceStore.snapshot().view;
@@ -452,7 +453,7 @@ function RoundtableWorkspace({
           timer = window.setTimeout(refresh, pollMs);
           return;
         }
-        setThread(result);
+        setThread(previous => keepIfUnchanged(previous, result));
         setLoadError("");
         // A stored queue item or round can confirm a send whose
         // acknowledgement was lost. Edits invalidate the saved attempt.
@@ -924,6 +925,7 @@ function RoundtableWorkspace({
               {!current?.origin && <p>{t("从一位 Agent 开始，随时邀请其他成员。")}</p>}
             </div>}
             {current && <RoundtableTimeline t={t} thread={current} evidence={evidence} busy={busy}
+              jumpRoundId={sourceJump?.threadId === current.id ? sourceJump.roundId : undefined}
               onFork={client.forkChat && onOpenRelated ? forkChat : undefined} forking={forking}
               directory={executionDirectory} onOpenFile={onOpenFile} onOpenReferenceTerminal={onOpenReferenceTerminal} foundRoundId={focusedResult}
               onOpenMemorySource={openMemorySource}

@@ -33,6 +33,13 @@
 }
 .settings-workspace .workspace-network { grid-row: span 2; }
 .settings-workspace .workspace-advanced { grid-column: 1 / -1; }
+/* Skip text shaping for the lower settings cards until they approach the
+   viewport. Keep the font picker and its overlay outside paint containment. */
+.general-settings-panel :is(.workspace-window, .workspace-advanced, .general-runtime-details) {
+  content-visibility: auto;
+  contain-intrinsic-height: auto 160px;
+}
+.general-settings-panel .general-runtime-details:not([open]) { contain-intrinsic-height: auto 38px; }
 .runtime-settings.settings-workspace .runtime-group {
   display: block;
   padding: 0;
@@ -152,7 +159,8 @@
   gap: 4px;
   box-sizing: border-box;
   padding: 6px;
-  overflow: hidden;
+  overflow: visible;
+  box-shadow: none;
 }
 .terminal-font-catalog[data-above="true"] { top: auto; bottom: calc(100% + 4px); }
 .terminal-font-options { max-height: 172px; overflow-y: auto; }
@@ -328,7 +336,7 @@
   font-weight: 550;
   flex: none;
   cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  transition: background var(--control-feedback) ease, border-color var(--control-feedback) ease, color var(--control-feedback) ease, box-shadow var(--control-feedback) ease;
 }
 
 .general-interface-language:hover,

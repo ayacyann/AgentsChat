@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -378,13 +378,17 @@ impl SkillCenter {
     }
 
     pub fn snapshot(&self) -> Result<SkillCenterSnapshot> {
-        let _guard = self.deployment_lock.lock().unwrap();
-        self.refresh_asset_hashes()?;
-        self.refresh_deployment_statuses()?;
+        let (assets, deployments, skill_sets) = {
+            let _guard = self.deployment_lock.lock().unwrap();
+            self.refresh_asset_hashes()?;
+            let assets = self.list_assets()?;
+            let deployments = self.deployment_snapshot(&assets)?;
+            (assets, deployments, self.skill_sets(None)?)
+        };
         Ok(SkillCenterSnapshot {
-            assets: self.list_assets()?,
-            deployments: self.list_deployments()?,
-            skill_sets: self.list_skill_sets()?,
+            assets,
+            deployments,
+            skill_sets,
             runtimes: runtime_adapters()?,
         })
     }
@@ -980,9 +984,10 @@ impl SkillCenter {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
+        let adapters = runtime_adapters()?;
         let prepared = inputs
             .iter()
-            .map(|input| self.prepare_deployment(input))
+            .map(|input| self.prepare_deployment(input, &adapters))
             .collect::<Result<Vec<_>>>()?;
         for item in &prepared {
             preflight_target(&item.asset, &item.target, item.existing.as_ref())?;
@@ -1083,8 +1088,9 @@ impl SkillCenter {
             bail!("配置集名称不能为空");
         }
         let mut unique_items = HashSet::new();
+        let adapters = runtime_adapters()?;
         for item in &input.items {
-            validate_deploy_identity(item)?;
+            validate_deploy_identity(item, &adapters)?;
             self.asset(&item.skill_id)?
                 .ok_or_else(|| anyhow!("配置集包含不存在的 Skill"))?;
             if !unique_items.insert(deploy_identity(
@@ -1245,24 +1251,20 @@ impl SkillCenter {
         self.asset(&id)?.ok_or_else(|| anyhow!("导入 Skill 失败"))
     }
 
-    fn prepare_deployment(&self, input: &DeploySkillInput) -> Result<PreparedDeployment> {
+    fn prepare_deployment(&self, input: &DeploySkillInput, adapters: &[RuntimeSkillAdapter]) -> Result<PreparedDeployment> {
         if matches!(input.runtime.as_str(), "oh_my_pi" | "minimax_code") {
             bail!("该 CLI 已移除，历史 Skill 部署不可重新部署");
         }
-        validate_deploy_identity(input)?;
+        let adapter = validate_deploy_identity(input, adapters)?;
         // install-cli「版本兼容检查」的对应物：runtime 命令探测不到时不阻断部署
         // （文件级部署支持在装 runtime 前预留 skill），但显式记录，
         // 避免「部署了却不生效」被静默吞掉。
-        if let Ok(adapters) = runtime_adapters() {
-            if let Some(adapter) = adapters.iter().find(|item| item.runtime == input.runtime) {
-                if !adapter.installed {
-                    eprintln!(
-                        "[crewvela] 警告：未检测到 runtime「{}」，\
-                         本次部署的 skill 在该 runtime 安装前不会生效",
-                        adapter.label
-                    );
-                }
-            }
+        if !adapter.installed {
+            eprintln!(
+                "[crewvela] 警告：未检测到 runtime「{}」，\
+                 本次部署的 skill 在该 runtime 安装前不会生效",
+                adapter.label
+            );
         }
         let mut asset = self
             .asset(&input.skill_id)?
@@ -1276,7 +1278,7 @@ impl SkillCenter {
             }
             asset = self.set_trust(&input.skill_id, "trusted")?;
         }
-        let target = deployment_target(input, &asset)?;
+        let target = deployment_target(input, &asset, adapter)?;
         ensure_non_overlapping(Path::new(&asset.central_path), &target)?;
         let existing = self.find_deployment(input)?;
         Ok(PreparedDeployment {
@@ -1325,26 +1327,30 @@ impl SkillCenter {
             .ok_or_else(|| anyhow!("写入部署记录失败"))
     }
 
-    fn refresh_deployment_statuses(&self) -> Result<()> {
-        for deployment in self.list_deployments()? {
-            let asset = match self.asset(&deployment.skill_id)? {
-                Some(asset) => asset,
-                None => continue,
-            };
+    fn deployment_snapshot(&self, assets: &[SkillAsset]) -> Result<Vec<SkillDeployment>> {
+        let by_id: HashMap<_, _> = assets.iter().map(|row| (row.id.as_str(), row)).collect();
+        let mut rows = self.list_deployments()?;
+        let mut changes = Vec::new();
+        for (index, deployment) in rows.iter_mut().enumerate() {
+            let Some(asset) = by_id.get(deployment.skill_id.as_str()) else { continue };
             let target = PathBuf::from(&deployment.target_path);
-            if matches!(deployment.mode.as_str(), "symlink" | "junction")
-                && link_points_to(&target, Path::new(&asset.central_path))
-            {
-                self.conn.lock().unwrap().execute(
-                    "UPDATE skill_deployments SET status='synced',source_hash=?1,target_hash=?1,last_error=NULL,updated_at=?2 WHERE id=?3",
-                    params![asset.content_hash,now_ts(),deployment.id],
-                )?;
-                continue;
-            }
-            let (target_hash, target_error) = if path_exists_no_follow(&target) {
+            let linked = matches!(deployment.mode.as_str(), "symlink" | "junction")
+                && Path::new(&asset.central_path).is_dir()
+                && link_points_to(&target, Path::new(&asset.central_path));
+            let (target_hash, target_error) = if linked {
+                (Some(asset.content_hash.clone()), None)
+            } else if path_exists_no_follow(&target) {
                 let checked_hash = (|| -> Result<String> {
                     if deployment.mode == "copy" {
-                        is_owned_copy(&target, &asset.id, &deployment.source_hash)?;
+                        // Successful ownership validation already hashed every file.
+                        if is_owned_copy(&target, &asset.id, &deployment.source_hash)? {
+                            return Ok(deployment.source_hash.clone());
+                        }
+                        let hash = hash_directory(&target)?;
+                        if hash == deployment.source_hash {
+                            bail!("Runtime 副本的所有权标记缺失或不匹配");
+                        }
+                        return Ok(hash);
                     }
                     hash_directory(&target)
                 })();
@@ -1359,7 +1365,9 @@ impl SkillCenter {
             let target_changed = target_hash
                 .as_deref()
                 .is_some_and(|hash| hash != deployment.source_hash);
-            let status = if target_error.is_some() {
+            let status = if linked {
+                "synced"
+            } else if target_error.is_some() {
                 "failed"
             } else if source_changed && target_changed {
                 "conflict"
@@ -1370,12 +1378,41 @@ impl SkillCenter {
             } else {
                 "synced"
             };
-            self.conn.lock().unwrap().execute(
-                "UPDATE skill_deployments SET status=?1,target_hash=?2,updated_at=?3,last_error=?5 WHERE id=?4",
-                params![status, target_hash, now_ts(), deployment.id, target_error],
-            )?;
+            if deployment.status == status && deployment.target_hash == target_hash
+                && deployment.last_error == target_error && !(linked && source_changed)
+            {
+                continue;
+            }
+            if linked { deployment.source_hash.clone_from(&asset.content_hash); }
+            deployment.status = status.to_owned();
+            deployment.target_hash = target_hash;
+            deployment.last_error = target_error;
+            deployment.updated_at = now_ts();
+            changes.push(index);
         }
-        Ok(())
+        // All filesystem checks finish before the short SQLite write transaction.
+        if !changes.is_empty() {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            let mut write = tx.prepare(
+                "UPDATE skill_deployments SET status=?1,source_hash=?2,target_hash=?3,updated_at=?4,last_error=?5
+                 WHERE id=?6 AND skill_id=?7 AND target_path=?8",
+            )?;
+            for index in changes {
+                let row = &rows[index];
+                if write.execute(params![
+                    row.status, row.source_hash, row.target_hash, row.updated_at, row.last_error,
+                    row.id, row.skill_id, row.target_path,
+                ])? != 1 {
+                    bail!("Skill 部署信息已变化，请刷新后重试");
+                }
+            }
+            drop(write);
+            tx.commit()?;
+            drop(conn);
+            rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        }
+        Ok(rows)
     }
 
     fn asset(&self, id: &str) -> Result<Option<SkillAsset>> {
@@ -1420,7 +1457,7 @@ impl SkillCenter {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
             "SELECT id,skill_id,runtime,scope,project_path,task_id,agent_id,target_path,mode,status,
-             source_hash,target_hash,last_error,updated_at FROM skill_deployments ORDER BY updated_at DESC",
+             source_hash,target_hash,last_error,updated_at FROM skill_deployments ORDER BY updated_at DESC,id",
         )?;
         let rows = statement
             .query_map([], map_deployment)?
@@ -1429,65 +1466,47 @@ impl SkillCenter {
     }
 
     fn skill_set(&self, id: &str) -> Result<Option<SkillSet>> {
-        let header = self.conn.lock().unwrap().query_row(
-            "SELECT id,name,description,project_path,agent_role,created_at,updated_at FROM skill_sets WHERE id=?1",
-            [id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,
-                row.get::<_,Option<String>>(3)?,row.get::<_,Option<String>>(4)?,row.get::<_,i64>(5)?,row.get::<_,i64>(6)?)),
-        ).optional()?;
-        let Some((id, name, description, project_path, agent_role, created_at, updated_at)) =
-            header
-        else {
-            return Ok(None);
-        };
-        let items = self.list_skill_set_items(&id)?;
-        Ok(Some(SkillSet {
-            id,
-            name,
-            description,
-            project_path,
-            agent_role,
-            items,
-            created_at,
-            updated_at,
-        }))
+        Ok(self.skill_sets(Some(id))?.into_iter().next())
     }
 
-    fn list_skill_sets(&self) -> Result<Vec<SkillSet>> {
-        let ids = {
-            let conn = self.conn.lock().unwrap();
-            let mut statement =
-                conn.prepare("SELECT id FROM skill_sets ORDER BY updated_at DESC")?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        ids.into_iter()
-            .map(|id| {
-                self.skill_set(&id)?
-                    .ok_or_else(|| anyhow!("配置集读取失败"))
-            })
-            .collect()
-    }
-
-    fn list_skill_set_items(&self, id: &str) -> Result<Vec<SkillSetItem>> {
+    // A single read also keeps empty sets and each set's items in one snapshot.
+    fn skill_sets(&self, id: Option<&str>) -> Result<Vec<SkillSet>> {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
-            "SELECT skill_id,runtime,scope,project_path,task_id,agent_id FROM skill_set_items WHERE set_id=?1 ORDER BY runtime,skill_id",
+            "SELECT s.id,s.name,s.description,s.project_path,s.agent_role,s.created_at,s.updated_at,
+                    i.skill_id,i.runtime,i.scope,i.project_path,i.task_id,i.agent_id
+             FROM skill_sets AS s LEFT JOIN skill_set_items AS i ON i.set_id=s.id
+             WHERE ?1 IS NULL OR s.id=?1
+             ORDER BY s.updated_at DESC,s.rowid,i.runtime,i.skill_id",
         )?;
-        let rows = statement
-            .query_map([id], |row| {
-                Ok(SkillSetItem {
-                    skill_id: row.get(0)?,
-                    runtime: row.get(1)?,
-                    scope: row.get(2)?,
+        let mut sets: Vec<SkillSet> = Vec::new();
+        let mut rows = statement.query([id])?;
+        while let Some(row) = rows.next()? {
+            let set_id: String = row.get(0)?;
+            if sets.last().is_none_or(|set| set.id != set_id) {
+                sets.push(SkillSet {
+                    id: set_id,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
                     project_path: row.get(3)?,
-                    task_id: row.get(4)?,
-                    agent_id: row.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+                    agent_role: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                    items: Vec::new(),
+                });
+            }
+            if let Some(skill_id) = row.get::<_, Option<String>>(7)? {
+                sets.last_mut().unwrap().items.push(SkillSetItem {
+                    skill_id,
+                    runtime: row.get(8)?,
+                    scope: row.get(9)?,
+                    project_path: row.get(10)?,
+                    task_id: row.get(11)?,
+                    agent_id: row.get(12)?,
+                });
+            }
+        }
+        Ok(sets)
     }
 }
 
@@ -1634,20 +1653,16 @@ fn adapter(
     }
 }
 
-fn deployment_target(input: &DeploySkillInput, asset: &SkillAsset) -> Result<PathBuf> {
-    let adapter = runtime_adapters()?
-        .into_iter()
-        .find(|item| item.runtime == input.runtime)
-        .ok_or_else(|| anyhow!("不支持的 Runtime：{}", input.runtime))?;
+fn deployment_target(input: &DeploySkillInput, asset: &SkillAsset, adapter: &RuntimeSkillAdapter) -> Result<PathBuf> {
     let root = match input.scope.as_str() {
-        "global" => PathBuf::from(adapter.global_root),
+        "global" => PathBuf::from(&adapter.global_root),
         "project" | "task" => {
             let project = input
                 .project_path
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| anyhow!("项目或任务作用域必须指定项目目录"))?;
-            Path::new(project).join(adapter.project_root)
+            Path::new(project).join(&adapter.project_root)
         }
         _ => bail!("不支持的作用域：{}", input.scope),
     };
@@ -1663,16 +1678,17 @@ fn asset_directory_name(asset: &SkillAsset) -> String {
     }
 }
 
-fn validate_deploy_identity(item: &impl DeployIdentity) -> Result<()> {
+fn validate_deploy_identity<'a>(
+    item: &impl DeployIdentity,
+    adapters: &'a [RuntimeSkillAdapter],
+) -> Result<&'a RuntimeSkillAdapter> {
     if !matches!(item.scope(), "global" | "project" | "task") {
         bail!("无效的部署作用域");
     }
-    if !runtime_adapters()?
+    let adapter = adapters
         .iter()
-        .any(|adapter| adapter.runtime == item.runtime())
-    {
-        bail!("无效的 Runtime");
-    }
+        .find(|adapter| adapter.runtime == item.runtime())
+        .ok_or_else(|| anyhow!("无效的 Runtime"))?;
     if matches!(item.scope(), "project" | "task") {
         let project_path = item
             .project_path()
@@ -1689,7 +1705,7 @@ fn validate_deploy_identity(item: &impl DeployIdentity) -> Result<()> {
     {
         bail!("任务作用域至少需要任务或 Agent 标识");
     }
-    Ok(())
+    Ok(adapter)
 }
 
 trait DeployIdentity {
@@ -2841,6 +2857,98 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_skill_snapshots_do_not_rewrite_deployments() {
+        let root = std::env::temp_dir().join(format!("crewvela-skill-snapshot-{}", Uuid::new_v4()));
+        let center = SkillCenter::open_at(root.join("center")).unwrap();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "---\nname: sample\n---\n# sample").unwrap();
+        let asset = center.import(ImportSkillInput {
+            source_type: "local".into(), source: source.display().to_string(),
+            branch: None, subpath: None, revision: None,
+        }).unwrap().remove(0);
+        {
+            let mut conn = center.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for n in 0..500 {
+                let project = root.join(format!("project-{n}"));
+                tx.execute(
+                    "INSERT INTO skill_deployments(id,identity_key,skill_id,runtime,scope,project_path,
+                     target_path,mode,status,source_hash,updated_at)
+                     VALUES(?1,?1,?2,'codex','project',?3,?4,'copy','synced',?5,?6)",
+                    params![format!("deployment-{n}"), asset.id, project.display().to_string(),
+                        project.join("missing").display().to_string(), asset.content_hash, n],
+                ).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let writes = || center.conn.lock().unwrap()
+            .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0)).unwrap();
+        let before = writes();
+        let started = std::time::Instant::now();
+        let first = center.snapshot().unwrap();
+        let changed_time = started.elapsed();
+        let changed = writes();
+        assert_eq!(changed - before, 500);
+        assert_eq!(first.deployments.len(), 500);
+        assert!(first.deployments.iter().all(|row| row.status == "failed" && row.last_error.is_some()));
+        let started = std::time::Instant::now();
+        let second = center.snapshot().unwrap();
+        let repeated = writes() - changed;
+        eprintln!("Skills 500 deployments changed {changed_time:?}, unchanged {:?}, repeated writes {repeated}", started.elapsed());
+        center.conn.lock().unwrap().execute_batch(
+            "UPDATE skill_deployments SET status='pending';
+             CREATE TRIGGER fail_snapshot BEFORE UPDATE ON skill_deployments
+             WHEN NEW.id='deployment-99' BEGIN SELECT RAISE(ABORT,'snapshot write failed'); END;",
+        ).unwrap();
+        assert!(center.snapshot().unwrap_err().to_string().contains("snapshot write failed"));
+        assert!(center.list_deployments().unwrap().iter().all(|row| row.status == "pending"),
+            "a late failure must roll back the complete refresh");
+        drop(center);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(repeated, 0);
+        assert_eq!(serde_json::to_value(first.deployments).unwrap(), serde_json::to_value(second.deployments).unwrap());
+    }
+
+    #[test]
+    fn skill_sets_keep_empty_rows_and_the_scope_of_each_target() {
+        let root = std::env::temp_dir().join(format!("crewvela-skill-sets-{}", Uuid::new_v4()));
+        let center = SkillCenter::open_at(root.join("center")).unwrap();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "---\nname: demo\n---\n# demo").unwrap();
+        let asset = center.import(ImportSkillInput {
+            source_type: "local".into(), source: source.display().to_string(),
+            branch: None, subpath: None, revision: None,
+        }).unwrap().remove(0);
+        let save = |name: &str, items| center.save_skill_set(SaveSkillSetInput {
+            id: None, name: name.to_owned(), items, description: "example".into(),
+            project_path: None, agent_role: Some("review".into()),
+        }).unwrap();
+        let project = root.display().to_string();
+        let item = |runtime: &str| SkillSetItem {
+            skill_id: asset.id.clone(), runtime: runtime.into(), scope: "task".into(),
+            project_path: Some(project.clone()), task_id: Some("task-1".into()), agent_id: Some("agent-1".into()),
+        };
+        let populated = save("group", vec![item("codex"), item("claude_code")]);
+        let empty = save("empty", Vec::new());
+        let snapshot = center.snapshot().unwrap();
+        assert_eq!(snapshot.skill_sets.len(), 2);
+        assert!(snapshot.skill_sets.iter().find(|set| set.id == empty.id).unwrap().items.is_empty());
+        let group = snapshot.skill_sets.iter().find(|set| set.id == populated.id).unwrap();
+        assert_eq!(group.items.len(), 2);
+        assert_eq!(group.items[0].runtime, "claude_code");
+        assert_eq!(group.items[1].runtime, "codex");
+        assert_eq!(group.items[1].task_id.as_deref(), Some("task-1"));
+        assert_eq!(group.items[1].agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(group.items[1].project_path, Some(project));
+        assert_eq!(serde_json::to_value(group).unwrap(), serde_json::to_value(populated).unwrap());
+        assert!(center.skill_set("unavailable").unwrap().is_none());
+        drop(center);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn brand_migration_refreshes_a_persisted_copy_and_retains_its_source_hash() {
         let root = std::env::temp_dir().join(format!("crewvela-skill-brand-snapshot-{}", Uuid::new_v4()));
         let source = root.join("source");
@@ -2871,6 +2979,10 @@ mod tests {
         assert_eq!(snapshot.deployments[0].target_hash.as_deref(), Some(asset.content_hash.as_str()));
         assert!(!previous.exists());
         assert!(target.join(COPY_MARKER).is_file());
+        fs::remove_file(target.join(COPY_MARKER)).unwrap();
+        let changed = center.snapshot().unwrap();
+        assert_eq!(changed.deployments[0].status, "failed", "matching bytes cannot prove copy ownership");
+        assert!(target.join("SKILL.md").exists());
         drop(center);
         fs::remove_dir_all(root).unwrap();
     }

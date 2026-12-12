@@ -1,9 +1,11 @@
 //! Per-runtime Windows Jobs. No global application Job: unrelated long-lived
 //! services (notably ai-memory) deliberately keep their own lifecycle.
 use anyhow::{anyhow, Context, Result};
+use std::collections::HashMap;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::*,
@@ -110,11 +112,62 @@ pub(super) fn spawn_suspended(command: &mut Command) -> Result<Child> {
     command.spawn().context("创建暂停的受管进程失败")
 }
 
-pub(super) fn resume_initial_thread(root: BorrowedHandle<'_>) -> Result<()> {
-    let pid = unsafe { GetProcessId(root.as_raw_handle()) };
-    if pid == 0 {
-        return Err(std::io::Error::last_os_error()).context("读取原始进程身份失败");
+type ThreadIds = HashMap<u32, Vec<u32>>;
+type ScanResult = Arc<OnceLock<Result<ThreadIds, String>>>;
+
+#[derive(Default)]
+struct PendingScan {
+    owners: ThreadIds,
+    result: ScanResult,
+}
+
+// Windows enumerates every thread even when looking for a single child.
+// Collect requests arriving during a scan into the next scan. There is no
+// timer, persistent snapshot, or reuse of results from before a child existed.
+#[derive(Default)]
+struct ThreadScans {
+    pending: Mutex<PendingScan>,
+    scanning: Mutex<()>,
+}
+
+impl ThreadScans {
+    fn register(&self, pid: u32) -> Result<ScanResult> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| anyhow!("初始线程队列不可用"))?;
+        pending.owners.entry(pid).or_default();
+        Ok(Arc::clone(&pending.result))
     }
+
+    fn collect(&self, scan: impl FnOnce(&mut ThreadIds) -> Result<()>) -> Result<ThreadIds> {
+        let _guard = self
+            .scanning
+            .lock()
+            .map_err(|_| anyhow!("初始线程枚举不可用"))?;
+        let mut batch = {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| anyhow!("初始线程队列不可用"))?;
+            std::mem::take(&mut *pending)
+        };
+        scan(&mut batch.owners)?;
+        Ok(batch.owners)
+    }
+
+    fn lookup(&self, pid: u32, scan: impl FnOnce(&mut ThreadIds) -> Result<()>) -> Result<u32> {
+        let batch = self.register(pid)?;
+        let result = batch.get_or_init(|| self.collect(scan).map_err(|error| format!("{error:#}")));
+        let owners = result.as_ref().map_err(|error| anyhow!("{error}"))?;
+        match owners.get(&pid).map(Vec::as_slice) {
+            Some([id]) => Ok(*id),
+            _ => Err(anyhow!("无法唯一核实暂停的初始线程，未恢复执行")),
+        }
+    }
+}
+
+fn collect_threads(owners: &mut ThreadIds) -> Result<()> {
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if raw == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error()).context("读取暂停进程线程失败");
@@ -123,34 +176,42 @@ pub(super) fn resume_initial_thread(root: BorrowedHandle<'_>) -> Result<()> {
     let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of_val(&entry) as u32;
     let mut next = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
-    let mut threads = Vec::new();
     while next != 0 {
-        if entry.th32OwnerProcessID == pid {
-            let raw = unsafe {
-                OpenThread(
-                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
-                    0,
-                    entry.th32ThreadID,
-                )
-            };
-            if raw.is_null() {
-                return Err(std::io::Error::last_os_error()).context("打开暂停的初始线程失败");
-            }
-            let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
-            if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid {
-                return Err(anyhow!("初始线程归属已变化，拒绝恢复"));
-            }
-            threads.push(thread);
+        if let Some(threads) = owners.get_mut(&entry.th32OwnerProcessID) {
+            threads.push(entry.th32ThreadID);
         }
         next = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
     }
     if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
         return Err(std::io::Error::last_os_error()).context("枚举初始线程失败");
     }
-    if threads.len() != 1 {
-        return Err(anyhow!("无法唯一核实暂停的初始线程，未恢复执行"));
+    Ok(())
+}
+
+pub(super) fn resume_initial_thread(root: BorrowedHandle<'_>) -> Result<()> {
+    static SCANS: LazyLock<ThreadScans> = LazyLock::new(ThreadScans::default);
+    let pid = unsafe { GetProcessId(root.as_raw_handle()) };
+    if pid == 0 {
+        return Err(std::io::Error::last_os_error()).context("读取原始进程身份失败");
     }
-    if unsafe { ResumeThread(threads[0].as_raw_handle()) } != 1 {
+    let id = SCANS.lookup(pid, collect_threads)?;
+    // The original process handle remains borrowed throughout the wait.
+    // Each caller must still verify its own thread handle before resuming.
+    let raw = unsafe {
+        OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            id,
+        )
+    };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error()).context("打开暂停的初始线程失败");
+    }
+    let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid {
+        return Err(anyhow!("初始线程归属已变化，拒绝恢复"));
+    }
+    if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
         return Err(anyhow!("初始线程暂停状态异常，未放行未确认的执行"));
     }
     Ok(())
@@ -190,6 +251,65 @@ impl Drop for TestJobAssignmentFailureGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_spawns_share_only_the_next_fresh_thread_snapshot() {
+        let scans = ThreadScans::default();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                scans.lookup(1, move |owners| {
+                    assert_eq!(owners.len(), 1);
+                    entered.send(()).unwrap();
+                    held.recv_timeout(Duration::from_secs(5)).unwrap();
+                    owners.get_mut(&1).unwrap().push(10);
+                    Ok(())
+                })
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            // A second lookup must see a new snapshot, even for the same PID.
+            let pending = scans.register(1).unwrap();
+            assert!(Arc::ptr_eq(&pending, &scans.register(2).unwrap()));
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap().unwrap(), 10);
+            assert!(pending.get().is_none());
+            let next = scans.lookup(2, |owners| {
+                assert_eq!(owners.len(), 2);
+                owners.get_mut(&1).unwrap().push(11);
+                owners.get_mut(&2).unwrap().push(20);
+                Ok(())
+            });
+            assert_eq!(next.unwrap(), 20);
+            assert_eq!(pending.get().unwrap().as_ref().unwrap()[&1], [11]);
+        });
+    }
+
+    #[test]
+    fn thread_scan_errors_and_ambiguous_results_never_select_a_thread() {
+        let scans = ThreadScans::default();
+        let participant = scans.register(8).unwrap();
+        assert!(scans
+            .lookup(7, |_| Err(anyhow!("snapshot failed")))
+            .is_err());
+        assert!(participant.get().unwrap().is_err());
+        assert!(scans.lookup(7, |_| Ok(())).is_err());
+        assert!(scans
+            .lookup(7, |owners| {
+                owners.get_mut(&7).unwrap().extend([21, 22]);
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(
+            scans
+                .lookup(7, |owners| {
+                    owners.get_mut(&7).unwrap().push(23);
+                    Ok(())
+                })
+                .unwrap(),
+            23
+        );
+    }
 
     #[test]
     fn owned_spawn_refuses_assignment_before_user_code_executes() {

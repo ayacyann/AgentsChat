@@ -133,6 +133,7 @@ const en = {
   "记忆来源已不可用。": "The memory source is no longer available.",
   "在右侧辅助栏打开": "Open in the right sidebar",
   "复制代码": "Copy code",
+  "正在复制…": "Copying…",
   "代码": "Code",
   "执行记录": "Activity",
   "工作过程": "Work activity",
@@ -341,5 +342,8 @@ export type RoundtableText = (key: RoundtableTextKey) => string;
 
 export function useRoundtableText(): RoundtableText {
   const language = useInterfaceLanguage();
-  return key => language === "en" ? en[key] : key;
+  return language === "en" ? englishLabel : originalLabel;
 }
+
+const englishLabel: RoundtableText = key => en[key];
+const originalLabel: RoundtableText = key => key;

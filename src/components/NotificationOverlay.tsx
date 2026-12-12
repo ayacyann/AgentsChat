@@ -47,12 +47,16 @@ export function NotificationOverlay() {
     readInitialNotice,
   );
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const actionInFlight = useRef(false);
+  const [busyRevision, setBusyRevision] = useState<number>();
+  const busy = busyRevision !== undefined && busyRevision === notice?.revision;
+  const actionInFlight = useRef<number>();
   const noticeRef = useRef(notice);
   noticeRef.current = notice;
   const closeOverlay = () => {
-    void invoke("close_notification_overlay").catch(reason => setError(`关闭通知失败：${String(reason)}`));
+    if (!notice || noticeRef.current?.revision !== notice.revision) return;
+    void invoke("close_notification_overlay", { revision: notice.revision }).catch(reason => {
+      if (noticeRef.current?.revision === notice.revision) setError(`关闭通知失败：${String(reason)}`);
+    });
   };
   useEffect(() => { setError(null); }, [notice?.revision]);
 
@@ -66,7 +70,7 @@ export function NotificationOverlay() {
       void (async () => {
         try {
           const applyNotice = (next: NotificationOverlayPayload) => {
-            if (disposed || (noticeRef.current && next.revision < noticeRef.current.revision)) return;
+            if (disposed || (noticeRef.current && next.revision <= noticeRef.current.revision)) return;
             // Update the identity before React commits: an old click promise
             // may finish in the same batch as this notification event.
             noticeRef.current = next;
@@ -99,7 +103,8 @@ export function NotificationOverlay() {
     if (!notice || preview) return;
     // 隐藏的 WebView 可能暂停 rAF；React 提交内容后再通知后端定位和显示。
     const timer = window.setTimeout(() => {
-      void invoke("notification_overlay_ready").catch(() => undefined);
+      void invoke("notification_overlay_ready", { revision: notice.revision })
+        .catch(reason => console.error("显示通知失败", reason));
     }, 0);
     return () => window.clearTimeout(timer);
   }, [notice, preview]);
@@ -120,22 +125,27 @@ export function NotificationOverlay() {
     };
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
-  }, [preview]);
+  }, [preview, notice]);
 
   if (!notice) return null;
 
   const view = async () => {
-    if (preview || actionInFlight.current) return;
-    actionInFlight.current = true;
-    setBusy(true);
+    if (preview || actionInFlight.current === notice.revision) return;
+    actionInFlight.current = notice.revision;
+    setBusyRevision(notice.revision);
     setError(null);
     try {
       await invoke("focus_main_from_notification");
       if (notice.url) await openUrl(notice.url);
-      if (noticeRef.current?.revision === notice.revision) await invoke("close_notification_overlay");
+      if (noticeRef.current?.revision === notice.revision) await invoke("close_notification_overlay", { revision: notice.revision });
     } catch (reason) {
       if (noticeRef.current?.revision === notice.revision) setError(`查看通知失败：${String(reason)}`);
-    } finally { actionInFlight.current = false; setBusy(false); }
+    } finally {
+      if (actionInFlight.current === notice.revision) {
+        actionInFlight.current = undefined;
+        setBusyRevision(undefined);
+      }
+    }
   };
 
   return (
@@ -152,8 +162,8 @@ export function NotificationOverlay() {
           </div>
           <p>{notice.body}</p>
           {error && <p role="alert">{error}</p>}
-          <button type="button" disabled={busy} onClick={() => void view()}>
-            {t("查看")}
+          <button type="button" aria-label={t("查看")} aria-busy={busy} disabled={busy} onClick={() => void view()}>
+            {t(busy ? "正在打开…" : "查看")}
             <span aria-hidden="true">›</span>
           </button>
         </div>

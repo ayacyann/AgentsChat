@@ -1,5 +1,6 @@
 :root {
   color-scheme: dark;
+  --control-feedback: 70ms;
   /* Cowork 深色：对齐 Claude 桌面版纯中性灰调色板（R=G=B 无色偏） */
   --bg: #191919;
   --bg-elev: #1f1f1f;
@@ -45,7 +46,9 @@
   --on-brand-fill: var(--on-accent-fill);
   --brand-fill-hover: var(--accent-fill-hover);
   /* 字体：系统 sans（含中文）+ 衬线标题（Claude 风格展示字）+ 等宽 */
-  --display-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  /* Prefer the OS text stack and its CJK fallback before trying individual
+     installed typefaces for every weight on first opening a panel. */
+  --display-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Microsoft YaHei UI", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --serif-font: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, "Songti SC", "Noto Serif SC", "Source Han Serif SC", "Microsoft YaHei UI", "Microsoft YaHei", serif;
   --mono-font: "JetBrains Mono", "IBM Plex Mono", "SF Mono", "Cascadia Code", Menlo, Consolas, ui-monospace, monospace;
   /* 圆角：tech-utility 小圆角 */
@@ -392,17 +395,22 @@
 /* 可点击元素过渡基线：消灭瞬时切换；各自 hover 只改颜色，过渡在这里统一 */
 :is(.btn, .btn-icon, .dialog-close, .settings-nav-item, .settings-provider-main, .settings-provider-delete, .settings-provider-drag-handle, .session-filter-trigger, .session-filter-option, .pane-close, .provider-choice, .workspace-tab, .workspace-tab-close, .workspace-tab-add, .sidebar-new-session) {
   transition:
-    background-color 160ms ease,
-    border-color 160ms ease,
-    color 160ms ease,
-    opacity 160ms ease,
-    transform 120ms ease;
+    background-color var(--control-feedback) ease,
+    border-color var(--control-feedback) ease,
+    color var(--control-feedback) ease,
+    opacity var(--control-feedback) ease,
+    transform var(--control-feedback) ease;
 }
 
 /* 按压反馈：模拟物理点击 */
 .btn:active:not(:disabled),
 .btn-icon:active:not(:disabled) {
   transform: scale(0.98);
+}
+
+button[aria-busy="true"]:disabled {
+  cursor: progress;
+  opacity: .68;
 }
 
 /* ---- Toast 错误通知（替代 alert） ---- */
@@ -431,7 +439,7 @@
   font-size: var(--text-lg);
   line-height: 1.5;
   pointer-events: auto;
-  animation: toast-in 180ms ease-out;
+  animation: toast-in var(--control-feedback) ease-out;
 }
 
 .toast::before {
@@ -474,6 +482,7 @@
 }
 
 .toast.leaving {
+  pointer-events: none;
   opacity: 0;
   transform: translateY(4px);
   transition: opacity 140ms ease, transform 140ms ease;

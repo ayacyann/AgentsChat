@@ -21,7 +21,11 @@ try {
   const launch = page.getByRole("dialog", { name: "新建会话", exact: true });
   const agents = launch.getByRole("combobox", { name: "启动 Agent", exact: true });
 
-  await picker.click();
+  const launchFromCard = async () => {
+    await page.locator(".ews-card").hover();
+    await picker.click();
+  };
+  await launchFromCard();
   assert.equal(await agents.inputValue(), "claude_code");
   await launch.getByRole("button", { name: "取消", exact: true }).click();
   await page.getByRole("button", { name: "设置", exact: true }).click();
@@ -30,7 +34,7 @@ try {
   assert.match(await managed.locator(".runtime-management-row").first().innerText(), /^Codex\b/);
   await managed.getByRole("button", { name: "关闭设置", exact: true }).click();
 
-  await picker.click();
+  await launchFromCard();
   assert.equal(await agents.inputValue(), "codex");
   await page.keyboard.press("Escape");
 
@@ -42,7 +46,7 @@ try {
   await launch.getByRole("button", { name: "取消", exact: true }).click();
 
   await page.reload();
-  await picker.click();
+  await launchFromCard();
   assert.equal(await agents.inputValue(), "codex");
   console.log("PASS: Agent management order drives both CLI launch entries and persists after reload");
 } finally {

@@ -221,7 +221,7 @@
   gap: 2px;
   flex: none;
   opacity: 0.65;
-  transition: opacity 140ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 .roundtable-user-message:hover .roundtable-message-actions,
 .roundtable-user-message:focus-within .roundtable-message-actions,
@@ -249,7 +249,7 @@
   background: transparent;
   color: var(--rt-muted);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .roundtable .roundtable-message-action:hover {
   background: var(--rt-wash);
@@ -532,13 +532,16 @@
   border-radius: 16px;
   padding: 10px 12px 8px;
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.16);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: border-color var(--control-feedback) ease, box-shadow var(--control-feedback) ease;
 }
 :root[data-theme="light"] .roundtable-composer {
   box-shadow: 0 2px 10px rgba(24, 20, 42, 0.05);
 }
 .roundtable-composer:focus-within {
   border-color: color-mix(in srgb, var(--rt-accent) 48%, var(--rt-line));
+}
+.roundtable-composer:has(.roundtable-voice-input[data-recording]) {
+  border-color: var(--rt-accent);
 }
 .roundtable-composer-input { position: relative; }
 .roundtable .roundtable-composer-input > textarea,
@@ -609,7 +612,7 @@
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .roundtable-model-picker > summary:hover,
 .roundtable-model-picker[open] > summary,
@@ -645,7 +648,7 @@
   background: transparent;
   color: var(--rt-muted);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .roundtable-attach-trigger:hover,
 .roundtable-attach-menu[open] > .roundtable-attach-trigger {
@@ -839,7 +842,7 @@
   justify-content: center;
   gap: 8px;
   text-align: center;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 .roundtable-upload-dropzone.is-drag-over {
   border-color: var(--accent);
@@ -866,7 +869,7 @@
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color var(--control-feedback) ease, border-color var(--control-feedback) ease;
 }
 .roundtable-upload-choose:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -922,7 +925,7 @@
   border-radius: 10px;
   background: color-mix(in srgb, var(--rt-bg) 52%, var(--rt-surface));
   min-width: 0;
-  transition: border-color 120ms ease, background-color 120ms ease;
+  transition: border-color var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 .roundtable-slider-select-wrap:hover {
   border-color: color-mix(in srgb, var(--rt-accent) 42%, var(--rt-line));
@@ -984,7 +987,7 @@
   width: calc(28px + var(--slider-ratio, 0) * (100% - 28px));
   border-radius: 999px;
   background: var(--rt-action);
-  transition: width 110ms ease-out;
+  transition: width var(--control-feedback) ease-out;
 }
 @media (prefers-reduced-motion: no-preference) {
   .roundtable-effort-slider[data-reasoning-flow="true"] .roundtable-effort-fill::after {
@@ -994,8 +997,8 @@
     border-radius: inherit;
     pointer-events: none;
     background:
-      radial-gradient(ellipse at 50% 127%, transparent 49%, rgb(255 255 255 / 25%) 62%, transparent 79%) 0 0 / 96px 100% repeat-x,
-      radial-gradient(ellipse at 50% -33%, transparent 35%, rgb(255 255 255 / 16%) 53%, transparent 72%) 0 0 / 144px 100% repeat-x;
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='96' height='28'%3E%3Cpath d='M-12 31Q48 -7 108 31' fill='none' stroke='white' stroke-opacity='.20' stroke-width='6'/%3E%3C/svg%3E") 0 0 / 96px 100% repeat-x,
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='144' height='28'%3E%3Cpath d='M-10 -4Q72 34 154 -4' fill='none' stroke='white' stroke-opacity='.13' stroke-width='5'/%3E%3C/svg%3E") 0 0 / 144px 100% repeat-x;
     animation: roundtable-reasoning-flow 3.6s linear infinite;
   }
   @keyframes roundtable-reasoning-flow {
@@ -1016,7 +1019,7 @@
   height: 5px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--rt-muted) 65%, transparent);
-  transition: background-color 110ms ease, opacity 110ms ease;
+  transition: background-color var(--control-feedback) ease, opacity var(--control-feedback) ease;
 }
 .roundtable-effort-dot[data-passed="true"] {
   background: rgba(255, 255, 255, 0.72);
@@ -1034,7 +1037,7 @@
   background: #ffffff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.34);
   transform: translate(-50%, -50%);
-  transition: left 110ms ease-out, transform 120ms ease;
+  transition: left var(--control-feedback) ease-out, transform var(--control-feedback) ease;
   pointer-events: none;
 }
 .roundtable-effort-slider:active .roundtable-effort-thumb {
@@ -1072,7 +1075,7 @@
   background: transparent;
   color: var(--rt-muted);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .roundtable-telemetry-trigger:hover,
 .roundtable-telemetry-popover[open] > .roundtable-telemetry-trigger {
@@ -1311,7 +1314,8 @@
   background: transparent;
   color: var(--rt-text);
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  /* Recording toggles both controls together. Keep the disabled state instant. */
+  transition: none;
 }
 .roundtable .roundtable-send:disabled,
 .roundtable .roundtable-voice-input:disabled {
@@ -1342,7 +1346,8 @@
   background: var(--rt-wash);
 }
 .roundtable-voice-spinner {
-  animation: roundtable-voice-spin 800ms linear infinite;
+  /* Show the busy icon immediately. Fast completions need no spinning layer. */
+  animation: roundtable-voice-spin 800ms linear 140ms infinite;
 }
 @keyframes roundtable-voice-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
@@ -1355,7 +1360,7 @@
   color: var(--rt-text);
   border: 1px solid var(--rt-line);
   border-radius: 12px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+  box-shadow: 0 2px 0 rgb(0 0 0 / 12%);
   padding: 7px;
   z-index: 5;
 }

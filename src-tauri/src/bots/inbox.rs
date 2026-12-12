@@ -87,6 +87,7 @@ fn inbox(store: &BotStore, manager: &RoundtableManager) -> Result<Inbox> {
     let connection = store.connect()?;
     let mut tasks = Vec::new();
     for (scope, name) in scopes(&connection)? {
+        let mut rounds = manager.bot_round_reader();
         for message in BotStore::messages(&connection, scope)? {
             for (index, run) in message.runs.iter().enumerate() {
                 if run.plan_only && message.delegation.is_none() {
@@ -98,7 +99,7 @@ fn inbox(store: &BotStore, manager: &RoundtableManager) -> Result<Inbox> {
                 {
                     continue;
                 }
-                let round = manager.bot_round_snapshot(&run.thread_id, &run.id.to_string())?;
+                let round = rounds.snapshot(&run.thread_id, &run.id.to_string())?;
                 if let Some(state) = state_for(round.as_ref(), run) {
                     tasks.push(InboxItem {
                         scope,

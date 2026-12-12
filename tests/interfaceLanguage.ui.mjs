@@ -27,8 +27,8 @@ try {
   await page.getByRole("heading", { name: "Archived sessions", exact: true }).waitFor();
   await search.fill("browser control");
   await page.getByRole("button", { name: "Browser control", exact: true }).click();
-  await page.getByText("Allow agents to control the browser", { exact: true }).waitFor();
-  await page.getByText("Prefer the built-in browser panel", { exact: true }).waitFor();
+  await page.locator(".settings-content").getByText("Allow agents to control the browser", { exact: true }).waitFor();
+  await page.locator(".settings-content").getByText("Prefer the built-in browser panel", { exact: true }).waitFor();
   await search.fill("privacy");
   await page.getByRole("button", { name: "Privacy", exact: true }).click();
   await page.getByText("Local-first storage", { exact: true }).waitFor();
@@ -47,8 +47,8 @@ try {
   await runtimePage.goto(new URL("/tests/fixtures/app-session-async-ui.html?cli-launch=1", base).href);
   await runtimePage.waitForFunction(() => window.appSessionMock?.nativeLanguageUpdates.at(-1) === "en");
   await runtimePage.getByRole("button", { name: "Settings", exact: true }).click();
-  await runtimePage.getByRole("button", { name: "Runtimes", exact: true }).click();
-  await runtimePage.getByRole("heading", { name: "Runtimes", exact: true }).waitFor();
+  await runtimePage.getByRole("button", { name: "Runtime", exact: true }).click();
+  await runtimePage.getByRole("heading", { name: "Runtime", exact: true }).waitFor();
 
   const failedTrayUpdate = await context.newPage();
   await failedTrayUpdate.goto(new URL("/tests/fixtures/app-session-async-ui.html?cli-launch=1&tray-language-failure=1", base).href);

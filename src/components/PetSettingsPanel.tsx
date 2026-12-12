@@ -290,7 +290,7 @@ export function PetSettingsPanel({ settings, onChange }: Props) {
           <p id="workspace-pet-description">{t("显示在工作目录卡片右上角。")}</p>
         </div>
         <div className="workspace-pet-picker">
-          <img src={workspacePet.src} alt="" draggable={false} />
+          <img src={workspacePet.src} alt="" draggable={false} decoding="async" />
           <select
             value={workspacePet.id}
             aria-labelledby="workspace-pet-title"
@@ -339,7 +339,7 @@ export function PetSettingsPanel({ settings, onChange }: Props) {
                     </span>
                   )}
                   <span className="pet-choice-preview">
-                    <img src={pet.src} alt="" draggable={false} />
+                    <img src={pet.src} alt="" draggable={false} loading="lazy" decoding="async" />
                   </span>
                   <span className="pet-choice-copy">
                     <strong>{pet.custom ? pet.name : t(pet.name)}</strong>

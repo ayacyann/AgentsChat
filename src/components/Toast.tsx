@@ -44,7 +44,7 @@ function ToastCard({
           <div>{details}</div>
         </details>}
       </div>
-      <button aria-label={translate(language, "关闭通知")} onClick={() => setLeaving(true)}>
+      <button aria-label={translate(language, "关闭通知")} onClick={() => onDismiss(toast.id)}>
         ×
       </button>
     </div>

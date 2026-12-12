@@ -34,6 +34,7 @@ function createHarness(t, { failInvoke = false } = {}) {
         }
         if (command === "notification_history_append") {
           if (!records.has(args.record.id)) records.set(args.record.id, args.record);
+          if (args.includeHistory === false) return null;
           return [...records.values()];
         }
         if (command === "notification_history_mark_all_read") {
@@ -84,6 +85,81 @@ test("persists the complete notification body through the async history API", as
   await appendNotificationHistory(notice);
 
   assert.deepEqual(await loadNotificationHistory(), [{ ...notice, read: false }]);
+});
+
+test("a background append invalidates history without fetching it until needed", async (t) => {
+  const { calls } = createHarness(t);
+  const events = [];
+  globalThis.window.dispatchEvent = event => events.push(event.detail);
+  const notice = { id: "task", title: "完成", body: "结果", category: "task", createdAt: 1 };
+  assert.equal(await appendNotificationHistory(notice, false), null);
+  assert.deepEqual(calls, ["notification_history_append"]);
+  assert.deepEqual(events, [null]);
+  assert.deepEqual(await loadNotificationHistory(), [{ ...notice, read: false }]);
+});
+
+test("native history read failures cannot be mistaken for an empty notification list", async (t) => {
+  createHarness(t, { failInvoke: true });
+  await assert.rejects(loadNotificationHistory(), /Tauri is unavailable/);
+});
+
+test("clearing history wins over a legacy import started before the click", async t => {
+  const { localStorage } = createHarness(t);
+  const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
+  const started = Promise.withResolvers(), gate = Promise.withResolvers();
+  localStorage.setItem(NOTIFICATION_HISTORY_STORAGE_KEY, JSON.stringify([
+    { id: "before", title: "旧通知", category: "task", body: "before", createdAt: 1, read: false },
+  ]));
+  api.invoke = async (command, args) => {
+    if (command === "notification_history_import") { started.resolve(); await gate.promise; }
+    return invoke(command, args);
+  };
+  const loading = loadNotificationHistory();
+  await started.promise;
+  const clearing = clearNotificationHistory();
+  gate.resolve();
+  await Promise.all([loading, clearing]);
+  assert.deepEqual(await loadNotificationHistory(), [], "an old import must not resurrect cleared records");
+});
+
+test("a notice received while clear is in progress survives, including a failed native append", async t => {
+  const { localStorage } = createHarness(t);
+  const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
+  const started = Promise.withResolvers(), gate = Promise.withResolvers();
+  const item = { id: "later", title: "新通知", category: "task", body: "during clear", createdAt: 2 };
+  api.invoke = async (command, args) => {
+    if (command === "notification_history_clear") { started.resolve(); await gate.promise; }
+    if (command === "notification_history_append") throw new Error("disk unavailable");
+    return invoke(command, args);
+  };
+  const errors = t.mock.method(console, "error", () => {});
+  const clearing = clearNotificationHistory();
+  await started.promise;
+  const appending = appendNotificationHistory(item, false);
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  await Promise.all([clearing, appending]);
+  assert.match(String(errors.mock.calls[0].arguments[1]), /disk unavailable/);
+  assert.ok(localStorage.getItem(NOTIFICATION_HISTORY_STORAGE_KEY));
+  assert.deepEqual(await loadNotificationHistory(), [{ ...item, read: false }]);
+});
+
+test("importing an old snapshot preserves records buffered by another window", async t => {
+  const { localStorage } = createHarness(t);
+  const api = window.__TAURI_INTERNALS__, invoke = api.invoke;
+  const old = { id: "before", title: "旧通知", category: "general", body: "before", createdAt: 1, read: false };
+  const later = { ...old, id: "concurrent", title: "新通知", createdAt: 2 };
+  localStorage.setItem(NOTIFICATION_HISTORY_STORAGE_KEY, JSON.stringify([old]));
+  api.invoke = async (command, args) => {
+    if (command === "notification_history_import") {
+      localStorage.setItem(NOTIFICATION_HISTORY_STORAGE_KEY, JSON.stringify([later, old]));
+      api.invoke = invoke;
+    }
+    return invoke(command, args);
+  };
+  assert.deepEqual(await loadNotificationHistory(), [old]);
+  assert.deepEqual(JSON.parse(localStorage.getItem(NOTIFICATION_HISTORY_STORAGE_KEY)), [later]);
+  assert.deepEqual(await loadNotificationHistory(), [old, later]);
 });
 
 test("migrates legacy records before appending or marking them read", async (t) => {

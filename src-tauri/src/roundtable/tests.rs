@@ -388,6 +388,58 @@ fn await_round(manager: &RoundtableManager, id: &str) -> Thread {
 }
 
 #[test]
+fn bot_history_reads_each_thread_once_per_pass_and_preserves_request_identity() {
+    let fixture = Fixture::new(false);
+    let manager = RoundtableManager::open(&fixture.db()).unwrap();
+    let mut stored = StoredThread::new(fixture.work.display().to_string(), Agent::Codex, "长对话");
+    let id = stored.data.summary.id.clone();
+    for index in 0..150 {
+        let mut step = Step::pending(Agent::Codex, Role::Reply);
+        step.status = Status::Completed;
+        step.text = Some(format!("第 {index} 条回执 {}", "测试内容".repeat(24)));
+        stored.data.rounds.push(Round {
+            id: new_id(), request_id: new_id(), text: format!("问题 {index}"),
+            primary: Agent::Codex, mode: Mode::Reply, parallel: false, status: Status::Completed, created_at: now(),
+            steps: vec![step], test_command: None, handoff: None, retry_of: None,
+            per_agent: BTreeMap::new(), project_memory: Vec::new(), goal: None,
+        });
+    }
+    {
+        let mut inner = manager.lock().unwrap();
+        let tx = inner.connection.transaction().unwrap();
+        save_thread(&tx, &stored).unwrap();
+        for round in &stored.data.rounds {
+            tx.execute("INSERT INTO roundtable_requests(id,thread_id,fingerprint) VALUES(?1,?2,'fixture')",
+                params![round.request_id, id]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let first = &stored.data.rounds[0].request_id;
+    let start = Instant::now();
+    let single: Vec<_> = stored.data.rounds.iter().map(|round|
+        manager.bot_round_snapshot(&id, &round.request_id).unwrap().unwrap()
+    ).collect();
+    let single_time = start.elapsed();
+    let start = Instant::now();
+    let mut reader = manager.bot_round_reader();
+    for (i, round) in stored.data.rounds.iter().enumerate() {
+        assert_eq!(reader.snapshot(&id, &round.request_id).unwrap().unwrap(), single[i]);
+    }
+    eprintln!("Bot history, 150 rounds: individual {single_time:?}, batch {:?}", start.elapsed());
+    assert_eq!(reader.threads.len(), 1);
+    assert!(reader.snapshot("different-thread", first).unwrap().is_none());
+    assert!(reader.snapshot(&id, "not-sent").unwrap().is_none());
+    manager.lock().unwrap().connection.execute("DELETE FROM roundtable_requests WHERE id=?1", [first]).unwrap();
+    assert!(reader.snapshot(&id, first).unwrap().is_none(), "cached data still requires the exact receipt");
+    drop(reader);
+    stored.data.rounds[1].steps[0].text = Some("更新后的回复".into());
+    save_thread(&manager.lock().unwrap().connection, &stored).unwrap();
+    let latest = manager.bot_round_reader().snapshot(&id, &stored.data.rounds[1].request_id).unwrap().unwrap();
+    assert_eq!(latest["steps"][0]["text"], "更新后的回复");
+}
+
+#[test]
 fn scoped_message_search_reads_existing_and_archived_messages() {
     let fixture = Fixture::new(false);
     let manager = RoundtableManager::open(&fixture.db()).unwrap();

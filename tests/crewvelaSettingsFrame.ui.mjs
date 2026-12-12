@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { chromium } from "playwright";
+import { visitLongArchive } from "./fixtures/visit-archive.mjs";
 
 const base = process.env.CREWVELA_UI_URL || "http://127.0.0.1:1420";
 const output = ".scratch/crewvela-brand-cleanup/settings-frame";
@@ -101,6 +102,7 @@ try {
       near(g.outerHeight, baseline.outerHeight, `${label}/${menu}/browser-outer-height`);
       if (g.contentWidth > g.contentClientWidth + 1) failures.push(`${label}/${menu}: body horizontally overflows`);
       if (menu === "归档会话") {
+        if (archive === "long") await visitLongArchive(page);
         assert.equal(await page.locator(".archived-settings-row").count(), archive === "long" ? 100 : 0);
         if (archive === "long") {
           await page.locator(".settings-content").evaluate(el => { el.scrollTop = el.scrollHeight; });

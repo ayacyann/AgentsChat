@@ -1,5 +1,5 @@
 import { sessionDisplayTitle, sessionDisplayProvider } from "../sessionCapabilities";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { usePtyPolling } from "../ptyPolling";
 import { TerminalCommunicationMotion } from "./TerminalCommunicationMotion";
 import { TerminalPane } from "./TerminalPane";
@@ -21,7 +21,7 @@ interface Props {
   onHandoff?: (session: SessionRecord) => void;
   onClose: (id: string) => void;
   onToggleMaximize: (id: string) => void;
-  onSessionsChange: (sessions: SessionRecord[]) => void;
+  onSessionsChange: (sessions: SessionRecord[], version?: number) => void;
   onOpenFile?: (cwd: string, path: string) => void;
   layout?: AppliedTerminalLayout;
   onLayoutOrder?: (sessionIds: string[]) => void;
@@ -50,6 +50,7 @@ export function MultiTerminal({
   onLayoutOrder,
 }: Props) {
   const [slotIds, setSlotIds] = useState<string[]>([]);
+  const sessionsById = useMemo(() => new Map(sessions.map(session => [session.id, session])), [sessions]);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
 
@@ -109,13 +110,13 @@ export function MultiTerminal({
 
   const showMotion = communicationMotion && selectedSessionId === null && visibleCount > 1 && !draggedId;
   const motionLayout = showMotion ? JSON.stringify(slotIds.map(id => [
-    id, hiddenSessionIds?.has(id), sessions.find(session => session.id === id)?.ptyId,
+    id, hiddenSessionIds?.has(id), sessionsById.get(id)?.ptyId,
   ])) : undefined;
 
   return (
     <div className={`grid${showMotion ? " terminal-communication-grid" : ""}`} style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}>
       {slotIds.map((id) => {
-        const session = sessions.find((item) => item.id === id);
+        const session = sessionsById.get(id);
         const hidden =
           (selectedSessionId !== null && selectedSessionId !== session?.id) ||
           (hiddenSessionIds?.has(session?.id ?? id) ?? false);

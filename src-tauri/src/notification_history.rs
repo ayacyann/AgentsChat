@@ -53,7 +53,9 @@ impl NotificationHistoryStore {
                 url TEXT
             );
             CREATE INDEX IF NOT EXISTS notification_history_created_at
-            ON notification_history(created_at DESC);",
+            ON notification_history(created_at DESC);
+            CREATE INDEX IF NOT EXISTS notification_history_terminal
+            ON notification_history(category) WHERE category = 'terminal';",
         )?;
         Ok(())
     }
@@ -96,6 +98,17 @@ impl NotificationHistoryStore {
         self.import(std::slice::from_ref(record))
     }
 
+    pub fn append_for_client(
+        &self,
+        record: &NotificationHistoryRecord,
+        include_history: bool,
+    ) -> Result<Option<Vec<NotificationHistoryRecord>>> {
+        self.append(record)?;
+        // A background notice only needs a durable receipt. Reading a month
+        // of messages on every notification also delays the desktop popup.
+        include_history.then(|| self.list()).transpose()
+    }
+
     pub fn import(&self, records: &[NotificationHistoryRecord]) -> Result<()> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
@@ -129,7 +142,7 @@ impl NotificationHistoryStore {
     pub fn mark_all_read(&self) -> Result<()> {
         self.prune()?;
         self.connect()?
-            .execute("UPDATE notification_history SET is_read=1", [])?;
+            .execute("UPDATE notification_history SET is_read=1 WHERE is_read=0", [])?;
         Ok(())
     }
 
@@ -186,6 +199,23 @@ mod tests {
             read: false,
             url: None,
         }
+    }
+
+    #[test]
+    fn background_append_persists_without_materializing_the_history() {
+        let path = std::env::temp_dir().join(format!("crewvela-quiet-{}.db", Uuid::new_v4()));
+        let store = NotificationHistoryStore::open_at(path.clone()).unwrap();
+        let now = Utc::now().timestamp_millis();
+        store.import(&(0..1000).map(|i| record(&format!("row-{i}"), now)).collect::<Vec<_>>()).unwrap();
+        let quiet = store.append_for_client(&record("background", now), false).unwrap();
+        assert!(quiet.is_none());
+        let full = store.append_for_client(&record("foreground", now), true).unwrap().unwrap();
+        assert_eq!(full.len(), 1002);
+        assert!(full.iter().any(|item| item.id == "background"));
+        assert!(full.iter().any(|item| item.id == "foreground"));
+        eprintln!("notification payload for 1002 items: {} bytes, background: {} bytes",
+            serde_json::to_vec(&full).unwrap().len(), serde_json::to_vec(&quiet).unwrap().len());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

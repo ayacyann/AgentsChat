@@ -109,6 +109,7 @@ fn batch(
         examples: Vec::new(),
         sources: Vec::new(),
     };
+    let mut rounds = manager.bot_round_reader();
     for entry in entries {
         let (row, payload) = entry?;
         let item: BotMessage = serde_json::from_str(&payload)?;
@@ -119,7 +120,7 @@ fn batch(
             if run.error.is_some() || run.cancelled {
                 continue;
             }
-            let Some(round) = manager.bot_round_snapshot(&run.thread_id, &run.id.to_string())?
+            let Some(round) = rounds.snapshot(&run.thread_id, &run.id.to_string())?
             else {
                 open = true;
                 break;

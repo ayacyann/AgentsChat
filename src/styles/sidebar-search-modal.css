@@ -13,7 +13,7 @@
   align-items: center;
   text-align: left;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 
 .sidebar-search-trigger:hover,
@@ -28,7 +28,7 @@
   display: grid;
   place-items: center;
   color: var(--text-dim);
-  transition: color 140ms ease;
+  transition: color var(--control-feedback) ease;
 }
 
 .sidebar-search-trigger:hover .sidebar-search-trigger-icon {
@@ -44,7 +44,7 @@
   color: var(--text-dim);
   font: 500 10.5px/1.4 var(--mono-font, ui-monospace, Consolas, monospace);
   opacity: 0;
-  transition: opacity 140ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 
 .sidebar-search-trigger:hover .sidebar-search-trigger-kbd,
@@ -62,17 +62,10 @@
   justify-content: center;
   padding: min(12vh, 104px) 20px 24px;
   background: rgba(0, 0, 0, 0.48);
-  backdrop-filter: blur(4px);
-  animation: ssmFadeIn 130ms ease-out;
 }
 
 :root[data-theme="light"] .sidebar-search-overlay {
   background: rgba(15, 23, 42, 0.28);
-}
-
-@keyframes ssmFadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
 }
 
 .sidebar-search-dialog {
@@ -85,17 +78,12 @@
   border: 1px solid var(--border-strong);
   background: var(--bg-elev);
   color: var(--text);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.42), 0 0 0 1px color-mix(in srgb, var(--text) 4%, transparent);
-  animation: ssmPopIn 150ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-:root[data-theme="light"] .sidebar-search-dialog {
-  box-shadow: 0 22px 54px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  animation: ssmPopIn var(--control-feedback) cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes ssmPopIn {
-  from { opacity: 0; transform: translateY(-8px) scale(0.985); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from { transform: translateY(-3px); }
+  to { transform: translateY(0); }
 }
 
 .ssm-header {
@@ -159,7 +147,7 @@
   justify-content: center;
   cursor: pointer;
   flex: none;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 
 .ssm-close-btn:hover {
@@ -187,7 +175,7 @@
   font: 520 13px/1 var(--display-font);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 
 .ssm-tabs button:hover {
@@ -242,7 +230,7 @@
   display: flex;
   align-items: center;
   border-radius: 10px;
-  transition: background-color 100ms ease;
+  transition: background-color var(--control-feedback) ease;
 }
 
 .ssm-row.is-active {
@@ -336,7 +324,7 @@
   padding-right: 10px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 100ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 
 .ssm-row.is-active .ssm-row-trail,

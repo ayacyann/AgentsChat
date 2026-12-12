@@ -1,7 +1,11 @@
 import { rememberProjectFile } from "../projectQuickOpen";
+import { createLocalSearch } from "../localSearch";
+import { DeferredInline, DeferredRows } from "./ui/DeferredRows";
 import {
+  memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -95,30 +99,89 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function loadFileTreeWidth(): number {
+function loadFileTreeWidth(): number | undefined {
   try {
     const raw = window.localStorage.getItem(FILE_TREE_WIDTH_STORAGE_KEY);
-    if (raw === null) return DEFAULT_FILE_TREE_WIDTH;
+    if (raw === null) return;
     const width = Number(raw);
-    return Number.isFinite(width) && width >= 0 ? width : DEFAULT_FILE_TREE_WIDTH;
+    if (Number.isFinite(width) && width >= 0) return width;
   } catch {
-    return DEFAULT_FILE_TREE_WIDTH;
+    // Use the responsive width until the user explicitly resizes the tree.
   }
 }
 
 function highlightedLine(line: string): ReactNode[] {
   const parts = line.split(/("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|\/\/.*$|#.*$|\b(?:const|let|var|function|fn|class|interface|type|return|if|else|for|while|match|use|import|from|export|pub|async|await|true|false|null|None|Some)\b|\b\d+(?:\.\d+)?\b)/g);
+  if (parts.length < 512 || typeof IntersectionObserver === "undefined") return highlightParts(parts);
+  // Split at token boundaries, not byte offsets inside a string or comment.
+  const chunks: ReactNode[] = [];
+  const step = Math.max(256, Math.ceil(parts.length / 512));
+  for (let start = 0; start < parts.length; start += step) {
+    const group = parts.slice(start, start + step);
+    chunks.push(<DeferredInline key={start} scrollParent=".file-preview-code pre" text={group.join("")}>
+      {() => highlightParts(group)}
+    </DeferredInline>);
+  }
+  return chunks;
+}
+
+function highlightParts(parts: string[]): ReactNode[] {
   return parts.map((part, index) => {
     let className = "";
     if (/^['"]/.test(part)) className = "string";
     else if (/^(\/\/|#)/.test(part)) className = "comment";
     else if (/^\d/.test(part)) className = "number";
     else if (/^[A-Za-z_]+$/.test(part)) className = "keyword";
+    // A data URL or a single minified literal can itself fill a 2 MiB file.
+    // Preserve the token colour while allowing offscreen text to skip layout.
+    if (part.length > 8192) {
+      const pieces: ReactNode[] = [];
+      for (let start = 0; start < part.length;) {
+        let end = Math.min(part.length, start + 4096);
+        if (end < part.length && /[\uDC00-\uDFFF]/.test(part[end])) end++;
+        pieces.push(<span key={start} className="deferred-inline"
+          style={{ containIntrinsicSize: `auto ${end - start}ch auto 1lh` }}>{part.slice(start, end)}</span>);
+        start = end;
+      }
+      return <span className={className} key={index}>{pieces}</span>;
+    }
     return className ? <span className={className} key={index}>{part}</span> : part;
   });
 }
 
 type FileDraft = { content: string; draft: string; error?: string };
+// Scrolling and search must still have the full text. Only the visible batches
+// need a DOM node per line, token, line number and column marker.
+function plainSource(lines: readonly string[], start: number) {
+  return <><span aria-hidden="true">{lines.map((_, i) => start + i + 1).join("\n")}</span><code>{lines.join("\n") + "\n"}</code></>;
+}
+
+const SourceLine = memo(function SourceLine({ line, number, matched, pointed, column }: {
+  line: string; number: number; matched: boolean; pointed: boolean; column?: number;
+}) {
+  let col = Math.min(Math.max((column ?? 1) - 1, 0), line.length);
+  if (col > 0 && /[\uDC00-\uDFFF]/.test(line.charAt(col))) col--;
+  const end = col + ((line.codePointAt(col) ?? 0) > 0xffff ? 2 : 1);
+  return <div data-source-line={number} className={pointed ? "source-target" : matched ? "match" : ""}>
+    <span>{number}</span>
+    <code>{!line ? <br /> : pointed && column && col < line.length
+      ? <>{highlightedLine(line.slice(0, col))}<mark>{line.slice(col, end)}</mark>{highlightedLine(line.slice(end))}</>
+      : highlightedLine(line)}</code>
+  </div>;
+});
+
+const SourceRows = memo(function SourceRows({ lines, query, target, column }: {
+  lines: string[]; query: string; target: number | null; column?: number;
+}) {
+  const needle = query.toLocaleLowerCase();
+  return <DeferredRows items={lines} batchSize={Math.max(64, Math.ceil(lines.length / 512))}
+    estimatedHeight={16} scrollParent=".file-preview-code pre" preview={plainSource}
+    reveal={target ? (_, index) => index + 1 === target : undefined}>
+    {(line, index) => <SourceLine key={index} line={line} number={index + 1}
+      pointed={target === index + 1} column={column} matched={!!needle && line.toLocaleLowerCase().includes(needle)} />}
+  </DeferredRows>;
+});
+
 // Keep unsaved editor buffers across workspace/panel switches in this window.
 const workspaceDrafts = new Map<string, Map<string, FileDraft>>();
 
@@ -136,22 +199,33 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
   const [treeError, setTreeError] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<WorkspaceFileEntry[]>([]);
+  const [searchResults, setSearchResults] = useState<WorkspaceFileEntry[]>();
+  const [searchFiles] = useState(createLocalSearch);
   const [codeQuery, setCodeQuery] = useState("");
   const [zoom, setZoom] = useState(1);
-  const [editing, setEditing] = useState(false);
+  const [editingEntry, setEditingEntry] = useState<WorkspaceFileEntry | null>(null);
+  const editing = !!selected && editingEntry === selected;
+  const [largeEditor, setLargeEditor] = useState<{
+    Editor?: typeof import("./LargeSourceEditor").LargeSourceEditor;
+    failure?: string;
+  }>();
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
+  const [fileTask, setFileTask] = useState<"edit" | "workspace_open_path" | "workspace_reveal_path">();
+  const [actionError, setActionError] = useState("");
   const [mediaVersion, setMediaVersion] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<FilePreviewSettings>(loadFilePreviewSettings);
   const settingsRef = useRef(settings);
   const [fileTreeWidth, setFileTreeWidth] = useState(loadFileTreeWidth);
+  const [availableWidth, setAvailableWidth] = useState(0);
+  const dividerRef = useRef<HTMLDivElement>(null);
   const fileTreeResizeRef = useRef<{ startX: number; startWidth: number; panelWidth: number } | null>(null);
   const selectedRef = useRef(selected);
   const rootRef = useRef(root);
   const previewLoadRef = useRef(0);
   const markdownNavigationRef = useRef(0);
+  const actionRequest = useRef(0);
   const rootGenerationRef = useRef(0);
   const directoryRequestsRef = useRef(new Map<string, number>());
   const drafts = useMemo(() => {
@@ -166,7 +240,7 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
   const pendingSavesRef = useRef(new Set<string>());
   const selectedRootRef = useRef(root);
   const appliedOpenFileRef = useRef<WorkspaceFileEntry>();
-  const scrollToOpenFileRef = useRef(false);
+  const [treeTarget, setTreeTarget] = useState<WorkspaceFileEntry>();
   const treeRef = useRef<HTMLDivElement>(null);
   const codeRef = useRef<HTMLPreElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -209,9 +283,23 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
     ++rootGenerationRef.current;
     ++previewLoadRef.current;
   }
-  const panelStyle = {
-    "--file-tree-width": `${fileTreeWidth}px`,
-  } as CSSProperties;
+  // A width saved on a maximized panel may put the divider outside a smaller
+  // panel. Keep the preference and recover it when there is room again.
+  const treeWidth = fileTreeWidth === undefined || (availableWidth && fileTreeWidth > availableWidth)
+    ? (availableWidth ? Math.min(DEFAULT_FILE_TREE_WIDTH, Math.floor(availableWidth / 2)) : DEFAULT_FILE_TREE_WIDTH)
+    : fileTreeWidth;
+  const panelStyle = { "--file-tree-width": `${treeWidth}px` } as CSSProperties;
+  useLayoutEffect(() => {
+    const panel = dividerRef.current?.parentElement;
+    if (!panel) return;
+    const update = () => {
+      if (panel.clientWidth) setAvailableWidth(panel.clientWidth);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, []);
 
   const loadDirectory = useCallback(async (relativePath: string, force = false) => {
     if (!root || (children[relativePath] && !force)) return;
@@ -245,15 +333,16 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
       autoLoadedRootRef.current = null;
     }
     setChildren({});
+    setTreeTarget(undefined);
     setExpanded(new Set([""]));
     const restored = root ? selectionsRef.current.get(root) ?? null : null;
     selectedRootRef.current = root;
     selectedRef.current = restored;
     setSelected(restored);
     setLoading(new Set());
-    setSearchResults([]);
+    setSearchResults(undefined);
     setQuery("");
-    setEditing(false);
+    setEditingEntry(null);
     setDraft("");
     setSaving(Boolean(root && restored && pendingSavesRef.current.has(fileKey(root, restored.relativePath))));
     setContent("");
@@ -275,6 +364,17 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
     }
   }, [active, children, loadDirectory, loading, root]);
 
+  const revealInTree = useCallback((entry: WorkspaceFileEntry) => {
+    setQuery("");
+    setTreeTarget(entry);
+    const ancestors = [""];
+    const parts = entry.relativePath.split("/");
+    for (let depth = 1; depth < parts.length; depth++) ancestors.push(parts.slice(0, depth).join("/"));
+    if (entry.directory) ancestors.push(entry.relativePath);
+    setExpanded(current => new Set([...current, ...ancestors]));
+    for (const parent of ancestors) void loadDirectory(parent, true);
+  }, [loadDirectory]);
+
   useEffect(() => {
     if (!active || !root || !openFile || appliedOpenFileRef.current === openFile) return;
     appliedOpenFileRef.current = openFile;
@@ -285,25 +385,22 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
     recordFile(openFile);
     setSelected(openFile);
     setMarkdownAnchor(undefined);
-    setQuery("");
-    scrollToOpenFileRef.current = true;
-
-    const ancestors = [""];
-    const parts = openFile.relativePath.split("/");
-    for (let depth = 1; depth < parts.length; depth++) ancestors.push(parts.slice(0, depth).join("/"));
-    setExpanded(current => new Set([...current, ...ancestors]));
-    for (const parent of ancestors) void loadDirectory(parent, true);
-  }, [active, loadDirectory, openFile, root]);
+    revealInTree(openFile);
+  }, [active, revealInTree, openFile, root]);
 
   useEffect(() => {
-    if (!active || !scrollToOpenFileRef.current || selected !== openFile) return;
-    const row = treeRef.current?.querySelector<HTMLElement>(".file-tree-row.selected");
+    if (!active || !treeTarget || query || (!treeTarget.directory && selected !== treeTarget)) return;
+    const row = treeRef.current?.querySelector<HTMLElement>(".file-tree-row[data-reveal]");
     if (!row) return;
-    scrollToOpenFileRef.current = false;
+    setTreeTarget(undefined);
     row.scrollIntoView({ block: "nearest" });
-  }, [active, children, openFile, selected]);
+    if (treeTarget.directory) row.focus({ preventScroll: true });
+  }, [active, children, loading, treeTarget, query, selected]);
 
   useEffect(() => {
+    ++actionRequest.current;
+    setFileTask(undefined);
+    setActionError("");
     if (!root || !selected || selectedRootRef.current !== root || selectedRef.current !== selected) return;
     let cancelled = false;
     const loadId = ++previewLoadRef.current;
@@ -316,7 +413,7 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
     setZoom(1);
     const key = fileKey(root, selected.relativePath);
     const savedDraft = draftsRef.current.get(key);
-    setEditing(Boolean(savedDraft));
+    setEditingEntry(savedDraft ? selected : null);
     setDraft(savedDraft?.draft ?? "");
     setSaving(pendingSavesRef.current.has(key));
     setError(savedDraft?.error ?? null);
@@ -357,23 +454,16 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
   useEffect(() => {
     const needle = query.trim();
     setTreeError(null);
-    if (!root || needle.length < 2) {
-      setSearchResults([]);
-      return;
-    }
-    let cancelled = false;
+    setSearchResults(undefined);
+    if (!root || needle.length < 2) return;
     const generation = rootGenerationRef.current;
-    setSearchResults([]);
-    const currentRequest = () => !cancelled && rootRef.current === root && generation === rootGenerationRef.current;
-    const timer = window.setTimeout(() => {
-      void invoke<WorkspaceFileEntry[]>("workspace_search_files", { root, query: needle })
-        .then((entries) => { if (currentRequest()) setSearchResults(entries); })
-        .catch((reason) => { if (currentRequest()) setTreeError(String(reason)); });
-    }, 180);
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [query, root]);
-
-  const visibleChildren = useMemo(() => children, [children]);
+    const currentRequest = () => rootRef.current === root && generation === rootGenerationRef.current;
+    return searchFiles(
+      () => invoke<WorkspaceFileEntry[]>("workspace_search_files", { root, query: needle }),
+      entries => { if (currentRequest()) setSearchResults(entries); },
+      reason => { if (currentRequest()) setTreeError(String(reason)); },
+    );
+  }, [query, root, searchFiles]);
 
   const toggleDirectory = (entry: WorkspaceFileEntry) => {
     setExpanded((current) => {
@@ -387,6 +477,7 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
 
   const selectFile = useCallback((entry: WorkspaceFileEntry, anchor?: string) => {
     if (!root || selected?.relativePath === entry.relativePath) return;
+    setTreeTarget(undefined);
     ++previewLoadRef.current;
     selectedRootRef.current = root;
     selectedRef.current = entry;
@@ -411,12 +502,17 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
   }, [root, selected, selectFile]);
 
   const renderEntries = (relativePath: string, depth = 0): ReactNode => (
-    (visibleChildren[relativePath] ?? []).map((entry) => (
+    <DeferredRows items={children[relativePath] ?? []} scrollParent=".file-explorer-tree" batchSize={36} estimatedHeight={27}
+      reveal={entry => [treeTarget, selected].some(target => target && (target.relativePath === entry.relativePath
+        || (entry.directory && target.relativePath.startsWith(entry.relativePath + "/"))))}>
+    {entry => (
       <div key={entry.relativePath}>
         <button
           type="button"
           className={`file-tree-row${selected?.relativePath === entry.relativePath ? " selected" : ""}`}
           style={{ paddingLeft: 10 + depth * 14 }}
+          data-reveal={treeTarget?.relativePath === entry.relativePath || undefined}
+          aria-expanded={entry.directory ? expanded.has(entry.relativePath) : undefined}
           onClick={() => entry.directory ? toggleDirectory(entry) : selectFile(entry)}
           title={entry.relativePath}
         >
@@ -428,7 +524,8 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
           <div>{loading.has(entry.relativePath) ? <p className="file-tree-loading">读取中…</p> : renderEntries(entry.relativePath, depth + 1)}</div>
         )}
       </div>
-    ))
+    )}
+    </DeferredRows>
   );
 
   const updateSetting = (kind: FilePreviewKind) => {
@@ -444,21 +541,17 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
     }
   };
 
-  const openSelected = async () => {
-    if (!root || !selected) return;
+  const openSelected = async (command: "workspace_open_path" | "workspace_reveal_path") => {
+    if (!root || !selected || fileTask) return;
+    const request = ++actionRequest.current;
+    setFileTask(command);
+    setActionError("");
     try {
-      await invoke("workspace_open_path", { root, relativePath: selected.relativePath });
+      await invoke(command, { root, relativePath: selected.relativePath });
     } catch (reason) {
-      setError(String(reason));
-    }
-  };
-
-  const revealSelected = async () => {
-    if (!root || !selected) return;
-    try {
-      await invoke("workspace_reveal_path", { root, relativePath: selected.relativePath });
-    } catch (reason) {
-      setError(String(reason));
+      if (request === actionRequest.current) setActionError(String(reason));
+    } finally {
+      if (request === actionRequest.current) setFileTask(undefined);
     }
   };
 
@@ -480,14 +573,16 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
     setError(null);
     setCodeQuery("");
     setZoom(1);
-    setEditing(false);
+    setEditingEntry(null);
     setDraft("");
     setMediaVersion(0);
   };
 
   const enterEdit = async () => {
-    if (!root || !selected || !canEdit) return;
-    setError(null);
+    if (!root || !selected || !canEdit || fileTask) return;
+    setActionError("");
+    setFileTask("edit");
+    const request = ++actionRequest.current;
     const loadId = ++previewLoadRef.current;
     try {
       const text = await invoke<string>("workspace_read_text", {
@@ -496,24 +591,36 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
       });
       if (selectedRef.current === selected && rootRef.current === root && loadId === previewLoadRef.current) {
         draftsRef.current.set(fileKey(root, selected.relativePath), { content: text, draft: text });
+        setError(null);
+        setLoadedTextEntry(selected);
         setContent(text);
         setDraft(text);
-        setEditing(true);
+        setEditingEntry(selected);
       }
     } catch (reason) {
-      if (selectedRef.current === selected && rootRef.current === root && loadId === previewLoadRef.current) setError(String(reason));
+      if (selectedRef.current === selected && rootRef.current === root && loadId === previewLoadRef.current) setActionError(String(reason));
+    } finally {
+      if (request === actionRequest.current) setFileTask(undefined);
     }
   };
 
   const cancelEdit = () => {
     if (saving || (draft !== content && !window.confirm("放弃未保存的修改？"))) return;
     if (root && selected) draftsRef.current.delete(fileKey(root, selected.relativePath));
-    setEditing(false);
+    if (root && selected && error) {
+      // A failed save may have been a conflict. Reload the actual file once
+      // the user has explicitly discarded that draft.
+      const refreshed = { ...selected };
+      selectionsRef.current.set(root, refreshed);
+      setSelected(refreshed);
+    }
+    setError(null);
+    setEditingEntry(null);
     setDraft("");
   };
 
   const saveDraft = async () => {
-    if (!root || !selected || !editing || saving) return;
+    if (!root || !selected || !editing || loadedTextEntry !== selected || saving) return;
     const key = fileKey(root, selected.relativePath);
     if (pendingSavesRef.current.has(key)) return;
     pendingSavesRef.current.add(key);
@@ -535,7 +642,7 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
       setContent(savedText);
       selectedRef.current = updated;
       setSelected(updated);
-      setEditing(false);
+      setEditingEntry(null);
       setDraft("");
       setMediaVersion((version) => version + 1);
     } catch (reason) {
@@ -571,14 +678,17 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
 
   const startFileTreeResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     const panelWidth = event.currentTarget.parentElement?.clientWidth ?? 760;
-    fileTreeResizeRef.current = { startX: event.clientX, startWidth: fileTreeWidth, panelWidth };
+    fileTreeResizeRef.current = { startX: event.clientX, startWidth: treeWidth, panelWidth };
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const moveFileTreeResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = fileTreeResizeRef.current;
     if (!drag) return;
-    setFileTreeWidth(clampFileTreeWidth(drag.startWidth + drag.startX - event.clientX, drag.panelWidth));
+    // Moving the divider need not rebuild the file tree on every pointer event.
+    const width = clampFileTreeWidth(drag.startWidth + drag.startX - event.clientX, drag.panelWidth);
+    event.currentTarget.parentElement?.style.setProperty("--file-tree-width", `${width}px`);
+    event.currentTarget.setAttribute("aria-valuenow", String(Math.round(width)));
   };
 
   const stopFileTreeResize = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -588,20 +698,45 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    persistFileTreeWidth(drag.startWidth + drag.startX - event.clientX, drag.panelWidth);
+    const width = event.type === "pointercancel" ? drag.startWidth
+      : clampFileTreeWidth(drag.startWidth + drag.startX - event.clientX, drag.panelWidth);
+    event.currentTarget.parentElement?.style.setProperty("--file-tree-width", `${width}px`);
+    event.currentTarget.setAttribute("aria-valuenow", String(Math.round(width)));
+    if (event.type !== "pointercancel") persistFileTreeWidth(width, drag.panelWidth);
   };
 
   const resizeFileTreeWithKeyboard = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
     const panelWidth = event.currentTarget.parentElement?.clientWidth ?? 760;
-    persistFileTreeWidth(fileTreeWidth + (event.key === "ArrowLeft" ? 24 : -24), panelWidth);
+    persistFileTreeWidth(treeWidth + (event.key === "ArrowLeft" ? 24 : -24), panelWidth);
   };
 
   const kind = selected ? previewKind(selected) : null;
   const delimited = isDelimitedSpreadsheet(selected?.extension ?? "");
   const canEdit = Boolean(kind && (EDITABLE_KINDS.has(kind) || delimited));
-  const codeLines = content.split(/\r?\n/);
+  const previewText = loadedTextEntry === selected ? content : "";
+  const codeLines = useMemo(() => previewText.split(/\r?\n/), [previewText]);
+  const largeFileEol = useMemo(() => {
+    if (kind !== "code" || (codeLines.length < 3000 && content.length < 128 * 1024)) return;
+    if (!content.includes("\r")) return "\n";
+    // Mixed line endings stay on the existing native editing path.
+    if (!/(^|[^\r])\n|\r(?!\n)/.test(content)) return "\r\n";
+  }, [content, kind, codeLines.length]);
+  useEffect(() => {
+    if (!active || !largeFileEol || largeEditor) return;
+    let live = true;
+    // Start loading on preview so the first edit can reuse the local chunk.
+    void import("./LargeSourceEditor").then(module => {
+      if (live) setLargeEditor({ Editor: module.LargeSourceEditor });
+    }, reason => { if (live) setLargeEditor({ failure: String(reason) }); });
+    return () => { live = false; };
+  }, [active, largeFileEol, largeEditor]);
+  const LargeEditor = largeEditor?.Editor;
+  const updateDraft = (next: string) => {
+    setDraft(next);
+    if (root && selected) draftsRef.current.set(fileKey(root, selected.relativePath), { content, draft: next });
+  };
   const targetLine = selected?.line ? Math.min(codeLines.length, Math.max(1, selected.line)) : null;
   const targetColumn = selected?.column ?? 1;
   const outOfRange = selected && loadedTextEntry === selected && selected.line && selected.line > codeLines.length;
@@ -616,11 +751,11 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
       textarea.focus({ preventScroll: true });
       textarea.setSelectionRange(offset, offset);
       textarea.scrollTop = Math.max(0, index * (parseFloat(getComputedStyle(textarea).lineHeight) || 18) - textarea.clientHeight / 2);
-    } else {
+    } else if (!editing) {
       const row = codeRef.current?.querySelector<HTMLElement>(`[data-source-line="${targetLine}"]`);
       (row?.querySelector("mark") ?? row)?.scrollIntoView({ block: "center", inline: "nearest" });
     }
-  }, [active, selected, editing, content, targetLine, targetColumn]);
+  }, [active, selected, editing, content, targetLine, targetColumn, largeEditor]);
 
   return (
     <section className={`file-explorer-panel${focusPreview && selected ? " file-explorer-preview-focus" : ""}`} aria-label="项目文件" style={panelStyle}>
@@ -633,18 +768,23 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
               <div className="file-preview-file-line">
                 <FileKindIcon entry={selected} />
                 <strong title={selected.name}>{selected.name}</strong>
-                <span>{formatBytes(selected.size)} · {PREVIEW_LABELS[kind]}</span>
+                {fileTask ? <span role="status">{fileTask === "edit" ? "正在读取文件…" : "正在打开…"}</span>
+                  : <span>{formatBytes(selected.size)} · {PREVIEW_LABELS[kind]}</span>}
               </div>
               <div className="file-preview-header-actions">
                 {canEdit && !editing && (
-                  <button type="button" aria-label="编辑文件" title="编辑并保存" onClick={() => void enterEdit()}><PencilSimpleIcon size={15} /></button>
+                  <button type="button" aria-label="编辑文件" title="编辑并保存" disabled={!!fileTask}
+                    aria-busy={fileTask === "edit" || undefined} onClick={() => void enterEdit()}><PencilSimpleIcon size={15} /></button>
                 )}
-                <button type="button" aria-label="打开所在目录" title="在资源管理器中显示" onClick={() => void revealSelected()}><FolderOpenIcon size={15} /></button>
-                <button type="button" aria-label="使用系统应用打开" title="使用系统应用打开" onClick={() => void openSelected()}><ArrowSquareOutIcon size={15} /></button>
+                <button type="button" aria-label="打开所在目录" title="在资源管理器中显示" disabled={!!fileTask}
+                  aria-busy={fileTask === "workspace_reveal_path" || undefined} onClick={() => void openSelected("workspace_reveal_path")}><FolderOpenIcon size={15} /></button>
+                <button type="button" aria-label="使用系统应用打开" title="使用系统应用打开" disabled={!!fileTask}
+                  aria-busy={fileTask === "workspace_open_path" || undefined} onClick={() => void openSelected("workspace_open_path")}><ArrowSquareOutIcon size={15} /></button>
                 <button type="button" aria-label="关闭文件" title="关闭文件" onClick={closePreview} disabled={saving}><XIcon size={15} /></button>
               </div>
             </header>
-            {editing && (
+            {actionError && <div role="alert" className="file-preview-error file-preview-edit-error">{actionError}</div>}
+            {editing && loadedTextEntry === selected && (
               <div className="file-preview-edit-bar">
                 <span className={draft !== content ? "dirty" : ""}>{draft !== content ? "未保存" : "无改动"}</span>
                 <button type="button" onClick={() => void saveDraft()} disabled={saving || draft === content}>
@@ -655,17 +795,24 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
             )}
             {outOfRange ? <p role="status">请求第 {selected.line} 行，当前文件共 {codeLines.length} 行，已定位到末尾。</p> : null}
             {editing && error && <div className="file-preview-error file-preview-edit-error" role="alert">{error}</div>}
-            {editing ? (
+            {editing && largeFileEol && largeEditor?.failure && (
+              <div role="status" className="file-preview-error file-preview-edit-error">已切换到标准文本框，加载大文件编辑器失败：{largeEditor.failure}</div>
+            )}
+            {editing && largeFileEol && !largeEditor ? (
+              <p className="file-explorer-empty" role="status">正在加载编辑器…</p>
+            ) : editing && largeFileEol && LargeEditor && root ? (
+              <LargeEditor key={fileKey(root, selected.relativePath)} initialText={draft} lineEnding={largeFileEol}
+                label={`编辑 ${selected.name}`} line={targetLine} column={targetColumn} saving={saving}
+                onChange={updateDraft} onSave={() => void saveDraft()}
+                onUnavailable={reason => setLargeEditor({ failure: String(reason) })} />
+            ) : editing ? (
               <textarea
                 ref={editorRef}
                 className="file-preview-editor"
+                wrap={kind === "code" && (codeLines.length >= 1000 || !!largeFileEol) ? "off" : "soft"}
                 value={draft}
                 disabled={saving}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  setDraft(next);
-                  if (root) draftsRef.current.set(fileKey(root, selected.relativePath), { content, draft: next });
-                }}
+                onChange={event => updateDraft(event.target.value)}
                 onKeyDown={editorKeyDown}
                 spellCheck={false}
                 aria-label={`编辑 ${selected.name}`}
@@ -703,42 +850,46 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
                 icon={<FileIcon size={28} />}
                 title="此文件需要使用系统应用打开"
                 titleAs="span"
-                action={<button type="button" onClick={() => void openSelected()}>打开文件</button>}
+                action={<button type="button" disabled={!!fileTask} onClick={() => void openSelected("workspace_open_path")}>打开文件</button>}
               />
+            ) : loadedTextEntry !== selected ? (
+              <p className="file-explorer-empty" role="status">正在读取文件…</p>
             ) : (
-              <div className="file-preview-code"><label><MagnifyingGlassIcon size={13} /><input value={codeQuery} onChange={(event) => setCodeQuery(event.target.value)} placeholder="在文件中查找" /></label><pre ref={codeRef}>{codeLines.map((line, index) => {
-                const pointed = targetLine === index + 1;
-                const col = Math.min(Math.max(targetColumn - 1, 0), line.length);
-                const matched = codeQuery && line.toLocaleLowerCase().includes(codeQuery.toLocaleLowerCase());
-                return <div key={index} data-source-line={index + 1} className={pointed ? "source-target" : matched ? "match" : ""}>
-                  <span>{index + 1}</span><code>{pointed && selected.column ? <>{highlightedLine(line.slice(0, col))}<mark>{line[col] || " "}</mark>{highlightedLine(line.slice(col + 1))}</> : highlightedLine(line)}</code>
-                </div>;
-              })}</pre></div>
+              <div className="file-preview-code">
+                <label><MagnifyingGlassIcon size={13} /><input value={codeQuery} onChange={(event) => setCodeQuery(event.target.value)} placeholder="在文件中查找" /></label>
+                <pre ref={codeRef} key={selected.relativePath}><SourceRows lines={codeLines} query={codeQuery} target={targetLine} column={selected.column} /></pre>
+              </div>
             )}
           </>
         )}
       </div>
       <div
+        ref={dividerRef}
         className="file-preview-divider"
         role="separator"
         aria-label="调整文件树宽度"
         aria-orientation="vertical"
         aria-valuemin={0}
-        aria-valuemax={window.innerWidth}
-        aria-valuenow={Math.round(fileTreeWidth)}
+        aria-valuemax={availableWidth || window.innerWidth}
+        aria-valuenow={Math.round(treeWidth)}
         tabIndex={0}
         onPointerDown={startFileTreeResize}
         onPointerMove={moveFileTreeResize}
         onPointerUp={stopFileTreeResize}
         onPointerCancel={stopFileTreeResize}
-        onDoubleClick={(event) => persistFileTreeWidth(DEFAULT_FILE_TREE_WIDTH, event.currentTarget.parentElement?.clientWidth ?? 760)}
+        onDoubleClick={() => {
+          setFileTreeWidth(undefined);
+          try { window.localStorage.removeItem(FILE_TREE_WIDTH_STORAGE_KEY); }
+          catch { /* Automatic sizing still works for this window. */ }
+        }}
         onKeyDown={resizeFileTreeWithKeyboard}
       />
       <aside className="file-explorer-browser" aria-label="项目文件树">
         <header className="file-explorer-header">
           <div><FolderIcon size={17} /><strong>项目文件</strong></div>
           <div>
-            <button type="button" aria-label="刷新文件树" title="刷新文件树" onClick={() => void loadDirectory("", true)} disabled={!root}><ArrowClockwiseIcon size={15} /></button>
+            <button type="button" aria-label="刷新文件树" title="刷新文件树" onClick={() => void loadDirectory("", true)}
+              disabled={!root || loading.has("")} aria-busy={loading.has("") || undefined}><ArrowClockwiseIcon size={15} /></button>
             <button type="button" aria-label="文件预览设置" title="文件预览设置" onClick={() => setSettingsOpen((value) => !value)}><GearIcon size={15} /></button>
           </div>
         </header>
@@ -751,11 +902,21 @@ export function FileExplorerPanel({ root, active, openFile, focusPreview, memory
         )}
         <label className="file-explorer-search">
           <MagnifyingGlassIcon size={14} />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="筛选文件…" disabled={!root} />
+          <input value={query} onChange={event => { setTreeTarget(undefined); setQuery(event.target.value); }} placeholder="筛选文件…" disabled={!root} />
         </label>
         <div className="file-explorer-tree" ref={treeRef}>
           {(treeError || settingsError) && <div role="alert" style={{ padding: 8, color: "var(--danger)", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{[treeError, settingsError].filter(Boolean).join("\n")}</div>}
-          {!root ? <p className="file-explorer-empty">当前工作区没有可浏览的目录</p> : query.trim().length >= 2 ? searchResults.map((entry) => <button type="button" className="file-tree-row file-search-result" key={entry.relativePath} onClick={() => entry.directory ? toggleDirectory(entry) : selectFile(entry)}><span className="file-tree-spacer" /><FileKindIcon entry={entry} /><span>{entry.relativePath}</span></button>) : loading.has("") && !children[""] ? <p className="file-explorer-empty">正在读取文件…</p> : children[""]?.length === 0 ? <p className="file-explorer-empty">目录为空</p> : renderEntries("")}
+          {!root ? <p className="file-explorer-empty">当前工作区没有可浏览的目录</p> : query.trim().length >= 2 ? (
+            treeError ? null : !searchResults ? <p className="file-explorer-empty" role="status">正在搜索项目文件…</p>
+            : !searchResults.length ? <p className="file-explorer-empty" role="status">没有找到匹配结果</p>
+            : <DeferredRows items={searchResults} scrollParent=".file-explorer-tree" batchSize={36} estimatedHeight={27}>
+              {entry => <button type="button" className="file-tree-row file-search-result" key={entry.relativePath}
+                onClick={() => entry.directory ? revealInTree(entry) : selectFile(entry)}>
+                <span className="file-tree-spacer" /><FileKindIcon entry={entry} /><span>{entry.relativePath}</span>
+              </button>}
+            </DeferredRows>
+          ) : loading.has("") && !children[""] ? <p className="file-explorer-empty">正在读取文件…</p>
+            : children[""]?.length === 0 ? <p className="file-explorer-empty">目录为空</p> : renderEntries("")}
         </div>
       </aside>
     </section>

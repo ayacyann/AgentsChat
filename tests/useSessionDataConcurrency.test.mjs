@@ -15,9 +15,12 @@ function harness() {
     : name === "@tauri-apps/api/core" ? { invoke } : name === "../sessionSnapshot"
       ? { sameSessionSnapshot: () => false, sessionSnapshotRevision: () => snapshotRevision }
     : name === "../controlSurface" ? { loadControlSurface: () => "quick" } : require(name);
-  new Function("require", "module", "exports", "window", code)(load, module, module.exports, { setTimeout: () => 1, clearTimeout() {} });
+  const timers = [];
+  new Function("require", "module", "exports", "window", code)(load, module, module.exports, {
+    setTimeout: callback => timers.push(callback), clearTimeout() { timers.length = 0; },
+  });
   const api = module.exports.useSessionData({ uiPreview: false, ...setters });
-  return { api, pending, state, effects, completeLaunch() { ++snapshotRevision; } };
+  return { api, pending, state, effects, timers, completeLaunch() { ++snapshotRevision; } };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -90,6 +93,75 @@ test("a session list requested before a terminal launch cannot overwrite it", as
   h.pending.filter(item => item.command === "list_archived_sessions")[1].resolve([]);
   await after;
   assert.deepEqual(h.state.Sessions, [{ id: "launched" }]);
+});
+
+test("only an accepted session version can omit unchanged history, including after a launch", async () => {
+  const h = harness();
+  const dispose = h.effects.find(effect => effect.toString().includes("pollSessions"))();
+  const accept = async (expectedVersion, version, sessions) => {
+    const poll = h.pending.at(-1);
+    assert.equal(poll.command, "session_snapshot");
+    assert.equal(poll.args.knownVersion, expectedVersion);
+    poll.resolve({ version, sessions });
+    await tick();
+  };
+  const first = [{ id: "a", title: "old", updatedAt: 1 }];
+  await accept(0, 1, first);
+  void h.timers.shift()();
+  await accept(1, 1, null);
+  assert.equal(h.state.Sessions, first);
+  void h.timers.shift()();
+  const edited = [{ ...first[0], title: "new" }];
+  await accept(1, 2, edited);
+  assert.equal(h.state.Sessions, edited);
+  void h.timers.shift()();
+  h.completeLaunch();
+  await accept(2, 3, []);
+  assert.equal(h.state.Sessions, edited);
+  void h.timers.shift()();
+  await accept(0, 4, []);
+  assert.deepEqual(h.state.Sessions, []);
+  dispose();
+  assert.equal(h.timers.length, 0);
+});
+
+test("PTY and sidebar share a version and ignore out-of-order snapshots in both directions", async () => {
+  const h = harness();
+  const dispose = h.effects.find(effect => effect.toString().includes("pollSessions"))();
+  const newest = [{ id: "a", title: "new", updatedAt: 1 }];
+  const stale = [{ id: "a", title: "stale", updatedAt: 1 }];
+  assert.equal(h.api.applySessionSnapshot(newest, 3), true);
+  h.pending.at(-1).resolve({ version: 2, sessions: stale });
+  await tick();
+  assert.equal(h.state.Sessions, newest);
+  void h.timers.shift()();
+  assert.equal(h.pending.at(-1).args.knownVersion, 3, "sidebar should reuse the version delivered by PTY");
+  h.pending.at(-1).resolve({ version: 4, sessions: [] });
+  await tick();
+  const cleared = h.state.Sessions;
+  assert.deepEqual(cleared, []);
+  assert.equal(h.api.applySessionSnapshot(stale, 3), false);
+  assert.equal(h.api.applySessionSnapshot([], 4), true, "the same version can still reconcile selection");
+  assert.equal(h.state.Sessions, cleared, "the same version does not redraw the session tree");
+  h.completeLaunch();
+  void h.timers.shift()();
+  assert.equal(h.pending.at(-1).args.knownVersion, 0);
+  h.pending.at(-1).resolve({ version: 4, sessions: [] });
+  await tick();
+  assert.notEqual(h.state.Sessions, cleared, "local edits require an authoritative copy");
+  dispose();
+});
+
+test("a late explicit refresh keeps newer PTY data but still updates archived sessions", async () => {
+  const h = harness();
+  const refresh = h.api.refreshSessions();
+  h.api.applySessionSnapshot([{ id: "current" }], 2);
+  h.pending.find(item => item.command === "list_sessions").resolve([{ id: "old" }]);
+  h.pending.find(item => item.command === "list_archived_sessions").resolve([{ id: "archived" }]);
+  await refresh;
+  assert.deepEqual(h.state.Sessions, [{ id: "current" }]);
+  assert.deepEqual(h.state.ArchivedSessions, [{ id: "archived" }]);
+  assert.equal(h.state.Ready, true);
 });
 
 test("unmount invalidates outstanding explicit reads", async () => {

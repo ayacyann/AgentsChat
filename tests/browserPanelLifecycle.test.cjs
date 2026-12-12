@@ -12,6 +12,7 @@ function mountPanel(initialUrl = 'https://example.com', mac = false, existingNat
   const effects = [];
   const observers = [];
   const intervals = [];
+  const modalListeners = new Set();
   const listeners = new Map();
   let cursor = 0;
   let modal = false;
@@ -70,7 +71,10 @@ function mountPanel(initialUrl = 'https://example.com', mac = false, existingNat
         saveBrowserPanelState: () => {},
         normalizeAddressInput: (value) => value,
       };
-      if (name.endsWith('modalStack')) return { hasOpenModal: () => modal };
+      if (name.endsWith('modalStack')) return {
+        hasOpenModal: () => modal,
+        subscribeModalVisibility: listener => { modalListeners.add(listener); return () => modalListeners.delete(listener); },
+      };
       if (name.startsWith('@phosphor-icons/')) return {};
       throw new Error(`Unexpected import: ${name}`);
     },
@@ -101,7 +105,7 @@ function mountPanel(initialUrl = 'https://example.com', mac = false, existingNat
     render,
     observer: () => observers[0](),
     tick: () => intervals[0](),
-    setModal: (value) => { modal = value; },
+    setModal: (value) => { modal = value; for (const listener of modalListeners) listener(value); },
     navigate: (url) => listeners.get('browser-panel-navigated')({ payload: { url } }),
     event: (name) => { if (name === 'browser-panel-agent-closed') nativeExists = false; listeners.get(name)?.({ payload: {} }); },
     resolve: () => deferred.resolve(),
@@ -112,6 +116,21 @@ function mountPanel(initialUrl = 'https://example.com', mac = false, existingNat
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const opens = (panel) => panel.calls.filter((call) => call.command === 'browser_panel_open');
+
+test('browser visibility follows the dialog immediately, without waiting for the watchdog', async () => {
+  const panel = mountPanel();
+  panel.resolve();
+  await flush();
+  const requests = () => panel.calls.filter(call => call.command === 'browser_panel_set_visible').map(call => call.args.visible);
+  panel.setModal(true);
+  assert.deepEqual(requests(), [false]);
+  panel.tick();
+  panel.setModal(false);
+  assert.deepEqual(requests(), [false, true]);
+  panel.tick();
+  assert.deepEqual(requests(), [false, true]);
+  assert.equal(opens(panel).length, 1);
+});
 
 test('failed bounds update is retried without a further resize', async () => {
   const panel = mountPanel();

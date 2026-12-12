@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { DeferredRows } from "./ui/DeferredRows";
+import { createLocalSearch } from "../localSearch";
 import { FileTextIcon } from "@phosphor-icons/react/dist/csr/FileText";
 import { GearIcon } from "@phosphor-icons/react/dist/csr/Gear";
 import { parseFileLocation, rankProjectFiles, recentProjectFiles } from "../projectQuickOpen";
@@ -140,19 +142,19 @@ export function SidebarSearchModal({
   const location = useMemo(() => parseFileLocation(query), [query]);
   const [fileSearch, setFileSearch] = useState<{ root: string; query: string; entries: WorkspaceFileEntry[]; truncated: boolean; error?: string } | null>(null);
   const searchFiles = open && !!root && !!onOpenFile && (activeTab === "files" || activeTab === "all");
+  const [findFiles] = useState(createLocalSearch);
+  const [findMessages] = useState(createLocalSearch);
   useEffect(() => {
     setFileSearch(null);
     if (!searchFiles || !root || !location.path) return;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      invoke<{ entries: WorkspaceFileEntry[]; truncated: boolean }>("workspace_quick_open", { root, query: location.path })
-        .then(result => { if (!cancelled) setFileSearch({ ...result, root, query: location.path,
-          entries: rankProjectFiles(result.entries, location.path, recentProjectFiles(root)) }); })
-        .catch(error => { if (!cancelled) setFileSearch({ root, query: location.path, entries: [], truncated: false, error: String(error) }); });
-    }, 150);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [searchFiles, root, location.path]);
-  const currentFiles = fileSearch?.root === root && fileSearch?.query === location.path ? fileSearch : null;
+    return findFiles(
+      () => invoke<{ entries: WorkspaceFileEntry[]; truncated: boolean }>("workspace_quick_open", { root, query: location.path }),
+      result => setFileSearch({ ...result, root, query: location.path,
+        entries: rankProjectFiles(result.entries, location.path, recentProjectFiles(root)) }),
+      error => setFileSearch({ root, query: location.path, entries: [], truncated: false, error: String(error) }),
+    );
+  }, [findFiles, searchFiles, root, location.path]);
+  const currentFiles = searchFiles && fileSearch?.root === root && fileSearch?.query === location.path ? fileSearch : null;
   const [messageSearch, setMessageSearch] = useState<{ directory: string; query: string; hits: RoundtableSearchHit[]; error?: string }>();
   const [archivedHit, setArchivedHit] = useState<RoundtableSearchHit>();
   const terms = query.trim();
@@ -160,21 +162,18 @@ export function SidebarSearchModal({
     && !!onSelectChatThread && !!terms && Array.from(terms).length <= 120
     && (activeTab === "all" || activeTab === "sessions");
   useEffect(() => {
+    setMessageSearch(undefined);
     if (!messageSearchEnabled || !chatSearchDirectory || !chatSearch?.searchMessages) return;
     const search = chatSearch.searchMessages;
-    let current = true;
-    const timer = window.setTimeout(() => {
-      void search(chatSearchDirectory, terms).then(hits => {
-        if (current) setMessageSearch({ directory: chatSearchDirectory, query: terms, hits });
-      }, error => {
-        if (current) setMessageSearch({ directory: chatSearchDirectory, query: terms, hits: [], error: String(error) });
-      });
-    }, 180);
-    return () => {
-      current = false;
-      window.clearTimeout(timer);
-    };
-  }, [messageSearchEnabled, chatSearchDirectory, chatSearch, terms]);
+    return findMessages(
+      () => search(chatSearchDirectory, terms),
+      hits => {
+        if (!Array.isArray(hits)) throw new Error(t("聊天消息搜索结果格式错误"));
+        setMessageSearch({ directory: chatSearchDirectory, query: terms, hits });
+      },
+      error => setMessageSearch({ directory: chatSearchDirectory, query: terms, hits: [], error: String(error) }),
+    );
+  }, [findMessages, messageSearchEnabled, chatSearchDirectory, chatSearch, terms, t]);
   const currentMessages = messageSearchEnabled && messageSearch?.directory === chatSearchDirectory
     && messageSearch?.query === terms ? messageSearch : undefined;
 
@@ -193,6 +192,7 @@ export function SidebarSearchModal({
   }, [sessions]);
 
   const grouped = useMemo(() => {
+    if (!open) return { sections: [], flat: [] };
     const kw = query.trim().toLocaleLowerCase();
     const matchesSession = (session: SessionRecord) => {
       if (!kw) return true;
@@ -389,7 +389,7 @@ export function SidebarSearchModal({
     const flat = sections.flatMap((sec) => sec.items);
     return { sections, flat };
   }, [
-    query, currentFiles, currentMessages, chatSearch, root, location, onOpenFile, onOpenSetting, searchFiles,
+    open, query, currentFiles, currentMessages, chatSearch, root, location, onOpenFile, onOpenSetting, searchFiles,
     activeTab,
     sessions,
     projects,
@@ -476,7 +476,7 @@ export function SidebarSearchModal({
     }
   };
 
-  let flatCursor = -1;
+  let flatCursor = 0;
 
   return createPortal(
     <div
@@ -557,12 +557,16 @@ export function SidebarSearchModal({
               <span>{t("没有找到匹配结果")}</span>
             </div>
           ) : (
-            grouped.sections.map((section) => (
+            grouped.sections.map((section) => {
+              const offset = flatCursor;
+              flatCursor += section.items.length;
+              return (
               <section className="ssm-group" key={section.key}>
                 <div className="ssm-group-label">{section.label}</div>
-                {section.items.map((item) => {
-                  flatCursor += 1;
-                  const idx = flatCursor;
+                <DeferredRows items={section.items} batchSize={24} scrollParent=".ssm-body" estimatedHeight={52}
+                  reveal={(item, index) => index + offset === activeIndex || item.id === menuItemId}>
+                {(item, index) => {
+                  const idx = offset + index;
                   const isActive = idx === activeIndex;
                   const isSelectedSession = item.session ? item.session.id === selectedSessionId : item.chat && item.chat.id === activeChatThreadId;
                   const menuOpen = menuItemId === item.id && Boolean(item.session);
@@ -682,9 +686,10 @@ export function SidebarSearchModal({
                       )}
                     </div>
                   );
-                })}
+                }}
+                </DeferredRows>
               </section>
-            ))
+            ); })
           )}
         </div>
 

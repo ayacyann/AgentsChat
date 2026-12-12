@@ -6,6 +6,8 @@ const vm = require('node:vm');
 const ts = require('typescript');
 const path = require('node:path');
 const app = fs.readFileSync(path.join(__dirname, '../src/App.tsx'), 'utf8');
+const useTranslation = () => (source, values) =>
+  source.replace(/\{(\w+)\}/g, (placeholder, key) => values?.[key] ?? placeholder);
 function platformModule(platform = 'Win32') {
   const source = fs.readFileSync(path.join(__dirname, '../src/platform.ts'), 'utf8');
   const module = { exports: {} };
@@ -22,7 +24,7 @@ for (const platform of ['Win32', 'MacIntel']) test(`${platform} 开始页的工�
   const opened = [];
   const scope = {
     ...platformModule(platform),
-    useTranslation: () => source => source,
+    useTranslation,
     React: { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }) },
     FolderSimpleIcon: 'folder', TerminalIcon: 'terminal', GlobeIcon: 'globe',
     GitBranchIcon: 'git-branch', GitDiffIcon: 'git-diff', RobotIcon: 'robot', ChatCircleDotsIcon: 'chat-dots', HouseIcon: 'house', CaretRightIcon: 'caret-right',
@@ -94,7 +96,10 @@ test('关闭后从主会话列表恢复侧栏终端，同时恢复 TerminalPane 
 });
 test('主 CLI 网格在原生聊天期间保活，避免侧栏轮询消费未挂载终端的输出', () => {
   assert.match(app, /\{anyLivePtySessions && \(\s*<div className="main-terminal-host" hidden=/);
-  assert.match(app, /sessions=\{sessions\.filter\(item => !sidebarTerminalIds\.includes\(item\.id\)\)\}/);
+  assert.match(app, /<MemoMultiTerminal\b[^>]*sessions=\{mainSessions\}/);
+  const sessions = [{ id: 'regular' }, { id: 'sidebar' }, { id: 'other' }];
+  assert.deepEqual(callback('mainSessions', { sessions, sidebarTerminalIds: ['sidebar'] })(), [sessions[0], sessions[2]]);
+  assert.equal(callback('mainSessions', { sessions, sidebarTerminalIds: [] })(), sessions);
 });
 test('新建菜单挂起原生浏览器，文件和浏览器资源保留挂载', () => {
   assert.match(app, /WorkspaceToolPanel tool="browser"[^>]*browserId=\{tab === "browser" \? undefined : tab\.slice\(8\)\}\s*useLiveBrowserPage=\{botBrowserActive && tab === "browser"\}\s*active=\{\(!botsActive \|\| botBrowserActive\) && activeRightSidebarTab === tab && !sidebarMenuOpen && !appToolsMenuOpen\}/);
@@ -144,7 +149,7 @@ for (const platform of ['Win32', 'MacIntel']) test(`${platform} 新建菜单自�
   vm.runInNewContext(js, { exports: module.exports, require: name => name === 'react'
     ? { useRef: () => ({ current: null }), useEffect: effect => effects.push(effect) }
     : name === 'react/jsx-runtime' ? { jsx, jsxs: jsx }
-    : name === '../useInterfaceLanguage' ? { useTranslation: () => source => source }
+    : name === '../useInterfaceLanguage' ? { useTranslation }
     : name === '../platform' ? platformModule(platform) : {}, document: {} });
   const root = module.exports.RightSidebarActivityBar({ activeTab: 'start', tabs: [{ id: 'start', label: '开始' }], menuOpen: true,
     hasWorkspace: false, onMenuChange: open => menuChanges.push(open) });
@@ -159,6 +164,7 @@ for (const platform of ['Win32', 'MacIntel']) test(`${platform} 新建菜单自�
   }
   walk(root);
   assert.equal(items.length, 6);
+  assert.deepEqual(items.slice(4).map(item => item.props.children[1]), ['浏览器', '源代码控制']);
   assert.deepEqual(items.slice(2, 4).map(item => item.props.children[1]), platform === 'MacIntel' ? ['新建 zsh 终端', '新建 bash 终端'] : ['新建 PowerShell 终端', '新建 CMD 终端']);
   assert.deepEqual(items.map(item => item.props.disabled), [true, true, true, true, false, false]);
 });

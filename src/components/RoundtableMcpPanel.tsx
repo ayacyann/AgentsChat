@@ -4,7 +4,9 @@ import { DotsThreeIcon } from "@phosphor-icons/react/dist/csr/DotsThree";
 import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
 import { MagnifyingGlassIcon } from "@phosphor-icons/react/dist/csr/MagnifyingGlass";
 import { PlusIcon } from "@phosphor-icons/react/dist/csr/Plus";
-import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { keepIfUnchanged, pollWhileVisible } from "../stablePollState";
+import { DeferredRows } from "./ui/DeferredRows";
 import type { McpSettingsStyle } from "../types";
 import { useTranslation } from "../useInterfaceLanguage";
 import { SettingsStyleMenu } from "./SettingsStyleMenu";
@@ -196,16 +198,24 @@ export function RoundtableMcpPanel({
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const revision = useRef(0);
   const mutation = useRef(false);
-  const reload = async () => {
+  const [readError, setReadError] = useState("");
+  const reload = useCallback(async () => {
     const current = ++revision.current;
-    const data = await invoke<Row[]>("roundtable_mcp_list");
-    if (current === revision.current) setRows(data);
-  };
-  useEffect(() => {
-    void reload().catch(reason => setError(String(reason)));
-    const timer = window.setInterval(() => { if (!mutation.current && !document.hidden) void reload().catch(() => {}); }, 2000);
-    return () => { window.clearInterval(timer); revision.current++; };
+    try {
+      const data = await invoke<Row[]>("roundtable_mcp_list");
+      if (current !== revision.current) return;
+      setRows(previous => keepIfUnchanged(previous, data));
+      setReadError("");
+    } catch (reason) {
+      if (current === revision.current) setReadError(String(reason));
+    }
   }, []);
+  useEffect(() => {
+    const stop = pollWhileVisible(async () => {
+      if (!mutation.current) await reload();
+    }, 2000);
+    return () => { stop(); revision.current++; };
+  }, [reload]);
   const act = async (key: string, action: () => Promise<void>) => {
     if (mutation.current) return;
     mutation.current = true;
@@ -262,12 +272,15 @@ export function RoundtableMcpPanel({
       await reload();
     });
   };
-  const search = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const visible = rows?.filter(({ config }) => {
-    const fields = [config.name, config.key, config.command, config.url, transportName(config.transport),
-      ...config.agents.map(agent => agents[agent])].join(" ").toLowerCase();
-    return search.every(term => fields.includes(term));
-  });
+  const visible = useMemo(() => {
+    const search = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!search.length) return rows;
+    return rows?.filter(({ config }) => {
+      const fields = [config.name, config.key, config.command, config.url, transportName(config.transport),
+        ...config.agents.map(agent => agents[agent])].join(" ").toLowerCase();
+      return search.every(term => fields.includes(term));
+    });
+  }, [query, rows]);
   const modalOpen = !!editor || importOpen;
   const pageClass = viewStyle === "cartridge" ? "mcp-page is-cartridge" : "mcp-page";
   return <section className={pageClass} aria-labelledby="settings-title">
@@ -303,6 +316,7 @@ export function RoundtableMcpPanel({
       </div>
     </div>
     {error && <p className="error-text" role="alert">{t(error)}</p>}
+    {readError && <p className="error-text" role="alert">{t(readError)}</p>}
     {!!imported && <p className="mcp-note" role="status">{t("已导入 {count} 个 MCP 服务。", { count: imported })}</p>}
     {importOpen && <ImportForm directory={directory} onClose={() => { setImportOpen(false); setError(""); }} busy={!!busy} t={t}
       onImport={(ids, agents) => void act("import", async () => {
@@ -314,7 +328,7 @@ export function RoundtableMcpPanel({
       })} />}
     {editor && <EditorForm editor={editor} onChange={setEditor} onClose={() => { setEditor(null); setError(""); }}
       onSave={submit} busy={busy !== null} t={t} />}
-    {rows === null ? <p className="mcp-note">{t(error ? "无法读取 MCP 服务" : "正在读取 MCP 服务…")}</p>
+    {rows === null ? <p className="mcp-note">{t(readError ? "无法读取 MCP 服务" : "正在读取 MCP 服务…")}</p>
       : rows.length === 0 ? <p className="mcp-table-wrap mcp-empty">{t("还没有 MCP 服务")}</p>
       : !visible?.length ? <p className="mcp-table-wrap mcp-empty" role="status">{t("没有匹配的 MCP 服务")}</p>
       : viewStyle === "cartridge" ? <McpCartridgeView
@@ -339,7 +353,8 @@ export function RoundtableMcpPanel({
         <table className="mcp-table">
           <thead><tr><th scope="col">{t("服务")}</th><th scope="col">{t("Agent 加载状态")}</th><th scope="col">{t("操作")}</th></tr></thead>
           <tbody>
-            {visible.map(row => <Fragment key={row.id}>
+            <DeferredRows items={visible} scrollParent=".settings-content" batchSize={16} estimatedHeight={66}
+              tableColumns={3} reveal={row => row.id === expanded}>{row => <Fragment key={row.id}>
               <tr>
                 <th scope="row"><button type="button" className="mcp-service-toggle" aria-expanded={expanded === row.id} onClick={() => setExpanded(expanded === row.id ? null : row.id)}>
                   <CaretRightIcon size={16} aria-hidden="true" /><span><strong>{row.config.name}</strong><small>{transportName(row.config.transport)}</small></span>
@@ -387,7 +402,7 @@ export function RoundtableMcpPanel({
                   </div>}
                 </div>
               </td></tr>}
-            </Fragment>)}
+            </Fragment>}</DeferredRows>
           </tbody>
         </table>
       </div>}

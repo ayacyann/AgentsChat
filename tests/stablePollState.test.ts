@@ -1,6 +1,46 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { keepIfUnchanged, sameValue } from "../src/stablePollState.ts";
+import { keepIfUnchanged, pollWhileVisible, sameValue } from "../src/stablePollState.ts";
+
+test("visible polling never overlaps, pauses while hidden and refreshes on return", async t => {
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  let scheduled: (() => void) | undefined;
+  const win = {
+    setTimeout(callback: () => void, ms: number) {
+      assert.equal(ms, 5000);
+      assert.equal(scheduled, undefined);
+      scheduled = callback;
+      return 1;
+    },
+    clearTimeout() { scheduled = undefined; },
+  };
+  const previous = { window: globalThis.window, document: globalThis.document };
+  Object.assign(globalThis, { document: doc, window: win });
+  t.after(() => Object.assign(globalThis, previous));
+  const setHidden = (hidden: boolean) => {
+    doc.hidden = hidden;
+    doc.dispatchEvent(new Event("visibilitychange"));
+  };
+  const pending: (() => void)[] = [];
+  const stop = pollWhileVisible(() => new Promise<void>(resolve => pending.push(resolve)), 5000);
+  const complete = async () => { pending.shift()!(); await new Promise(resolve => setImmediate(resolve)); };
+  assert.equal(pending.length, 1);
+  setHidden(true);
+  setHidden(false);
+  assert.equal(pending.length, 1, "restoring a window during a read cannot start a second one");
+  await complete();
+  assert.equal(typeof scheduled, "function");
+  setHidden(true);
+  assert.equal(scheduled, undefined);
+  setHidden(false);
+  assert.equal(pending.length, 1, "refresh without waiting for the periodic timer");
+  stop();
+  await complete();
+  setHidden(true);
+  setHidden(false);
+  assert.equal(scheduled, undefined);
+  assert.equal(pending.length, 0);
+});
 
 test("equal polled payloads keep the previous reference so React skips the render", () => {
   const current = [{ id: "a", at: 1, tags: ["x"] }];

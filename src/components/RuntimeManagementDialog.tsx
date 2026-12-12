@@ -1,6 +1,7 @@
 import { LocalizedErrorText } from "./LocalizedErrorText";
 import { useTranslation } from "../useInterfaceLanguage";
-import { useEffect, useRef, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { pollWhileVisible } from "../stablePollState";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowUp, CaretDown, CaretRight, DotsSixVertical } from "@phosphor-icons/react";
 import { useRuntimeAvailability } from "../runtimeAvailability";
@@ -15,19 +16,52 @@ import "../styles/cli-launch.css";
 import { RuntimeInstallWizard } from "./RuntimeInstallWizard";
 import { defaultLaunchMode, isCliRuntime, launchChoices, type CliRuntime } from "../runtimeLaunch";
 
+let miniMaxRowLogo: string | undefined;
+export function preloadRuntimeRowLogos() {
+  for (const kind of TERMINAL_AGENTS) {
+    if (kind === "mcode_cli" && miniMaxRowLogo) continue;
+    const image = new Image();
+    image.decoding = "async";
+    if (kind === "mcode_cli") {
+      // The first SVG gradient can stall the WebView compositor. Cache this
+      // 24px icon at 4x density, keeping the original for larger surfaces.
+      image.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 96;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        if (!context) return;
+        try {
+          context.drawImage(image, 0, 0, 96, 96);
+          miniMaxRowLogo = canvas.toDataURL();
+        } catch (reason) {
+          console.warn("无法缓存 MiniMax 图标，继续使用原图", reason);
+        }
+      };
+    }
+    image.src = RUNTIME_LOGOS[kind];
+  }
+}
+
 function runtimeVersion(value: string | null | undefined): string {
   return value?.match(/\d+(?:\.\d+)+/)?.[0] ?? value ?? "—";
 }
 
 interface RuntimeManagementProps {
+  activeRuntimes?: ReadonlySet<AgentRuntimeKind>;
   order: readonly CliRuntime[];
   onReorder: (kind: CliRuntime, target: CliRuntime, position: RuntimeDropPosition) => void;
   orderError?: string | null;
 }
 
-export function RuntimeManagementSettings() {
+function runtimeActivity(sessions: readonly SessionRecord[]) {
+  return new Set(sessions.filter(isSessionActive).flatMap(session =>
+    session.agentRuntimeKind ?? (session.kind === "claude" ? ["claude_code" as const] : [])));
+}
+
+export function RuntimeManagementSettings({ sessions }: { sessions: readonly SessionRecord[] }) {
   const { order, reorder, error } = useRuntimeOrder(TERMINAL_AGENTS, NEW_SESSION_TERMINAL_ORDER_STORAGE_KEY);
-  return <RuntimeManagementPanel order={order} onReorder={reorder} orderError={error} />;
+  const activeRuntimes = useMemo(() => runtimeActivity(sessions), [sessions]);
+  return <RuntimeManagementPanel order={order} onReorder={reorder} orderError={error} activeRuntimes={activeRuntimes} />;
 }
 
 export function RuntimeManagementDialog({ onClose, ...props }: RuntimeManagementProps & { onClose: () => void }) {
@@ -38,7 +72,7 @@ export function RuntimeManagementDialog({ onClose, ...props }: RuntimeManagement
   </Modal>;
 }
 
-export function RuntimeManagementPanel({ order, onReorder, orderError }: RuntimeManagementProps) {
+export function RuntimeManagementPanel({ order, onReorder, orderError, activeRuntimes }: RuntimeManagementProps) {
   const t = useTranslation();
   const availability = useRuntimeAvailability();
   const [pending, setPending] = useState<AgentRuntimeKind | null>(null);
@@ -88,7 +122,8 @@ export function RuntimeManagementPanel({ order, onReorder, orderError }: Runtime
   const [checkingRuntimes, setCheckingRuntimes] = useState(false);
   const [upgradingRuntimes, setUpgradingRuntimes] = useState(new Set<AgentRuntimeKind>());
   const [upgradeResults, setUpgradeResults] = useState<Partial<Record<AgentRuntimeKind, { error: boolean; message: string }>>>({});
-  const [busyRuntimeKinds, setBusyRuntimeKinds] = useState(new Set<AgentRuntimeKind>());
+  const [standaloneActivity, setStandaloneActivity] = useState(new Set<AgentRuntimeKind>());
+  const busyRuntimeKinds = activeRuntimes ?? standaloneActivity;
   const pendingUpgrades = useRef(new Set<AgentRuntimeKind>());
   const runtimeCheckInFlight = useRef(false);
   const runtimeCheckSequence = useRef(0);
@@ -102,14 +137,23 @@ export function RuntimeManagementPanel({ order, onReorder, orderError }: Runtime
         setRuntimes(items.filter(item => isCliRuntime(item.kind)));
       }
     }).catch(reason => { if (active && sequence === runtimeCheckSequence.current) setError(String(reason)); });
-    const readSessions = () => invoke<SessionRecord[]>("session_snapshot").then(items => {
-      if (!active) return;
-      setBusyRuntimeKinds(new Set(items.filter(isSessionActive).flatMap(session => session.agentRuntimeKind ?? (session.kind === "claude" ? ["claude_code" as const] : []))));
-    }).catch(reason => { if (active) setError(String(reason)); });
-    void readSessions();
-    const timer = window.setInterval(readSessions, 2000);
-    return () => { active = false; window.clearInterval(timer); };
+    return () => { active = false; };
   }, [installing]);
+
+  // The settings surface already receives the workspace's live snapshot.
+  // Only a standalone management dialog needs a separate read.
+  useEffect(() => {
+    if (activeRuntimes || !isTauri() || installing) return;
+    let active = true;
+    const stop = pollWhileVisible(async () => {
+      try {
+        const next = runtimeActivity(await invoke<SessionRecord[]>("session_snapshot"));
+        if (active) setStandaloneActivity(previous =>
+          previous.size === next.size && [...next].every(kind => previous.has(kind)) ? previous : next);
+      } catch (reason) { if (active) setError(String(reason)); }
+    }, 2000);
+    return () => { active = false; stop(); };
+  }, [activeRuntimes, installing]);
 
   const checkRuntimeUpdates = async () => {
     if (runtimeCheckInFlight.current || pendingUpgrades.current.size) return;
@@ -197,7 +241,8 @@ export function RuntimeManagementPanel({ order, onReorder, orderError }: Runtime
   >
     <span className="runtime-drag-handle" aria-hidden="true" title={t("按住拖动，调整上下顺序")}><DotsSixVertical size={17} /></span>
     <label className="runtime-toggle">
-      <img src={RUNTIME_LOGOS[kind]} data-runtime={kind} alt="" draggable={false} />
+      <img src={kind === "mcode_cli" && miniMaxRowLogo || RUNTIME_LOGOS[kind]}
+        data-runtime={kind} alt="" decoding="async" draggable={false} />
       <span title={RUNTIME_LABELS[kind]}>{RUNTIME_LABELS[kind]}</span>
       <small>{pending === kind ? t("保存中…") : availability.ready ? availability.isRuntimeEnabled(kind) ? t("已启用") : t("已禁用") : t("加载中…")}</small>
       <input type="checkbox" id={`settings-runtime-${kind}`} aria-label={t("启用 {runtime}", { runtime: RUNTIME_LABELS[kind] })} checked={availability.ready && availability.isRuntimeEnabled(kind)} disabled={!availability.ready || pending !== null} onChange={(event) => void toggle(kind, event.target.checked)} />

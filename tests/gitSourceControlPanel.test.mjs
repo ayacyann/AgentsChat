@@ -16,7 +16,7 @@ test("Git 工作台位于主界面右侧，设置页只保留 Git 配置", () =>
   assert.match(settings, /title:\s*"Git 设置"/);
   assert.match(app, /<WorkspaceToolPanel tool="git"/);
   assert.match(tools, /<GitSourceControlPanel[^>]*variant="sidebar"/);
-  assert.match(activityBar, /\["git", "源代码控制"\]/);
+  assert.match(activityBar, /\["git", t\("源代码控制"\)\]/);
   assert.match(app, /<RightSidebarActivityBar[\s\S]{0,220}onSelect=\{\(tab\) => void selectRightSidebarTab\(tab\)\}/);
   assert.match(panel, /export function GitSourceControlPanel/);
   assert.match(panel, /export function GitSettingsPanel/);
@@ -71,10 +71,11 @@ test("Git 比较基准和 Worktree 分支前缀是真实设置而非占位", () 
 test("等价工作区对象重建不会反复触发 Git 刷新和按钮禁用态", () => {
   assert.match(panel, /const workspaceStatusKey =/);
   assert.match(panel, /const selectedWorkspaceCwd = selectedWorkspace\?\.cwd \?\? null/);
-  assert.match(panel, /\[settings\.compareStrategy, workspaceStatusKey\]/);
+  assert.match(panel, /\[settings\.compareStrategy, workspaceStatusKey, variant, preview\]/);
+  assert.match(panel, /if \(variant === "sidebar" \|\| preview\) return;/);
   assert.match(
     panel,
-    /\[preview, selectedWorkspaceCwd, selectedWorkspaceId, settings\.compareStrategy\]/,
+    /\[preview, selectedWorkspaceCwd, selectedWorkspaceId, settings\.compareStrategy, variant\]/,
   );
   assert.doesNotMatch(panel, /\[settings\.compareStrategy, workspaces\]/);
   assert.doesNotMatch(panel, /\[selectedWorkspace, settings\.compareStrategy\]/);

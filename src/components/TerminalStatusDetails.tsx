@@ -29,9 +29,17 @@ export function TerminalStatusDetails({ ptyId, status, label, terminal }: {
   const [screen, setScreen] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
   const [copyResult, setCopyResult] = useState("");
+  const pendingOutput = useRef<symbol>();
+  const [outputAction, setOutputAction] = useState<"copy" | "export">();
   const [receiptsOpen, setReceiptsOpen] = useState(false);
   const [receipts, setReceipts] = useState<MessageReceipt[]>();
   const [receiptError, setReceiptError] = useState(false);
+
+  useLayoutEffect(() => {
+    setOutputAction(undefined);
+    setCopyResult("");
+    return () => { pendingOutput.current = undefined; };
+  }, [ptyId]);
 
   useEffect(() => {
     if (!open || !receiptsOpen) return;
@@ -112,19 +120,30 @@ export function TerminalStatusDetails({ ptyId, status, label, terminal }: {
   }, [open]);
 
   async function saveOutput(mode: "visible" | "recent", exportFile = false) {
+    if (pendingOutput.current) return;
     const term = terminal.current;
     const snapshot = term && terminalTextSnapshot(term.buffer.active, term.rows, term.cols, mode);
     if (!snapshot?.text.trim()) { setCopyResult("没有可保留的终端输出。"); return; }
+    const request = Symbol();
+    pendingOutput.current = request;
+    setOutputAction(exportFile ? "export" : "copy");
+    setCopyResult("");
+    let message = "";
     try {
       if (exportFile) {
         const saved = await invoke<boolean>("cli_export_terminal_text", { text: snapshot.text });
-        if (saved) setCopyResult(snapshot.truncated ? "已导出，部分较早输出已省略。" : "已导出终端输出。");
+        if (saved) message = snapshot.truncated ? "已导出，部分较早输出已省略。" : "已导出终端输出。";
       } else {
         await writeText(snapshot.text);
-        setCopyResult(snapshot.truncated ? "已复制，部分较早输出已省略。" : "已复制终端输出。");
+        message = snapshot.truncated ? "已复制，部分较早输出已省略。" : "已复制终端输出。";
       }
     } catch {
-      setCopyResult(exportFile ? "无法导出终端输出，请重试。" : "无法复制终端输出，请重试。");
+      message = exportFile ? "无法导出终端输出，请重试。" : "无法复制终端输出，请重试。";
+    }
+    if (pendingOutput.current === request) {
+      pendingOutput.current = undefined;
+      setOutputAction(undefined);
+      setCopyResult(message);
     }
   }
 
@@ -155,12 +174,13 @@ export function TerminalStatusDetails({ ptyId, status, label, terminal }: {
           </dl>
           {diagnostics.queuedInput && <p>{t("有消息在队列中，等待投递。")}</p>}
         </>}
-      <div className="pane-status-detail-output">
-        <button type="button" onClick={() => void saveOutput("visible")}>{t("复制当前画面")}</button>
-        <button type="button" onClick={() => void saveOutput("recent")}>{t("复制最近输出")}</button>
-        <button type="button" onClick={() => void saveOutput("recent", true)}>{t("导出最近输出")}</button>
+      <div className="pane-status-detail-output" aria-busy={!!outputAction}>
+        <button type="button" disabled={!!outputAction} onClick={() => void saveOutput("visible")}>{t("复制当前画面")}</button>
+        <button type="button" disabled={!!outputAction} onClick={() => void saveOutput("recent")}>{t("复制最近输出")}</button>
+        <button type="button" disabled={!!outputAction} onClick={() => void saveOutput("recent", true)}>{t("导出最近输出")}</button>
       </div>
-      {copyResult && <p role="status">{t(copyResult)}</p>}
+      {outputAction && <p role="status">{t(outputAction === "copy" ? "正在复制…" : "正在导出…")}</p>}
+      {!outputAction && copyResult && <p role="status">{t(copyResult)}</p>}
       <details className="terminal-message-receipts" open={receiptsOpen} onToggle={event => setReceiptsOpen(event.currentTarget.open)}>
         <summary>{t("跨 Agent 消息回执")}</summary>
         {receiptError ? <p role="status">{t("无法读取消息回执，正在重试。")}</p>

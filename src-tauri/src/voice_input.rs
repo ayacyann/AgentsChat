@@ -71,7 +71,7 @@ pub(crate) fn chat_voice_control(window: tauri::WebviewWindow, id: String, cance
     let _ = (id, cancel);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn chat_voice_model_status(window: tauri::WebviewWindow) -> serde_json::Value {
     #[cfg(any(all(windows, target_arch = "x86_64"), target_os = "macos"))]
     if window.label() == "main" {

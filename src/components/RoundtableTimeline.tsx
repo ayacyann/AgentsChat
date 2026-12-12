@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke, isTauri } from "@tauri-apps/api/core";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DeferredRows } from "./ui/DeferredRows";
+import { invoke } from "@tauri-apps/api/core";
+import { copyToClipboard, useClipboardCopy } from "../hooks/useClipboardCopy";
 import {
   ArrowRight, ArrowsClockwise, ArrowUUpLeft, BookmarkSimple, CaretRight, Check, CheckCircle, Copy, DownloadSimple, Eye, File, FileAudio, FileImage, FilePdf, FileVideo, FolderOpen, GitDiff, GitFork, Globe, Notepad, PencilSimple, Sparkle, StopCircle, Table, Terminal, UserCircle, UsersThree, WarningCircle,
 } from "@phosphor-icons/react";
@@ -30,62 +31,20 @@ import { ReplyFileMenu, type ReplyFileMenuTarget } from "./ReplyFileMenu";
 import { ReplyFileIcon, keepReplyPaths, replyFileLabel, replyFilePath } from "./ReplyReferences";
 import "../styles/reply-references.css";
 
-async function copyMessageText(text: string): Promise<boolean> {
-  if (isTauri()) {
-    try {
-      await writeText(text);
-      return true;
-    } catch {
-      // Fall through to browser clipboard API when plugin permission or fixture mock is absent.
-    }
-  }
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to textarea fallback.
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 function CopyActionButton({ t, text, code = false }: { t: RoundtableText; text: string; code?: boolean }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number>();
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
-  const handleCopy = () => {
-    void copyMessageText(text).then(ok => {
-      if (!ok) return;
-      setCopied(true);
-      window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-    });
-  };
-  const label = copied ? t("已复制") : t(code ? "复制代码" : "复制");
+  const { copy, pending, copied, failed } = useClipboardCopy();
+  const label = t(pending ? "正在复制…" : failed ? "无法复制到剪贴板" : copied ? "已复制" : code ? "复制代码" : "复制");
   return (
     <button
       type="button"
       className={`roundtable-message-action${copied ? " is-copied" : ""}`}
       title={label}
       aria-label={label}
-      onClick={handleCopy}
+      disabled={!!pending} aria-busy={pending ? true : undefined}
+      onClick={() => void copy(text)}
     >
       {copied ? <Check size={14} weight="bold" aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-      {code && <span>{copied ? t("已复制") : t("复制")}</span>}
+      {code && <span>{failed || pending || copied ? label : t("复制")}</span>}
     </button>
   );
 }
@@ -115,6 +74,7 @@ interface Props {
   onOpenFile?: RoundtableOpenFile;
   onOpenReferenceTerminal?: (directory: string) => Promise<void>;
   foundRoundId?: string;
+  jumpRoundId?: string;
   onDiff: (selection: RoundtableEvidenceSelection) => void;
   onStop: (roundId: string) => void;
   onRetry: (roundId: string) => void;
@@ -144,7 +104,7 @@ function labelText(children: ReactNode): string {
   }).join("");
 }
 
-export function ReplyMarkdown({ t, text, directory, onOpenFile, onOpenReferenceTerminal, bodyRef }: {
+export const ReplyMarkdown = memo(function ReplyMarkdown({ t, text, directory, onOpenFile, onOpenReferenceTerminal, bodyRef }: {
   t: RoundtableText; text: string; directory?: string; onOpenFile?: RoundtableOpenFile; bodyRef: RefObject<HTMLDivElement>;
   onOpenReferenceTerminal?: (directory: string) => Promise<void>;
 }) {
@@ -226,10 +186,10 @@ export function ReplyMarkdown({ t, text, directory, onOpenFile, onOpenReferenceT
       urlTransform={url => roundtableFileReference(url, true) ? url : defaultUrlTransform(url)}>{text}</MarkdownBody>
     {fileMenu && fileMenu.root === directory && onOpenFile && <ReplyFileMenu key={fileMenu.id}
       t={t} target={fileMenu} onOpenFile={onOpenFile} onOpenTerminal={onOpenReferenceTerminal}
-      onClose={() => setFileMenu(undefined)} onError={setError} copyText={copyMessageText} />}
+      onClose={() => setFileMenu(undefined)} onError={setError} copyText={copyToClipboard} />}
     {error && <p className="roundtable-error" role="alert">{error}</p>}
   </div>;
-}
+});
 
 function ReplyDeliverables({ t, directory, paths, onOpenFile }: {
   t: RoundtableText; directory: string; paths: string[]; onOpenFile: RoundtableOpenFile;
@@ -593,7 +553,11 @@ export function RoundtableTimeline(props: Props) {
   useEffect(() => {
     setEditingRoundId(undefined);
   }, [props.thread.id]);
-  return <>{props.thread.rounds.map((round, index) => (
+  return <DeferredRows key={props.thread.id} items={props.thread.rounds} scrollParent=".roundtable-transcript"
+    batchSize={8} estimatedHeight={290} newestLast
+    reveal={round => round.id === props.foundRoundId || round.id === props.jumpRoundId
+      || round.id === editingRoundId || isRoundActive(round.status)}>
+    {(round, index) => (
     <RoundtableTurn
       key={round.id}
       {...props}
@@ -607,5 +571,5 @@ export function RoundtableTimeline(props: Props) {
         props.onEdit?.(nextText);
       }}
     />
-  ))}</>;
+  )}</DeferredRows>;
 }

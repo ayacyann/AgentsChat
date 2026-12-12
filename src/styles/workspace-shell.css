@@ -1,7 +1,7 @@
+/* Animating grid columns repeatedly refits every terminal and native webview. */
 .main-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 0;
-  transition: grid-template-columns 160ms ease-out;
 }
 
 .main-workspace > .terminal-wrap {

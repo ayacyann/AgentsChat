@@ -51,7 +51,7 @@ export function RightSidebarActivityBar(props: Props) {
   const t = useTranslation();
   const menuRef = useRef<HTMLDivElement>(null);
   const addRef = useRef<HTMLButtonElement>(null);
-  const maximizeLabel = props.maximized ? "恢复工作面板" : "最大化工作面板";
+  const maximizeLabel = props.maximized ? t("恢复工作面板") : t("最大化工作面板");
   useEffect(() => {
     if (props.menuOpen) menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
   }, [props.menuOpen]);
@@ -65,8 +65,8 @@ export function RightSidebarActivityBar(props: Props) {
           <div className={`right-sidebar-resource-tab${props.activeTab === tab.id ? " selected" : ""}`} key={tab.id}>
             <button type="button" role="tab" aria-selected={props.activeTab === tab.id} title={tab.label}
               onClick={() => props.onSelect(tab.id)}><ResourceIcon id={tab.id} /><span>{tab.label}</span></button>
-            <button type="button" className="right-sidebar-tab-close" aria-label={`关闭${tab.label}标签`}
-              title={`关闭${tab.label}标签`} onClick={() => props.onCloseTab(tab.id)}><XIcon size={12} /></button>
+            <button type="button" className="right-sidebar-tab-close" aria-label={t("关闭{label}标签", { label: tab.label })}
+              title={t("关闭{label}标签", { label: tab.label })} onClick={() => props.onCloseTab(tab.id)}><XIcon size={12} /></button>
           </div>
         ))}
       </div>
@@ -74,7 +74,7 @@ export function RightSidebarActivityBar(props: Props) {
         <button ref={addRef} type="button" aria-label={t("新建工作面板标签")} title={t("新建标签")} aria-expanded={props.menuOpen}
           aria-haspopup="menu" onClick={() => props.onMenuChange(!props.menuOpen)}><PlusIcon size={18} /></button>
         <button type="button" aria-label={maximizeLabel}
-          title={props.maximized ? "恢复" : "最大化"} onClick={props.onToggleMaximize}>
+          title={props.maximized ? t("恢复") : t("最大化")} onClick={props.onToggleMaximize}>
           {props.maximized ? <CornersInIcon size={17} /> : <CornersOutIcon size={17} />}</button>
       </div>
       {props.menuOpen && <>
@@ -87,8 +87,8 @@ export function RightSidebarActivityBar(props: Props) {
           buttons[(index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
         }}>
           {([
-            ["changes", t("工作区改动")], ["files", "工作区文件"], ...terminalShells().map(shell => [shell, `新建 ${shellLabel(shell)} 终端`] as const),
-            ["browser", "浏览器"], ["git", "源代码控制"],
+            ["changes", t("工作区改动")], ["files", t("工作区文件")], ...terminalShells().map(shell => [shell, t("新建 {shell} 终端", { shell: shellLabel(shell) })] as const),
+            ["browser", t("浏览器")], ["git", t("源代码控制")],
           ] as const).map(([tool, label]) => <button key={tool} role="menuitem" type="button"
             disabled={!props.hasWorkspace && (tool === "changes" || tool === "files" || isTerminalShell(tool))}
             onClick={() => { closeMenu(); props.onOpenTool(tool); }}>
@@ -129,7 +129,7 @@ export function RightSidebarStart({
       <div className="right-sidebar-start-tools">
         <button type="button" disabled={!root} title={t("工作区改动")} onClick={() => onOpenTool("changes")}><i className="right-sidebar-start-icon" aria-hidden="true"><GitDiffIcon size={17} /></i><span>{t("改动")}</span><i className="right-sidebar-start-arrow-pill" aria-hidden="true"><CaretRightIcon className="right-sidebar-start-arrow" size={14} /></i></button>
         <button type="button" disabled={!root} title={t("浏览工作区文件")} onClick={() => onOpenTool("files")}><i className="right-sidebar-start-icon" aria-hidden="true"><FolderSimpleIcon size={17} /></i><span>{t("文件")}</span><i className="right-sidebar-start-arrow-pill" aria-hidden="true"><CaretRightIcon className="right-sidebar-start-arrow" size={14} /></i></button>
-        <button type="button" disabled={!root} title={`在当前工作区运行 ${shellLabel(terminalShells()[0])}`} onClick={() => onOpenTool(terminalShells()[0])}><i className="right-sidebar-start-icon" aria-hidden="true"><TerminalIcon size={17} /></i><span>{t("终端")}</span><i className="right-sidebar-start-arrow-pill" aria-hidden="true"><CaretRightIcon className="right-sidebar-start-arrow" size={14} /></i></button>
+        <button type="button" disabled={!root} title={t("在当前工作区运行 {shell}", { shell: shellLabel(terminalShells()[0]) })} onClick={() => onOpenTool(terminalShells()[0])}><i className="right-sidebar-start-icon" aria-hidden="true"><TerminalIcon size={17} /></i><span>{t("终端")}</span><i className="right-sidebar-start-arrow-pill" aria-hidden="true"><CaretRightIcon className="right-sidebar-start-arrow" size={14} /></i></button>
         <button type="button" title={t("打开网页或搜索内容")} onClick={() => onOpenTool("browser")}><i className="right-sidebar-start-icon" aria-hidden="true"><GlobeIcon size={17} /></i><span>{t("浏览器")}</span><i className="right-sidebar-start-arrow-pill" aria-hidden="true"><CaretRightIcon className="right-sidebar-start-arrow" size={14} /></i></button>
         <button type="button" title={t("查看 Git 更改与提交记录")} onClick={() => onOpenTool("git")}><i className="right-sidebar-start-icon" aria-hidden="true"><GitBranchIcon size={17} weight="regular" /></i><span>Git</span><i className="right-sidebar-start-arrow-pill" aria-hidden="true"><CaretRightIcon className="right-sidebar-start-arrow" size={14} /></i></button>
       </div>

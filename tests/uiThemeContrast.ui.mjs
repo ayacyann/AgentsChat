@@ -21,9 +21,11 @@ try {
   await page.goto(`${process.env.CREWVELA_UI_URL || "http://127.0.0.1:1420"}/?ui-preview=1`);
   await page.addStyleTag({ content: "*, *::before, *::after { transition: none !important; animation: none !important; }" });
   await page.getByRole("button", { name: "设置", exact: true }).click();
-  await page.locator(".settings-nav").getByRole("button", { name: "模型设置", exact: true }).click();
-  await page.getByRole("button", { name: "管理连接", exact: true }).click();
-  const add = page.getByRole("button", { name: "新建模型服务", exact: true });
+  // The model-provider settings page was retired. Exercise the active
+  // primary create button inside the same settings frame in every palette.
+  assert.equal(await page.locator(".settings-nav").getByRole("button", { name: "模型设置", exact: true }).count(), 0);
+  await page.locator(".settings-nav").getByRole("button", { name: "自动化", exact: true }).click();
+  const add = page.locator(".automation-primary").filter({ hasText: "新建自动化" });
   await add.waitFor();
   for (const theme of ["light", "dark"]) {
     for (const accent of accents) {
@@ -51,7 +53,7 @@ try {
       assert.ok(hoverRatio >= 4.5, `${theme}/${accent}: hovered primary action contrast ${hoverRatio.toFixed(2)}`);
       await page.mouse.move(0, 0);
       console.log(`PASS ${theme}/${accent}: primary action contrast ${ratio.toFixed(2)}`);
-      if (accent === "purple") await page.screenshot({ path: `${output}/${theme}-models.png` });
+      if (accent === "purple") await page.screenshot({ path: `${output}/${theme}-automation.png` });
     }
   }
   assert.deepEqual(errors, []);

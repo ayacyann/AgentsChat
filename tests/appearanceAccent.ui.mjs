@@ -36,7 +36,8 @@ try {
   await page.reload();await none.waitFor();assert.equal(await none.getAttribute('aria-checked'),'true');
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('crewvela-appearance')).accent),'none');
   await page.getByRole('button',{name:'恢复默认',exact:true}).click();
-  assert.equal(await page.getByRole('radio',{name:'陶土',exact:true}).getAttribute('aria-checked'),'true');
+  assert.equal(await page.getByRole('radio',{name:'紫色',exact:true}).getAttribute('aria-checked'),'true');
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('crewvela-appearance')).accent),'purple');
   assert.deepEqual(errors,[]);await page.close();
  }
  console.log('PASS: blue/green/gray migration, 7 choices, 6 themes, mouse/keyboard selection, reload persistence and reset');

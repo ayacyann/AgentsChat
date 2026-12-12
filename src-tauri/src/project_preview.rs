@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -178,6 +178,37 @@ mod tests {
     }
 
     #[test]
+    fn preparing_a_project_keeps_the_registry_available_and_observes_stop() {
+        let services = LocalProjectServices::default();
+        for stop_all in [false, true] {
+            let start = services.start_with("slow", || {
+                assert!(services.instances.try_lock().is_ok());
+                assert!(services.preparing.try_lock().is_ok());
+                assert!(services.reserve("slow", ProjectOperation::Edit).is_err());
+                let _other = services.reserve("other", ProjectOperation::Edit)?;
+                assert!(services.statuses().is_empty());
+                #[cfg(any(windows, target_os = "macos"))]
+                assert!(services.has_active_services());
+                if stop_all {
+                    services.stop_all()?;
+                } else {
+                    assert_eq!(services.stop("slow").state, "idle");
+                }
+                Ok(PreparedLaunch {
+                    command: Command::new("crewvela-unreachable-cancelled-preview"),
+                    fixed_url: None,
+                    dynamic_port: false,
+                })
+            });
+            assert_eq!(start.err().unwrap().to_string(), "项目启动已取消");
+            assert!(services.preparing.lock().unwrap().is_empty());
+            assert!(services.statuses().is_empty());
+        }
+        assert!(services.start_with("slow", || anyhow::bail!("配置读取失败")).is_err());
+        assert!(services.reserve("slow", ProjectOperation::Edit).is_ok());
+    }
+
+    #[test]
     fn local_project_services_run_and_stop_independently() {
         if which::which("node").is_err() { return; }
         let root = std::env::temp_dir().join(format!("crewvela-local-services-{}", uuid::Uuid::new_v4()));
@@ -197,11 +228,11 @@ mod tests {
         let first = registered("converter", "apps/web");
         let second = registered("media", "server");
         let services = LocalProjectServices::default();
-        {
-            let mut values = services.instances.lock().unwrap();
-            LocalProjectServices::start_locked(&mut values, &first, false).unwrap();
-            LocalProjectServices::start_locked(&mut values, &second, false).unwrap();
-        }
+        let store = root.join("projects.json");
+        let data = serde_json::json!({"version": 1, "projects": [&first, &second]});
+        std::fs::write(&store, data.to_string()).unwrap();
+        services.start_at(&store, &first.id, false).unwrap();
+        services.start_at(&store, &second.id, false).unwrap();
         let await_url = |id: &str| {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -213,6 +244,8 @@ mod tests {
         };
         let first_url = await_url(&first.id);
         let second_url = await_url(&second.id);
+        let existing = services.start_with(&first.id, || panic!("running project must not be started twice")).unwrap();
+        assert_eq!(existing.url.as_deref(), Some(first_url.as_str()));
         assert_ne!(first_url, second_url);
         assert_eq!(services.stop(&first.id).state, "idle");
         assert_eq!(readiness(&local_url(&first_url).unwrap()), None);
@@ -328,8 +361,14 @@ struct Instance {
     dynamic_port: bool,
 }
 
-impl Instance {
-    fn launch(config: &PreviewConfig, root: &Path, dynamic_port: bool) -> Result<Self> {
+struct PreparedLaunch {
+    command: Command,
+    fixed_url: Option<Url>,
+    dynamic_port: bool,
+}
+
+impl PreparedLaunch {
+    fn prepare(config: &PreviewConfig, root: &Path, dynamic_port: bool) -> Result<Self> {
         let cwd = config.validate(root)?;
         let fixed_url = config.url.as_deref().map(local_url).transpose()?;
         if let Some(url) = &fixed_url {
@@ -346,6 +385,13 @@ impl Instance {
         if fixed_url.is_none() && dynamic_port {
             command.env("PORT", "0");
         }
+        Ok(Self { command, fixed_url, dynamic_port })
+    }
+}
+
+impl Instance {
+    fn launch(prepared: PreparedLaunch) -> Result<Self> {
+        let PreparedLaunch { mut command, fixed_url, dynamic_port } = prepared;
         let (mut child, ownership) =
             crate::acp::spawn_owned_command(&mut command).context("启动项目失败")?;
         let output = Arc::new(Mutex::new(Output::default()));
@@ -467,54 +513,70 @@ impl Drop for Instance {
 #[derive(Clone, Default)]
 pub(crate) struct LocalProjectServices {
     instances: Arc<Mutex<HashMap<String, Arc<Mutex<Instance>>>>>,
-    preparing: Arc<Mutex<HashSet<String>>>,
+    preparing: Arc<Mutex<HashMap<String, ProjectOperation>>>,
 }
 
-struct PreparingProject<'a>(&'a Mutex<HashSet<String>>, &'a str);
+// A stop may arrive during directory/manifest inspection. The per-project
+// lock only covers the final cancel check, process spawn and publication.
+enum ProjectOperation {
+    Start { cancelled: Arc<Mutex<bool>> },
+    Edit,
+}
+
+struct PreparingProject<'a>(&'a Mutex<HashMap<String, ProjectOperation>>, &'a str);
 impl Drop for PreparingProject<'_> {
     fn drop(&mut self) { self.0.lock().unwrap().remove(self.1); }
 }
 
 impl LocalProjectServices {
+    fn reserve<'a>(&'a self, id: &'a str, operation: ProjectOperation) -> Result<PreparingProject<'a>> {
+        let mut pending = self.preparing.lock().unwrap();
+        if let Some(active) = pending.get(id) {
+            anyhow::bail!(match active {
+                ProjectOperation::Start { .. } => "请等待本项目完成启动识别",
+                ProjectOperation::Edit => "请等待本项目配置更新完成",
+            });
+        }
+        pending.insert(id.into(), operation);
+        Ok(PreparingProject(&self.preparing, id))
+    }
+
+    fn instance(&self, id: &str) -> Option<Arc<Mutex<Instance>>> {
+        self.instances.lock().unwrap().get(id).cloned()
+    }
+
     pub(crate) fn start(&self, id: &str, recheck: bool) -> Result<PreviewStatus> {
         self.start_at(&crate::projects::projects_path()?, id, recheck)
     }
 
     fn start_at(&self, projects_file: &Path, id: &str, recheck: bool) -> Result<PreviewStatus> {
-        let reservation = {
-            let mut preparing = self.preparing.lock().unwrap();
-            let instances = self.instances.lock().unwrap();
-            if let Some(entry) = instances.get(id) {
-                let entry = entry.lock().unwrap();
-                if entry.process.is_some() { return Ok(entry.status(false)); }
+        self.start_with(id, || {
+            let mut project = crate::projects::get_at(projects_file, id)?.context("找不到本地项目")?;
+            ensure!(project.archived_at.is_none(), "请先恢复已归档的项目");
+            let (config, from_manifest) = super::project_launch::resolve(&project, recheck)?;
+            if project.launch.as_ref() != Some(&config) {
+                project = crate::projects::edit_at(projects_file, id, crate::projects::ProjectEdit::Launch { config: Some(config) })?;
             }
-            ensure!(preparing.insert(id.into()), "正在识别本项目的启动方式");
-            PreparingProject(&self.preparing, id)
-        };
-        let mut project = crate::projects::get_at(projects_file, id)?.context("找不到本地项目")?;
-        ensure!(project.archived_at.is_none(), "请先恢复已归档的项目");
-        let (config, from_manifest) = super::project_launch::resolve(&project, recheck)?;
-        let mut instances = self.instances.lock().unwrap();
-        if project.launch.as_ref() != Some(&config) {
-            project = crate::projects::edit_at(projects_file, id, crate::projects::ProjectEdit::Launch { config: Some(config) })?;
-        }
-        let result = Self::start_locked(&mut instances, &project, from_manifest);
-        drop(instances);
-        drop(reservation);
-        result
+            let config = project.launch.as_ref().context("请先保存启动配置")?;
+            PreparedLaunch::prepare(config, Path::new(&project.path), from_manifest)
+        })
     }
 
-    fn start_locked(instances: &mut HashMap<String, Arc<Mutex<Instance>>>, project: &crate::projects::Project, dynamic_port: bool) -> Result<PreviewStatus> {
-        ensure!(project.archived_at.is_none(), "请先恢复已归档的项目");
-        if let Some(entry) = instances.get(&project.id) {
+    fn start_with(&self, id: &str, prepare: impl FnOnce() -> Result<PreparedLaunch>) -> Result<PreviewStatus> {
+        let cancelled = Arc::new(Mutex::new(false));
+        let _reservation = self.reserve(id, ProjectOperation::Start { cancelled: cancelled.clone() })?;
+        if let Some(entry) = self.instance(id) {
             let entry = entry.lock().unwrap();
             if entry.process.is_some() { return Ok(entry.status(false)); }
         }
-        let config = project.launch.as_ref().context("请先保存启动配置")?;
-        let entry = Arc::new(Mutex::new(Instance::launch(config, Path::new(&project.path), dynamic_port)?));
+        let prepared = prepare()?;
+        let cancelled = cancelled.lock().unwrap();
+        ensure!(!*cancelled, "项目启动已取消");
+        let entry = Arc::new(Mutex::new(Instance::launch(prepared)?));
         let status = entry.lock().unwrap().status(false);
         let observer = Arc::downgrade(&entry);
-        instances.insert(project.id.clone(), entry);
+        self.instances.lock().unwrap().insert(id.into(), entry);
+        drop(cancelled);
         std::thread::spawn(move || {
             while let Some(entry) = observer.upgrade() {
                 let url = entry.lock().unwrap().probe_url();
@@ -533,24 +595,33 @@ impl LocalProjectServices {
     }
 
     pub(crate) fn statuses(&self) -> HashMap<String, PreviewStatus> {
-        self.instances.lock().unwrap().iter()
-            .map(|(id, entry)| (id.clone(), entry.lock().unwrap().status(false)))
+        let entries = self.instances.lock().unwrap().clone();
+        entries.into_iter()
+            .map(|(id, entry)| (id, entry.lock().unwrap().status(false)))
             .collect()
     }
 
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn has_active_services(&self) -> bool {
+        if self.preparing.lock().unwrap().values().any(|op| matches!(op, ProjectOperation::Start { .. })) {
+            return true;
+        }
         self.instances.lock().unwrap().values()
             .any(|entry| entry.lock().unwrap().process.is_some())
     }
 
     pub(crate) fn status(&self, id: &str) -> PreviewStatus {
-        self.instances.lock().unwrap().get(id)
+        self.instance(id)
             .map_or_else(PreviewStatus::default, |entry| entry.lock().unwrap().status(true))
     }
 
     pub(crate) fn stop(&self, id: &str) -> PreviewStatus {
-        self.instances.lock().unwrap().get(id).map_or_else(PreviewStatus::default, |entry| {
+        let pending = match self.preparing.lock().unwrap().get(id) {
+            Some(ProjectOperation::Start { cancelled }) => Some(cancelled.clone()),
+            _ => None,
+        };
+        if let Some(cancelled) = pending { *cancelled.lock().unwrap() = true; }
+        self.instance(id).map_or_else(PreviewStatus::default, |entry| {
             let mut entry = entry.lock().unwrap();
             entry.finish(None);
             entry.status(false)
@@ -559,32 +630,32 @@ impl LocalProjectServices {
 
     pub(crate) fn edit(&self, id: &str, edit: crate::projects::ProjectEdit) -> Result<crate::projects::Project> {
         use crate::projects::ProjectEdit;
-        let affects_launch = matches!(edit, ProjectEdit::Directory { .. } | ProjectEdit::Archive { .. } | ProjectEdit::Launch { .. });
-        let preparing = self.preparing.lock().unwrap();
-        ensure!(!preparing.contains(id) || matches!(edit, ProjectEdit::Opened), "请等待本项目完成启动识别");
-        let mut instances = self.instances.lock().unwrap();
-        if affects_launch {
-            ensure!(instances.get(id).is_none_or(|entry| entry.lock().unwrap().process.is_none()),
-                "请先停止本项目的开发服务");
-        }
+        if matches!(edit, ProjectEdit::Opened) { return crate::projects::edit(id, edit); }
+        let _reservation = self.reserve(id, ProjectOperation::Edit)?;
+        ensure!(self.instance(id).is_none_or(|entry| entry.lock().unwrap().process.is_none()),
+            "请先停止本项目的开发服务");
         let result = crate::projects::edit(id, edit)?;
-        if affects_launch { instances.remove(id); }
+        self.instances.lock().unwrap().remove(id);
         Ok(result)
     }
 
     pub(crate) fn delete(&self, id: &str) -> Result<()> {
-        let preparing = self.preparing.lock().unwrap();
-        ensure!(!preparing.contains(id), "请等待本项目完成启动识别");
-        let mut instances = self.instances.lock().unwrap();
-        ensure!(instances.get(id).is_none_or(|entry| entry.lock().unwrap().process.is_none()),
+        let _reservation = self.reserve(id, ProjectOperation::Edit)?;
+        ensure!(self.instance(id).is_none_or(|entry| entry.lock().unwrap().process.is_none()),
             "请先停止本项目的开发服务");
         crate::projects::delete(id)?;
-        instances.remove(id);
+        self.instances.lock().unwrap().remove(id);
         Ok(())
     }
 
     pub(crate) fn stop_all(&self) -> Result<()> {
-        for (id, entry) in self.instances.lock().unwrap().iter() {
+        let pending: Vec<_> = self.preparing.lock().unwrap().values().filter_map(|op| match op {
+            ProjectOperation::Start { cancelled } => Some(cancelled.clone()),
+            ProjectOperation::Edit => None,
+        }).collect();
+        for cancelled in pending { *cancelled.lock().unwrap() = true; }
+        let entries = self.instances.lock().unwrap().clone();
+        for (id, entry) in entries {
             let mut entry = entry.lock().unwrap();
             if entry.process.is_none() { continue; }
             entry.finish(None);

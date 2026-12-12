@@ -159,42 +159,48 @@ async fn blocking_command<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(operation).await.map_err(to_err)?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_runtime_preferences() -> Result<runtime_preferences::RuntimePreferences, String> {
     runtime_preferences::get().map_err(to_err)
 }
 
 #[tauri::command]
-fn set_runtime_launch_default(kind: String, mode: String, app: AppHandle) -> Result<runtime_preferences::RuntimePreferences, String> {
-    let preferences = runtime_preferences::set_launch_default(&kind, &mode).map_err(to_err)?;
-    if let Err(error) = app.emit("runtime-preferences-changed", &preferences) {
-        eprintln!("[crewvela] 启动默认值已保存，但窗口通知失败：{error}");
-    }
-    Ok(preferences)
+async fn set_runtime_launch_default(kind: String, mode: String, app: AppHandle) -> Result<runtime_preferences::RuntimePreferences, String> {
+    blocking_command(move || {
+        let preferences = runtime_preferences::set_launch_default(&kind, &mode).map_err(to_err)?;
+        if let Err(error) = app.emit("runtime-preferences-changed", &preferences) {
+            eprintln!("[crewvela] 启动默认值已保存，但窗口通知失败：{error}");
+        }
+        Ok(preferences)
+    }).await
 }
 
 #[tauri::command]
-fn set_runtime_enabled(
+async fn set_runtime_enabled(
     kind: AgentRuntimeKind,
     enabled: bool,
     app: AppHandle,
-    sessions: State<'_, SessionManager>,
-    ptys: State<'_, PtyManager>,
 ) -> Result<runtime_preferences::RuntimePreferences, String> {
-    let preferences = runtime_preferences::set_enabled(kind, enabled, || {
-        for record in sessions.list().into_iter().chain(sessions.list_archived()) {
-            if runtime_preferences::session_runtime(&record)? == Some(kind)
-                && record.pty_id.is_some_and(|pty_id| ptys.is_running(pty_id))
-            {
-                return Ok(true);
+    blocking_command(move || {
+        let sessions = app.state::<SessionManager>();
+        let ptys = app.state::<PtyManager>();
+        let preferences = runtime_preferences::set_enabled(kind, enabled, || {
+            let attached = sessions.with_records(|records| records.iter()
+                .filter(|record| record.pty_id.is_some()).cloned().collect::<Vec<_>>());
+            for record in attached {
+                if runtime_preferences::session_runtime(&record)? == Some(kind)
+                    && record.pty_id.is_some_and(|pty_id| ptys.is_running(pty_id))
+                {
+                    return Ok(true);
+                }
             }
-        }
-        Ok(false)
-    })
-    .map_err(to_err)?;
-    app.emit("runtime-preferences-changed", &preferences)
+            Ok(false)
+        })
         .map_err(to_err)?;
-    Ok(preferences)
+        app.emit("runtime-preferences-changed", &preferences)
+            .map_err(to_err)?;
+        Ok(preferences)
+    }).await
 }
 
 /// 把首轮对话完成后的摘要请求派发给后台任务，用会话自己的 provider 生成标题。
@@ -278,8 +284,20 @@ struct NotificationOverlayPayload {
 
 #[derive(Default)]
 struct NotificationOverlayState {
-    current: std::sync::Mutex<Option<NotificationOverlayPayload>>,
+    // Serialize creation, positioning and dismissal without blocking the UI
+    // thread while a second command waits for the single overlay window.
+    current: tokio::sync::Mutex<Option<NotificationOverlayPayload>>,
     revision: AtomicU64,
+}
+
+impl NotificationOverlayState {
+    async fn for_revision(
+        &self,
+        revision: u64,
+    ) -> Option<tokio::sync::MutexGuard<'_, Option<NotificationOverlayPayload>>> {
+        let current = self.current.lock().await;
+        (current.as_ref()?.revision == revision).then_some(current)
+    }
 }
 
 fn position_notification_window(window: &tauri::WebviewWindow) -> Result<(), String> {
@@ -328,6 +346,7 @@ async fn show_notification_overlay(
     body: String,
     url: Option<String>,
 ) -> Result<bool, String> {
+    let mut current = state.current.lock().await;
     let revision = state.revision.fetch_add(1, Ordering::AcqRel) + 1;
     let payload = NotificationOverlayPayload {
         title,
@@ -335,7 +354,7 @@ async fn show_notification_overlay(
         url,
         revision,
     };
-    *state.current.lock().map_err(to_err)? = Some(payload.clone());
+    *current = Some(payload.clone());
 
     if let Some(window) = app.get_webview_window(NOTIFICATION_WINDOW_LABEL) {
         window
@@ -377,18 +396,19 @@ async fn show_notification_overlay(
 }
 
 #[tauri::command]
-fn notification_overlay_current(
+async fn notification_overlay_current(
     state: State<'_, NotificationOverlayState>,
 ) -> Result<Option<NotificationOverlayPayload>, String> {
-    state
-        .current
-        .lock()
-        .map(|value| value.clone())
-        .map_err(to_err)
+    Ok(state.current.lock().await.clone())
 }
 
 #[tauri::command]
-fn notification_overlay_ready(app: AppHandle) -> Result<(), String> {
+async fn notification_overlay_ready(
+    app: AppHandle,
+    state: State<'_, NotificationOverlayState>,
+    revision: u64,
+) -> Result<(), String> {
+    let Some(_current) = state.for_revision(revision).await else { return Ok(()); };
     if let Some(window) = app.get_webview_window(NOTIFICATION_WINDOW_LABEL) {
         position_notification_window(&window)?;
         window.show().map_err(to_err)?;
@@ -397,14 +417,16 @@ fn notification_overlay_ready(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn close_notification_overlay(
+async fn close_notification_overlay(
     app: AppHandle,
     state: State<'_, NotificationOverlayState>,
+    revision: u64,
 ) -> Result<(), String> {
-    *state.current.lock().map_err(to_err)? = None;
+    let Some(mut current) = state.for_revision(revision).await else { return Ok(()); };
     if let Some(window) = app.get_webview_window(NOTIFICATION_WINDOW_LABEL) {
         window.close().map_err(to_err)?;
     }
+    *current = None;
     Ok(())
 }
 
@@ -436,12 +458,12 @@ async fn notification_history_list(
 #[tauri::command]
 async fn notification_history_append(
     record: NotificationHistoryRecord,
+    include_history: Option<bool>,
     state: State<'_, NotificationHistoryStore>,
-) -> Result<Vec<NotificationHistoryRecord>, String> {
+) -> Result<Option<Vec<NotificationHistoryRecord>>, String> {
     let state = state.inner().clone();
     blocking_command(move || {
-        state.append(&record).map_err(to_err)?;
-        state.list().map_err(to_err)
+        state.append_for_client(&record, include_history.unwrap_or(true)).map_err(to_err)
     }).await
 }
 
@@ -477,14 +499,16 @@ async fn notification_history_clear(state: State<'_, NotificationHistoryStore>) 
 }
 
 #[tauri::command]
-fn send_windows_unpacked_notification(
+async fn send_windows_unpacked_notification(
     title: String,
     body: String,
     system_sound: bool,
 ) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
-        return windows_notification::send_if_unpacked(&title, &body, system_sound).map_err(to_err);
+        blocking_command(move || {
+            windows_notification::send_if_unpacked(&title, &body, system_sound).map_err(to_err)
+        }).await
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -495,31 +519,37 @@ fn send_windows_unpacked_notification(
 // ---- 项目（会话分组） ----
 
 #[tauri::command]
-fn list_projects() -> Result<Vec<Project>, String> {
-    projects::list().map_err(to_err)
+async fn list_projects() -> Result<Vec<Project>, String> {
+    blocking_command(move || projects::list().map_err(to_err)).await
 }
 
 #[tauri::command]
-fn create_project(name: Option<String>, path: String) -> Result<Project, String> {
-    projects::create(name.as_deref(), &path).map_err(to_err)
+async fn create_project(name: Option<String>, path: String) -> Result<Project, String> {
+    blocking_command(move || projects::create(name.as_deref(), &path).map_err(to_err)).await
 }
 
 #[tauri::command]
-fn update_project(
+async fn update_project(
     id: String,
     name: Option<String>,
     badge_color: Option<String>,
 ) -> Result<Project, String> {
-    projects::update(&id, name.as_deref(), badge_color.as_deref()).map_err(to_err)
+    blocking_command(move || projects::update(&id, name.as_deref(), badge_color.as_deref()).map_err(to_err)).await
 }
 
 /// 删除项目只解除分组：项目下的会话保留并回到未分组。
 #[tauri::command]
-fn delete_project(id: String, session_state: State<'_, SessionManager>,
-    services: State<'_, project_preview::LocalProjectServices>) -> Result<(), String> {
-    services.delete(&id).map_err(to_err)?;
-    session_state.clear_project(&id).map_err(to_err)?;
-    Ok(())
+async fn delete_project(
+    id: String,
+    app: AppHandle,
+) -> Result<(), String> {
+    blocking_command(move || {
+        let session_state = app.state::<SessionManager>();
+        let services = app.state::<project_preview::LocalProjectServices>();
+        services.delete(&id).map_err(to_err)?;
+        session_state.clear_project(&id).map_err(to_err)?;
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
@@ -564,12 +594,12 @@ async fn local_project_service_statuses(
 // ---- AI 创作工作台（独立于现有会话分组项目） ----
 
 #[tauri::command]
-fn list_launch_presets() -> Result<Vec<LaunchPreset>, String> {
-    presets::list().map_err(to_err)
+async fn list_launch_presets() -> Result<Vec<LaunchPreset>, String> {
+    blocking_command(move || presets::list().map_err(to_err)).await
 }
 
 #[tauri::command]
-fn create_launch_preset(
+async fn create_launch_preset(
     name: String,
     provider_id: String,
     cwds: Vec<String>,
@@ -578,36 +608,40 @@ fn create_launch_preset(
     use_worktree: bool,
     initial_prompt: Option<String>,
 ) -> Result<LaunchPreset, String> {
-    presets::create(presets::NewPreset {
-        name,
-        provider_id,
-        cwds,
-        yolo,
-        auto_mode,
-        use_worktree,
-        initial_prompt,
-    })
-    .map_err(to_err)
+    blocking_command(move || {
+        presets::create(presets::NewPreset {
+            name,
+            provider_id,
+            cwds,
+            yolo,
+            auto_mode,
+            use_worktree,
+            initial_prompt,
+        })
+        .map_err(to_err)
+    }).await
 }
 
 #[tauri::command]
-fn delete_launch_preset(id: String) -> Result<(), String> {
-    presets::delete(&id).map_err(to_err)
+async fn delete_launch_preset(id: String) -> Result<(), String> {
+    blocking_command(move || presets::delete(&id).map_err(to_err)).await
 }
 
 // ---- API key（keychain） ----
 // ---- claude 路径 ----
 
 #[tauri::command]
-fn claude_path() -> Result<String, String> {
-    launcher::resolve_claude()
-        .map(|p| p.display().to_string())
-        .map_err(to_err)
+async fn claude_path() -> Result<String, String> {
+    blocking_command(move || {
+        launcher::resolve_claude()
+            .map(|p| p.display().to_string())
+            .map_err(to_err)
+    }).await
 }
 
 #[tauri::command]
-fn paste_clipboard_image(app: AppHandle) -> Result<Option<String>, String> {
-    clipboard_image::write_clipboard_image_to_temp(&app).map_err(to_err)
+async fn paste_clipboard_image(app: AppHandle) -> Result<Option<String>, String> {
+    blocking_command(move || clipboard_image::write_clipboard_image_to_temp(&app).map_err(to_err)).await
 }
 
 #[tauri::command]
@@ -630,16 +664,16 @@ async fn terminal_clipboard_preview(app: AppHandle, sequence: Option<u32>) -> Re
 
 /// 剪贴板 CF_HDROP 文件列表（资源管理器复制的原始文件路径），供聊天输入框粘贴附件直引。
 #[tauri::command]
-fn clipboard_file_paths() -> Vec<String> {
-    clipboard_image::clipboard_file_paths()
+async fn clipboard_file_paths() -> Result<Vec<String>, String> {
+    blocking_command(|| Ok(clipboard_image::clipboard_file_paths())).await
 }
 
 /// WebView 粘贴/拖放给出的文件字节兜底落盘：系统剪贴板直读不可用时由前端整包传入。
 #[tauri::command]
-fn write_pasted_files_to_temp(
+async fn write_pasted_files_to_temp(
     files: Vec<clipboard_image::PastedFilePayload>,
 ) -> Result<Vec<String>, String> {
-    clipboard_image::write_pasted_files_to_temp(files).map_err(to_err)
+    blocking_command(move || clipboard_image::write_pasted_files_to_temp(files).map_err(to_err)).await
 }
 
 // The optional quota database must not prevent the workspace from opening.
@@ -767,7 +801,7 @@ async fn runtime_check_updates() -> Result<Vec<RuntimeProbe>, String> {
 #[tauri::command]
 async fn runtime_upgrade(kind: AgentRuntimeKind) -> Result<RuntimeUpgradeReceipt, String> {
     if cfg!(windows) && matches!(kind, AgentRuntimeKind::ClaudeCode | AgentRuntimeKind::Codex | AgentRuntimeKind::OpenCode | AgentRuntimeKind::KimiCode | AgentRuntimeKind::Pi) {
-        let started = runtime_installation::start(kind)?;
+        let started = runtime_install_start(kind).await?;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             let job = runtime_installation::status(kind).filter(|job| job.id == started.id).ok_or("安装状态丢失")?;
@@ -795,13 +829,17 @@ async fn runtime_set_zcode_cli_path(path: Option<std::path::PathBuf>) -> Result<
 #[tauri::command]
 async fn runtime_install_latest_version(kind: AgentRuntimeKind) -> Result<String, String> { runtime_installation::latest_version(kind).await }
 #[tauri::command]
-fn runtime_install_start(kind: AgentRuntimeKind) -> Result<runtime_installation::InstallJob, String> { runtime_installation::start(kind) }
+async fn runtime_install_start(kind: AgentRuntimeKind) -> Result<runtime_installation::InstallJob, String> {
+    blocking_command(move || runtime_installation::start(kind)).await
+}
 #[tauri::command]
 fn runtime_install_status(kind: AgentRuntimeKind) -> Option<runtime_installation::InstallJob> { runtime_installation::status(kind) }
 #[tauri::command]
 fn runtime_install_cancel(id: String) -> Result<(), String> { runtime_installation::cancel(&id) }
 #[tauri::command]
-fn runtime_open_login(kind: AgentRuntimeKind) -> Result<(), String> { runtime_installation::open_login(kind) }
+async fn runtime_open_login(kind: AgentRuntimeKind) -> Result<(), String> {
+    blocking_command(move || runtime_installation::open_login(kind)).await
+}
 
 #[tauri::command]
 async fn workspace_list_directory(
@@ -1294,24 +1332,26 @@ async fn roundtable_telemetry(
 }
 
 #[tauri::command]
-fn workspace_media_path(
+async fn workspace_media_path(
     app: AppHandle,
     root: String,
     relative_path: String,
 ) -> Result<String, String> {
-    let relative_path = if std::path::Path::new(&relative_path).is_absolute() {
-        workspace_files::resolve_terminal_file(&root, &relative_path).map_err(to_err)?.relative_path
-    } else {
-        relative_path
-    };
-    let path = workspace_files::resolve_path(&root, &relative_path).map_err(to_err)?;
-    if !path.is_file() {
-        return Err("目标不是文件".into());
-    }
-    app.asset_protocol_scope()
-        .allow_file(&path)
-        .map_err(to_err)?;
-    Ok(path.display().to_string())
+    blocking_command(move || {
+        let relative_path = if std::path::Path::new(&relative_path).is_absolute() {
+            workspace_files::resolve_terminal_file(&root, &relative_path).map_err(to_err)?.relative_path
+        } else {
+            relative_path
+        };
+        let path = workspace_files::resolve_path(&root, &relative_path).map_err(to_err)?;
+        if !path.is_file() {
+            return Err("目标不是文件".into());
+        }
+        app.asset_protocol_scope()
+            .allow_file(&path)
+            .map_err(to_err)?;
+        Ok(path.display().to_string())
+    }).await
 }
 
 #[tauri::command]
@@ -1322,9 +1362,11 @@ async fn workspace_spreadsheet_preview(
 }
 
 #[tauri::command]
-fn workspace_open_path(root: String, relative_path: String) -> Result<(), String> {
-    let path = workspace_files::resolve_path(&root, &relative_path).map_err(to_err)?;
-    tauri_plugin_opener::open_path(path, None::<&str>).map_err(to_err)
+async fn workspace_open_path(root: String, relative_path: String) -> Result<(), String> {
+    blocking_command(move || {
+        let path = workspace_files::resolve_path(&root, &relative_path).map_err(to_err)?;
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(to_err)
+    }).await
 }
 
 #[tauri::command]
@@ -1340,9 +1382,11 @@ async fn workspace_write_text(
 }
 
 #[tauri::command]
-fn workspace_reveal_path(root: String, relative_path: String) -> Result<(), String> {
-    let path = workspace_files::resolve_path(&root, &relative_path).map_err(to_err)?;
-    tauri_plugin_opener::reveal_item_in_dir(path).map_err(to_err)
+async fn workspace_reveal_path(root: String, relative_path: String) -> Result<(), String> {
+    blocking_command(move || {
+        let path = workspace_files::resolve_path(&root, &relative_path).map_err(to_err)?;
+        tauri_plugin_opener::reveal_item_in_dir(path).map_err(to_err)
+    }).await
 }
 
 // ---- 终端会话 ----
@@ -1452,10 +1496,8 @@ async fn skill_center_snapshot(app: AppHandle) -> Result<SkillCenterSnapshot, St
 }
 
 #[tauri::command]
-fn skill_center_update_checks(
-    state: State<'_, SkillCenter>,
-) -> Result<Vec<skill_center::SkillUpdateCheck>, String> {
-    state.update_checks().map_err(to_err)
+async fn skill_center_update_checks(app: AppHandle) -> Result<Vec<skill_center::SkillUpdateCheck>, String> {
+    blocking_command(move || app.state::<SkillCenter>().update_checks().map_err(to_err)).await
 }
 
 #[tauri::command]
@@ -1479,11 +1521,8 @@ async fn skill_center_check_updates(
 }
 
 #[tauri::command]
-fn skill_center_versions(
-    state: State<'_, SkillCenter>,
-    skill_id: String,
-) -> Result<Vec<skill_center::SkillVersionInfo>, String> {
-    state.versions(&skill_id).map_err(to_err)
+async fn skill_center_versions(skill_id: String, app: AppHandle) -> Result<Vec<skill_center::SkillVersionInfo>, String> {
+    blocking_command(move || app.state::<SkillCenter>().versions(&skill_id).map_err(to_err)).await
 }
 
 #[tauri::command]
@@ -1544,26 +1583,18 @@ async fn skill_center_import(
     }).await
 }
 #[tauri::command]
-fn skill_center_market_repositories(
-    state: State<'_, SkillCenter>,
-) -> Result<Vec<SkillMarketRepository>, String> {
-    state.list_market_repositories().map_err(to_err)
+async fn skill_center_market_repositories(app: AppHandle) -> Result<Vec<SkillMarketRepository>, String> {
+    blocking_command(move || app.state::<SkillCenter>().list_market_repositories().map_err(to_err)).await
 }
 
 #[tauri::command]
-fn skill_center_market_repository_save(
-    input: SaveSkillMarketRepositoryInput,
-    state: State<'_, SkillCenter>,
-) -> Result<SkillMarketRepository, String> {
-    state.save_market_repository(input).map_err(to_err)
+async fn skill_center_market_repository_save(input: SaveSkillMarketRepositoryInput, app: AppHandle) -> Result<SkillMarketRepository, String> {
+    blocking_command(move || app.state::<SkillCenter>().save_market_repository(input).map_err(to_err)).await
 }
 
 #[tauri::command]
-fn skill_center_market_repository_delete(
-    id: String,
-    state: State<'_, SkillCenter>,
-) -> Result<(), String> {
-    state.delete_market_repository(&id).map_err(to_err)
+async fn skill_center_market_repository_delete(id: String, app: AppHandle) -> Result<(), String> {
+    blocking_command(move || app.state::<SkillCenter>().delete_market_repository(&id).map_err(to_err)).await
 }
 
 #[tauri::command]
@@ -1601,12 +1632,12 @@ async fn skill_center_market_install(
 }
 
 #[tauri::command]
-fn skill_center_set_trust(
+async fn skill_center_set_trust(
     skill_id: String,
     trust_state: String,
-    state: State<'_, SkillCenter>,
+    app: AppHandle,
 ) -> Result<SkillAsset, String> {
-    state.set_trust(&skill_id, &trust_state).map_err(to_err)
+    blocking_command(move || app.state::<SkillCenter>().set_trust(&skill_id, &trust_state).map_err(to_err)).await
 }
 
 #[tauri::command]
@@ -1685,16 +1716,13 @@ async fn skill_center_undeploy_batch(
 }
 
 #[tauri::command]
-fn skill_center_save_set(
-    input: SaveSkillSetInput,
-    state: State<'_, SkillCenter>,
-) -> Result<SkillSet, String> {
-    state.save_skill_set(input).map_err(to_err)
+async fn skill_center_save_set(input: SaveSkillSetInput, app: AppHandle) -> Result<SkillSet, String> {
+    blocking_command(move || app.state::<SkillCenter>().save_skill_set(input).map_err(to_err)).await
 }
 
 #[tauri::command]
-fn skill_center_delete_set(id: String, state: State<'_, SkillCenter>) -> Result<(), String> {
-    state.delete_skill_set(&id).map_err(to_err)
+async fn skill_center_delete_set(id: String, app: AppHandle) -> Result<(), String> {
+    blocking_command(move || app.state::<SkillCenter>().delete_skill_set(&id).map_err(to_err)).await
 }
 
 #[tauri::command]
@@ -1710,13 +1738,13 @@ async fn skill_center_apply_set(
 }
 
 #[tauri::command]
-fn git_settings_get() -> Result<GitSettings, String> {
-    git_source_control::load_settings().map_err(to_err)
+async fn git_settings_get() -> Result<GitSettings, String> {
+    blocking_command(move || git_source_control::load_settings().map_err(to_err)).await
 }
 
 #[tauri::command]
-fn git_settings_save(settings: GitSettings) -> Result<GitSettings, String> {
-    git_source_control::save_settings(settings).map_err(to_err)
+async fn git_settings_save(settings: GitSettings) -> Result<GitSettings, String> {
+    blocking_command(move || git_source_control::save_settings(settings).map_err(to_err)).await
 }
 
 #[tauri::command]
@@ -2172,31 +2200,34 @@ fn launch_multi(
 }
 
 #[tauri::command]
-fn launch_terminal(
+async fn launch_terminal(
     shell: TerminalShell,
     cwd: Option<String>,
     project_id: Option<String>,
-    pty_state: State<'_, PtyManager>,
-    session_state: State<'_, SessionManager>,
+    app: AppHandle,
 ) -> Result<SessionRecord, String> {
-    let cwd = runtime_project_cwd(cwd, project_id.as_deref(), |id| projects::get(id).map_err(to_err))?;
-    let record = session_state
-        .create_terminal(NewTerminalSession {
-            shell,
-            cwd,
-            project_id,
-        })
-        .map_err(to_err)?;
-    let lifecycle = session_state.lifecycle_lock(&record.id);
-    let _guard = lifecycle.lock().unwrap();
-    let record = session_state.get(&record.id).ok_or_else(|| "会话已删除".to_string())?;
-    match open_terminal_session(&record, &pty_state, &session_state) {
-        Ok(started) => Ok(started),
-        Err(error) => {
-            let _ = session_state.mark_error(&record.id, error.clone());
-            Err(error)
+    blocking_command(move || {
+        let pty_state = app.state::<PtyManager>().admitted().map_err(to_err)?;
+        let session_state = app.state::<SessionManager>();
+        let cwd = runtime_project_cwd(cwd, project_id.as_deref(), |id| projects::get(id).map_err(to_err))?;
+        let record = session_state
+            .create_terminal(NewTerminalSession {
+                shell,
+                cwd,
+                project_id,
+            })
+            .map_err(to_err)?;
+        let lifecycle = session_state.lifecycle_lock(&record.id);
+        let _guard = lifecycle.lock().unwrap();
+        let record = session_state.get(&record.id).ok_or_else(|| "会话已删除".to_string())?;
+        match open_terminal_session(&record, &pty_state, &session_state) {
+            Ok(started) => Ok(started),
+            Err(error) => {
+                let _ = session_state.mark_error(&record.id, error.clone());
+                Err(error)
+            }
         }
-    }
+    }).await
 }
 
 fn runtime_project_cwd(
@@ -2290,12 +2321,30 @@ async fn list_archived_sessions(
     }).await
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SessionSnapshot {
+    All(Vec<SessionRecord>),
+    Versioned { version: u64, sessions: Option<Vec<SessionRecord>> },
+}
+
 #[tauri::command]
-async fn session_snapshot(app: AppHandle, state: State<'_, SessionManager>) -> Result<Vec<SessionRecord>, String> {
+async fn session_snapshot(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    known_version: Option<u64>,
+) -> Result<SessionSnapshot, String> {
     let state = state.inner().clone();
     blocking_command(move || {
         flush_title_summaries(&app, &state);
-        Ok(state.list())
+        // Direct readers (quick commands, runtime management) expect a list.
+        // The periodic reader shares the same exact snapshot as pty_poll_all.
+        let Some(version) = known_version else { return Ok(SessionSnapshot::All(state.list())) };
+        let snapshot = poll_session_records(&app, &state);
+        Ok(SessionSnapshot::Versioned {
+            version: snapshot.version,
+            sessions: snapshot.for_client(Some(version)),
+        })
     }).await
 }
 
@@ -2422,25 +2471,25 @@ async fn resume_session(
 }
 
 #[tauri::command]
-fn rename_session(
+async fn rename_session(
     session_id: String,
     title: String,
-    state: State<'_, SessionManager>,
+    app: AppHandle,
 ) -> Result<SessionRecord, String> {
-    state.rename(&session_id, &title).map_err(to_err)
+    blocking_command(move || app.state::<SessionManager>().rename(&session_id, &title).map_err(to_err)).await
 }
 
 #[tauri::command]
-fn stop_session(
-    session_id: String,
-    pty_state: State<'_, PtyManager>,
-    session_state: State<'_, SessionManager>,
-    action_queue: State<'_, SessionActionQueue>,
-) -> Result<SessionRecord, String> {
-    let lifecycle = session_state.lifecycle_lock(&session_id);
-    let _lifecycle = lifecycle.lock().unwrap();
-    detach_session_runtime(&session_id, &pty_state, &session_state, &action_queue)?;
-    session_state.mark_stopped(&session_id).map_err(to_err)
+async fn stop_session(session_id: String, app: AppHandle) -> Result<SessionRecord, String> {
+    blocking_command(move || {
+        let pty_state = app.state::<PtyManager>();
+        let session_state = app.state::<SessionManager>();
+        let action_queue = app.state::<SessionActionQueue>();
+        let lifecycle = session_state.lifecycle_lock(&session_id);
+        let _lifecycle = lifecycle.lock().unwrap();
+        detach_session_runtime(&session_id, &pty_state, &session_state, &action_queue)?;
+        session_state.mark_stopped(&session_id).map_err(to_err)
+    }).await
 }
 
 #[tauri::command(async)]
@@ -2465,13 +2514,13 @@ fn archive_session(
 }
 
 #[tauri::command]
-fn restore_archived_session(
-    session_id: String,
-    session_state: State<'_, SessionManager>,
-) -> Result<SessionRecord, String> {
-    let lifecycle = session_state.lifecycle_lock(&session_id);
-    let _guard = lifecycle.lock().unwrap();
-    session_state.restore(&session_id).map_err(to_err)
+async fn restore_archived_session(session_id: String, app: AppHandle) -> Result<SessionRecord, String> {
+    blocking_command(move || {
+        let session_state = app.state::<SessionManager>();
+        let lifecycle = session_state.lifecycle_lock(&session_id);
+        let _guard = lifecycle.lock().unwrap();
+        session_state.restore(&session_id).map_err(to_err)
+    }).await
 }
 
 #[tauri::command(async)]
@@ -2617,14 +2666,22 @@ fn ensure_session_message_target(target: &SessionRecord) -> Result<(), String> {
 /// 时间型自动化出列执行。pty_poll_all 主循环会调用；另外由独立的
 /// automation_tick 心跳驱动——没有终端会话时主轮询不跑，调度器不会停摆。
 #[tauri::command]
-fn submit_session_prompt(session_id: String, text: String, sessions: State<'_, SessionManager>, queue: State<'_, SessionActionQueue>) -> Result<(), String> {
-    if text.trim().is_empty() || text.chars().count() > 32_000 { return Err("指令不能为空且最多 32000 字".into()); }
-    let lock = sessions.lifecycle_lock(&session_id);
-    let _guard = lock.lock().unwrap();
-    let target = sessions.get(&session_id).ok_or("目标会话不存在")?;
-    ensure_session_message_target(&target)?;
-    if target.pty_id.is_none() { return Err("请先启动终端会话".into()); }
-    queue.enqueue_messages_durable(vec![(session_id, QueuedMessage::new(text))]).map_err(to_err)
+async fn submit_session_prompt(
+    session_id: String,
+    text: String,
+    app: AppHandle,
+) -> Result<(), String> {
+    blocking_command(move || {
+        let sessions = app.state::<SessionManager>();
+        let queue = app.state::<SessionActionQueue>();
+        if text.trim().is_empty() || text.chars().count() > 32_000 { return Err("指令不能为空且最多 32000 字".into()); }
+        let lock = sessions.lifecycle_lock(&session_id);
+        let _guard = lock.lock().unwrap();
+        let target = sessions.get(&session_id).ok_or("目标会话不存在")?;
+        ensure_session_message_target(&target)?;
+        if target.pty_id.is_none() { return Err("请先启动终端会话".into()); }
+        queue.enqueue_messages_durable(vec![(session_id, QueuedMessage::new(text))]).map_err(to_err)
+    }).await
 }
 
 fn busy_automation_ids(automations: &AutomationManager, sessions: &SessionManager, queue: &SessionActionQueue) -> HashSet<String> {
@@ -2969,8 +3026,8 @@ fn stop_automation_run(id: String, run_id: String, state: State<'_, AutomationMa
 }
 
 #[tauri::command]
-fn list_automations(state: State<'_, AutomationManager>) -> Vec<Automation> {
-    state.list()
+async fn list_automations(app: AppHandle) -> Result<Vec<Automation>, String> {
+    blocking_command(move || Ok(app.state::<AutomationManager>().list())).await
 }
 
 #[tauri::command(async)]
@@ -2981,12 +3038,12 @@ fn acknowledge_automation_run(id:String,run_id:String,confirmed:bool,state:State
 }
 
 #[tauri::command]
-fn create_automation(
-    input: NewAutomation,
-    session_state: State<'_, SessionManager>,
-    automation_state: State<'_, AutomationManager>,
-) -> Result<Automation, String> {
-    create_automation_inner(input, &session_state, &automation_state)
+async fn create_automation(input: NewAutomation, app: AppHandle) -> Result<Automation, String> {
+    blocking_command(move || {
+        let session_state = app.state::<SessionManager>();
+        let automation_state = app.state::<AutomationManager>();
+        create_automation_inner(input, &session_state, &automation_state)
+    }).await
 }
 
 fn create_automation_inner(input: NewAutomation, session_state: &SessionManager, automation_state: &AutomationManager) -> Result<Automation, String> {
@@ -2994,13 +3051,16 @@ fn create_automation_inner(input: NewAutomation, session_state: &SessionManager,
 }
 
 #[tauri::command]
-fn update_automation(
+async fn update_automation(
     id: String,
     input: NewAutomation,
-    session_state: State<'_, SessionManager>,
-    automation_state: State<'_, AutomationManager>,
+    app: AppHandle,
 ) -> Result<Automation, String> {
-    save_automation_inner(Some(&id), input, &session_state, &automation_state)
+    blocking_command(move || {
+        let session_state = app.state::<SessionManager>();
+        let automation_state = app.state::<AutomationManager>();
+        save_automation_inner(Some(&id), input, &session_state, &automation_state)
+    }).await
 }
 
 fn save_automation_inner(id: Option<&str>, input: NewAutomation, session_state: &SessionManager, automation_state: &AutomationManager) -> Result<Automation, String> {
@@ -3039,25 +3099,28 @@ fn save_automation_inner(id: Option<&str>, input: NewAutomation, session_state: 
  }
 
 #[tauri::command]
-fn set_automation_enabled(
+async fn set_automation_enabled(
     id: String,
     enabled: bool,
-    state: State<'_, AutomationManager>,
+    app: AppHandle,
 ) -> Result<Automation, String> {
-    state
-        .set_enabled(&id, enabled, automation::now_millis())
-        .map_err(to_err)
+    blocking_command(move || {
+        let state = app.state::<AutomationManager>();
+        state
+            .set_enabled(&id, enabled, automation::now_millis())
+            .map_err(to_err)
+    }).await
 }
 
 #[tauri::command]
-fn delete_automation(id: String, state: State<'_, AutomationManager>) -> Result<(), String> {
-    state.delete(&id).map_err(to_err)
+async fn delete_automation(id: String, app: AppHandle) -> Result<(), String> {
+    blocking_command(move || app.state::<AutomationManager>().delete(&id).map_err(to_err)).await
 }
 
 /// cron 高级模式的实时预览：返回接下来 3 个触发点（毫秒），非法表达式报错。
 #[tauri::command]
-fn preview_cron_trigger(expr: String) -> Result<Vec<u64>, String> {
-    automation::cron_next_runs(&expr, automation::now_millis(), 3).map_err(to_err)
+async fn preview_cron_trigger(expr: String) -> Result<Vec<u64>, String> {
+    blocking_command(move || automation::cron_next_runs(&expr, automation::now_millis(), 3).map_err(to_err)).await
 }
 
 #[derive(Serialize)]
@@ -3152,6 +3215,11 @@ impl PollSessions {
     }
 }
 
+fn poll_session_records(app: &AppHandle, session_state: &SessionManager) -> PollSessions {
+    let cache = app.state::<std::sync::Mutex<PollSessions>>();
+    session_state.with_records(|records| cache.lock().unwrap().refresh(records))
+}
+
 fn mark_interactive_runtime_prompts(
     chunks: &std::collections::HashMap<u32, pty::PtyChunk>,
     session_state: &SessionManager,
@@ -3236,8 +3304,7 @@ fn poll_terminals(app: &AppHandle, known_version: Option<u64>) -> Result<PollRes
     // 文本已投递的会话补发提交回车（延迟到达的在本轮生效）。
     action_queue.flush_pending_submits(&session_state, &pty_state);
     session_state.flush_peer_receipts();
-    let cache = app.state::<std::sync::Mutex<PollSessions>>();
-    let snapshot = session_state.with_records(|records| cache.lock().unwrap().refresh(records));
+    let snapshot = poll_session_records(app, &session_state);
     let sessions = &snapshot.records;
     let working_cli_pty_ids = session_state.working_cli_pty_ids(sessions);
     let communication_deliveries = action_queue.take_communication_deliveries();
@@ -3264,32 +3331,48 @@ fn poll_terminals(app: &AppHandle, known_version: Option<u64>) -> Result<PollRes
 }
 
 #[tauri::command]
-fn pty_input(
+async fn pty_input(
     session_id: u32,
     bytes: Vec<u8>,
-    pty_state: State<'_, PtyManager>,
-    session_state: State<'_, SessionManager>,
-    action_queue: State<'_, SessionActionQueue>,
+    app: AppHandle,
 ) -> Result<(), String> {
-    // PermissionRequest 的 hook 文件一定先于终端中的确认操作产生。先摄取它，
-    // 避免极快确认时出现“先恢复 running，下一轮又被旧 waiting 事件覆盖”的竞态。
-    session_state.ingest_events().map_err(to_err)?;
-    let record = active_pty_session(&session_state, session_id);
+    blocking_command(move || {
+        let pty_state = app.state::<PtyManager>();
+        let session_state = app.state::<SessionManager>();
+        let action_queue = app.state::<SessionActionQueue>();
+        write_terminal_input(&session_state, &action_queue, session_id, &bytes, || {
+            pty_state.write(session_id, &bytes).map_err(to_err)
+        })
+    }).await
+}
+
+fn write_terminal_input(
+    sessions: &SessionManager,
+    queue: &SessionActionQueue,
+    pty_id: u32,
+    bytes: &[u8],
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let submit = terminal_input_is_submit(bytes);
+    // Background polling ingests hooks. Only a submission can acknowledge a
+    // prompt, so drain earlier permission events before Enter, not every byte.
+    if submit {
+        sessions.ingest_events().map_err(to_err)?;
+    }
+    let record = active_pty_session(sessions, pty_id);
     if let Some(record) = record.as_ref() {
         runtime_preferences::ensure_session_available(record).map_err(to_err)?;
     }
-    pty_state.write(session_id, &bytes).map_err(to_err)?;
-    if terminal_input_is_submit(&bytes) {
-        if let Some(record) = record.as_ref() {
-            if record.status == SessionStatus::Waiting || session_state.runtime_prompt_is_blocked(&record.id) {
-                action_queue.hold_pending_submit_for_blocker(&record.id);
+    write()?;
+    if submit {
+        if let Some(record) = record {
+            if record.status == SessionStatus::Waiting || sessions.runtime_prompt_is_blocked(&record.id) {
+                queue.hold_pending_submit_for_blocker(&record.id);
             } else {
-                action_queue.cancel_pending_submit(&record.id);
+                queue.cancel_pending_submit(&record.id);
             }
         }
-        session_state
-            .mark_terminal_submission(session_id)
-            .map_err(to_err)?;
+        sessions.mark_terminal_submission(pty_id).map_err(to_err)?;
     }
     Ok(())
 }
@@ -3307,25 +3390,29 @@ fn active_pty_session(sessions: &SessionManager, pty_id: u32) -> Option<SessionR
 }
 
 #[tauri::command]
-fn pty_resize(
+async fn pty_resize(
     session_id: u32,
     rows: u16,
     cols: u16,
-    state: State<'_, PtyManager>,
-    sessions: State<'_, SessionManager>,
+    app: AppHandle,
 ) -> Result<(), String> {
-    state.resize(session_id, rows, cols).map_err(to_err)?;
-    if let Some(session) = active_pty_session(&sessions, session_id) {
-        sessions.resize_runtime_prompt(&session.id, rows, cols);
-    }
-    Ok(())
+    blocking_command(move || {
+        let state = app.state::<PtyManager>();
+        let sessions = app.state::<SessionManager>();
+        state.resize(session_id, rows, cols).map_err(to_err)?;
+        if let Some(session) = active_pty_session(&sessions, session_id) {
+            sessions.resize_runtime_prompt(&session.id, rows, cols);
+        }
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
-fn list_approval_cards(
-    session_state: State<'_, SessionManager>,
-) -> Result<Vec<ApprovalCard>, String> {
-    Ok(collect_approval_cards(&session_state))
+async fn list_approval_cards(app: AppHandle) -> Result<Vec<ApprovalCard>, String> {
+    blocking_command(move || {
+        let session_state = app.state::<SessionManager>();
+        Ok(collect_approval_cards(&session_state))
+    }).await
 }
 
 fn respond_session_approval_inner(
@@ -3344,38 +3431,45 @@ fn respond_session_approval_inner(
 }
 
 #[tauri::command]
-fn respond_session_approval(
+async fn respond_session_approval(
     session_id: String,
     action: ApprovalDecision,
     expected_pty_id: u32,
     expected_waiting_since: u64,
-    pty_state: State<'_, PtyManager>,
-    session_state: State<'_, SessionManager>,
-    action_queue: State<'_, SessionActionQueue>,
+    app: AppHandle,
 ) -> Result<SessionRecord, String> {
-    respond_session_approval_inner(&session_id, action, expected_pty_id, expected_waiting_since, &pty_state, &session_state, &action_queue)
+    blocking_command(move || {
+        let pty_state = app.state::<PtyManager>();
+        let session_state = app.state::<SessionManager>();
+        let action_queue = app.state::<SessionActionQueue>();
+        respond_session_approval_inner(&session_id, action, expected_pty_id, expected_waiting_since, &pty_state, &session_state, &action_queue)
+    }).await
 }
 
 #[tauri::command]
-fn set_session_approval_policy(
+async fn set_session_approval_policy(
     session_id: String,
     policy: ApprovalPolicy,
-    session_state: State<'_, SessionManager>,
+    app: AppHandle,
 ) -> Result<SessionRecord, String> {
-    session_state
-        .set_approval_policy(&session_id, policy)
-        .map_err(to_err)
+    blocking_command(move || {
+        let session_state = app.state::<SessionManager>();
+        session_state
+            .set_approval_policy(&session_id, policy)
+            .map_err(to_err)
+    }).await
 }
 
 #[tauri::command]
-fn pty_kill_all(
-    pty_state: State<'_, PtyManager>,
-    session_state: State<'_, SessionManager>,
-    action_queue: State<'_, SessionActionQueue>,
-) -> Result<(), String> {
-    pty_state.kill_all().map_err(to_err)?;
-    action_queue.clear();
-    session_state.mark_all_stopped().map_err(to_err)
+async fn pty_kill_all(app: AppHandle) -> Result<(), String> {
+    blocking_command(move || {
+        let pty_state = app.state::<PtyManager>();
+        let session_state = app.state::<SessionManager>();
+        let action_queue = app.state::<SessionActionQueue>();
+        pty_state.kill_all().map_err(to_err)?;
+        action_queue.clear();
+        session_state.mark_all_stopped().map_err(to_err)
+    }).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3920,6 +4014,23 @@ mod terminal_launch_acceptance;
 #[cfg(test)]
 mod tests {
 
+    #[tokio::test]
+    async fn old_notification_commands_cannot_close_or_resurface_a_newer_notice() {
+        let state = super::NotificationOverlayState::default();
+        let mut updating = state.current.lock().await;
+        *updating = Some(super::NotificationOverlayPayload {
+            title: "latest".into(), body: String::new(), url: None, revision: 2,
+        });
+        let stale = state.for_revision(1);
+        drop(updating);
+        assert!(stale.await.is_none());
+        let mut active = state.for_revision(2).await.unwrap();
+        assert_eq!(active.as_ref().unwrap().title, "latest");
+        *active = None;
+        drop(active);
+        assert!(state.for_revision(2).await.is_none());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn audit_blocking_commands_leave_the_event_loop_responsive_and_preserve_errors() {
         let (release, wait) = std::sync::mpsc::channel();
@@ -4194,6 +4305,20 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let sessions = SessionManager::open_at(root.join("sessions.json"), root.join("events")).unwrap();
         (root, sessions)
+    }
+
+    #[test]
+    fn snapshot_wire_format_distinguishes_no_change_from_empty_and_direct_reads() {
+        let direct = SessionSnapshot::All(vec![]);
+        assert_eq!(serde_json::to_string(&direct).unwrap(), "[]");
+        let snapshot = PollSessions::default().refresh(&[]);
+        for (known, expected) in [(0, serde_json::json!([])), (snapshot.version, serde_json::Value::Null)] {
+            let response = SessionSnapshot::Versioned {
+                version: snapshot.version, sessions: snapshot.for_client(Some(known)),
+            };
+            assert_eq!(serde_json::to_value(response).unwrap(),
+                serde_json::json!({ "version": snapshot.version, "sessions": expected }));
+        }
     }
 
     #[test]
@@ -4989,6 +5114,68 @@ mod tests {
     fn only_closing_the_main_window_stops_managed_sessions() {
         assert!(should_stop_sessions_for_window("main"));
         assert!(!should_stop_sessions_for_window("control"));
+    }
+
+    #[test]
+    fn terminal_input_does_not_reparse_unrelated_hooks_on_each_key() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events");
+        let sessions = SessionManager::open_at(root.path().join("sessions.json"), events.clone()).unwrap();
+        let queue = SessionActionQueue::new();
+        for index in 0..50 {
+            let event = serde_json::json!({
+                "session_id": format!("other-instance-{index}"),
+                "hook_event_name": "Notification", "notification_type": "permission_prompt",
+            });
+            std::fs::write(events.join(format!("{index}.json")), event.to_string()).unwrap();
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..24 {
+            assert_eq!(sessions.ingest_events().unwrap(), 0);
+        }
+        let scan_time = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut writes = 0;
+        for _ in 0..24 {
+            write_terminal_input(&sessions, &queue, 42, b"x", || { writes += 1; Ok(()) }).unwrap();
+        }
+        eprintln!("24 keys, 50 other hooks: repeated scans {scan_time:?}, input handling {:?}", start.elapsed());
+        assert_eq!(writes, 24);
+        assert_eq!(std::fs::read_dir(events).unwrap().count(), 50);
+    }
+
+    #[test]
+    fn terminal_typing_preserves_hooks_and_enter_observes_them_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events");
+        let sessions = SessionManager::open_at(root.path().join("sessions.json"), events.clone()).unwrap();
+        let queue = SessionActionQueue::new();
+        let session = sessions.create(sessions::NewSession {
+            provider_id: "test".into(), provider_name: "test".into(), cwd: root.path().display().to_string(),
+            yolo: false, auto_mode: false, project_id: None,
+        }).unwrap();
+        sessions.attach_runtime(&session.id, 42).unwrap();
+        let prompt = events.join("waiting.json");
+        std::fs::write(&prompt, serde_json::json!({
+            "session_id": session.claude_session_id, "hook_event_name": "Notification",
+            "notification_type": "permission_prompt", "message": "fixture tool approval",
+        }).to_string()).unwrap();
+        for input in [b"x".as_slice(), b"\x1b[A", b"\x1b[200~a\nb\x1b[201~"] {
+            write_terminal_input(&sessions, &queue, 42, input, || Ok(())).unwrap();
+            assert!(prompt.exists(), "typing and paste must not scan the hook directory");
+        }
+        runtime_preferences::with_disabled_for_test(AgentRuntimeKind::ClaudeCode, || {
+            assert!(write_terminal_input(&sessions, &queue, 42, b"x", || panic!("disabled input")).is_err());
+        });
+        let failed = write_terminal_input(&sessions, &queue, 42, b"\r", || {
+            assert!(!prompt.exists());
+            assert_eq!(sessions.get(&session.id).unwrap().status, SessionStatus::Waiting);
+            Err("write failed".into())
+        });
+        assert_eq!(failed.unwrap_err(), "write failed");
+        assert_eq!(sessions.get(&session.id).unwrap().status, SessionStatus::Waiting);
+        write_terminal_input(&sessions, &queue, 42, b"\r", || Ok(())).unwrap();
+        assert_eq!(sessions.get(&session.id).unwrap().status, SessionStatus::Running);
     }
 
     #[test]

@@ -14,13 +14,31 @@ export function activeRun(run?: AutomationRun): boolean {
   return ["dispatching", "queued", "submitted", "received", "running", "waiting", "stopping", "unconfirmed"].includes(runStage(run));
 }
 export function currentRun(item: Automation): AutomationRun | undefined {
-  const runs = [...item.recentRuns].reverse().filter(r => runStage(r) !== "skipped");
-  return runs.find(activeRun) ?? runs[0];
+  let latest: AutomationRun | undefined;
+  for (let i = item.recentRuns.length - 1; i >= 0; --i) {
+    const run = item.recentRuns[i];
+    if (runStage(run) === "skipped") continue;
+    if (activeRun(run)) return run;
+    latest ??= run;
+  }
+  return latest;
+}
+function runGroup(item: Automation): Exclude<RunFilter, "all"> | undefined {
+  const stage = runStage(currentRun(item));
+  if (stage === "waiting" || stage === "unconfirmed") return "attention";
+  if (stage === "completed" || stage === "failed") return stage;
+  if (["dispatching", "queued", "submitted", "received", "running", "stopping"].includes(stage)) return "active";
 }
 export function matchesRunFilter(item: Automation, filter: RunFilter): boolean {
-  const stage = runStage(currentRun(item));
-  return filter === "all" || (filter === "active" ? ["dispatching", "queued", "submitted", "received", "running", "stopping"].includes(stage)
-    : filter === "attention" ? ["waiting", "unconfirmed"].includes(stage) : stage === filter);
+  return filter === "all" || runGroup(item) === filter;
+}
+export function groupAutomations(items: Automation[]): Record<RunFilter, Automation[]> {
+  const groups: Record<RunFilter, Automation[]> = { all: items, active: [], attention: [], completed: [], failed: [] };
+  for (const item of items) {
+    const group = runGroup(item);
+    if (group) groups[group].push(item);
+  }
+  return groups;
 }
 export function planState(item: Automation): string {
   if (!item.enabled) return item.consecutiveFailures >= item.maxConsecutiveFailures ? "计划已熔断" : "计划已暂停";

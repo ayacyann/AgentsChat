@@ -24,7 +24,8 @@ test("访问过的右侧面板保持挂载，关闭只隐藏外壳", () => {
 });
 
 test("侧栏只请求独立会话快照，不再轮询分离总控窗口", () => {
-  assert.match(sessionData, /invoke<SessionRecord\[\]>\("session_snapshot"\)/);
+  assert.match(sessionData, /invoke<SessionRecord\[\] \| \{ version: number; sessions: SessionRecord\[\] \| null \}>\(\s*"session_snapshot", \{ knownVersion:/);
+  assert.match(sessionData, /if \(Array\.isArray\(snapshot\)\)/);
   assert.doesNotMatch(sessionData, /is_control_window_open|take_control_dock_request/);
   assert.doesNotMatch(app, /ControlSidebar|MultiAgentWorkspace/);
 });

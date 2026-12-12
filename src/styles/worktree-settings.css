@@ -152,7 +152,7 @@
   color: var(--text-faint);
   text-align: left;
   cursor: pointer;
-  transition: color 140ms ease, background-color 140ms ease, padding-left 140ms ease;
+  transition: color var(--control-feedback) ease, background-color var(--control-feedback) ease, padding-left var(--control-feedback) ease;
 }
 
 .worktree-path-copy:hover {
@@ -186,7 +186,7 @@
   gap: 3px;
   font-size: 11px;
   opacity: 0;
-  transition: opacity 140ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 
 .worktree-path-copy:hover .worktree-copy-hint,
@@ -239,7 +239,7 @@
   border-bottom: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
   border-radius: 8px;
   background: transparent;
-  transition: background-color 140ms ease;
+  transition: background-color var(--control-feedback) ease;
 }
 
 .worktree-settings article.worktree-entry:hover {
@@ -274,7 +274,7 @@
 .worktree-settings article.worktree-entry > strong > svg {
   flex: none;
   color: var(--accent);
-  transition: color 160ms ease;
+  transition: color var(--control-feedback) ease;
 }
 
 .worktree-settings article.worktree-entry > strong > span {
@@ -380,7 +380,7 @@
 
 .worktree-lifecycle-summary svg {
   color: var(--text-dim);
-  transition: transform 150ms ease;
+  transition: transform var(--control-feedback) ease;
 }
 
 .worktree-lifecycle[open] > .worktree-lifecycle-summary svg {
@@ -428,7 +428,7 @@
   font: 12.5px var(--mono-font);
   outline: none;
   box-sizing: border-box;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: border-color var(--control-feedback) ease, box-shadow var(--control-feedback) ease;
 }
 
 .worktree-lifecycle-input {
@@ -465,7 +465,7 @@
   background: var(--bg-sunken);
   cursor: pointer;
   flex: none;
-  transition: background-color 150ms ease, border-color 150ms ease;
+  transition: background-color var(--control-feedback) ease, border-color var(--control-feedback) ease;
 }
 
 .worktree-toggle-checkbox::after {
@@ -477,7 +477,7 @@
   top: 2px;
   border-radius: 50%;
   background: var(--text-dim);
-  transition: transform 150ms ease, background-color 150ms ease;
+  transition: transform var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 
 .worktree-toggle-checkbox:checked {
@@ -532,7 +532,7 @@
 }
 
 .worktree-sub-details > summary svg {
-  transition: transform 150ms ease;
+  transition: transform var(--control-feedback) ease;
 }
 
 .worktree-sub-details[open] > summary svg {

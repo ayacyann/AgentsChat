@@ -1,8 +1,10 @@
 import { LocalizedErrorText } from "./LocalizedErrorText";
 import { useTranslation } from "../useInterfaceLanguage";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { EmptyState } from "./ui/EmptyState";
+import { DeferredRows } from "./ui/DeferredRows";
+import { GitDiffLines } from "./GitDiffLines";
 import { SettingsStyleMenu } from "./SettingsStyleMenu";
 import { useRuntimeAvailability } from "../runtimeAvailability";
 import {
@@ -102,9 +104,12 @@ const workspaceKey = (value: string) => {
 
 const changeSummary = (status: GitStatusSnapshot | null) => {
   if (!status) return "尚未读取";
-  const conflicts = status.entries.filter((entry) => entry.conflicted).length;
-  const staged = status.entries.filter((entry) => entry.staged).length;
-  const pending = status.entries.filter((entry) => entry.unstaged || entry.untracked).length;
+  let conflicts = 0, staged = 0, pending = 0;
+  for (const entry of status.entries) {
+    if (entry.conflicted) conflicts++;
+    if (entry.staged) staged++;
+    if (entry.unstaged || entry.untracked) pending++;
+  }
   if (conflicts) return `${conflicts} 个冲突`;
   if (pending) return `${pending} 个未提交`;
   if (staged) return `${staged} 个已暂存`;
@@ -119,14 +124,73 @@ const fileStats = (entry: { additions: number | null; deletions: number | null }
   </span>
 );
 
-const diffLineKind = (line: string) => {
-  if (line.startsWith("@@")) return "hunk";
-  if (line.startsWith("+++") || line.startsWith("---")) return "header";
-  if (line.startsWith("+")) return "addition";
-  if (line.startsWith("-")) return "deletion";
-  if (line.startsWith("diff ") || line.startsWith("index ")) return "meta";
-  return "context";
-};
+function containsDiff(status: GitStatusSnapshot, selection: DiffSelection) {
+  const { area, path } = selection;
+  if (area === "committed") return status.committedEntries.some(entry => entry.path === path);
+  return status.entries.some(entry => {
+    if (entry.path !== path) return false;
+    if (area === "staged") return entry.staged;
+    if (area === "untracked") return entry.untracked;
+    return entry.unstaged || entry.conflicted;
+  });
+}
+
+function GitActionMenu({ className, children }: { className?: string; children: ReactNode }) {
+  const root = useRef<HTMLDetailsElement>(null);
+
+  useLayoutEffect(() => {
+    const menu = root.current;
+    if (!menu) return;
+    const trigger = menu.querySelector("summary");
+    const sidebar = menu.closest(".git-source-sidebar");
+    const place = () => {
+      if (!trigger || !sidebar) return;
+      const bounds = sidebar.getBoundingClientRect();
+      const anchor = trigger.getBoundingClientRect();
+      const above = anchor.top - bounds.top;
+      const below = bounds.bottom - anchor.bottom;
+      menu.dataset.side = below >= above ? "below" : "above";
+      menu.style.setProperty("--git-menu-height", `${Math.max(0, Math.max(above, below) - 10)}px`);
+    };
+    const outside = (event: Event) => {
+      if (menu.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !menu.open) return;
+      event.preventDefault();
+      event.stopPropagation();
+      menu.open = false;
+      trigger?.focus({ preventScroll: true });
+    };
+    const observer = new ResizeObserver(place);
+    // The native open flag changes before the queued toggle event. Escape
+    // and outside clicks must work even in that first frame.
+    const onToggle = () => {
+      if (menu.open && sidebar) {
+        place();
+        observer.observe(sidebar);
+      } else {
+        observer.disconnect();
+      }
+    };
+    menu.addEventListener("toggle", onToggle);
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside, true);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      observer.disconnect();
+      menu.removeEventListener("toggle", onToggle);
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside, true);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, []);
+
+  return <details className={className} ref={root}
+    onClick={event => {
+      if (event.target instanceof Element && event.target.closest("button:enabled")) event.currentTarget.open = false;
+    }}>{children}</details>;
+}
 
 export function GitSourceControlPanel({
   sessions,
@@ -144,7 +208,8 @@ export function GitSourceControlPanel({
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(root ? "tool-root" : null);
   const [status, setStatus] = useState<GitStatusSnapshot | null>(null);
   const [statusScope, setStatusScope] = useState("");
-  const [workspaceStatuses, setWorkspaceStatuses] = useState<Record<string, GitStatusSnapshot | null>>({});
+  const [workspaceSummaries, setWorkspaceSummaries] = useState<Record<string, string>>({});
+  const pendingBadges = useRef(new Set<string>());
   const [selection, setSelection] = useState<DiffSelection | null>(null);
   const [diff, setDiff] = useState("");
   const [workspaceMessages, setWorkspaceMessages] = useState<Record<string, string>>({});
@@ -154,7 +219,13 @@ export function GitSourceControlPanel({
   const busy = loading || actionBusy;
   const actionInFlight = useRef(false);
   const [settingsReady, setSettingsReady] = useState(preview);
-  const [error, setError] = useState<string | null>(null);
+  const [settingsAttempt, setSettingsAttempt] = useState(0);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [branchError, setBranchError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  // Each parallel read may only dismiss its own failure.
+  const error = [actionError, statusError, branchError, settingsError].filter(Boolean).join("\n");
   const [notice, setNotice] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState("");
   const [diffOpen, setDiffOpen] = useState(false);
@@ -182,10 +253,11 @@ export function GitSourceControlPanel({
         if (cancelled) return;
         setSettings(nextSettings);
         setSettingsReady(true);
+        setSettingsError(null);
       })
-      .catch((reason) => !cancelled && setError(String(reason)));
+      .catch((reason) => !cancelled && setSettingsError(String(reason)));
     return () => { cancelled = true; };
-  }, [preview]);
+  }, [preview, settingsAttempt]);
 
   const workspaces = useMemo(() => {
     const items: GitWorkspaceOption[] = [];
@@ -242,11 +314,13 @@ export function GitSourceControlPanel({
     setBranches([]);
     setMergeSource("");
     setMergeDialogOpen(false);
-    setError(null);
+    setActionError(null);
+    setStatusError(null);
+    setBranchError(null);
     setNotice(null);
   }, [scopeKey]);
   const workspaceStatusKey = useMemo(
-    () => workspaces.map((workspace) => `${workspace.id}:${workspaceKey(workspace.cwd)}`).join("|"),
+    () => JSON.stringify(workspaces.map(workspace => [workspace.id, workspaceKey(workspace.cwd)])),
     [workspaces],
   );
   const refreshBranches = useCallback(async () => {
@@ -267,6 +341,7 @@ export function GitSourceControlPanel({
         : await invoke<GitBranchOption[]>("git_branches", { cwd: selectedWorkspaceCwd });
       if (generation !== scopeRef.current.generation || request !== branchRequestRef.current) return;
       setBranches(next);
+      setBranchError(null);
       setMergeSource((current) => (
         current && next.some((branch) => branch.name === current)
           ? current
@@ -276,32 +351,47 @@ export function GitSourceControlPanel({
       if (generation !== scopeRef.current.generation || request !== branchRequestRef.current) return;
       setBranches([]);
       setMergeSource("");
-      setError(String(reason));
+      setBranchError(String(reason));
     }
   }, [preview, selectedWorkspaceCwd]);
 
   useEffect(() => {
+    if (variant !== "sidebar") return;
     void refreshBranches();
-  }, [refreshBranches]);
-
-
+    return () => { branchRequestRef.current++; };
+  }, [variant, refreshBranches, scopeKey]);
 
   useEffect(() => {
+    // Only the full workspace list renders per-repository status badges.
+    // The sidebar has a plain selector and refreshes its current repo below.
+    if (variant === "sidebar" || preview) return;
     let cancelled = false;
+    const pending = new Set(workspaces.map(workspace => workspace.id));
+    // The selected repo is read by refresh(), including on the first mount.
+    const primaryId = selectedWorkspace?.id ?? workspaces[0]?.id;
+    if (primaryId) pending.delete(primaryId);
+    pendingBadges.current = pending;
     const load = async () => {
-      const next: Record<string, GitStatusSnapshot | null> = {};
+      const summaries: Record<string, string> = {};
       for (const workspace of workspaces) {
         if (cancelled) return;
-        next[workspace.id] = await invoke<GitStatusSnapshot>("git_status", {
+        if (!pending.has(workspace.id)) continue;
+        const result = await invoke<GitStatusSnapshot>("git_status", {
           cwd: workspace.cwd,
           compareStrategy: settings.compareStrategy,
         }).catch(() => null);
+        summaries[workspace.id] = changeSummary(result);
       }
-      if (!cancelled) setWorkspaceStatuses(next);
+      if (!cancelled) {
+        const remaining = new Set(pending);
+        setWorkspaceSummaries(current => Object.fromEntries(workspaces.map(({ id }) => [
+          id, remaining.has(id) ? summaries[id] : current[id] ?? changeSummary(null),
+        ])));
+      }
     };
     void load();
     return () => { cancelled = true; };
-  }, [settings.compareStrategy, workspaceStatusKey]);
+  }, [settings.compareStrategy, workspaceStatusKey, variant, preview]);
 
   const refresh = useCallback(async () => {
     const generation = scopeRef.current.generation;
@@ -312,6 +402,8 @@ export function GitSourceControlPanel({
       setLoading(false);
       return;
     }
+    // A late list read must not replace a newly selected repo's status.
+    pendingBadges.current.delete(selectedWorkspaceId);
     setLoading(true);
     try {
       const next = preview
@@ -322,10 +414,11 @@ export function GitSourceControlPanel({
           });
       if (requestId !== refreshRequestRef.current || generation !== scopeRef.current.generation) return;
       setStatus(next);
+      setStatusError(null);
       setStatusScope(JSON.stringify([selectedWorkspaceId, selectedWorkspaceCwd]));
-      setWorkspaceStatuses((current) => ({ ...current, [selectedWorkspaceId]: next }));
+      if (variant !== "sidebar") setWorkspaceSummaries(current => ({ ...current, [selectedWorkspaceId]: changeSummary(next) }));
       setSelection((current) => {
-        if (current) return current;
+        if (current && containsDiff(next, current)) return current;
         const first = next.entries.find((entry) => entry.conflicted || entry.unstaged)
           ?? next.entries.find((entry) => entry.staged)
           ?? next.entries.find((entry) => entry.untracked);
@@ -341,19 +434,33 @@ export function GitSourceControlPanel({
       setStatus(null);
       setSelection(null);
       setDiff("");
-      setError(String(reason));
+      if (variant !== "sidebar") setWorkspaceSummaries(current => ({ ...current, [selectedWorkspaceId]: changeSummary(null) }));
+      setStatusError(String(reason));
     } finally {
       if (requestId === refreshRequestRef.current) setLoading(false);
     }
-  }, [preview, selectedWorkspaceCwd, selectedWorkspaceId, settings.compareStrategy]);
+  }, [preview, selectedWorkspaceCwd, selectedWorkspaceId, settings.compareStrategy, variant]);
 
   useEffect(() => {
     void refresh();
     return () => { refreshRequestRef.current += 1; };
   }, [refresh]);
 
+  const canReload = !busy && (!!selectedWorkspaceCwd || !!settingsError);
+  const reloadWorkspace = () => {
+    if (!canReload || actionInFlight.current) return;
+    setActionError(null);
+    setNotice(null);
+    if (settingsError) {
+      setSettingsError(null);
+      setSettingsAttempt(attempt => attempt + 1);
+    }
+    if (variant === "sidebar" && branchError) void refreshBranches();
+    void refresh();
+  };
+
   useEffect(() => {
-    if (!selectedWorkspaceCwd || !selection) {
+    if (!selectedWorkspaceCwd || !selection || (variant === "sidebar" && !diffOpen)) {
       setDiff("");
       return;
     }
@@ -378,7 +485,7 @@ export function GitSourceControlPanel({
       .then((value) => !cancelled && setDiff(value || "该范围没有文本差异。"))
       .catch((reason) => !cancelled && setDiff(`无法读取 Diff：${String(reason)}`));
     return () => { cancelled = true; };
-  }, [preview, selectedWorkspaceCwd, selection, status?.compareBase]);
+  }, [preview, selectedWorkspaceCwd, selection, status, variant, diffOpen]);
 
   // Keep a single mutation in flight, including while its workspace is hidden.
   // Only the initiating view may consume its receipt or error.
@@ -387,14 +494,14 @@ export function GitSourceControlPanel({
     const generation = scopeRef.current.generation;
     actionInFlight.current = true;
     setActionBusy(true);
-    setError(null);
+    setActionError(null);
     setNotice(null);
     ++refreshRequestRef.current;
     try {
       const value = await work();
       if (generation === scopeRef.current.generation) apply(value);
     } catch (reason) {
-      if (generation === scopeRef.current.generation) setError(String(reason));
+      if (generation === scopeRef.current.generation) setActionError(String(reason));
     } finally {
       actionInFlight.current = false;
       setActionBusy(false);
@@ -404,15 +511,15 @@ export function GitSourceControlPanel({
   const applyStatus = (next: GitStatusSnapshot) => {
     setStatus(next);
     setStatusScope(scopeKey);
-    if (selectedWorkspace) {
-      setWorkspaceStatuses((current) => ({ ...current, [selectedWorkspace.id]: next }));
+    if (selectedWorkspace && variant !== "sidebar") {
+      setWorkspaceSummaries(current => ({ ...current, [selectedWorkspace.id]: changeSummary(next) }));
     }
     setSelection(null);
     setDiff("");
   };
   const applyReceipt = (receipt: GitActionReceipt) => {
     applyStatus(receipt.status);
-    if (receipt.warning) setError(receipt.message);
+    if (receipt.warning) setActionError(receipt.message);
     else setNotice(receipt.message);
   };
   const workspaceReady = !!selectedWorkspace && !!status && statusScope === scopeKey;
@@ -446,7 +553,7 @@ export function GitSourceControlPanel({
   const runMerge = async () => {
     if (!selectedWorkspace || !workspaceReady || !mergeSource || status?.mergeInProgress || actionInFlight.current) return;
     if (status && status.entries.length > 0) {
-      setError("工作区存在未提交变更，请先提交或清理后再合并。");
+      setActionError("工作区存在未提交变更，请先提交或清理后再合并。");
       return;
     }
     const currentBranch = status?.branch ?? "当前分支";
@@ -484,7 +591,7 @@ export function GitSourceControlPanel({
   };
 
   const generateMessage = async () => {
-    if (!isRuntimeEnabled("claude_code")) { setError(runtimeError ?? "请先启用 Claude Code 再生成提交信息"); return; }
+    if (!isRuntimeEnabled("claude_code")) { setActionError(runtimeError ?? "请先启用 Claude Code 再生成提交信息"); return; }
     if (!selectedWorkspace || !workspaceReady || !providerId) return;
     const submittedMessage = message;
     await runAction(
@@ -512,6 +619,7 @@ export function GitSourceControlPanel({
   }, [status]);
 
   const selectFile = (entry: GitFileEntry | GitCommittedEntry, area: DiffSelection["area"]) => {
+    setDiff("");
     setSelection({ key: `${area}:${entry.path}`, path: entry.path, area, label: entry.path });
     if (variant === "sidebar") setDiffOpen(true);
   };
@@ -552,7 +660,7 @@ export function GitSourceControlPanel({
       .filter((entry) => entry.unstaged || entry.untracked || entry.conflicted)
       .map((entry) => entry.path) ?? [];
     const primaryStages = stagedPaths.length === 0;
-    const primaryDisabled = busy || (primaryStages ? pendingPaths.length === 0 : !message.trim());
+    const primaryDisabled = busy || !workspaceReady || (primaryStages ? pendingPaths.length === 0 : !message.trim());
 
     return (
       <aside className="git-source-sidebar" aria-label={t("Git 源代码控制")}>
@@ -562,7 +670,7 @@ export function GitSourceControlPanel({
             <strong>{t("源代码控制")}</strong>
           </div>
           <div className="git-source-sidebar-header-actions">
-            <button type="button" aria-label={t("刷新 Git 状态")} title={t("刷新 Git 状态")} onClick={() => void refresh()} disabled={busy || !workspaceReady}>
+            <button type="button" aria-label={t("刷新 Git 状态")} title={t("刷新 Git 状态")} onClick={reloadWorkspace} disabled={!canReload}>
               <ArrowClockwise size={15} className={busy ? "spin" : ""} />
             </button>
             {onClose && (
@@ -583,23 +691,23 @@ export function GitSourceControlPanel({
               aria-label={t("筛选 Git 变更文件")}
             />
           </label>
-          <details className="git-source-sidebar-overflow">
+          <GitActionMenu className="git-source-sidebar-overflow">
             <summary aria-label={t("更多 Git 操作")} title={t("更多 Git 操作")}><DotsThree size={17} weight="bold" /></summary>
             <div>
               <button type="button" onClick={() => void runRemote("fetch")} disabled={busy || !workspaceReady}>Fetch</button>
               <button type="button" onClick={() => void runRemote("pull")} disabled={busy || !workspaceReady}>Pull</button>
-              <button type="button" onClick={() => setMergeDialogOpen(true)} disabled={busy || status?.mergeInProgress || branches.length === 0}>
+              <button type="button" onClick={() => setMergeDialogOpen(true)} disabled={busy || !workspaceReady || status?.mergeInProgress || branches.length === 0}>
                 Merge…
               </button>
               {status?.mergeInProgress && <button type="button" className="danger-text" onClick={() => void abortMerge()} disabled={busy || !workspaceReady}>{t("取消合并")}</button>}
               <button type="button" onClick={() => void runRemote(status?.upstream ? "push" : "publish")} disabled={busy || !workspaceReady}>
                 {status?.upstream ? "Push" : "Publish Branch"}
               </button>
-              <button type="button" className="danger-text" onClick={() => void runRemote("force_push")} disabled={busy || !status?.upstream}>
+              <button type="button" className="danger-text" onClick={() => void runRemote("force_push")} disabled={busy || !workspaceReady || !status?.upstream}>
                 Force Push
               </button>
             </div>
-          </details>
+          </GitActionMenu>
         </div>
 
         <section className="git-source-sidebar-context">
@@ -649,7 +757,7 @@ export function GitSourceControlPanel({
               aria-label={t("AI 生成提交信息")}
               title={t("AI 生成提交信息")}
               onClick={() => void generateMessage()}
-              disabled={!isRuntimeEnabled("claude_code") || busy || !providerId || stagedPaths.length === 0}
+              disabled={!isRuntimeEnabled("claude_code") || busy || !workspaceReady || !providerId || stagedPaths.length === 0}
             >
               <MagicWand size={15} />
             </button>
@@ -666,7 +774,7 @@ export function GitSourceControlPanel({
               {primaryStages ? <Plus size={15} /> : <Check size={15} />}
               {primaryStages ? t("暂存全部") : t("提交")}
             </button>
-            <details>
+            <GitActionMenu>
               <summary aria-label={t("更多提交与同步操作")}><CaretDown size={14} /></summary>
               <div>
                 <button type="button" onClick={() => void commit(false)} disabled={busy || !workspaceReady || !message.trim()}>{t("提交")}</button>
@@ -676,11 +784,11 @@ export function GitSourceControlPanel({
                 </button>
                 <button type="button" onClick={() => void runRemote("pull")} disabled={busy || !workspaceReady}>Pull</button>
                 <button type="button" onClick={() => void runRemote("fetch")} disabled={busy || !workspaceReady}>Fetch</button>
-                <button type="button" onClick={() => setMergeDialogOpen(true)} disabled={busy || status?.mergeInProgress || branches.length === 0}>Merge…</button>
+                <button type="button" onClick={() => setMergeDialogOpen(true)} disabled={busy || !workspaceReady || status?.mergeInProgress || branches.length === 0}>Merge…</button>
                 {status?.mergeInProgress && <button type="button" className="danger-text" onClick={() => void abortMerge()} disabled={busy || !workspaceReady}>{t("取消合并")}</button>}
-                <button type="button" className="danger-text" onClick={() => void runRemote("force_push")} disabled={busy || !status?.upstream}>Force Push</button>
+                <button type="button" className="danger-text" onClick={() => void runRemote("force_push")} disabled={busy || !workspaceReady || !status?.upstream}>Force Push</button>
               </div>
-            </details>
+            </GitActionMenu>
           </div>
         </section>
 
@@ -706,7 +814,9 @@ export function GitSourceControlPanel({
                   )}
                 </span>
               </header>
-              {group.entries.map((entry) => (
+              <DeferredRows items={group.entries} batchSize={24} estimatedHeight={38} scrollParent=".git-source-sidebar-list"
+                reveal={entry => entry.path === selection?.path && group.area === selection.area}>
+              {entry => (
                 <div className="git-source-sidebar-file" key={`${group.id}:${entry.path}`}>
                   <button type="button" className="git-source-sidebar-file-main" onClick={() => selectFile(entry, group.area)}>
                     <i>{entry.status.replace(/\./g, "") || "M"}</i>
@@ -721,7 +831,8 @@ export function GitSourceControlPanel({
                     )}
                   </span>
                 </div>
-              ))}
+              )}
+              </DeferredRows>
             </section>
           ))}
           {status && sidebarGroups.length === 0 && (
@@ -767,7 +878,7 @@ export function GitSourceControlPanel({
                   type="button"
                   className="btn primary"
                   onClick={() => void runMerge()}
-                  disabled={busy || !mergeSource || !!status?.entries.length || status?.mergeInProgress}
+                  disabled={busy || !workspaceReady || !mergeSource || !!status?.entries.length || status?.mergeInProgress}
                 >
                   {mergeNoFf ? t("使用 --no-ff 合并") : t("合并")}
                 </button>
@@ -784,9 +895,7 @@ export function GitSourceControlPanel({
               <div><strong>{selection?.label ?? "Diff"}</strong><small>{selection?.area}</small></div>
             </header>
             <div className="git-source-sidebar-diff-content" tabIndex={0} role="document" aria-label="Git Diff">
-              {(diff || t("正在读取 Diff…")).split("\n").map((line, index) => (
-                <code className={diffLineKind(line)} key={`${index}:${line.slice(0, 24)}`}>{line || " "}</code>
-              ))}
+              <GitDiffLines key={selection?.key} text={diff || t("正在读取 Diff…")} />
             </div>
           </section>
         )}
@@ -819,7 +928,7 @@ export function GitSourceControlPanel({
           <input disabled={busy || !settingsReady} id="settings-git-branch-prefix" value={settings.branchPrefix} onChange={(event) => setSettings((current) => ({ ...current, branchPrefix: event.target.value }))} />
         </label>
         <button type="button" className="btn" onClick={() => void saveSettings()} disabled={busy || !settingsReady}>{t("保存设置")}</button>
-        <button type="button" className="icon-button" aria-label={t("刷新 Git 状态")} onClick={() => void refresh()} disabled={busy || !workspaceReady}>
+        <button type="button" className="icon-button" aria-label={t("刷新 Git 状态")} onClick={reloadWorkspace} disabled={!canReload}>
           <ArrowClockwise size={17} className={busy ? "spin" : ""} />
         </button>
       </div>
@@ -840,7 +949,7 @@ export function GitSourceControlPanel({
               >
                 <GitBranch size={16} />
                 <span><strong>{workspace.label}</strong><small>{workspace.detail}</small></span>
-                <i>{changeSummary(workspace.id === selectedWorkspaceId ? status : workspaceStatuses[workspace.id] ?? null)}</i>
+                <i>{workspaceSummaries[workspace.id] ?? changeSummary(null)}</i>
               </button>
             ))}
             {!workspaces.length && <p>{t("暂无项目或 Worktree。")}</p>}
@@ -861,7 +970,7 @@ export function GitSourceControlPanel({
               <button type="button" title="Fetch" onClick={() => void runRemote("fetch")} disabled={busy || !workspaceReady}><CloudArrowDown size={16} /></button>
               <button type="button" title="Pull --ff-only" onClick={() => void runRemote("pull")} disabled={busy || !workspaceReady}>Pull</button>
               <button type="button" title="Push" onClick={() => void runRemote(status?.upstream ? "push" : "publish")} disabled={busy || !workspaceReady}><CloudArrowUp size={16} />{status?.upstream ? "Push" : "Publish"}</button>
-              <button type="button" className="danger-text" title="Force Push with lease" onClick={() => void runRemote("force_push")} disabled={busy || !status?.upstream}>Force</button>
+              <button type="button" className="danger-text" title="Force Push with lease" onClick={() => void runRemote("force_push")} disabled={busy || !workspaceReady || !status?.upstream}>Force</button>
             </div>
           </header>
           <div className="git-change-list">
@@ -924,14 +1033,12 @@ export function GitSourceControlPanel({
             <div><strong>{selection?.label ?? "Diff"}</strong><small>{selection ? selection.area : t("选择左侧文件查看差异")}</small></div>
           </header>
           <div className="git-diff-view" tabIndex={0} role="document" aria-label="Git Diff">
-            {(diff || t("选择一个变更查看完整 Diff。")).split("\n").map((line, index) => (
-              <code className={diffLineKind(line)} key={`${index}:${line.slice(0, 24)}`}>{line || " "}</code>
-            ))}
+            <GitDiffLines key={selection?.key} text={diff || t("选择一个变更查看完整 Diff。")} />
           </div>
           <div className="git-commit-composer">
             <div className="git-ai-row">
               <span>{t("Claude Code · 本地配置")}</span>
-              <button type="button" onClick={() => void generateMessage()} disabled={!isRuntimeEnabled("claude_code") || busy || !providerId || !status?.entries.some((entry) => entry.staged)}>
+              <button type="button" onClick={() => void generateMessage()} disabled={!isRuntimeEnabled("claude_code") || busy || !workspaceReady || !providerId || !status?.entries.some((entry) => entry.staged)}>
                 <MagicWand size={15} />{t("AI 生成")}
               </button>
             </div>

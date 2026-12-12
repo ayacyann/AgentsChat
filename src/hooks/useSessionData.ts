@@ -20,6 +20,7 @@ export interface UseSessionDataOptions {
 
 export interface UseSessionDataResult {
   sessionsReady: boolean;
+  applySessionSnapshot: (records: SessionRecord[], version?: number) => boolean;
   refreshProviders: () => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshProjects: () => Promise<void>;
@@ -38,6 +39,19 @@ export function useSessionData({
 }: UseSessionDataOptions): UseSessionDataResult {
   const [sessionsReady, setSessionsReady] = useState(uiPreview);
   const requests = useRef({ providers: 0, sessions: 0, archivedSessions: 0, projects: 0, presets: 0 });
+  // PTY (30 ms) and sidebar (400 ms) receive the same monotonic backend version.
+  // Either can finish first. Only skip a copy we still have after local edits.
+  const accepted = useRef({ version: 0, revision: -1 });
+  const applySessionSnapshot = useCallback((records: SessionRecord[], version?: number) => {
+    const current = accepted.current;
+    const revision = sessionSnapshotRevision();
+    if (version !== undefined && version < current.version) return false;
+    if (version === current.version && revision === current.revision) return true;
+    accepted.current = { version: version ?? current.version, revision: version === undefined ? -1 : revision };
+    setSessions(records);
+    setSessionsReady(true);
+    return true;
+  }, [setSessions]);
   useEffect(() => () => {
     for (const key of Object.keys(requests.current) as (keyof typeof requests.current)[]) ++requests.current[key];
   }, []);
@@ -47,21 +61,21 @@ export function useSessionData({
   const refreshSessions = useCallback(async () => {
     const request = ++requests.current.sessions;
     const revision = sessionSnapshotRevision();
+    const previous = accepted.current;
     const archivedRequest = ++requests.current.archivedSessions;
     try {
       const [active, archived] = await Promise.all([
         invoke<SessionRecord[]>("list_sessions"),
         invoke<SessionRecord[]>("list_archived_sessions"),
       ]);
-      if (request === requests.current.sessions && revision === sessionSnapshotRevision()) {
-        setSessions(active);
-        setSessionsReady(true);
+      if (request === requests.current.sessions && revision === sessionSnapshotRevision() && previous === accepted.current) {
+        applySessionSnapshot(active);
       }
       if (archivedRequest === requests.current.archivedSessions) setArchivedSessions(archived);
     } catch (e) {
       console.error("加载会话失败:", e);
     }
-  }, [setArchivedSessions, setSessions]);
+  }, [applySessionSnapshot, setArchivedSessions]);
 
   const refreshProjects = useCallback(async () => {
     const request = ++requests.current.projects;
@@ -105,16 +119,28 @@ export function useSessionData({
     const pollSessions = async () => {
       const request = ++requests.current.sessions;
       const revision = sessionSnapshotRevision();
+      const previous = accepted.current;
+      const requestedVersion = previous.revision === revision ? previous.version : 0;
       try {
-        const snapshot = await invoke<SessionRecord[]>("session_snapshot");
+        const snapshot = await invoke<SessionRecord[] | { version: number; sessions: SessionRecord[] | null }>(
+          "session_snapshot", { knownVersion: requestedVersion },
+        );
         if (disposed) return;
 
         if (request === requests.current.sessions && revision === sessionSnapshotRevision()) {
-          setSessions((current) => sameSessionSnapshot(current, snapshot) ? current : snapshot);
-          setSessionsReady(true);
+          if (Array.isArray(snapshot)) {
+            if (previous !== accepted.current) return;
+            setSessions((current) => sameSessionSnapshot(current, snapshot) ? current : snapshot);
+            setSessionsReady(true);
+          } else if (snapshot.sessions !== null) {
+            applySessionSnapshot(snapshot.sessions, snapshot.version);
+          } else if (!requestedVersion || snapshot.version !== requestedVersion) {
+            throw new Error("会话快照尚未同步");
+          }
         }
-      } catch {
-        // 应用关闭或窗口重载时终止本轮轮询。
+      } catch (error) {
+        if (previous === accepted.current) accepted.current.revision = -1;
+        if (!disposed) console.error("刷新会话快照失败:", error);
       } finally {
         if (!disposed) {
           timer = window.setTimeout(pollSessions, 400);
@@ -129,12 +155,14 @@ export function useSessionData({
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [
+    applySessionSnapshot,
     setSessions,
     uiPreview,
   ]);
 
   return {
     sessionsReady,
+    applySessionSnapshot,
     refreshProviders,
     refreshSessions,
     refreshProjects,

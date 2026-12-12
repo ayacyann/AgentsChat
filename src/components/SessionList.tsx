@@ -1,4 +1,5 @@
 import { useTranslation } from "../useInterfaceLanguage";
+import { DeferredRows } from "./ui/DeferredRows";
 import { canonicalRuntimeKind } from "../runtimeTaxonomy";
 import { canReadSessionTranscript, sessionDisplayTitle, sessionDisplayProvider } from "../sessionCapabilities";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
@@ -77,6 +78,7 @@ interface Props {
   onViewTranscript?: (session: SessionRecord) => void;
   onNewSessionInProject?: (project: Project) => void;
   onOpenProject?: (project: Project) => void;
+  openingProjectId?: string;
   onManageProjects?: () => void;
   projectResumeIds?: ReadonlySet<string>;
   onContinueProject?: (project: Project) => void;
@@ -146,6 +148,7 @@ export function SessionList({
   onViewTranscript,
   onNewSessionInProject,
   onOpenProject,
+  openingProjectId,
   projectResumeIds,
   onContinueProject,
   projectServiceAction,
@@ -227,7 +230,9 @@ export function SessionList({
         : (innerHeight - anchor.bottom - 12 < height && anchor.top - 12 > innerHeight - anchor.bottom - 12
           ? Math.max(12, anchor.top - height - 4)
           : Math.min(anchor.bottom + 4, innerHeight - height - 12));
-      setFilterMenuPosition({ left, top, width, maxHeight });
+      setFilterMenuPosition(previous =>
+        previous.left === left && previous.top === top && previous.width === width && previous.maxHeight === maxHeight
+          ? previous : { left, top, width, maxHeight });
     };
     place(); window.addEventListener("resize", place); window.addEventListener("scroll", place, true);
     const observer = new ResizeObserver(place);
@@ -663,10 +668,17 @@ export function SessionList({
     );
   };
 
-  const renderItems = (chats: RoundtableSummary[], records: SessionRecord[]) => pinnedFirst([
-    ...chats.map(thread => ({ id: chatKey(thread.id), element: renderChatItem(thread) })),
-    ...records.map(session => ({ id: session.id, element: renderSessionItem(session) })),
-  ], pinnedSessions, item => item.id).map(item => item.element);
+  const renderItems = (chats: RoundtableSummary[], records: SessionRecord[]) => {
+    const items = pinnedFirst([
+      ...chats.map(thread => ({ id: chatKey(thread.id), thread })),
+      ...records.map(session => ({ id: session.id, session })),
+    ], pinnedSessions, item => item.id);
+    return <DeferredRows items={items} scrollParent=".session-list" estimatedHeight={54} batchSize={28}
+      reveal={item => item.id === actionMenuSessionId || ("thread" in item
+        ? chatActive && item.thread.id === activeChatThreadId : item.session.id === selectedId)}>
+      {item => "thread" in item ? renderChatItem(item.thread) : renderSessionItem(item.session)}
+    </DeferredRows>;
+  };
 
   const renderProjectGroup = (project: Project, groupSessions: SessionRecord[], groupChats: RoundtableSummary[]) => {
     const collapsed = collapsedProjects.has(project.id);
@@ -698,7 +710,8 @@ export function SessionList({
             )}
           </button>
           {onOpenProject ? <button className="session-project-name session-project-open" type="button" title={project.path}
-            onClick={() => onOpenProject(project)}>{project.name}</button> :
+            aria-busy={openingProjectId === project.id || undefined} disabled={openingProjectId === project.id}
+            onClick={() => onOpenProject(project)}>{openingProjectId === project.id ? t("正在打开…") : project.name}</button> :
             <span className="session-project-name" title={project.path}>{project.name}</span>}
           {pinnedProjects.has(project.id) && <PushPinIcon className="session-pin-mark" size={12} weight="fill" aria-label={t("已置顶项目")} />}
           <span className="section-count">{totalCount}</span>
@@ -1013,11 +1026,23 @@ export function SessionList({
         )}
         {groupByProject && projectGroups ? (
           <>
-            {orderedProjects.map((project) => {
+            <DeferredRows items={orderedProjects} scrollParent=".session-list"
+              batchSize={Math.max(1, Math.min(8, Math.floor(28 * projects.length / Math.max(1, visibleSessions.length + visibleChatThreads.length))))}
+              estimatedHeight={project => {
+                const sessions = projectGroups.byProject.get(project.id)?.length ?? 0;
+                const chats = projectGroups.chatsByProject.get(project.id)?.length ?? 0;
+                return 36 + (collapsedProjects.has(project.id) ? 0 : (sessions + chats) * 56);
+              }}
+              reveal={project => project.id === openingProjectId
+                || !!projectGroups.byProject.get(project.id)?.some(item => item.id === selectedId || item.id === actionMenuSessionId)
+                || !!projectGroups.chatsByProject.get(project.id)?.some(item =>
+                  (chatActive && item.id === activeChatThreadId) || chatKey(item.id) === actionMenuSessionId)}>
+            {project => {
               const groupSessions = projectGroups.byProject.get(project.id) ?? [];
               const groupChats = projectGroups.chatsByProject.get(project.id) ?? [];
               return renderProjectGroup(project, groupSessions, groupChats);
-            })}
+            }}
+            </DeferredRows>
             {(projectGroups.ungrouped.length > 0 || projectGroups.ungroupedChats.length > 0) && (
               <div className="session-project-group">
                 <div className="session-project-head session-project-head-plain">

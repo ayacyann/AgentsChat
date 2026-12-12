@@ -207,7 +207,21 @@ try {
   await openDetails("发布准备群");
   await editor.getByRole("button", { name: "保存群聊", exact: true }).click();
   await editor.getByRole("status").filter({ hasText: "已保存群聊" }).waitFor();
+  // The initial local binding and watch reads may lag behind a user's save.
+  await page.evaluate(() => {
+    const ipc = window.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke.bind(ipc);
+    const held = new Set(["get_bot_github", "bot_github_watch"]);
+    window.initialGithubReads = [];
+    ipc.invoke = async (command, args) => {
+      if (!held.delete(command)) return invoke(command, args);
+      const captured = await invoke(command, args);
+      await new Promise(resolve => window.initialGithubReads.push(resolve));
+      return captured;
+    };
+  });
   await editor.getByRole("button", { name: "连接器", exact: true }).click();
+  await page.waitForFunction(() => window.initialGithubReads.length === 2);
   await editor.getByLabel("GitHub 仓库").fill("fixture/crewvela");
   await editor.getByRole("button", { name: "验证并绑定" }).click();
   await editor.getByRole("button", { name: "读取 PR 和 CI" }).click();
@@ -216,6 +230,13 @@ try {
   await editor.getByRole("checkbox", { name: "CI 执行失败" }).check();
   await editor.getByRole("button", { name: "保存事件设置" }).click();
   await editor.getByText("等待首次检查建立基准").waitFor();
+  await page.evaluate(async () => {
+    window.initialGithubReads.forEach(release => release());
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert.equal(await editor.getByRole("checkbox", { name: "PR 新增或提交更新" }).isChecked(), true);
+  assert.equal(await editor.getByRole("checkbox", { name: "CI 执行失败" }).isChecked(), true);
+  assert.equal(await editor.getByText("等待首次检查建立基准").isVisible(), true);
   const cliConnectors = editor.getByRole("region", { name: "CLI 连接器" });
   const pickCli = kind => cliConnectors.locator(`button[data-connector-kind="${kind}"]`).click();
   await cliConnectors.locator('button[data-connector-kind="firecrawl"]').waitFor();

@@ -1,5 +1,6 @@
 import { useTranslation } from "../useInterfaceLanguage";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { DeferredRows } from "./ui/DeferredRows";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { BellRingingIcon, CheckIcon, TrashIcon } from "@phosphor-icons/react";
 import { deliverDesktopNotice, normalizeNotificationTitle } from "../notificationCenter";
@@ -55,8 +56,9 @@ const HISTORY_FILTERS: Array<{ id: "all" | NotificationHistoryRecord["category"]
   { id: "test", label: "测试" },
 ];
 
-function NotificationHistoryView({ records, onReadAll, onClear, onOpenUrl }: {
+function NotificationHistoryView({ records, pending, onReadAll, onClear, onOpenUrl }: {
   records: NotificationHistoryRecord[];
+  pending: boolean;
   onReadAll: () => void;
   onClear: () => void;
   onOpenUrl: (url: string) => void;
@@ -68,12 +70,12 @@ function NotificationHistoryView({ records, onReadAll, onClear, onOpenUrl }: {
     : records.filter((item) => item.category === categoryFilter);
 
   return (
-    <section className="notification-history-panel">
+    <section className="notification-history-panel" aria-busy={pending}>
       <header>
         <div><strong>{t("通知历史")}</strong><small>{t("完整消息持久化保存在本机，默认保留30天。")}</small></div>
         <div>
-          <button className="btn ghost" disabled={!records.some((item) => !item.read)} onClick={onReadAll}><CheckIcon size={14} />{t("全部已读")}</button>
-          <button className="btn ghost" disabled={records.length === 0} onClick={onClear}><TrashIcon size={14} />{t("清空记录")}</button>
+          <button className="btn ghost" disabled={pending || !records.some((item) => !item.read)} onClick={onReadAll}><CheckIcon size={14} />{t("全部已读")}</button>
+          <button className="btn ghost" disabled={pending || records.length === 0} onClick={onClear}><TrashIcon size={14} />{t("清空记录")}</button>
         </div>
       </header>
       {records.length > 0 && (
@@ -102,7 +104,7 @@ function NotificationHistoryView({ records, onReadAll, onClear, onOpenUrl }: {
         <EmptyState className="notification-history-empty" icon={<BellRingingIcon size={24} />} title={t("该分类下暂无通知")} description={t("切换到“全部”可查看其他类别的历史通知。")} />
       ) : (
         <div className="notification-history-list">
-          {filteredRecords.map((record) => (
+          <DeferredRows items={filteredRecords} batchSize={20} estimatedHeight={117} scrollParent=".settings-content">{record => (
             <article key={record.id} className={record.read ? "" : "unread"} data-category={record.category}>
               <span className="notification-history-dot" aria-hidden="true" />
               <div>
@@ -112,7 +114,7 @@ function NotificationHistoryView({ records, onReadAll, onClear, onOpenUrl }: {
                 {record.url && <button type="button" onClick={() => onOpenUrl(record.url!)}>{t("查看来源")}</button>}
               </div>
             </article>
-          ))}
+          )}</DeferredRows>
         </div>
       )}
     </section>
@@ -125,6 +127,9 @@ export function NotificationSettingsPanel({ settings, onChange, viewStyle = "cla
   const t = useTranslation();
   const [activeView, setActiveView] = useState<NotificationSettingsView>("notifications");
   const [history, setHistory] = useState<NotificationHistoryRecord[]>([]);
+  const [historyPending, setHistoryPending] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [sendingTest, setSendingTest] = useState(false);
   const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null);
   const [eqPlaying, setEqPlaying] = useState(false);
   const animTimer = useRef<number | null>(null);
@@ -138,11 +143,17 @@ export function NotificationSettingsPanel({ settings, onChange, viewStyle = "cla
     void openUrl(url).catch(reason => setFeedback({ error: true, text: `打开来源失败：${String(reason)}` }));
   };
   const updateHistory = async (action: () => Promise<NotificationHistoryRecord[]>) => {
+    if (historyPending) return;
+    setHistoryPending(true);
     setFeedback(null);
-    try { setHistory(await action()); }
+    // Both mutations publish their committed result through the history event.
+    try { await action(); }
     catch (reason) { setFeedback({ error: true, text: `更新通知历史失败：${String(reason)}` }); }
+    finally { setHistoryPending(false); }
   };
   const testNotice = async (source: "default" | "mixer" = "default") => {
+    if (sendingTest) return;
+    setSendingTest(true);
     setFeedback(null);
     if (source === "mixer") {
       setEqPlaying(true);
@@ -153,19 +164,39 @@ export function NotificationSettingsPanel({ settings, onChange, viewStyle = "cla
       const shown = await deliverDesktopNotice({ title: "CrewVela · 测试通知", body: "这是一条测试通知，完整内容已保存在通知历史中。", force: true, category: "test" });
       setFeedback(shown ? { error: false, text: "测试通知已发送。" } : { error: true, text: "通知已记录，但系统未显示弹窗。请检查通知权限和系统设置。" });
     } catch (reason) { setFeedback({ error: true, text: `测试通知失败：${String(reason)}` }); }
+    finally { setSendingTest(false); }
   };
 
   const update = (patch: Partial<NotificationSettings>) => onChange({ ...settings, ...patch });
   useEffect(() => {
-    void loadNotificationHistory().then(setHistory);
-    const historyListener = (event: Event) => setHistory((event as CustomEvent<NotificationHistoryRecord[]>).detail);
+    let revision = 0;
+    let frame: number | undefined;
+    const read = async () => {
+      const request = ++revision;
+      try {
+        const records = await loadNotificationHistory();
+        if (request === revision) { setHistory(records); setHistoryError(""); }
+      } catch (reason) {
+        if (request === revision) setHistoryError(String(reason));
+      }
+    };
+    const historyListener = (event: Event) => {
+      ++revision;
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      const records = (event as CustomEvent<NotificationHistoryRecord[] | null>).detail;
+      if (records === null) frame = requestAnimationFrame(() => void read());
+      else { setHistory(records); setHistoryError(""); }
+    };
     window.addEventListener(NOTIFICATION_HISTORY_EVENT, historyListener);
+    void read();
     return () => {
+      ++revision;
+      if (frame !== undefined) cancelAnimationFrame(frame);
       window.removeEventListener(NOTIFICATION_HISTORY_EVENT, historyListener);
     };
   }, []);
 
-  const visibleHistory = history.filter((item) => item.category !== "quota");
+  const visibleHistory = useMemo(() => history.filter((item) => item.category !== "quota"), [history]);
   const unreadCount = visibleHistory.filter((item) => !item.read).length;
 
   const mixerActive = settings.enabled && settings.sound !== "none";
@@ -178,9 +209,11 @@ export function NotificationSettingsPanel({ settings, onChange, viewStyle = "cla
       </div>
 
       {feedback && <p role={feedback.error ? "alert" : "status"}>{feedback.text}</p>}
+      {historyError && <p role="alert">{t("读取通知历史失败：{reason}", { reason: historyError })}</p>}
       {activeView === "history" ? (
         <NotificationHistoryView
           records={visibleHistory}
+          pending={historyPending}
           onReadAll={() => void updateHistory(markAllNotificationsRead)}
           onClear={() => void updateHistory(clearNotificationHistory)}
           onOpenUrl={openSource}
@@ -205,7 +238,8 @@ export function NotificationSettingsPanel({ settings, onChange, viewStyle = "cla
               <button
                 type="button"
                 className="btn primary"
-                disabled={!settings.enabled}
+                disabled={!settings.enabled || sendingTest}
+                aria-busy={sendingTest}
                 onClick={() => void testNotice("mixer")}
               >
                 <BellRingingIcon size={15} />
@@ -355,7 +389,7 @@ export function NotificationSettingsPanel({ settings, onChange, viewStyle = "cla
             </select>
             <input aria-label={t("通知音量")} type="range" min="0" max="100" step="5" value={settings.volume} disabled={!settings.enabled || settings.sound === "none" || settings.sound === "system"} onChange={(event) => update({ volume: Number(event.target.value) })} />
             <span>{settings.volume}%</span>
-            <button className="btn secondary" disabled={!settings.enabled} onClick={() => void testNotice()}><BellRingingIcon size={15} />{t("发送测试通知")}</button>
+            <button className="btn secondary" disabled={!settings.enabled || sendingTest} aria-busy={sendingTest} onClick={() => void testNotice()}><BellRingingIcon size={15} />{t("发送测试通知")}</button>
           </div>
           <div className="notification-divider" />
           <ToggleRow title={t("专注时抑制")} description={t("CrewVela 位于前台时不显示普通会话通知。")} checked={settings.suppressWhenFocused} disabled={!settings.enabled} onChange={(suppressWhenFocused) => update({ suppressWhenFocused })} />

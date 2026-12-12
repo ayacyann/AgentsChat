@@ -455,8 +455,8 @@ impl BotStore {
         }
         let previews = {
             let mut query = transaction.prepare(
-                "SELECT scope, payload FROM bot_messages b
-                 WHERE rowid = (SELECT max(rowid) FROM bot_messages WHERE scope = b.scope)",
+                "SELECT scope, payload FROM bot_messages
+                 WHERE rowid IN (SELECT max(rowid) FROM bot_messages GROUP BY scope)",
             )?;
             let rows = query.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -836,6 +836,7 @@ impl BotStore {
                 find_group(&connection, id)?.is_some_and(|group| !group.archived)
             }
         };
+        let mut dispatch_rounds = manager.bot_round_reader();
         'dispatch: for index in 0..messages.len() {
             let (history, current) = messages.split_at_mut(index);
             let message = &mut current[0];
@@ -846,7 +847,7 @@ impl BotStore {
                     continue;
                 }
                 if let Some(round) =
-                    manager.bot_round_snapshot(&run.thread_id, &run.id.to_string())?
+                    dispatch_rounds.snapshot(&run.thread_id, &run.id.to_string())?
                 {
                     if !run.dispatched {
                         message.runs[run_index].dispatched = true;
@@ -911,10 +912,14 @@ impl BotStore {
             }
             if !active_threads.is_empty() { break 'dispatch; }
         }
+        // A dispatch can create a round or change its approval state. Do not
+        // carry snapshots across this boundary, even within the same poll.
+        drop(dispatch_rounds);
+        let mut display_rounds = manager.bot_round_reader();
         let mut cards = conversation_actions::by_scope(&connection, scope)?;
         messages.into_iter().filter_map(|mut message| {
             let runs = message.runs.iter().cloned().map(|run| {
-                let round = manager.bot_round_snapshot(&run.thread_id, &run.id.to_string())?;
+                let round = display_rounds.snapshot(&run.thread_id, &run.id.to_string())?;
                 let actions = cards.remove(&run.id).unwrap_or_default();
                 Ok(BotRunView { run, round, actions })
             }).collect::<Result<Vec<_>>>();

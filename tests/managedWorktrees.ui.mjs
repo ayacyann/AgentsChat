@@ -101,10 +101,18 @@ try {
       run: null, snapshots: [], preparationAttempts: 0,
     };
     mock.cliLaunch.pickerValue = "F:\\new-managed-root";
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: value => new Promise((resolve, reject) => { state.copy = { value, resolve, reject }; }),
+    } });
+    document.execCommand = () => { throw new Error("No legacy clipboard"); };
     mock.invoke = async (command, args) => {
+      if (command === "plugin:clipboard-manager|write_text") throw Error("No native clipboard");
       if (!command.startsWith("worktree_")) return invoke(command, args);
       state.calls.push({ command, args });
-      if (command === "worktree_overview") return structuredClone({ root: state.root, entries: state.entries });
+      if (command === "worktree_overview") {
+        if (state.holdRefresh) await new Promise(resolve => { state.finishRefresh = resolve; });
+        return structuredClone({ root: state.root, entries: state.entries });
+      }
       if (command === "worktree_set_root") return (state.root = args.root);
       if (command === "worktree_lifecycle_get") return structuredClone({ policy: state.policy, run: state.run, snapshots: state.snapshots, warning: null });
       if (command === "worktree_lifecycle_save") { state.policy = args.policy; return; }
@@ -130,6 +138,29 @@ try {
   await page.getByRole("heading", { name: "Worktrees", exact: true }).waitFor();
   const settings = page.locator(".worktree-settings");
   await settings.getByRole("heading", { name: "工作树根目录" }).waitFor();
+  const copyRoot = settings.locator(".worktree-path-copy").first();
+  await copyRoot.click();
+  await page.waitForFunction(() => window.worktreePageMock.copy);
+  assert.equal(await copyRoot.getAttribute("aria-busy"), "true");
+  assert.equal(await copyRoot.isDisabled(), true);
+  assert.equal(await page.evaluate(() => window.worktreePageMock.copy.value), "F:\\managed");
+  await page.evaluate(() => window.worktreePageMock.copy.reject(new Error("denied")));
+  await settings.getByRole("alert").filter({ hasText: "无法复制到剪贴板" }).waitFor();
+  assert.equal(await settings.getByText("已复制", { exact: true }).count(), 0);
+  assert.equal(await page.locator("body > textarea").count(), 0, "temporary fallback must be removed after failure");
+  await page.evaluate(() => { window.worktreePageMock.copy = null; });
+  await copyRoot.click();
+  await page.waitForFunction(() => window.worktreePageMock.copy);
+  await page.evaluate(() => window.worktreePageMock.copy.resolve());
+  await copyRoot.getByText("已复制", { exact: true }).waitFor({ state: "attached" });
+  await page.evaluate(() => { window.worktreePageMock.holdRefresh = true; });
+  const refresh = settings.getByRole("button", { name: "刷新", exact: true });
+  await refresh.click();
+  await page.waitForFunction(() => typeof window.worktreePageMock.finishRefresh === "function");
+  assert.equal(await refresh.isDisabled(), true);
+  assert.equal(await refresh.getAttribute("aria-busy"), "true");
+  await page.evaluate(() => { window.worktreePageMock.holdRefresh = false; window.worktreePageMock.finishRefresh(); });
+  await refresh.getByText("刷新", { exact: true }).waitFor();
   const branchIcons = settings.locator("article > strong > svg");
   for (const [theme, accent, color] of [
     ["深色", "紫色", "rgb(155, 122, 240)"],

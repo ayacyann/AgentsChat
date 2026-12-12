@@ -38,7 +38,8 @@ const result = (command: string, args: any) => {
     }
     return args.relativePath ? [entry("nested.txt")] : args.root === "A" ? [entry("a.txt"), entry("b.txt"), { ...entry("folder"), directory: true }] : [entry("a.txt"), entry("other.txt")];
   }
-  if (command === "workspace_search_files") return [entry(`${args.query}.txt`)];
+  if (command === "workspace_search_files") return args.query === "folder"
+    ? [{ ...entry("folder"), directory: true }] : [entry(`${args.query}.txt`)];
   if (command === "workspace_read_text") return files.get(`${args.root}/${args.relativePath}`) ?? args.relativePath;
   if (command === "workspace_resolve_terminal_file" && params.has("markdown")) {
     if (files.has(`${args.root}/${args.path}`)) return entry(args.path.split("/").pop(), args.path);

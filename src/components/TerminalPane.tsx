@@ -41,6 +41,7 @@ import { installTerminalFileLinks } from "./terminalFileLinks";
 import { launchModeLabel } from "../runtimeLaunch";
 import { resolveTerminalTheme } from "../terminalPalette";
 import { recentPtyOutput, useCliPtyWorking } from "../ptyPolling";
+import { orderedTerminalCommands, terminalResizeQueue } from "../terminalCommands";
 import { TerminalStatusDetails } from "./TerminalStatusDetails";
 import { TerminalImageTray, type TerminalImage } from "./TerminalImageTray";
 
@@ -75,11 +76,16 @@ interface Props {
 }
 
 const encoder = new TextEncoder();
+const sendOrdered = orderedTerminalCommands();
+const sendInput = (sessionId: number, bytes: number[]) =>
+  sendOrdered(sessionId, () => invoke<void>("pty_input", { sessionId, bytes }));
+const resizeTerminal = terminalResizeQueue((sessionId, rows, cols) =>
+  invoke<void>("pty_resize", { sessionId, rows, cols }));
 
 type ClipboardSource = { kind: "bitmap"; sequence: number | null } | { kind: "file" | "text" };
 
 function sendImagePaste(sessionId: number) {
-  return invoke("pty_input", { sessionId, bytes: imagePasteSequence(navigator.platform) });
+  return sendInput(sessionId, imagePasteSequence(navigator.platform));
 }
 
 /**
@@ -337,11 +343,13 @@ export function TerminalPane({
       term.onData((data: string) => {
         // 过滤 xterm focus reporting(1004)，避免 claude 对话框误退出
         if (data === "\x1b[I" || data === "\x1b[O") return;
-        invoke("pty_input", { sessionId, bytes: Array.from(encoder.encode(data)) })
+        sendInput(sessionId, Array.from(encoder.encode(data)))
           .catch(error => { if (!disposed) setTerminalError(`终端输入失败：${String(error)}`); });
       });
       term.onResize(({ cols, rows }) => {
-        invoke("pty_resize", { sessionId, rows, cols }).catch(() => {});
+        void resizeTerminal(sessionId, rows, cols).catch(error => {
+          if (!disposed) console.warn("终端尺寸更新失败", error);
+        });
       });
 
       const ro = new ResizeObserver(() => doFit());

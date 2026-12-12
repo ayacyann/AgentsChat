@@ -196,7 +196,7 @@
   font-weight: 520;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 140ms var(--ob-ease), color 140ms var(--ob-ease), border-color 140ms var(--ob-ease), transform 100ms var(--ob-ease);
+  transition: background var(--control-feedback) var(--ob-ease), color var(--control-feedback) var(--ob-ease), border-color var(--control-feedback) var(--ob-ease), transform var(--control-feedback) var(--ob-ease);
 }
 .bots-workspace .btn:disabled,
 .bot-settings-surface .btn:disabled { opacity: 0.42; cursor: not-allowed; }
@@ -287,7 +287,8 @@
   padding: 2px;
   border-radius: 11px;
   background: var(--ob-hover);
-  box-shadow: inset 0 0 0 1px var(--ob-border);
+  outline: 1px solid var(--ob-border);
+  outline-offset: -1px;
 }
 .bot-cluster-cell {
   display: grid;
@@ -374,7 +375,7 @@
   display: grid;
   place-items: center;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 100ms ease;
+  transition: background var(--control-feedback) ease, border-color var(--control-feedback) ease, color var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 .bots-head-circle:hover {
   background: var(--ob-row-active);
@@ -396,7 +397,7 @@
   background: var(--ob-surface);
   border: 1px solid var(--ob-border);
   color: var(--ob-text-muted);
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color var(--control-feedback) ease, background var(--control-feedback) ease;
 }
 .bots-search:focus-within {
   border-color: var(--ob-border-focus);
@@ -456,7 +457,7 @@
   color: var(--ob-text-secondary);
   font: inherit;
   cursor: pointer;
-  transition: background 140ms ease, transform 100ms ease, color 140ms ease;
+  transition: background var(--control-feedback) ease, transform var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bots-pinned-tile:hover { background: var(--ob-hover); }
 .bots-pinned-tile[aria-current="true"] {
@@ -502,7 +503,7 @@
   font-weight: 500;
   padding: 2px 0;
   cursor: pointer;
-  transition: color 120ms ease;
+  transition: color var(--control-feedback) ease;
 }
 .bots-filters button:hover { color: var(--ob-text-secondary); }
 .bots-filters button[aria-pressed="true"] {
@@ -535,7 +536,7 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease, transform 100ms ease;
+  transition: background-color var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 .bot-list-row:hover { background: var(--ob-hover); }
 .bot-list-row:active { transform: scale(0.99); }
@@ -627,7 +628,7 @@
   overflow: hidden;
 }
 
-/* Auto-Hide Floating Frosted Glass Header Island (Grok Pill resting state) */
+/* Auto-hide conversation header and collapsed title */
 .bots-island-wrap {
   position: absolute;
   top: 0;
@@ -650,20 +651,14 @@
   max-width: min(260px, 60vw);
   padding: 0 12px 0 6px;
   border-radius: var(--ob-r-pill);
-  background: var(--ob-glass);
-  border: 1px solid var(--ob-glass-border);
-  box-shadow: var(--ob-glass-highlight), 0 4px 14px rgba(0, 0, 0, 0.16);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  background: var(--ob-surface);
+  border: 1px solid var(--ob-border-strong);
   color: var(--ob-text);
   font-size: 12.5px;
   font-weight: 560;
   line-height: 1;
-  transition: opacity 150ms ease, transform 180ms var(--ob-ease);
+  transition: opacity var(--control-feedback) ease, transform var(--control-feedback) var(--ob-ease);
   user-select: none;
-}
-:is(:root[data-theme="light"], :root[data-appearance-theme="sand"], :root[data-appearance-theme="aurora"]) .bots-island-pill {
-  box-shadow: var(--ob-glass-highlight), 0 2px 10px rgba(15, 23, 42, 0.08);
 }
 .bots-island-pill-name {
   overflow: hidden;
@@ -700,14 +695,11 @@
   min-height: 50px;
   padding: 6px 10px 6px 12px;
   border-radius: 16px;
-  background: var(--ob-glass);
-  border: 1px solid var(--ob-glass-border);
-  box-shadow: var(--ob-glass-highlight), var(--ob-shadow-island);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  background: var(--ob-surface);
+  border: 1px solid var(--ob-border-strong);
   opacity: 0;
   transform: translateY(-6px) scale(0.985);
-  transition: opacity 150ms ease, transform 180ms var(--ob-ease);
+  transition: opacity var(--control-feedback) ease, transform var(--control-feedback) var(--ob-ease);
 }
 .bots-island-wrap:is([data-expanded], :hover, :focus-within) .bots-conversation-head {
   opacity: 1;
@@ -781,7 +773,7 @@
   opacity: 0;
   pointer-events: none;
   z-index: 24;
-  transition: opacity 120ms ease, transform 120ms ease;
+  transition: opacity var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 :is(:root[data-theme="light"], :root[data-appearance-theme="sand"], :root[data-appearance-theme="aurora"]) .bots-nav-tip[data-tooltip]::after {
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
@@ -831,7 +823,7 @@
   display: flex;
   flex-direction: column;
   gap: 20px;
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
 }
 .bot-message {
   width: min(100%, var(--bots-content-max));
@@ -896,7 +888,7 @@
   gap: 2px;
   padding-right: 2px;
   opacity: 0.56;
-  transition: opacity 150ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 .bot-user-row:hover .bot-user-meta,
 .bot-user-row:focus-within .bot-user-meta {
@@ -1055,7 +1047,7 @@
   gap: 3px;
   padding: 2px 0 0 2px;
   opacity: 0.58;
-  transition: opacity 150ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 .bot-run:hover .bot-run-actions,
 .bot-run:focus-within .bot-run-actions,
@@ -1079,7 +1071,7 @@
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bot-action-btn.bot-icon-action {
   display: inline-grid;
@@ -1107,7 +1099,7 @@
   opacity: 0;
   pointer-events: none;
   z-index: 14;
-  transition: opacity 120ms ease, transform 120ms ease;
+  transition: opacity var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 :is(:root[data-theme="light"], :root[data-appearance-theme="sand"], :root[data-appearance-theme="aurora"]) .bot-action-btn.bot-icon-action[data-tooltip]::after {
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
@@ -1219,8 +1211,7 @@
   padding: 6px 6px 6px 15px;
   border-radius: var(--ob-r-pill);
   background: var(--ob-glass);
-  border: 1px solid var(--ob-glass-border);
-  box-shadow: var(--ob-glass-highlight), var(--ob-shadow-island);
+  border: 1px solid var(--ob-border-strong);
   color: var(--ob-accent-text);
 }
 .bots-welcome-ai-bar input {
@@ -1254,7 +1245,7 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: all 150ms var(--ob-ease);
+  transition: all var(--control-feedback) var(--ob-ease);
 }
 .bots-welcome-tpl:hover {
   border-color: var(--ob-border-strong);
@@ -1297,14 +1288,12 @@
   background: var(--ob-surface);
   border-radius: 16px;
   padding: 10px 12px 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.16);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-:root[data-theme="light"] .bots-composer {
-  box-shadow: 0 2px 10px rgba(24, 20, 42, 0.05);
 }
 .bots-composer:focus-within {
   border-color: color-mix(in srgb, var(--ob-accent) 48%, var(--ob-border-strong));
+}
+.bots-composer:has(.bots-composer-voice[data-recording]) {
+  border-color: var(--ob-accent);
 }
 .bots-composer[data-attachment-drop] {
   outline: 2px solid var(--ob-accent);
@@ -1349,7 +1338,7 @@
   color: var(--ob-text-muted);
   cursor: pointer;
   flex: none;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bots-composer-chip-remove:hover {
   background: var(--ob-hover-strong);
@@ -1417,7 +1406,7 @@
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bots-composer-trigger:hover,
 .bots-composer-trigger[data-active] {
@@ -1521,7 +1510,7 @@
   font-size: 13px;
   color: var(--ob-text);
   cursor: pointer;
-  transition: background-color 120ms ease;
+  transition: background-color var(--control-feedback) ease;
 }
 .bots-popup-member:hover { background: var(--ob-hover); }
 .bots-popup-member input[type="checkbox"] {
@@ -1595,7 +1584,7 @@
   font-size: 12.5px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bots-popup-option:hover,
 .bots-popup-option[data-selected] { background: var(--ob-hover); }
@@ -1632,7 +1621,7 @@
   color: var(--ob-text);
   cursor: pointer;
   flex: none;
-  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  transition: none;
 }
 .bots-composer-voice {
   color: var(--ob-text-muted);
@@ -1654,7 +1643,7 @@
   cursor: not-allowed;
 }
 .bots-voice-spinner {
-  animation: bots-voice-spin 800ms linear infinite;
+  animation: bots-voice-spin 800ms linear 140ms infinite;
 }
 @keyframes bots-voice-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
@@ -1752,7 +1741,7 @@
   text-align: left;
   border: 1px solid transparent;
   cursor: pointer;
-  transition: background 130ms ease;
+  transition: background var(--control-feedback) ease;
 }
 .bots-glance-strip > span { display: inline-flex; align-items: center; gap: 5px; }
 .bots-glance-strip.warn {
@@ -1828,7 +1817,6 @@
   justify-content: flex-end;
   padding: 12px;
   background: rgba(0, 0, 0, 0.34);
-  backdrop-filter: blur(3px);
 }
 .bot-drawer {
   width: min(452px, 100%);
@@ -1836,17 +1824,17 @@
   display: flex;
   flex-direction: column;
   border-radius: 20px;
-  background: var(--ob-glass-strong);
+  background: var(--ob-surface);
   border: 1px solid var(--ob-glass-border);
-  box-shadow: var(--ob-glass-highlight), var(--ob-shadow-sheet);
-  backdrop-filter: blur(40px) saturate(180%);
-  overflow: hidden;
-  animation: botsSheetIn 200ms var(--ob-ease);
+  /* Its body already owns scrolling. A second clip on the animated rounded
+     shell forces a separate render pass for every drawer frame. */
+  overflow: visible;
+  animation: botsSheetIn var(--control-feedback) var(--ob-ease);
 }
 .bot-drawer.wide { width: min(560px, 100%); }
 @keyframes botsSheetIn {
-  from { opacity: 0; transform: translateX(16px) scale(0.985); }
-  to { opacity: 1; transform: translateX(0) scale(1); }
+  from { opacity: 0.7; transform: translateX(6px); }
+  to { opacity: 1; transform: translateX(0); }
 }
 
 .bot-drawer-head {
@@ -1864,7 +1852,8 @@
   overflow-y: auto;
   flex: 1;
   min-height: 0;
-  padding: 16px 18px 24px;
+  margin-bottom: 8px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
   gap: 13px;
@@ -2037,7 +2026,7 @@
   place-items: center;
   cursor: pointer;
   padding: 0;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color var(--control-feedback) ease, background var(--control-feedback) ease;
 }
 .bot-avatar-trigger:hover {
   border-color: var(--ob-border-focus, var(--ob-border-strong));
@@ -2096,7 +2085,7 @@
   opacity: 0;
   pointer-events: none;
   margin-top: -13px;
-  transition: grid-template-rows 200ms cubic-bezier(0.16, 1, 0.3, 1), opacity 150ms ease, margin-top 200ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 .bot-avatar-drawer.is-open {
   grid-template-rows: 1fr;
@@ -2171,7 +2160,7 @@
   font-size: 11.5px;
   text-align: center;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 100ms ease;
+  transition: background var(--control-feedback) ease, border-color var(--control-feedback) ease, color var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 .bot-avatar-grid-item:hover {
   background: var(--ob-hover);
@@ -2214,7 +2203,7 @@
   border-radius: var(--ob-r-md);
   border: 1px solid var(--ob-border);
   background: var(--ob-input-bg, var(--ob-stage));
-  transition: border-color 140ms ease;
+  transition: border-color var(--control-feedback) ease;
 }
 .bot-input-with-action:hover { border-color: var(--ob-border-strong); }
 .bot-input-with-action:focus-within { border-color: var(--ob-border-focus, var(--ob-border-strong)); }
@@ -2295,7 +2284,7 @@
   border: 1px solid var(--ob-border);
   background: var(--ob-input-bg, var(--ob-stage));
   color: var(--ob-text-muted);
-  transition: border-color 140ms ease;
+  transition: border-color var(--control-feedback) ease;
 }
 .bot-skill-search:hover { border-color: var(--ob-border-strong); }
 .bot-skill-search:focus-within { border-color: var(--ob-border-focus, var(--ob-border-strong)); }
@@ -2379,7 +2368,7 @@
   color: var(--ob-text-secondary);
   font-size: 12px;
   cursor: pointer;
-  transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+  transition: background var(--control-feedback) ease, border-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bot-toggle-chip:hover {
   border-color: var(--ob-border-strong);
@@ -2750,7 +2739,7 @@
   border: 1px solid var(--ob-border-strong);
   background: var(--ob-control-active, var(--ob-hover));
   cursor: pointer;
-  transition: background 160ms ease, border-color 160ms ease;
+  transition: background var(--control-feedback) ease, border-color var(--control-feedback) ease;
 }
 .bot-switch-input::after {
   content: "";
@@ -2761,7 +2750,7 @@
   height: 14px;
   border-radius: 999px;
   background: var(--ob-text-secondary);
-  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1), background 160ms ease;
+  transition: transform var(--control-feedback) cubic-bezier(0.16, 1, 0.3, 1), background var(--control-feedback) ease;
 }
 .bot-switch-input:checked {
   background: var(--ob-accent);
@@ -3081,7 +3070,7 @@
   border: 0;
   border-bottom: 1px solid var(--border);
   border-radius: 0;
-  transition: background 140ms ease;
+  transition: background var(--control-feedback) ease;
 }
 .bot-management-row:hover {
   background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
@@ -3218,7 +3207,7 @@
   font-weight: 530;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 130ms ease, color 130ms ease;
+  transition: background var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bot-seg-btn:hover { color: var(--ob-text); }
 .bot-seg-btn[aria-pressed="true"] {
@@ -3246,7 +3235,7 @@
   font-size: 12px;
   font-weight: 530;
   cursor: pointer;
-  transition: background 130ms ease, color 130ms ease;
+  transition: background var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bot-mode-seg-btn:hover:not(:disabled) { color: var(--ob-text); }
 .bot-mode-seg-btn[aria-pressed="true"] {
@@ -3284,7 +3273,7 @@
   text-align: left;
   cursor: pointer;
   min-width: 0;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color var(--control-feedback) ease, background var(--control-feedback) ease;
 }
 .bot-cli-tile:hover {
   border-color: var(--ob-border-strong);
@@ -3455,7 +3444,7 @@
   font-size: 13px;
   font-weight: 530;
   cursor: pointer;
-  transition: color 130ms ease;
+  transition: color var(--control-feedback) ease;
 }
 .bot-mem-subtab:hover { color: var(--ob-text); }
 .bot-mem-subtab[aria-selected="true"] {
@@ -3507,7 +3496,7 @@
   border: 1px solid var(--ob-border);
   background: var(--ob-input-bg, var(--ob-stage));
   color: var(--ob-text-muted);
-  transition: width 160ms ease, border-color 140ms ease;
+  transition: border-color var(--control-feedback) ease;
 }
 .bot-mem-search:focus-within {
   width: 226px;
@@ -3556,7 +3545,7 @@
   font-weight: 530;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+  transition: background var(--control-feedback) ease, border-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .bot-mem-review-pill:hover,
 .bot-mem-review-pill.is-open {
@@ -3685,7 +3674,7 @@
   gap: 16px;
   padding: 15px 6px;
   border-bottom: 1px solid var(--ob-border);
-  transition: background 130ms ease;
+  transition: background var(--control-feedback) ease;
 }
 .bot-mem-row:hover {
   background: var(--ob-card-subtle, var(--ob-hover));
@@ -3721,7 +3710,7 @@
   gap: 2px;
   flex: 0 0 auto;
   opacity: 0.78;
-  transition: opacity 130ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 .bot-mem-row:hover .bot-mem-row-actions,
 .bot-mem-row:focus-within .bot-mem-row-actions { opacity: 1; }

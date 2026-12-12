@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { EmptyState } from "./ui/EmptyState";
+import { DeferredRows } from "./ui/DeferredRows";
 import { Modal } from "./ui/Modal";
 import {
   ArrowClockwise,
@@ -79,8 +80,7 @@ const PREVIEW_SKILLS_SH: SkillMarketItem[] = [
   { ...PREVIEW_MARKET_SKILLS[2], key: "visual", name: "high-end-visual-design", sourceType: "skills_sh", repositoryLabel: "leonxlnx/taste-skill", sourceUrl: "https://github.com/leonxlnx/taste-skill.git", subpath: "high-end-visual-design", installs: 288822, installedAssetId: null },
 ];
 
-const installsLabel = (value: number | null) =>
-  value === null ? null : new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+const installsFormat = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 });
 
 export function SkillMarketPanel({ onInstalled }: Props) {
   const [source, setSource] = useState<"repos" | "skills_sh">("repos");
@@ -180,7 +180,16 @@ export function SkillMarketPanel({ onInstalled }: Props) {
       setSkillsShQuery(query);
       setSkillsShHasMore(result.hasMore);
       setSkillsShOffset(offset + result.skills.length);
-      setSkillsShItems((current) => offset === 0 ? result.skills : [...current, ...result.skills.filter(item => !current.some(old => old.key === item.key))]);
+      setSkillsShItems(current => {
+        const next = offset === 0 ? [] : [...current];
+        const seen = new Set(next.map(item => item.key));
+        for (const item of result.skills) {
+          if (seen.has(item.key)) continue;
+          seen.add(item.key);
+          next.push(item);
+        }
+        return next;
+      });
     } catch (error) {
       if (sequence === searchSequence.current) setMessage({ tone: "error", text: String(error) });
     } finally {
@@ -351,15 +360,17 @@ export function SkillMarketPanel({ onInstalled }: Props) {
       {!!browseResult.errors.length && source === "repos" && <div className="skill-market-partial"><Warning />部分仓库读取失败：{browseResult.errors.join("；")}</div>}
 
       <div className="skill-market-grid">
-        {visibleSkills.map((skill) => {
+        <DeferredRows items={visibleSkills} batchSize={12} estimatedHeight={205} scrollParent=".settings-content">{skill => {
           const installed = Boolean(skill.installedAssetId);
+          const installs = typeof skill.installs === "number" && Number.isFinite(skill.installs)
+            ? installsFormat.format(skill.installs) : null;
           return (
             <article className="skill-market-card" key={skill.key}>
               <div className="skill-market-card-body">
                 <h3>{skill.name}</h3>
                 <div className="skill-market-meta">
                   <span>{skill.repositoryLabel}</span>
-                  {installsLabel(skill.installs) && <span><DownloadSimple />{installsLabel(skill.installs)}</span>}
+                  {installs && <span><DownloadSimple />{installs}</span>}
                 </div>
                 {skill.description && <p>{skill.description}</p>}
               </div>
@@ -371,7 +382,7 @@ export function SkillMarketPanel({ onInstalled }: Props) {
               </footer>
             </article>
           );
-        })}
+        }}</DeferredRows>
         {!loading && visibleSkills.length === 0 && (
           <EmptyState
             className="skill-market-empty"

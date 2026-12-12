@@ -519,10 +519,12 @@ export function roundtableTitle(path: string): string {
   return trimmed.split(/[\\/]/).slice(-1)[0] || path;
 }
 
+const roundtableClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
 export function formatRoundtableTime(timestamp: number): string {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
   const normalized = timestamp < 1_000_000_000_000 ? timestamp * 1000 : timestamp;
-  return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(normalized);
+  return roundtableClock.format(normalized);
 }
 
 export interface RoundtableDiffLine {

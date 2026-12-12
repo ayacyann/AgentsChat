@@ -2,7 +2,7 @@ import type { SettingControl } from "../settingsSearch";
 import { useTranslation } from "../useInterfaceLanguage";
 import { IS_MAC, terminalShells, shellLabel } from "../platform";
 import { useRuntimeAvailability } from "../runtimeAvailability";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { directoryKey } from "../roundtableModel";
 import { createPortal } from "react-dom";
 import type { ComponentProps, ReactNode } from "react";
@@ -59,6 +59,8 @@ import {
   subscribeSidebarShortcuts,
 } from "../sidebarShortcuts";
 
+const MemoSessionList = memo(SessionList);
+
 // 与设置页导航保持一致的图标/字重复现；key 即 sidebarShortcuts 的 option id。
 const SIDEBAR_SHORTCUT_ICONS: Record<SettingsSection, () => ReactNode> = {
   bots: () => <RobotIcon size={17} />,
@@ -84,6 +86,7 @@ const SIDEBAR_SHORTCUT_ICONS: Record<SettingsSection, () => ReactNode> = {
 
 interface Props extends Pick<ComponentProps<typeof SessionList>, "onOpenProject" | "onManageProjects" | "projectResumeIds" | "onContinueProject" | "projectServiceAction" | "chatThreads" | "activeChatThreadId" | "chatActive" | "onSelectChatThread" | "onManageChatThread"> {
   workspaceId: string;
+  openingProjectId?: string;
   workspaceName: string;
   sessions: SessionRecord[];
   projects: Project[];
@@ -212,13 +215,24 @@ export function AppSidebar(props: Props) {
   const confirmationWord = t("确认");
   const deleteCount = deleteRequest ? deleteRequest.sessions.length + (includeChats ? deleteRequest.chats.length : 0) : 0;
   const canDelete = deleteScopeCurrent && !deleting && deleteCount > 0 && deletePhrase === confirmationWord;
-  const requestDeleteAll = () => {
+  const requestDeleteAll = useCallback(() => {
     if (deleteAllDisabled) return;
     deleteConfirmed.current = false;
     setIncludeChats(false);
     setDeletePhrase("");
     setDeleteRequest({ workspaceId: props.workspaceId, chatDirectoryKey: bulkChatDirectoryKey, sessions: props.sessions, chats: deletableChats });
-  };
+  }, [bulkChatDirectoryKey, deletableChats, deleteAllDisabled, props.sessions, props.workspaceId]);
+  const bulkActions = useMemo(() => ({
+    workspaceId: props.workspaceId,
+    workspaceName: props.workspaceName,
+    chatDirectory: props.bulkChatDirectory,
+    scopedChats,
+    sidebarTerminalIds: props.sidebarTerminalIds,
+    deleteDisabled: deleteAllDisabled,
+    onStop: props.onStopAll,
+    onDelete: requestDeleteAll,
+  }), [props.workspaceId, props.workspaceName, props.bulkChatDirectory, scopedChats,
+    props.sidebarTerminalIds, deleteAllDisabled, props.onStopAll, requestDeleteAll]);
   const [shortcuts, setShortcuts] = useState<SettingsSection[]>(() =>
     loadSidebarShortcuts(),
   );
@@ -420,8 +434,8 @@ export function AppSidebar(props: Props) {
       )}
 
       <div className="session-drawer unified-session-drawer">
-        <SessionList
-          bulkActions={{ workspaceId: props.workspaceId, workspaceName: props.workspaceName, chatDirectory: props.bulkChatDirectory, scopedChats, sidebarTerminalIds: props.sidebarTerminalIds, deleteDisabled: deleteAllDisabled, onStop: props.onStopAll, onDelete: requestDeleteAll }}
+        <MemoSessionList
+          bulkActions={bulkActions}
           sessions={props.sessions}
           projects={props.projects}
           usages={props.usages}
@@ -437,6 +451,7 @@ export function AppSidebar(props: Props) {
           onViewTranscript={props.onViewTranscript}
           onNewSessionInProject={props.onNewSessionInProject}
           onOpenProject={props.onOpenProject}
+          openingProjectId={props.openingProjectId}
           onManageProjects={props.onManageProjects}
           projectResumeIds={props.projectResumeIds}
           onContinueProject={props.onContinueProject}

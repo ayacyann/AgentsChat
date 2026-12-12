@@ -10,17 +10,20 @@ export function scopedDistribution<T extends { scope: string; projectPath: strin
 /** Filter against every selected target; one synced Runtime must not hide a missing or failed deployment. */
 export function distributionAssets<T extends DistributionAsset>(assets: readonly T[], deployments: readonly DistributionDeployment[], query: string, filter: DistributionFilter, runtimes: readonly string[]): T[] {
   const search = query.trim().toLocaleLowerCase();
-  const statuses = new Map(deployments.map(item => [`${item.skillId}::${item.runtime}`, item.status]));
+  const statuses = filter === "all" || filter === "untrusted" ? null
+    : new Map(deployments.map(item => [`${item.skillId}::${item.runtime}`, item.status]));
   return assets.filter(asset => {
     if (search && !`${asset.name} ${asset.description}`.toLocaleLowerCase().includes(search)) return false;
+    if (!statuses) return filter === "all" || asset.trustState !== "trusted";
     const targets = runtimes.map(runtime => statuses.get(`${asset.id}::${runtime}`));
-    return filter === "all" || (filter === "undeployed" && targets.some(status => !status))
+    return (filter === "undeployed" && targets.some(status => !status))
       || (filter === "synced" && targets.length > 0 && targets.every(status => status === "synced"))
-      || (filter === "attention" && targets.some(status => !!status && status !== "synced"))
-      || (filter === "untrusted" && asset.trustState !== "trusted");
+      || (filter === "attention" && targets.some(status => !!status && status !== "synced"));
   });
 }
 
 export function distributionSelection(skillIds: ReadonlySet<string>, runtimes: readonly string[], assets: readonly Pick<DistributionAsset, "id">[]): string[] {
-  return assets.filter(asset => skillIds.has(asset.id)).flatMap(asset => [...new Set(runtimes)].map(runtime => `${asset.id}::${runtime}`));
+  if (!skillIds.size || !runtimes.length) return [];
+  const targets = [...new Set(runtimes)];
+  return assets.filter(asset => skillIds.has(asset.id)).flatMap(asset => targets.map(runtime => `${asset.id}::${runtime}`));
 }

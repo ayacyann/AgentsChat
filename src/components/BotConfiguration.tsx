@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { createLocalSearch } from "../localSearch";
 import { BookmarkSimple, Check, Copy, DownloadSimple, FolderOpen, MagnifyingGlass, PencilSimple, Plus, Warning, X } from "@phosphor-icons/react";
 import { BOT_AGENT_NAMES, botsClient, type BotGroup, type BotMemory, type BotProfile, type BotScope, type BotSettings } from "../botsClient";
 import { nativeRoundtableClient } from "../roundtableClient";
@@ -629,6 +630,7 @@ export function BotMemoryPanel({ scope, initial, onSource, onChanged, contextual
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<{ query: string; memories: BotMemory[] }>();
   const [refreshSearch, setRefreshSearch] = useState(0);
+  const [searchMemories] = useState(createLocalSearch);
   const [form, setForm] = useState<BotMemory | undefined>(initial);
   const [subTab, setSubTab] = useState<"all" | "pending">("all");
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -639,21 +641,30 @@ export function BotMemoryPanel({ scope, initial, onSource, onChanged, contextual
 
   useEffect(() => { void refresh(); }, []);
   useEffect(() => {
+    setResults(undefined);
     if (!query.trim()) return;
-    let active = true;
-    const timer = setTimeout(() => {
-      void botsClient.searchMemories(scope, query.trim()).then(items => {
-        if (active) setResults({ query, memories: items ?? [] });
-      }).catch(reason => { if (active) setError(String(reason)); });
-    }, 200);
-    return () => { active = false; clearTimeout(timer); };
-  }, [scope, query, refreshSearch]);
+    return searchMemories(
+      () => botsClient.searchMemories(scope, query.trim()),
+      items => setResults({ query, memories: items ?? [] }),
+      reason => setError(String(reason)),
+    );
+  }, [searchMemories, scope.kind, scope.id, query, refreshSearch]);
 
   const searching = !!query.trim();
   const displayed = searching ? (results?.query === query ? results.memories : []) : memories;
 
-  const duplicate = memories.find((memory, index) => memories.slice(index + 1).some(other =>
-    memory.title.trim().toLowerCase() === other.title.trim().toLowerCase() && memory.body.trim() === other.body.trim()));
+  const duplicate = useMemo(() => {
+    // Scan backwards to keep showing the first repeated item in display order.
+    const seen = new Set<string>();
+    let first: BotMemory | undefined;
+    for (let i = memories.length - 1; i >= 0; --i) {
+      const memory = memories[i];
+      const key = JSON.stringify([memory.title.trim().toLowerCase(), memory.body.trim()]);
+      if (seen.has(key)) first = memory;
+      seen.add(key);
+    }
+    return first;
+  }, [memories]);
 
   const composeForm = form && (
     <form
@@ -820,6 +831,8 @@ export function BotMemoryPanel({ scope, initial, onSource, onChanged, contextual
             if (reviewState.proposals.length <= 1) setSubTab("all");
           }}
         />
+      ) : searching && results?.query !== query && !error ? (
+        <p className="bot-muted" role="status">正在读取记忆…</p>
       ) : searching && results?.query === query && !displayed.length ? (
         <div className="bot-mem-empty">
           <p className="bot-muted" role="status">没有找到相关记忆</p>

@@ -1,4 +1,5 @@
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { useClipboardCopy } from "../hooks/useClipboardCopy";
+import { DeferredRows } from "./ui/DeferredRows";
 import { CheckIcon } from "@phosphor-icons/react/dist/csr/Check";
 import { Copy } from "@phosphor-icons/react";
 import { DotsThreeIcon } from "@phosphor-icons/react/dist/csr/DotsThree";
@@ -7,7 +8,6 @@ import { PencilSimpleIcon } from "@phosphor-icons/react/dist/csr/PencilSimple";
 import { PulseIcon } from "@phosphor-icons/react/dist/csr/Pulse";
 import { TerminalIcon } from "@phosphor-icons/react/dist/csr/Terminal";
 import { TrashIcon } from "@phosphor-icons/react/dist/csr/Trash";
-import { useEffect, useRef, useState } from "react";
 import type { useTranslation } from "../useInterfaceLanguage";
 
 export const MCP_AGENTS = {
@@ -194,35 +194,6 @@ function summarizeRowHealth(row: McpRow, t: Translate): { label: string; tone: T
   return { label: `${ready}/${states.length} ${t("就绪")}`, tone: "info" };
 }
 
-function useEndpointCopy() {
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const timerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    };
-  }, []);
-
-  const copyText = async (id: string, text: string) => {
-    if (!text) return;
-    try {
-      await writeText(text);
-    } catch {
-      try {
-        await navigator.clipboard?.writeText(text);
-      } catch {
-        return;
-      }
-    }
-    setCopiedId(id);
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setCopiedId(null), 1600);
-  };
-
-  return { copiedId, copyText };
-}
-
 function ProbeBanner({
   row,
   result,
@@ -314,11 +285,12 @@ export function McpCartridgeView({
   onTest,
   t,
 }: CreativeViewProps) {
-  const { copiedId, copyText } = useEndpointCopy();
+  const { copied: copiedId, pending, failed, copy } = useClipboardCopy();
   const telemetry = computeTelemetry(allRows);
 
   return (
     <div className="mcp-cart-chassis">
+      {failed && <p role="alert">{t("无法复制到剪贴板")}</p>}
       <div className="mcp-cart-rack-head">
         <div className="mcp-cart-rack-brand">
           <span className="mcp-cart-leds" aria-hidden="true">
@@ -347,7 +319,8 @@ export function McpCartridgeView({
       </div>
 
       <div className="mcp-cart-list">
-        {visible.map((row, index) => {
+        <DeferredRows items={visible} batchSize={10} estimatedHeight={174} scrollParent=".settings-content"
+          reveal={row => expanded === row.id}>{(row, index) => {
           const isExpanded = expanded === row.id;
           const isHttp = row.config.transport === "http";
           const endpoint = formatEndpoint(row.config);
@@ -510,8 +483,9 @@ export function McpCartridgeView({
                       type="button"
                       className="btn secondary mcp-copy-btn"
                       aria-label={t("复制地址")}
-                      title={t(copiedId === row.id ? "已复制" : "复制")}
-                      onClick={() => void copyText(row.id, endpoint)}
+                      title={t(pending === row.id ? "正在复制…" : copiedId === row.id ? "已复制" : "复制")}
+                      aria-busy={pending === row.id || undefined} disabled={!!pending || !endpoint}
+                      onClick={() => void copy(endpoint, row.id)}
                     >
                       {copiedId === row.id ? (
                         <CheckIcon size={14} weight="bold" aria-hidden="true" />
@@ -542,7 +516,7 @@ export function McpCartridgeView({
               )}
             </div>
           );
-        })}
+        }}</DeferredRows>
       </div>
     </div>
   );

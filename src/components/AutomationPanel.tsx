@@ -1,6 +1,9 @@
 import { LocalizedErrorText } from "./LocalizedErrorText";
+import { LOCAL_SEARCH_DELAY_MS } from "../localSearch";
 import { useTranslation } from "../useInterfaceLanguage";
-import { activeRun, currentRun, matchesRunFilter, planState, runStage, RUN_LABELS, type RunFilter } from "../automationExecution";
+import { activeRun, currentRun, groupAutomations, planState, runStage, RUN_LABELS, type RunFilter } from "../automationExecution";
+import { keepIfUnchanged, pollWhileVisible } from "../stablePollState";
+import { DeferredRows } from "./ui/DeferredRows";
 import "../styles/automation-execution.css";
 import "../styles/automation-design.css";
 import "../styles/settings-creative-modes.css";
@@ -158,12 +161,14 @@ export function AutomationPanel({
   const mutationInFlight = useRef(false);
   const listSequence = useRef(0);
   const [filter, setFilter] = useState<RunFilter>("all");
+  const grouped = useMemo(() => groupAutomations(automations), [automations]);
+  const filtered = grouped[filter];
   const [selectedHistory, setSelectedHistory] = useState<string | null>(null);
   const historyInitialized = useRef(false);
   useEffect(() => {
     if (!historyInitialized.current && automations.length) { historyInitialized.current = true; setSelectedHistory(automations[0].id); }
   }, [automations]);
-  const [confirmUnknownId, setConfirmUnknownId] = useState<string | null>(null);
+  const [review, setReview] = useState<{ planId: string; runId: string } | null>(null);
   const manualRequests = useRef(new Map<string, string>());
   const openSession = (sessionId: string) => window.dispatchEvent(new CustomEvent("crewvela-automation-open-session", { detail: { sessionId } }));
   const runAction = async (item: Automation, run?: AutomationRun, stop = false, acknowledge = false) => {
@@ -174,7 +179,7 @@ export function AutomationPanel({
     manualRequests.current.set(key, requestId);
     try {
       const rows = await invoke<Automation[]>(acknowledge ? "acknowledge_automation_run" : stop ? "stop_automation_run" : "run_automation_now", acknowledge ? { id: item.id, runId: run?.id, confirmed: true } : stop ? { id: item.id, runId: run?.id } : { id: item.id, requestId, retryOf: run?.id ?? null });
-      listSequence.current += 1; setRecords(rows); manualRequests.current.delete(key); setConfirmUnknownId(null);
+      listSequence.current += 1; setRecords(rows); manualRequests.current.delete(key); setReview(null);
     } catch (reason) { setError(String(reason)); }
     finally { mutationInFlight.current = false; setBusy(false); }
   };
@@ -261,26 +266,34 @@ export function AutomationPanel({
     return () => { alive = false; };
   }, [formOpen, probeRevision, availabilityReady, runtimePreferences, isRuntimeEnabled]);
 
-  const refresh = useCallback(async () => {
+  const [refreshing, setRefreshing] = useState(false);
+  const manualRefresh = useRef(false);
+  const [readError, setReadError] = useState("");
+  const refresh = useCallback(async (manual = false) => {
     const sequence = ++listSequence.current;
+    if (manual) { manualRefresh.current = true; setRefreshing(true); }
     try {
       const latest = await invoke<Automation[]>("list_automations");
       if (sequence === listSequence.current) {
-        setRecords(latest);
+        setRecords(current => keepIfUnchanged(current, latest));
+        setReadError("");
         for (const [key,id] of manualRequests.current) if (latest.some(a => a.requestReceipts?.[id])) manualRequests.current.delete(key);
       }
     } catch (reason) {
-      if (sequence === listSequence.current) setError(String(reason));
+      if (sequence === listSequence.current) setReadError(String(reason));
+    } finally {
+      if (manual) { manualRefresh.current = false; setRefreshing(false); }
     }
   }, []);
 
   useEffect(() => {
-    refresh();
-    const timer = window.setInterval(refresh, 5000);
-    return () => { window.clearInterval(timer); listSequence.current += 1; };
+    const stop = pollWhileVisible(async () => {
+      if (!mutationInFlight.current && !manualRefresh.current) await refresh();
+    }, 5000);
+    return () => { stop(); listSequence.current += 1; };
   }, [refresh]);
 
-  // cron 表达式实时预览：输入防抖 500ms 后调后端解析，展示未来 3 个触发点。
+  // cron 表达式实时预览，展示未来 3 个触发点。
   useEffect(() => {
     if (triggerKind !== "cron" || !cronExpr.trim()) {
       setCronPreview({ state: "idle" });
@@ -295,7 +308,7 @@ export function AutomationPanel({
         .catch((reason) => {
           if (!cancelled) setCronPreview({ state: "error", message: String(reason) });
         });
-    }, 500);
+    }, LOCAL_SEARCH_DELAY_MS);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -481,7 +494,10 @@ export function AutomationPanel({
   };
 
   const localToday = new Date();
-  const nextPlan = automations.filter(item => planState(item) === "计划已启用" && typeof item.nextRunAt === "number" && Number.isFinite(item.nextRunAt)).sort((a,b) => a.nextRunAt! - b.nextRunAt!)[0];
+  const nextPlan = useMemo(() => automations.reduce<Automation | undefined>((next, item) => {
+    if (planState(item) !== "计划已启用" || !Number.isFinite(item.nextRunAt)) return next;
+    return !next || item.nextRunAt! < next.nextRunAt! ? item : next;
+  }, undefined), [automations]);
   const shortId = (run: AutomationRun) => run.id ? run.id.slice(0,8) : "历史记录";
   const displayStage = (stage: string) => stage === "running" ? "进行中" : RUN_LABELS[stage] ?? "结果未确认";
   const statusIcon = (stage: string) => stage === "completed" ? CheckCircle : stage === "failed" ? XCircle : stage === "waiting" ? PauseCircle : ["running","stopping","dispatching"].includes(stage) ? CircleNotch : ["queued","submitted","received"].includes(stage) ? ClockIcon : MinusCircle;
@@ -492,6 +508,21 @@ export function AutomationPanel({
     return `${(AUTOMATION_LABELS[action.runtimeKind] ?? action.runtimeKind).replace(/ CLI$/, "")} · ${folder}`;
   };
   const viewHistory = (item: Automation) => setSelectedHistory(selectedHistory === item.id ? null : item.id);
+  const reviewAction = (item: Automation, run?: AutomationRun) => {
+    const runId = run?.id;
+    if (!runId || runStage(run) !== "unconfirmed") return null;
+    return <button type="button" className="btn" disabled={busy} onClick={() => setReview({ planId: item.id, runId })}>
+      <CheckSquareIcon size={15} aria-hidden="true" />{t("已核对原会话")}
+    </button>;
+  };
+  const reviewConfirmation = (item: Automation, run?: AutomationRun) => {
+    if (!run?.id || runStage(run) !== "unconfirmed" || review?.planId !== item.id || review.runId !== run.id) return null;
+    return <div className="automation-state-note" role="group" aria-label={t("确认核对")}>
+      <p>{t("请先检查原会话，确认原任务不再执行。此操作仅解除待核对状态，不代表成功，不会重发任务。")}</p>
+      <button type="button" className="btn" disabled={busy} onClick={() => void runAction(item, run, false, true)}>{t("确认原任务不再执行")}</button>
+      <button type="button" className="btn" disabled={busy} onClick={() => setReview(null)}>{t("取消")}</button>
+    </div>;
+  };
   const headingId = embedded && !formOpen ? "settings-title" : "automation-title";
 
   const panel = (
@@ -536,6 +567,7 @@ export function AutomationPanel({
           <div className="automation-scroll-area">
             {!!unavailableNames.length && !formOpen && <p role="status">{t("以下旧版自动化保留在本机，当前版本不执行。")} {unavailableNames.join("、")}</p>}
             {error && !formOpen && <p className="automation-error" role="alert"><LocalizedErrorText source={error} /></p>}
+            {readError && !formOpen && <p className="automation-error" role="alert"><LocalizedErrorText source={readError} /></p>}
 
             {formOpen && (
               <fieldset className="automation-form" disabled={busy} style={{ minWidth: 0, border: 0, margin: 0 }}>
@@ -712,11 +744,10 @@ export function AutomationPanel({
 
             {!formOpen && <section className="automation-list-section automation-executions">
               <nav className="automation-filters" aria-label={t("执行状态筛选")}>
-                {([["all", t("全部")], ["active", t("进行中")], ["completed", t("已完成")], ["failed", t("失败")], ["attention", t("待处理")]] as const).map(([key, label]) => <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label}<span>{automations.filter(a => matchesRunFilter(a, key)).length}</span></button>)}
-                <button className="automation-refresh" aria-label={t("刷新自动化")} title={t("刷新自动化")} disabled={busy} onClick={() => void refresh()}><ArrowClockwise size={18} /></button>
+                {([["all", t("全部")], ["active", t("进行中")], ["completed", t("已完成")], ["failed", t("失败")], ["attention", t("待处理")]] as const).map(([key, label]) => <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label}<span>{grouped[key].length}</span></button>)}
+                <button className="automation-refresh" aria-label={t("刷新自动化")} title={t("刷新自动化")} aria-busy={refreshing} disabled={busy || refreshing} onClick={() => void refresh(true)}><ArrowClockwise size={18} /></button>
               </nav>
               {viewStyle === "sundial" ? (() => {
-                const filtered = automations.filter((a) => matchesRunFilter(a, filter));
                 const focused = filtered.find((a) => a.id === selectedHistory) ?? filtered[0] ?? null;
                 const eventItems = filtered.filter((a) =>
                   a.trigger.kind !== "daily"
@@ -725,12 +756,13 @@ export function AutomationPanel({
                   && !(typeof a.nextRunAt === "number" && Number.isFinite(a.nextRunAt)),
                 );
                 const nowHours = localToday.getHours() + localToday.getMinutes() / 60;
+                const eventIndexes = new Map(eventItems.map((item, index) => [item.id, index]));
                 const nowRad = (((nowHours / 24) * 360 - 90) * Math.PI) / 180;
                 const nowX = 122 + 74 * Math.cos(nowRad);
                 const nowY = 122 + 74 * Math.sin(nowRad);
                 const focusedRun = focused ? currentRun(focused) : undefined;
                 const focusedStage = runStage(focusedRun);
-                const focusedActive = focused ? focused.recentRuns.some(activeRun) : false;
+                const focusedActive = activeRun(focusedRun);
                 const focusedTargetSession = focusedRun?.targets?.find((t) => sessions.some((s) => s.id === t.sessionId))?.sessionId;
 
                 return (
@@ -758,7 +790,7 @@ export function AutomationPanel({
                         <line x1="122" y1="122" x2={nowX} y2={nowY} stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" opacity="0.65" />
                         <circle cx="122" cy="122" r="4.5" fill="var(--accent)" />
                         {filtered.map((item) => {
-                          const eventIdx = Math.max(0, eventItems.findIndex((x) => x.id === item.id));
+                          const eventIdx = eventIndexes.get(item.id) ?? 0;
                           const pt = sundialStarCoords(item, eventIdx, eventItems.length);
                           const selected = focused?.id === item.id;
                           const fill = !item.enabled ? "var(--text-dim)" : pt.isEvent ? "#6aa6f8" : "var(--accent)";
@@ -843,11 +875,12 @@ export function AutomationPanel({
                                     <ArrowSquareOut size={15} /> {t("打开会话")}
                                   </button>
                                 )}
-                                {focusedActive && focusedRun?.id && focusedStage !== "unconfirmed" && (
+                                {focusedActive && focusedRun?.id && (
                                   <button type="button" className="btn" disabled={busy || focusedStage === "dispatching"} onClick={() => void runAction(focused, focusedRun, true)}>
                                     <Stop size={15} /> {t("停止本轮")}
                                   </button>
                                 )}
+                                {reviewAction(focused, focusedRun)}
                                 {!focusedActive && (
                                   <button
                                     type="button"
@@ -881,6 +914,7 @@ export function AutomationPanel({
                             </div>
                           </div>
 
+                          {reviewConfirmation(focused, focusedRun)}
                           {confirmDeleteId === focused.id && (
                             <div className="automation-delete-confirm">
                               <span>{t("确认删除此计划及其记录？")}</span>
@@ -890,7 +924,8 @@ export function AutomationPanel({
                           )}
 
                           <div className="auto-sundial-mini-grid">
-                            {filtered.map((item) => (
+                            <DeferredRows items={filtered} batchSize={24} estimatedHeight={73} scrollParent=".settings-content"
+                              reveal={item => item.id === focused.id}>{item => (
                               <button
                                 key={item.id}
                                 type="button"
@@ -903,7 +938,7 @@ export function AutomationPanel({
                                 </strong>
                                 <small>{triggerText(item.trigger)} · {compactAction(item.action)}</small>
                               </button>
-                            ))}
+                            )}</DeferredRows>
                           </div>
                         </>
                       )}
@@ -912,9 +947,10 @@ export function AutomationPanel({
                 );
               })() : (
               <div className="automation-list">
-                {!automations.some(a => matchesRunFilter(a, filter)) && <p className="automation-empty">{automations.length ? t("此筛选下没有任务。") : t("还没有自动化任务。")}</p>}
-                {automations.filter(a => matchesRunFilter(a, filter)).map(item => {
-                  const run = currentRun(item); const stage = runStage(run); const active = item.recentRuns.some(activeRun);
+                {!filtered.length && <p className="automation-empty">{automations.length ? t("此筛选下没有任务。") : t("还没有自动化任务。")}</p>}
+                <DeferredRows items={filtered} batchSize={12} estimatedHeight={264} scrollParent=".settings-content"
+                  reveal={item => item.id === selectedHistory || item.id === confirmDeleteId || item.id === review?.planId}>{item => {
+                  const run = currentRun(item); const stage = runStage(run); const active = activeRun(run);
                   const Icon = actionIcon(item.action); const StateIcon = statusIcon(stage);
                   const targetSession = run?.targets?.find(t => sessions.some(s => s.id === t.sessionId))?.sessionId;
                   return <article key={item.id} className={`automation-card execution-${stage}${item.enabled ? "" : " plan-paused"}`} data-history-selected={selectedHistory === item.id} tabIndex={0} aria-label={`编辑定时任务 ${item.name}`} aria-disabled={busy} onClick={event => {
@@ -942,14 +978,15 @@ export function AutomationPanel({
                         <button className="btn" disabled={busy} onClick={() => void openEdit(item)}><PencilSimpleIcon size={15} aria-hidden="true" />{t("编辑定时任务")}</button>
                         {targetSession && <button className="btn" onClick={() => openSession(targetSession)}><ArrowSquareOut size={15} />{t("打开原会话")}</button>}
                         <button className="btn" onClick={() => setSelectedHistory(item.id)}><FileTextIcon size={15} />{t("查看全部执行记录")}</button>
-                        {stage === "unconfirmed" && run?.id && <><button className="btn" disabled={busy} onClick={() => void runAction(item,run,true)}><Stop size={15} />{t("停止本轮")}</button><button className="btn" disabled={busy} onClick={() => setConfirmUnknownId(run.id!)}><CheckSquareIcon size={15} aria-hidden="true" />{t("已核对原会话")}</button></>}
+                        {stage === "unconfirmed" && run?.id && <button className="btn" disabled={busy} onClick={() => void runAction(item,run,true)}><Stop size={15} />{t("停止本轮")}</button>}
+                        {reviewAction(item, run)}
                         <button className="btn" disabled={busy || active} title={active ? t("先核对或停止本轮") : t("删除计划")} aria-label={`删除 ${item.name}`} onClick={() => setConfirmDeleteId(item.id)}><TrashIcon size={15} />{t("删除计划")}</button>
                       </div>
                     </details></footer>
-                    {confirmUnknownId === run?.id && <div className="automation-state-note" role="group" aria-label={t("确认核对")}><p>{t("请先检查原会话，确认原任务不再执行。此操作仅解除待核对状态，不代表成功，不会重发任务。")}</p><button className="btn" disabled={busy} onClick={() => void runAction(item,run,false,true)}>{t("确认原任务不再执行")}</button><button className="btn" onClick={() => setConfirmUnknownId(null)}>{t("取消")}</button></div>}
+                    {reviewConfirmation(item, run)}
                     {confirmDeleteId === item.id && <div className="automation-delete-confirm"><span>{t("确认删除此计划及其记录？")}</span><button className="btn danger-solid" disabled={busy || active} onClick={() => void remove(item.id)}>{t("确认删除")}</button><button className="btn" onClick={() => setConfirmDeleteId(null)}>{t("取消")}</button></div>}
                   </article>;
-                })}
+                }}</DeferredRows>
               </div>
               )}
               {!selectedHistory && <p className="automation-state-note"><Info size={16} aria-hidden="true" />{t("暂停计划不停止当前执行；已入队不代表已完成。打开执行记录核对实际结果。")}</p>}

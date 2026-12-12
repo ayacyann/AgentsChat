@@ -7,6 +7,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await page.goto(`${process.env.CREWVELA_UI_URL || "http://127.0.0.1:1420"}/?ui-preview=1`);
   const host = page.locator(".main-terminal-host:not([hidden])");
+  await page.getByRole("button", { name: "总览", exact: true }).click();
   await host.locator(".pane").first().waitFor();
 
   const checkLayout = async (count, cols) => {

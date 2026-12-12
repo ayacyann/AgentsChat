@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { keepIfUnchanged, pollWhileVisible } from "../stablePollState";
 import type { LocalProjectServiceStatus } from "../types";
 
 export function projectServiceActive(status?: LocalProjectServiceStatus) {
@@ -19,16 +20,15 @@ export function useLocalProjectServices(enabled: boolean) {
     try {
       const next = await invoke<Record<string, LocalProjectServiceStatus>>("local_project_service_statuses");
       if (current !== request.current) return;
-      setStatuses(next); setReadError("");
+      setStatuses(current => keepIfUnchanged(current, next)); setReadError("");
     } catch (reason) {
       if (current === request.current) setReadError(String(reason));
     }
   }, []);
   useEffect(() => {
-    if (!enabled && !observing) { setStatuses({}); setReadError(""); return; }
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 2000);
-    return () => { request.current++; window.clearInterval(timer); };
+    if (!enabled && !observing) { setStatuses(current => keepIfUnchanged(current, {})); setReadError(""); return; }
+    const stop = pollWhileVisible(refresh, 2000);
+    return () => { request.current++; stop(); };
   }, [enabled, observing, refresh]);
 
   const change = useCallback(async (id: string, action: "start" | "stop" | "recheck") => {

@@ -46,6 +46,8 @@ THE SOFTWARE.
 
 ## 其他随附许可
 
+- 大型源文件编辑使用 [CodeMirror 6](https://codemirror.net/)。编辑器及其依赖的版本、版权和 MIT 许可原文见 [codemirror-LICENSES.txt](THIRD_PARTY_NOTICES/codemirror-LICENSES.txt)。
+
 - 本地语音识别使用 [transcribe.cpp 0.4.1](https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.4.1) 和 [CPAL](https://github.com/RustAudio/cpal)。原生运行库与其随附的许可文件来自上游发布包。按需下载的 [SenseVoiceSmall GGUF 模型](https://huggingface.co/handy-computer/SenseVoiceSmall-gguf) 适用模型卡列出的条款。
 
 - Markdown 显示使用 [react-markdown](https://github.com/remarkjs/react-markdown) 与 [remark-gfm](https://github.com/remarkjs/remark-gfm)，及其解析依赖；原始许可与声明见 [markdown-LICENSES.txt](THIRD_PARTY_NOTICES/markdown-LICENSES.txt)。

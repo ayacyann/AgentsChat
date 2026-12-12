@@ -357,7 +357,6 @@
   padding: 13px;
   display: grid;
   gap: 11px;
-  box-shadow: inset 0 1px 0 var(--mcp-c1-cart-hi);
 }
 .mcp-cart-rack-head {
   display: flex;
@@ -397,12 +396,10 @@
 .mcp-cart-leds i.is-ok {
   background: var(--success, #62bc7d);
   opacity: 1;
-  box-shadow: 0 0 6px var(--success, #62bc7d);
 }
 .mcp-cart-leds i.is-warn {
   background: var(--warning, #e8ac63);
   opacity: 1;
-  box-shadow: 0 0 6px var(--warning, #e8ac63);
 }
 .mcp-cart-meters {
   display: flex;
@@ -425,7 +422,7 @@
   background: var(--mcp-c1-bay);
   border: 1px solid var(--border);
   padding: 6px;
-  transition: border-color 150ms ease;
+  transition: border-color var(--control-feedback) ease;
 }
 .mcp-cart-slot.is-expanded {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
@@ -436,9 +433,8 @@
   border-radius: 9px;
   background: var(--mcp-c1-cart);
   border: 1px solid var(--border-strong, var(--border));
-  box-shadow: inset 0 1px 0 var(--mcp-c1-cart-hi), 0 3px 10px rgb(0 0 0 / 12%);
   overflow: hidden;
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+  transition: transform var(--control-feedback) ease, opacity var(--control-feedback) ease;
 }
 .mcp-cartridge.is-ejected {
   transform: translateX(5px);
@@ -466,24 +462,13 @@
   margin: 10px 0 10px 4px;
   border-right: 1px solid var(--border);
   border-radius: 3px 0 0 3px;
-  background: repeating-linear-gradient(
-    180deg,
-    var(--mcp-c1-gold) 0px,
-    var(--mcp-c1-gold) 4px,
-    transparent 4px,
-    transparent 8px
-  );
+  background: var(--mcp-c1-gold);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='8'%3E%3Cpath d='M0 0h1v4H0z'/%3E%3C/svg%3E") repeat;
   opacity: 0.82;
-  transition: opacity 180ms ease;
+  transition: opacity var(--control-feedback) ease;
 }
 .mcp-cartridge.is-http .mcp-cart-fingers {
-  background: repeating-linear-gradient(
-    180deg,
-    var(--mcp-c1-blue) 0px,
-    var(--mcp-c1-blue) 4px,
-    transparent 4px,
-    transparent 8px
-  );
+  background: var(--mcp-c1-blue);
   opacity: 0.72;
 }
 .mcp-cartridge.is-ejected .mcp-cart-fingers {
@@ -587,7 +572,7 @@
   font-weight: 700;
   letter-spacing: 0.04em;
   cursor: pointer;
-  transition: border-color 140ms ease, color 140ms ease;
+  transition: border-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .mcp-cart-rocker i {
   width: 7px;
@@ -603,7 +588,6 @@
 .mcp-cart-rocker.is-on i {
   background: var(--success, #62bc7d);
   opacity: 1;
-  box-shadow: 0 0 7px var(--success, #62bc7d);
 }
 .settings-dialog.settings-native .mcp-page .mcp-cart-test {
   min-height: 30px;
@@ -630,18 +614,19 @@
   text-align: left;
   cursor: pointer;
   min-width: 0;
-  transition: border-color 140ms ease, transform 140ms ease, opacity 140ms ease;
+  transition: border-color var(--control-feedback) ease, transform var(--control-feedback) ease, opacity var(--control-feedback) ease;
 }
 .mcp-cart-socket:hover:not(:disabled) {
   border-color: var(--border-strong, var(--border));
   transform: translateY(-1px);
 }
 .mcp-cart-socket.is-empty {
-  opacity: 0.48;
-  border-style: dashed;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--mcp-c1-socket) 42%, var(--mcp-c1-cart));
 }
 .mcp-cart-socket.is-empty:hover:not(:disabled) {
-  opacity: 0.88;
+  color: var(--text);
+  background: var(--mcp-c1-socket);
 }
 .mcp-cart-socket[data-tone="ok"] {
   border-color: color-mix(in srgb, var(--success, #62bc7d) 40%, var(--border));
@@ -683,7 +668,6 @@
 .mcp-cart-socket[data-tone="ok"] .mcp-cart-socket-head i {
   background: var(--success, #62bc7d);
   opacity: 1;
-  box-shadow: 0 0 6px var(--success, #62bc7d);
 }
 .mcp-cart-socket[data-tone="warn"] .mcp-cart-socket-head i {
   background: var(--warning, #e8ac63);

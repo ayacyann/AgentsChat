@@ -66,7 +66,7 @@ import {
 } from "./appearance";
 import { AppSidebar } from "./components/AppSidebar";
 import { usePtyPolling } from "./ptyPolling";
-import { keepIfUnchanged } from "./stablePollState";
+import { keepIfUnchanged, pollWhileVisible } from "./stablePollState";
 import { MultiTerminal } from "./components/MultiTerminal";
 import { TerminalHandoffDialog, handoffList } from "./components/TerminalHandoffDialog";
 import { holdsSource, type Transfer } from "./terminalHandoff";
@@ -358,8 +358,17 @@ export default function App() {
     return () => { disposed=true; };
   }, []);
   const [handoff,setHandoff] = useState<{session:SessionRecord; tab:string}>();
-  const [transfers,setTransfers] = useState<Transfer[]>([]);
-  useEffect(() => { if(!UI_PREVIEW) handoffList().then(setTransfers).catch(e=>console.error("读取工作交接失败",e)); },[]);
+  const [transferSnapshot, setTransfers] = useState<Transfer[]>();
+  const transfers = useMemo(() => transferSnapshot ?? [], [transferSnapshot]);
+  useEffect(() => {
+    if (UI_PREVIEW) return;
+    let live = true;
+    void handoffList().then(initial => {
+      // An open handoff dialog may already have supplied a newer snapshot.
+      if (live) setTransfers(current => current ?? initial);
+    }).catch(error => console.error("读取工作交接失败", error));
+    return () => { live = false; };
+  }, []);
   const { isRuntimeEnabled } = useRuntimeAvailability();
   const [providers, setProviders] = useState<ProviderConfig[]>(
     UI_PREVIEW ? PREVIEW_PROVIDERS : [],
@@ -367,9 +376,14 @@ export default function App() {
   const [keyStates, setKeyStates] = useState<Record<string, boolean>>(
     UI_PREVIEW ? PREVIEW_KEY_STATES : {},
   );
-  const [sessions, setSessions] = useState<SessionRecord[]>(
+  const [sessions, setSessionRecords] = useState<SessionRecord[]>(
     UI_PREVIEW && new URLSearchParams(window.location.search).get("sessions") !== "empty" ? PREVIEW_SESSIONS : [],
   );
+  // Local mutations supersede in-flight reads, including a sidebar terminal launch.
+  const setSessions = useCallback<typeof setSessionRecords>(update => {
+    invalidateSessionSnapshots();
+    setSessionRecords(update);
+  }, []);
   const [archivedSessions, setArchivedSessions] = useState<SessionRecord[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
@@ -522,6 +536,7 @@ export default function App() {
 
   const {
     sessionsReady,
+    applySessionSnapshot,
     refreshProviders,
     refreshSessions,
     refreshProjects,
@@ -530,7 +545,7 @@ export default function App() {
     uiPreview: UI_PREVIEW,
     setProviders,
     setKeyStates,
-    setSessions,
+    setSessions: setSessionRecords,
     setArchivedSessions,
     setProjects,
     setPresets,
@@ -625,7 +640,14 @@ export default function App() {
   }, []);
   const workspaceProject = activeProjects.find(project => project.id === workspaceProjectId);
   const projectServices = useLocalProjectServices(!UI_PREVIEW && activeProjects.some(project => !!project.launch));
-  const projectOpenRequest = useRef(0);
+  const projectOpenRequest = useRef<{ id: string }>();
+  const [openingProjectId, setOpeningProjectId] = useState<string>();
+  // A late directory check must not close a newer view or take focus back.
+  useLayoutEffect(() => {
+    if (!projectOpenRequest.current) return;
+    projectOpenRequest.current = undefined;
+    setOpeningProjectId(undefined);
+  }, [workspace.activeTabId, workspaceTab?.surface, settingsOpen, selectedSessionId, activeChatThreadId]);
   const [emptyDirectories, setEmptyDirectories] = useState<Record<string, SessionDirectory>>({});
   const selectedEmptyDirectory = emptyDirectories[workspace.activeTabId];
   const emptyDirectory = selectedEmptyDirectory?.id
@@ -665,22 +687,13 @@ export default function App() {
   useEffect(() => {
     if (UI_PREVIEW) return;
     let disposed = false;
-    const tick = async () => {
-      const [sessionResult] = await Promise.allSettled([
-        invoke<Record<string, SessionUsage>>("session_usages"),
-      ]);
-      if (!disposed) {
-        if (sessionResult.status === "fulfilled") {
-          const next = sessionResult.value;
-          setUsages((current) => keepIfUnchanged(current, next));
-        }
-      }
-    };
-    void tick();
-    const timer = window.setInterval(() => void tick(), 5000);
+    const stop = pollWhileVisible(async () => {
+      const next = await invoke<Record<string, SessionUsage>>("session_usages");
+      if (!disposed) setUsages(current => keepIfUnchanged(current, next));
+    }, 5000);
     return () => {
       disposed = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, []);
 
@@ -848,7 +861,15 @@ export default function App() {
     [tabSessions, sidebarTerminalIds],
   );
   const tabHasWorkspaceTerminal = liveSessions.some(isPtySession);
-  const anyLivePtySessions = sessions.some(item => !sidebarTerminalIds.includes(item.id) && isPtySession(item));
+  const mainSessions = useMemo(() => {
+    if (!sidebarTerminalIds.length) return sessions;
+    const inSidebar = new Set(sidebarTerminalIds);
+    return sessions.filter(item => !inSidebar.has(item.id));
+  }, [sessions, sidebarTerminalIds]);
+  const anyLivePtySessions = mainSessions.some(isPtySession);
+  const openSessionHandoff = useCallback((session: SessionRecord) => {
+    setHandoff({ session, tab: workspace.activeTabId });
+  }, [workspace.activeTabId]);
   const hiddenSessionIds = useMemo(
     () =>
       new Set(
@@ -1044,33 +1065,6 @@ export default function App() {
     });
   }, []);
 
-  const openProjectWorkspace = async (project: Project) => {
-    const request = ++projectOpenRequest.current;
-    const updated = UI_PREVIEW ? project : await invoke<Project>("edit_local_project", { id: project.id, edit: { kind: "opened" } });
-    if (request !== projectOpenRequest.current) return;
-    applyProjectEdit(updated);
-    const current = workspaceRef.current;
-    const existing = current.tabs.find(tab => tab.projectId === project.id);
-    const tab = existing ?? { ...createWorkspaceTab(current.tabs), title: project.name, projectId: project.id };
-    const projectSessions = sessionsRef.current.filter(session => {
-      if (session.archivedAt != null || sidebarTerminalIds.includes(session.id)) return false;
-      const ownerId = current.assignments[session.id];
-      const owner = current.tabs.find(item => item.id === ownerId);
-      if (owner?.projectId && owner.id !== tab.id) return false;
-      return (session.projectId ?? resolveSessionDirectory(session.cwd, [project]).id) === project.id;
-    });
-    const recent = recentDeskSession(projectSessions, existing?.lastSessionId, () => true);
-    setEmptyDirectories(value => ({ ...value, [tab.id]: updated }));
-    setWorkspace(value => {
-      const assignments = { ...value.assignments };
-      for (const session of projectSessions) assignments[session.id] = tab.id;
-      return { ...value, tabs: existing ? value.tabs : [...value.tabs, tab], activeTabId: tab.id, assignments };
-    });
-    if (recent && existing?.surface === "sessions") void selectSession(recent.id);
-    else setSelectedSessionId(null);
-    setSettingsOpen(false);
-  };
-
   const handleNewSessionInProject = useCallback((project: Project) => {
     setCliLaunchRequest({ runtime: "claude_code", project });
   }, []);
@@ -1160,6 +1154,51 @@ export default function App() {
     }
   }, [isRuntimeEnabled, refreshSessions, sessions, sidebarTerminalIds, showError, transfers]);
 
+  const openProjectWorkspace = useCallback(async (project: Project, signal?: AbortSignal) => {
+    if (signal?.aborted || projectOpenRequest.current?.id === project.id) return;
+    const request = { id: project.id };
+    projectOpenRequest.current = request;
+    setOpeningProjectId(project.id);
+    const release = () => {
+      if (request !== projectOpenRequest.current) return;
+      projectOpenRequest.current = undefined;
+      setOpeningProjectId(undefined);
+    };
+    signal?.addEventListener("abort", release, { once: true });
+    let updated: Project;
+    try {
+      updated = UI_PREVIEW ? project : await invoke<Project>("edit_local_project", { id: project.id, edit: { kind: "opened" } });
+      if (request !== projectOpenRequest.current) return;
+    } catch (error) {
+      if (request !== projectOpenRequest.current) return;
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", release);
+      release();
+    }
+    applyProjectEdit(updated);
+    const current = workspaceRef.current;
+    const existing = current.tabs.find(tab => tab.projectId === project.id);
+    const tab = existing ?? { ...createWorkspaceTab(current.tabs), title: project.name, projectId: project.id };
+    const projectSessions = sessionsRef.current.filter(session => {
+      if (session.archivedAt != null || sidebarTerminalIds.includes(session.id)) return false;
+      const ownerId = current.assignments[session.id];
+      const owner = current.tabs.find(item => item.id === ownerId);
+      if (owner?.projectId && owner.id !== tab.id) return false;
+      return (session.projectId ?? resolveSessionDirectory(session.cwd, [project]).id) === project.id;
+    });
+    const recent = recentDeskSession(projectSessions, existing?.lastSessionId, () => true);
+    setEmptyDirectories(value => ({ ...value, [tab.id]: updated }));
+    setWorkspace(value => {
+      const assignments = { ...value.assignments };
+      for (const session of projectSessions) assignments[session.id] = tab.id;
+      return { ...value, tabs: existing ? value.tabs : [...value.tabs, tab], activeTabId: tab.id, assignments };
+    });
+    if (recent && existing?.surface === "sessions") void selectSession(recent.id);
+    else setSelectedSessionId(null);
+    setSettingsOpen(false);
+  }, [applyProjectEdit, selectSession, sidebarTerminalIds]);
+
   const restoredDesk = useRef(false);
   useEffect(() => {
     if (restoredDesk.current || !sessionsReady || chatActive) return;
@@ -1171,36 +1210,35 @@ export default function App() {
     }
   }, [sessionsReady, rememberedWorkspaceSession, selectedSessionId, workspace.activeTabId, chatActive]);
 
+  const chatListError = useRef("");
   const refreshChatThreads = useCallback(async () => {
     if (UI_PREVIEW || !isTauri()) return;
     const request = ++chatListRequest.current;
-    const list = await nativeRoundtableClient.list(undefined, true);
-    if (request !== chatListRequest.current) return;
-    setAllChatThreads(current => {
-      const unchanged = current.length === list.length && current.every((thread, index) => {
-        const next = list[index];
-        return thread.id === next.id && thread.title === next.title && thread.directory === next.directory
-          && thread.primary === next.primary && thread.updatedAt === next.updatedAt
-          && thread.archivedAt === next.archivedAt && thread.activeRoundId === next.activeRoundId
-          && thread.worktree?.cwd === next.worktree?.cwd && thread.worktree?.branch === next.worktree?.branch;
-      });
-      return unchanged ? current : list;
+    const list = await nativeRoundtableClient.list(undefined, true).catch(reason => {
+      if (request === chatListRequest.current) throw reason;
+      return undefined;
     });
-  }, []);
+    if (request !== chatListRequest.current) return;
+    if (!Array.isArray(list)) throw new Error(t("聊天列表格式错误"));
+    chatListError.current = "";
+    setAllChatThreads(current => keepIfUnchanged(current, list));
+  }, [t]);
+
+  const syncChatThreads = useCallback(async () => {
+    try {
+      await refreshChatThreads();
+    } catch (reason) {
+      const message = t("重新加载聊天列表失败：{reason}", { reason: String(reason) });
+      if (message !== chatListError.current) showError(message);
+      chatListError.current = message;
+    }
+  }, [refreshChatThreads, showError, t]);
 
   useEffect(() => {
     if (UI_PREVIEW || !isTauri()) return;
-    let live = true;
-    let timer: number | undefined;
-    const poll = async () => {
-      await refreshChatThreads().catch(() => {});
-      if (live) timer = window.setTimeout(poll, 2000);
-    };
-    void poll();
-    return () => { live = false; chatListRequest.current += 1; window.clearTimeout(timer); };
-  }, [refreshChatThreads]);
-
-  const syncChatThreads = useCallback(() => { void refreshChatThreads().catch(() => {}); }, [refreshChatThreads]);
+    const stop = pollWhileVisible(syncChatThreads, 2000);
+    return () => { chatListRequest.current += 1; stop(); };
+  }, [syncChatThreads]);
 
   useEffect(() => {
     if (UI_PREVIEW) return;
@@ -1276,7 +1314,7 @@ export default function App() {
     }
   }, [refreshSessions, selectedSessionId, showError]);
 
-  const restoreArchivedSession = async (session: SessionRecord) => {
+  const restoreArchivedSession = useCallback(async (session: SessionRecord) => {
     try {
       const restored = await invoke<SessionRecord>("restore_archived_session", {
         sessionId: session.id,
@@ -1286,9 +1324,9 @@ export default function App() {
     } catch (error) {
       showError(`恢复会话失败：${String(error)}`);
     }
-  };
+  }, [refreshSessions, showError]);
 
-  const deleteArchivedSession = async (session: SessionRecord) => {
+  const deleteArchivedSession = useCallback(async (session: SessionRecord) => {
     if (
       !window.confirm(
         `永久删除已归档会话「${session.title}」？\n此操作无法撤销，会话记录也将被删除。`,
@@ -1298,12 +1336,17 @@ export default function App() {
     }
     try {
       await invoke("delete_session", { sessionId: session.id });
-      if (transcriptFor?.id === session.id) setTranscriptFor(null);
+      setTranscriptFor(current => current?.id === session.id ? null : current);
       await refreshSessions();
     } catch (error) {
       showError(`永久删除归档会话失败：${String(error)}`);
     }
-  };
+  }, [refreshSessions, showError]);
+
+  const viewArchivedTranscript = useCallback((session: SessionRecord) => {
+    setSettingsOpen(false);
+    setTranscriptFor(session);
+  }, []);
 
   const archiveProjectSessions = useCallback(async (project: Project) => {
     const count = sessions.filter(
@@ -1386,7 +1429,6 @@ export default function App() {
     const { tabs, activeTabId } = workspaceRef.current;
     const originIsOpen = tabs.some(tab => tab.id === originTabId);
     if (originIsOpen) selectedSessionByWorkspace.current[originTabId] = session.id;
-    invalidateSessionSnapshots();
     // Record the launch destination before the discovery effect can infer
     // another owner from the chosen project's ID.
     setWorkspace(current => {
@@ -1486,11 +1528,10 @@ export default function App() {
     }
   }, [isRuntimeEnabled, refreshSessions, selectedSessionId, sessions, showError, showLaunchedTerminal]);
 
-  // 侧栏和空工作区共用新建会话弹窗，由用户确认最终工作目录。
-  const handleSessionSnapshot = useCallback((snapshot: SessionRecord[]) => {
-    setSessions(snapshot);
+  const handleSessionSnapshot = useCallback((snapshot: SessionRecord[], version?: number) => {
+    if (!applySessionSnapshot(snapshot, version)) return;
     setSelectedSessionId(current => snapshot.some(session => session.id === current) ? current : null);
-  }, []);
+  }, [applySessionSnapshot]);
 
   const rememberRightSidebarTab = useCallback((tab: RightSidebarTab) => {
     setLastRightSidebarTab(tab);
@@ -1846,7 +1887,6 @@ export default function App() {
     if (!created.length) return issues;
     const ids = created.map(session => session.id);
     const idSet = new Set(ids);
-    invalidateSessionSnapshots();
     selectedSessionByWorkspace.current[origin.activeTabId] = selectedSessionId;
     selectedSessionByWorkspace.current[tab.id] = null;
     setWorkspace(current => ({ ...current, activeTabId: tab.id,
@@ -1868,10 +1908,10 @@ export default function App() {
     }
     return latest;
   }, [sessions]);
-  const browseProjectService = (url: string) => {
+  const browseProjectService = useCallback((url: string) => {
     setSettingsOpen(false);
     window.dispatchEvent(new CustomEvent("crewvela:browse", { detail: { url } }));
-  };
+  }, []);
   usePtyPolling(handleSessionSnapshot, !UI_PREVIEW && openRightSidebarTabs.some(tab => tab.startsWith("terminal:")));
   const launchWorkspaceTerminal = async (shell: TerminalShell, cwd: string, projectId?: string) => {
     if (sidebarTerminalLaunchRef.current) return;
@@ -2135,6 +2175,8 @@ export default function App() {
       showError(t("重新加载聊天列表失败：{reason}", { reason: String(reason) }));
     }
   }, [openChatThread, refreshChatThreads, showError, t]);
+  const restoreArchivedChat = useCallback((thread: RoundtableSummary) => handleChatAction(thread, "restore"), [handleChatAction]);
+  const deleteArchivedChat = useCallback((thread: RoundtableSummary) => handleChatAction(thread, "delete"), [handleChatAction]);
   const toggleSidebar = useCallback(
     () => setSidebarCollapsed((current) => !current),
     [],
@@ -2208,6 +2250,35 @@ export default function App() {
   };
   const currentBotsTarget = botsTarget?.workspaceId === workspace.activeTabId ? botsTarget : undefined;
 
+  // Keep the session tree independent of unrelated settings, menu and resize updates.
+  const selectSidebarSession = useCallback((id: string | null) => {
+    setSurface("sessions");
+    void selectSession(id);
+  }, [selectSession, setSurface]);
+  const openSidebarProject = useCallback((project: Project) => {
+    void openProjectWorkspace(project).catch(reason => showError(String(reason)));
+  }, [openProjectWorkspace, showError]);
+  const manageSidebarProjects = useCallback(() => openSettingsSection("projectManagement"), [openSettingsSection]);
+  const projectResumeIds = useMemo(() => new Set(projectResumeSessions.keys()), [projectResumeSessions]);
+  const continueSidebarProject = useCallback((project: Project) => {
+    const session = projectResumeSessions.get(project.id);
+    if (!session) return;
+    selectTab(tabOf(session.id));
+    void selectSession(session.id);
+  }, [projectResumeSessions, selectSession, selectTab, tabOf]);
+  const { pending: pendingServices, statuses: serviceStatuses, change: changeService } = projectServices;
+  const sidebarServiceAction = useCallback((project: Project) => {
+    if (pendingServices.has(project.id)) return;
+    const status = serviceStatuses[project.id];
+    if (status?.state === "running" && status.url) {
+      const url = status.url;
+      return { label: `打开「${project.name}」的页面`, opening: true, run: () => browseProjectService(url) };
+    }
+    if (projectServiceActive(status)) return;
+    return { label: `启动「${project.name}」的服务`, opening: false, run: () =>
+      void changeService(project.id, "start").catch(reason => showError(String(reason))) };
+  }, [browseProjectService, changeService, pendingServices, serviceStatuses, showError]);
+
   return (
     <div
       className={`app-shell session-desk-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}${botsActive ? " bots-surface" : ""}`}
@@ -2240,7 +2311,7 @@ export default function App() {
         onRightSidebarMenuChange={setSidebarMenuOpen}
         sessionTypeFilter={sessionTypeFilter}
         onSessionTypeFilter={setSessionTypeFilter}
-        onSelectSession={id => { setSurface("sessions"); void selectSession(id); }}
+        onSelectSession={selectSidebarSession}
         onRenameSession={renameSession}
         onStopSession={stopSession}
         onDeleteSession={deleteSession}
@@ -2253,26 +2324,12 @@ export default function App() {
         onLaunchPreset={launchPreset}
         onDeletePreset={deletePreset}
         onNewSessionInProject={handleNewSessionInProject}
-        onOpenProject={project => void openProjectWorkspace(project).catch(reason => showError(String(reason)))}
-        onManageProjects={() => openSettingsSection("projectManagement")}
-        projectResumeIds={new Set(projectResumeSessions.keys())}
-        onContinueProject={project => {
-          const session = projectResumeSessions.get(project.id);
-          if (!session) return;
-          selectTab(tabOf(session.id));
-          void selectSession(session.id);
-        }}
-        projectServiceAction={project => {
-          if (projectServices.pending.has(project.id)) return;
-          const status = projectServices.statuses[project.id];
-          if (status?.state === "running" && status.url) {
-            const url = status.url;
-            return { label: `打开「${project.name}」的页面`, opening: true, run: () => browseProjectService(url) };
-          }
-          if (projectServiceActive(status)) return;
-          return { label: `启动「${project.name}」的服务`, opening: false, run: () =>
-            void projectServices.change(project.id, "start").catch(reason => showError(String(reason))) };
-        }}
+        onOpenProject={openSidebarProject}
+        openingProjectId={openingProjectId}
+        onManageProjects={manageSidebarProjects}
+        projectResumeIds={projectResumeIds}
+        onContinueProject={continueSidebarProject}
+        projectServiceAction={sidebarServiceAction}
         onRenameProject={handleRenameProject}
         onDeleteProject={handleDeleteProject}
         onArchiveProjectSessions={archiveProjectSessions}
@@ -2403,7 +2460,7 @@ export default function App() {
                   <div className="main-terminal-host" hidden={chatActive || botsActive || Boolean(selectedSession && isReadOnlySession(selectedSession))}>
                     <MemoMultiTerminal
                       communicationMotion={!chatActive && !settingsOpen && appearance.communicationMotion === true}
-                      sessions={sessions.filter(item => !sidebarTerminalIds.includes(item.id))}
+                      sessions={mainSessions}
                       selectedSessionId={selectedSessionId}
                       theme={theme}
                       terminalTransparent={
@@ -2413,7 +2470,7 @@ export default function App() {
                       hiddenSessionIds={hiddenSessionIds}
                       layout={workspaceTab?.terminalLayout}
                       onLayoutOrder={rememberTerminalLayoutOrder}
-                      onHandoff={s=>setHandoff({session:s,tab:workspace.activeTabId})}
+                      onHandoff={openSessionHandoff}
                       onClose={closeSessionById}
                       onToggleMaximize={toggleMaximizeSession}
                       onSessionsChange={handleSessionSnapshot}
@@ -2530,7 +2587,7 @@ export default function App() {
                     {[...mountedRightSidebarTabs].filter(tab => sidebarTabKind(tab) === "git").map(tab => (
                       <div key={tab} className={`right-sidebar-panel${activeRightSidebarTab === tab ? " active" : ""}`}>
                         <WorkspaceToolPanel tool="git" root={activeWorkspaceRoot}
-                          active={activeRightSidebarTab === tab} onClose={closeRightSidebar} />
+                          active={activeRightSidebarTab === tab} />
                       </div>
                     ))}
                     {[...mountedRightSidebarTabs].filter(tab => sidebarTabKind(tab) === "files").map(tab => {
@@ -2629,8 +2686,8 @@ export default function App() {
               sessions={sessions}
               archivedSessions={archivedSessions}
               archivedChats={archivedChats}
-              onRestoreArchivedChat={thread => void handleChatAction(thread, "restore")}
-              onDeleteArchivedChat={thread => void handleChatAction(thread, "delete")}
+              onRestoreArchivedChat={restoreArchivedChat}
+              onDeleteArchivedChat={deleteArchivedChat}
               projects={projects}
               projectManagement={{
                 activeProjectId: activeProjectId ?? undefined,
@@ -2650,10 +2707,7 @@ export default function App() {
               onNotificationSettingsChange={setNotificationSettings}
               onRestoreArchivedSession={restoreArchivedSession}
               onDeleteArchivedSession={deleteArchivedSession}
-              onViewArchivedTranscript={(session) => {
-                setSettingsOpen(false);
-                setTranscriptFor(session);
-              }}
+              onViewArchivedTranscript={viewArchivedTranscript}
               initialSection={settingsTarget}
               initialControl={settingsControl}
               onClose={() => setSettingsOpen(false)}

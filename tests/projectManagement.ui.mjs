@@ -125,6 +125,15 @@ try {
   };
   await start("单位换算器");
   await start("Second project");
+  await page.evaluate(() => {
+    const mock = window.projectManagementMock;
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    mock.states["second-project"] = { state: "running", url: "http://127.0.0.1:15222/" };
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await card("Second project").getByRole("button", { name: "打开页面", exact: true }).waitFor({ timeout: 1200 });
   await card("Second project").getByRole("button", { name: "停止项目", exact: true }).click();
   await page.evaluate(() => { window.projectManagementMock.failStart = "second-project"; });
   await card("Second project").getByRole("button", { name: "启动项目", exact: true }).click();

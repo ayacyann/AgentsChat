@@ -26,6 +26,7 @@ try {
   await pending("skill_center_import"); await release("skill_center_import", null, "second source failed");
   await page.locator(".skill-center-message").filter({ hasText: "已导入 1 个来源" }).waitFor();
   assert.equal(await page.locator(".skill-library-grid [role=listitem]").count(), 3, "partial successes must appear after a failed import");
+  const scansBeforePreview = await count("skill_center_snapshot");
   await page.getByRole("button", { name: "Skill-A", exact: false }).first().click();
   await pending("skill_center_preview");
   assert.equal(await page.locator(".skill-asset-list button").filter({ hasText: "Skill-B" }).isDisabled(), true);
@@ -37,6 +38,7 @@ try {
   assert.equal(await page.getByText("# Current A", { exact: true }).count(), 0);
   await release("skill_center_preview", { skillId: "B", skillMd: "# Current B", files: [] });
   await page.getByText("# Current B", { exact: true }).waitFor();
+  assert.equal(await count("skill_center_snapshot"), scansBeforePreview, "read-only previews should not rescan the library");
   await page.locator(".skill-center-scopebar select").first().selectOption("task");
   await page.getByRole("button", { name: "选择目录", exact: true }).click();
   await pending("plugin:dialog|open"); await release("plugin:dialog|open", null, "fixture task directory denied");
@@ -80,6 +82,11 @@ try {
   assert.deepEqual(await page.locator(".skill-market-card h3").allTextContents(), ["beta-1", "beta-2"]);
   await page.getByRole("button", { name: "加载更多", exact: true }).click(); await pending("skill_center_skills_sh_search");
   assert.equal(await page.evaluate(() => window.skillsMock.pending[0].args.offset), 3, "pagination tracks received rows, including deduplicated overlap");
+  await release("skill_center_skills_sh_search", { skills: [item("beta-3"), item("beta-3")], query: "beta", hasMore: true });
+  await page.getByRole("heading", { name: "beta-3", exact: true }).waitFor();
+  assert.deepEqual(await page.locator(".skill-market-card h3").allTextContents(), ["beta-1", "beta-2", "beta-3"]);
+  await page.getByRole("button", { name: "加载更多", exact: true }).click(); await pending("skill_center_skills_sh_search");
+  assert.equal(await page.evaluate(() => window.skillsMock.pending[0].args.offset), 5, "duplicates in one page still advance the server offset");
   await release("skill_center_skills_sh_search", { skills: [], query: "beta", hasMore: false });
   await search.fill("failure"); await search.press("Enter"); await pending("skill_center_skills_sh_search");
   await release("skill_center_skills_sh_search", null, "fixture search rejected");

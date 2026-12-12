@@ -16,6 +16,7 @@ import {
   saveRightSidebarLampOn,
 } from "../appearance";
 import { shellLabel, terminalShells } from "../platform";
+import { appearanceSwatches, sidebarLampMasks } from "../projectArtwork";
 import type { RightSidebarStartStyle } from "../types";
 import type { SidebarTool } from "./RightSidebarActivityBar";
 
@@ -50,6 +51,12 @@ export function RightSidebarStartStyleCorner({
   const t = useTranslation();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open || !onOpenAppearanceSettings) return;
+    const frame = requestAnimationFrame(appearanceSwatches);
+    return () => cancelAnimationFrame(frame);
+  }, [open, onOpenAppearanceSettings]);
 
   useEffect(() => {
     if (!open) return;
@@ -208,6 +215,7 @@ export function RightSidebarStartCreative({
   const [beamShift, setBeamShift] = useState(0);
   const cordDragRef = useRef({ active: false, startY: 0, pulled: false });
   const lampStageRef = useRef<HTMLDivElement>(null);
+  const spot = useRef<HTMLDivElement>(null);
 
   // 晾衣架微风开关与阵风动画
   const [breezeOn, setBreezeOn] = useState<boolean>(loadRightSidebarBreezeOn);
@@ -281,11 +289,10 @@ export function RightSidebarStartCreative({
   };
 
   const handleLampPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (lampOn || !lampStageRef.current) return;
+    if (lampOn || !lampStageRef.current || !spot.current) return;
     const rect = lampStageRef.current.getBoundingClientRect();
-    lampStageRef.current.style.setProperty("--rs-flash-x", `${event.clientX - rect.left}px`);
-    lampStageRef.current.style.setProperty("--rs-flash-y", `${event.clientY - rect.top}px`);
-    lampStageRef.current.dataset.flashActive = "true";
+    spot.current.style.transform = `translate(${event.clientX - rect.left}px, ${event.clientY - rect.top}px) translate(-50%, -50%)`;
+    if (!lampStageRef.current.dataset.flashActive) lampStageRef.current.dataset.flashActive = "true";
   };
 
   const handleLampPointerLeave = () => {
@@ -307,6 +314,7 @@ export function RightSidebarStartCreative({
     return (
       <nav
         className={`right-sidebar-start right-sidebar-start--lamp${lampOn ? " is-lights-on" : " is-lights-off"}`}
+        style={sidebarLampMasks()}
         aria-label={t("工作区工具")}
         data-workspace-root={root ?? undefined}
         data-start-style="lamp"
@@ -322,7 +330,7 @@ export function RightSidebarStartCreative({
             aria-hidden="true"
             style={{ "--rs-beam-shift": `${beamShift}` } as CSSProperties}
           />
-          <div className="rs-lamp-flashlight" aria-hidden="true" />
+          <div ref={spot} className="rs-lamp-flashlight" aria-hidden="true" />
           <span className="rs-lamp-dust rs-lamp-dust-1" aria-hidden="true" />
           <span className="rs-lamp-dust rs-lamp-dust-2" aria-hidden="true" />
           <span className="rs-lamp-dust rs-lamp-dust-3" aria-hidden="true" />

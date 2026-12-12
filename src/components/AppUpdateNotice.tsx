@@ -22,7 +22,7 @@ const restartBlockerMessage = {
 } as const;
 type RestartBlocker = keyof typeof restartBlockerMessage;
 type Notice = { offer: Offer } & (
-  | { step: "available" | "retry" | "verifying" | "installing" }
+  | { step: "available" | "retry" | "checking" | "opening" | "verifying" | "installing" }
   | { step: "downloading"; percent: number }
   | { step: "ready"; reason: (typeof restartBlockerMessage)[RestartBlocker] | "无法启动安装程序，请重试。" }
 );
@@ -74,7 +74,7 @@ export function AppUpdateNotice() {
       setNotice({ offer, step: "ready", reason: "无法启动安装程序，请重试。" });
     }
   }
-  async function update() {
+  async function update(manual = false) {
     if (operating.current) return;
     operating.current = true;
     try {
@@ -82,7 +82,8 @@ export function AppUpdateNotice() {
         await install();
         return;
       }
-      if (step === "retry") {
+      if (step === "retry" && !manual) {
+        setNotice({ offer, step: "checking" });
         const latest = await invoke<AppUpdateCheck>("app_check_update");
         if (!actionableOffer(latest)) {
           dismiss();
@@ -94,8 +95,9 @@ export function AppUpdateNotice() {
           return;
         }
       }
-      if (!offer.canInstall) {
-        if (!installerUrl) return;
+      if (manual || !offer.canInstall) {
+        if (!installerUrl) { setNotice({ offer, step: "retry" }); return; }
+        setNotice({ offer, step: "opening" });
         await openUrl(installerUrl);
         dismiss();
         return;
@@ -126,16 +128,17 @@ export function AppUpdateNotice() {
   }
 
   const downloading = step === "downloading";
-  const waiting = step === "verifying" || step === "installing";
+  const waiting = step === "checking" || step === "opening" || step === "verifying" || step === "installing";
   const progress = downloading || waiting;
-  const heading = step === "downloading" ? "下载中" : step === "verifying" ? "正在校验更新"
+  const heading = step === "checking" ? "正在检查 CrewVela 更新…" : step === "opening" ? "正在打开…"
+    : step === "downloading" ? "下载中" : step === "verifying" ? "正在校验更新"
     : step === "installing" ? "正在重启安装" : step === "ready" ? "更新已下载"
     : step === "retry" ? "更新未完成" : "有新版本";
   const action = step === "ready" ? "重启安装" : step === "retry" ? "重试"
     : offer.canInstall ? "更新" : "手动下载安装包";
 
   return (
-    <section className="app-update-notice" aria-label={t("CrewVela 更新提醒")}>
+    <section className="app-update-notice" data-progress={progress || undefined} aria-label={t("CrewVela 更新提醒")}>
       <div className="app-update-notice-row">
         <strong role="status">{t(heading)}</strong>
         {downloading && <span className="app-update-notice-percent" aria-hidden="true">{notice.percent}%</span>}
@@ -151,7 +154,7 @@ export function AppUpdateNotice() {
       )}
       {step === "available" && !offer.canInstall && <p>{t("在浏览器下载安装包后，手动安装更新。")}</p>}
       {step === "ready" && <p role="status">{t(notice.reason)}</p>}
-      {step === "retry" && offer.canInstall && installerUrl && <button className="app-update-notice-release" type="button" onClick={() => void openUrl(installerUrl).then(dismiss).catch(() => { setNotice({ offer, step: "retry" }); })}>{t("手动下载安装包")}</button>}
+      {step === "retry" && offer.canInstall && installerUrl && <button className="app-update-notice-release" type="button" onClick={() => void update(true)}>{t("手动下载安装包")}</button>}
     </section>
   );
 }

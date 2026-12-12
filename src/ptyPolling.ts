@@ -5,7 +5,8 @@ import { sessionDisplayTitle } from "./sessionCapabilities";
 import { sessionSnapshotRevision } from "./sessionSnapshot";
 
 // pty_poll_all 消费全局输出队列。同一窗口只有一个消费者，所有终端共用分发。
-const subscribers = new Set<(sessions: SessionRecord[]) => void>();
+type SessionSubscriber = (sessions: SessionRecord[], version?: number) => void;
+const subscribers = new Set<SessionSubscriber>();
 let timer: ReturnType<typeof setInterval> | null = null;
 let polling = false;
 let signature = "";
@@ -83,9 +84,9 @@ export function useCliAttention() {
   return useSyncExternalStore(subscribeCliAttention, () => cliAttention);
 }
 
-export function subscribePtyPolling(onSessions: (sessions: SessionRecord[]) => void): () => void {
+export function subscribePtyPolling(onSessions: SessionSubscriber): () => void {
   // 每个订阅实例独立，两个视图传入同一 callback 也不能互相取消。
-  const subscriber = (sessions: SessionRecord[]) => onSessions(sessions);
+  const subscriber: SessionSubscriber = (sessions, version) => onSessions(sessions, version);
   subscribers.add(subscriber);
   if (timer === null) {
     signature = "";
@@ -123,7 +124,7 @@ export function subscribePtyPolling(onSessions: (sessions: SessionRecord[]) => v
               sessionDisplayTitle(session), session.updatedAt]))
           : String(result.sessionVersion);
         if (next !== signature) {
-          for (const notify of subscribers) notify(result.sessions);
+          for (const notify of subscribers) notify(result.sessions, result.sessionVersion);
           signature = next;
         }
         knownVersion = result.sessionVersion;
@@ -143,6 +144,6 @@ export function subscribePtyPolling(onSessions: (sessions: SessionRecord[]) => v
   };
 }
 
-export function usePtyPolling(onSessions: (sessions: SessionRecord[]) => void, enabled: boolean): void {
+export function usePtyPolling(onSessions: SessionSubscriber, enabled: boolean): void {
   useEffect(() => enabled ? subscribePtyPolling(onSessions) : undefined, [onSessions, enabled]);
 }

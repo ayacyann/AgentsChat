@@ -530,7 +530,7 @@
   background: color-mix(in srgb, var(--bg) 72%, var(--bg-elev) 28%);
   font-size: var(--text-xl);
   line-height: 1.45;
-  transition: border-color 120ms ease, background-color 120ms ease;
+  transition: border-color var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 
 .automation-form input:focus,
@@ -674,7 +674,7 @@ body,
 }
 
 body {
-  transition: background-color 160ms ease, color 160ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 
 .app-shell {
@@ -1053,7 +1053,7 @@ body {
   background: color-mix(in srgb, var(--text) 6%, transparent);
   color: color-mix(in srgb, var(--text) 88%, transparent);
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, border-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 :is(.pane-maximize, .pane-handoff) svg {
   width: 15px;
@@ -1186,7 +1186,7 @@ body {
 
 /* 窄窗格：先让出桌宠，再把状态文字收成色点，保证会话标题始终可读。
    CLI 桌宠在 cli-session-pet.css 里用同一阈值处理。 */
-.pane-has-session-pet {
+.pane {
   container-type: inline-size;
 }
 
@@ -1197,8 +1197,7 @@ body {
 }
 
 @container (max-width: 300px) {
-  .pane-has-session-pet .pane-status-label,
-  .pane-has-cli-pet .pane-status-label {
+  .pane .pane-status-label {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1206,6 +1205,7 @@ body {
     clip-path: inset(50%);
     white-space: nowrap;
   }
+  .pane .pane-id > span { display: none; }
 }
 
 .session-pet-stage {
@@ -1219,7 +1219,6 @@ body {
   display: block;
   object-fit: contain;
   image-rendering: pixelated;
-  filter: drop-shadow(0 2px 3px rgba(6, 8, 14, 0.24));
 }
 
 .session-pet-working .session-pet-stage {

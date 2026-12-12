@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { keepIfUnchanged, pollWhileVisible } from "../stablePollState";
 import { Check, Clock, GitPullRequest, Play, Plus } from "@phosphor-icons/react";
 import { botsClient, type BotRoutineTrigger as Trigger, type BotScope, type GithubAction, type GithubWatch, type GithubWatchOptions, type GithubWrite } from "../botsClient";
 
@@ -45,17 +46,31 @@ export function BotRoutines({ scope, onMessage }: { scope: BotScope; onMessage?:
   const [repo, setRepo] = useState("");
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
-  const refresh = () => invoke<Routine[]>("list_bot_routines", { scope }).then(setRows);
+  const request = useRef(0);
+  const saving = useRef(false);
+  const refresh = async () => {
+    const current = ++request.current;
+    try {
+      const data = await invoke<Routine[]>("list_bot_routines", { scope });
+      if (current === request.current) setRows(data);
+    } catch (reason) { if (current === request.current) setError(String(reason)); }
+  };
 
   useEffect(() => {
-    void refresh().catch(reason => setError(String(reason)));
-    void invoke<string | null>("get_bot_github", { scope }).then(value => setRepo(value ?? "")).catch(reason => setError(String(reason)));
-  }, []);
+    let live = true;
+    void refresh();
+    void invoke<string | null>("get_bot_github", { scope }).then(value => { if (live) setRepo(value ?? ""); })
+      .catch(reason => { if (live) setError(String(reason)); });
+    return () => { live = false; request.current++; };
+  }, [scope.kind, scope.id]);
 
   const execute = async (work: () => Promise<unknown>) => {
+    if (saving.current) return;
+    saving.current = true;
     setPending(true);
     setError("");
-    try { await work(); await refresh(); } catch (reason) { setError(String(reason)); } finally { setPending(false); }
+    try { await work(); await refresh(); } catch (reason) { setError(String(reason)); }
+    finally { saving.current = false; setPending(false); }
   };
 
   const setTriggerKind = (kind: Trigger["kind"]) => {
@@ -369,34 +384,60 @@ export function BotGithub({ scope, initialComment, conversationActions = false, 
   const [writes, setWrites] = useState<GithubWrite[]>([]);
   const [action, setAction] = useState<GithubAction | undefined>(() => initialComment ? { kind: "comment", pull: 0, body: initialComment } : undefined);
 
-  const refresh = async (initial = false) => {
-    const [nextWatch, nextWrites] = await Promise.all([botsClient.githubWatch(scope), botsClient.githubWrites(scope)]);
-    setWatch(nextWatch);
-    setWrites(nextWrites ?? []);
-    if (initial) setOptions(nextWatch?.options ?? { pullRequest: false, ciFailure: false });
+  const request = useRef(0);
+  const binding = useRef(0);
+  const submitting = useRef(false);
+  const loadOptions = useRef(true);
+  const [readError, setReadError] = useState("");
+  const refresh = async () => {
+    const current = ++request.current;
+    try {
+      const [nextWatch, nextWrites] = await Promise.all([botsClient.githubWatch(scope), botsClient.githubWrites(scope)]);
+      if (current !== request.current) return;
+      setReadError("");
+      setWatch(previous => keepIfUnchanged(previous, nextWatch));
+      setWrites(previous => keepIfUnchanged(previous, nextWrites ?? []));
+      if (loadOptions.current) {
+        loadOptions.current = false;
+        setOptions(nextWatch?.options ?? { pullRequest: false, ciFailure: false });
+      }
+    } catch (reason) {
+      if (current === request.current) setReadError(String(reason));
+    }
   };
 
   useEffect(() => {
-    void invoke<string | null>("get_bot_github", { scope }).then(value => { setBound(value ?? ""); setRepo(value ?? ""); })
-      .catch(reason => setError(String(reason)));
-    void refresh(true).catch(reason => setError(String(reason)));
-    const timer = window.setInterval(() => void refresh().catch(reason => setError(String(reason))), 5000);
-    return () => window.clearInterval(timer);
-  }, []);
+    const current = ++binding.current;
+    void invoke<string | null>("get_bot_github", { scope }).then(value => {
+      if (current !== binding.current) return;
+      setBound(value ?? "");
+      setRepo(draft => draft || value || "");
+    }).catch(reason => { if (current === binding.current) setError(String(reason)); });
+    const stop = pollWhileVisible(async () => {
+      if (!submitting.current) await refresh();
+    }, 5000);
+    return () => { stop(); binding.current++; request.current++; };
+  }, [scope.kind, scope.id]);
 
   const execute = async (work: () => Promise<void>) => {
+    if (submitting.current) return;
+    submitting.current = true;
+    request.current++;
     setPending(true);
     setError("");
-    try { await work(); } catch (reason) { setError(String(reason)); } finally { setPending(false); }
+    try { await work(); } catch (reason) { setError(String(reason)); }
+    finally { submitting.current = false; setPending(false); }
   };
 
   const bind = (nextRepo: string | null) => execute(async () => {
     const saved = await invoke<string | null>("bind_bot_github", { scope, repo: nextRepo });
+    binding.current++;
     setBound(saved ?? "");
     setRepo(saved ?? "");
     setEditingRepo(false);
     setResult(undefined);
-    await refresh(true);
+    loadOptions.current = true;
+    await refresh();
   });
 
   const pendingWritesCount = writes.filter(item => item.phase === "pending").length;
@@ -563,7 +604,7 @@ export function BotGithub({ scope, initialComment, conversationActions = false, 
                       type="checkbox"
                       className="bot-switch-input"
                       checked={options.pullRequest}
-                      onChange={event => setOptions({ ...options, pullRequest: event.target.checked })}
+                      onChange={event => { loadOptions.current = false; setOptions({ ...options, pullRequest: event.target.checked }); }}
                     />
                   </label>
                   <p className="bot-gh-toggle-desc">检测到新的 Pull Request 或分支有新推送时，自动触发审查</p>
@@ -576,7 +617,7 @@ export function BotGithub({ scope, initialComment, conversationActions = false, 
                       type="checkbox"
                       className="bot-switch-input"
                       checked={options.ciFailure}
-                      onChange={event => setOptions({ ...options, ciFailure: event.target.checked })}
+                      onChange={event => { loadOptions.current = false; setOptions({ ...options, ciFailure: event.target.checked }); }}
                     />
                   </label>
                   <p className="bot-gh-toggle-desc">GitHub Actions 工作流失败时，自动拉取日志并给出排查建议</p>
@@ -720,6 +761,7 @@ export function BotGithub({ scope, initialComment, conversationActions = false, 
         </section>
       )}
 
+      {readError && <p className="bot-alert-inline" role="alert">{readError}</p>}
       {error && <p className="bot-alert-inline" role="alert">{error}</p>}
     </div>
   );

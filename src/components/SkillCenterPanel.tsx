@@ -1,6 +1,7 @@
 import { LocalizedErrorText } from "./LocalizedErrorText";
 import { useTranslation } from "../useInterfaceLanguage";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { DeferredRows } from "./ui/DeferredRows";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -150,7 +151,10 @@ export function SkillCenterPanel({ projects }: Props) {
   const [agentId, setAgentId] = useState("");
   const [preview, setPreview] = useState<SkillPreview | null>(null);
   const [previewFile, setPreviewFile] = useState("SKILL.md");
-  const [previewContent, setPreviewContent] = useState("");
+  const [previewContent, setPreviewContent] = useState<string | null>(null);
+  const previewList = useRef<HTMLElement>(null);
+  const previewSource = useRef<HTMLButtonElement>(null);
+  const returningFromPreview = useRef(false);
   const [activeTab, setActiveTab] = useState<"matrix" | "market" | "sets" | "preview" | "updates">("matrix");
   const [discovered, setDiscovered] = useState<DiscoveredSkill[]>([]);
   const [showDiscovery, setShowDiscovery] = useState(false);
@@ -175,33 +179,60 @@ export function SkillCenterPanel({ projects }: Props) {
 
   useEffect(() => { let disposed = false; void load().catch((error) => { if (!disposed) setMessage({ tone: "error", text: String(error) }); }); return () => { disposed = true; loadSequence.current++; }; }, [load]);
 
-  const selectedAsset = snapshot?.assets.find((asset) => asset.id === selectedAssetId) ?? null;
+  const byId = useMemo(() => new Map(snapshot?.assets.map(asset => [asset.id, asset])), [snapshot]);
+  const selectedAsset = selectedAssetId ? byId.get(selectedAssetId) : undefined;
+  const currentPreview = preview?.skillId === selectedAssetId ? preview : null;
+  useLayoutEffect(() => {
+    if (activeTab === "preview") {
+      returningFromPreview.current = true;
+      previewList.current?.querySelector("button.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else if (activeTab === "matrix" && returningFromPreview.current) {
+      returningFromPreview.current = false;
+      previewSource.current?.closest("article")?.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeTab, selectedAssetId]);
   const effectiveProject = scope === "global" ? null : scope === "task" ? taskWorkspacePath || null : projectPath || null;
   const scopedDeployments = useMemo(() => scopedDistribution(snapshot?.deployments ?? [], scope, effectiveProject, taskId, agentId), [snapshot, scope, effectiveProject, taskId, agentId]);
 
-  const deploymentFor = (skillId: string, runtime: string) => scopedDeployments.find((item) => item.skillId === skillId && item.runtime === runtime);
-  const defaultRuntime = snapshot?.runtimes.find(runtime => runtime.runtime === "claude_code") ?? snapshot?.runtimes[0];
-  const selectedRuntimes = snapshot?.runtimes.filter(runtime => (runtimeIds ?? [defaultRuntime?.runtime]).includes(runtime.runtime)) ?? [];
-  const visibleAssets = distributionAssets(snapshot?.assets ?? [], scopedDeployments, search, statusFilter, selectedRuntimes.map(runtime => runtime.runtime));
-  const selectedSkills = visibleAssets.filter(asset => selectedSkillIds.has(asset.id));
-  const selectedKeys = distributionSelection(selectedSkillIds, selectedRuntimes.map(runtime => runtime.runtime), visibleAssets);
+  const deploymentsByTarget = useMemo(() => {
+    const index = new Map<string, Deployment>();
+    for (const item of scopedDeployments) {
+      const key = `${item.skillId}::${item.runtime}`;
+      if (!index.has(key)) index.set(key, item);
+    }
+    return index;
+  }, [scopedDeployments]);
+  const deploymentFor = (skillId: string, runtime: string) => deploymentsByTarget.get(`${skillId}::${runtime}`);
+  const selectedRuntimes = useMemo(() => {
+    const runtimes = snapshot?.runtimes ?? [];
+    if (runtimeIds) return runtimes.filter(runtime => runtimeIds.includes(runtime.runtime));
+    const first = runtimes.find(runtime => runtime.runtime === "claude_code") ?? runtimes[0];
+    return first ? [first] : [];
+  }, [snapshot, runtimeIds]);
+  const targets = useMemo(() => selectedRuntimes.map(runtime => runtime.runtime), [selectedRuntimes]);
+  const visibleAssets = useMemo(() => distributionAssets(snapshot?.assets ?? [], scopedDeployments, search, statusFilter, targets),
+    [snapshot, scopedDeployments, search, statusFilter, targets]);
+  const selectedSkills = useMemo(() => visibleAssets.filter(asset => selectedSkillIds.has(asset.id)), [visibleAssets, selectedSkillIds]);
+  const selectedKeys = useMemo(() => distributionSelection(selectedSkillIds, targets, visibleAssets), [selectedSkillIds, targets, visibleAssets]);
   const targetLabel = selectedRuntimes.map(runtime => runtime.label).join("、") || "未选择 Agent";
-  const rowAsset = snapshot?.assets.find(asset => asset.id === rowActionsId);
-  useEffect(() => { setSelectedSkillIds(new Set()); }, [scope, effectiveProject, taskId, agentId, search, statusFilter]);
+  const rowAsset = rowActionsId ? byId.get(rowActionsId) : undefined;
+  useEffect(() => { setSelectedSkillIds(previous => previous.size ? new Set() : previous); }, [scope, effectiveProject, taskId, agentId, search, statusFilter]);
 
-  const run = async (work: () => Promise<void>, success?: string) => {
+  const run = async (work: () => Promise<void>, success?: string, refreshAfter = true) => {
     if (operationInFlight.current) return;
     operationInFlight.current = true;
     setBusy(true); setMessage(null);
     let workCompleted = false;
-    try { await work(); workCompleted = true; await load(); if (success) setMessage({ tone: "success", text: success }); }
+    try { await work(); workCompleted = true; if (refreshAfter) await load(); if (success) setMessage({ tone: "success", text: success }); }
     catch (error) {
       const failures = [String(error)];
-      if (!workCompleted) { try { await load(); } catch (refreshError) { failures.push(`刷新状态失败：${String(refreshError)}`); } }
+      if (refreshAfter && !workCompleted) { try { await load(); } catch (refreshError) { failures.push(`刷新状态失败：${String(refreshError)}`); } }
       setMessage({ tone: "error", text: failures.join("；") });
     }
     finally { operationInFlight.current = false; setBusy(false); }
   };
+
+  const inspect = (work: () => Promise<void>) => run(work, undefined, false);
 
   const importPaths = async (sourceType: "local" | "archive") => {
     await run(async () => {
@@ -232,7 +263,7 @@ export function SkillCenterPanel({ projects }: Props) {
   };
 
   const scan = async () => {
-    await run(async () => {
+    await inspect(async () => {
       setDiscovered(await invoke<DiscoveredSkill[]>("skill_center_discover", { projectPaths: projects.map((project) => project.path) }));
       setShowDiscovery(true);
     });
@@ -290,18 +321,18 @@ export function SkillCenterPanel({ projects }: Props) {
   const showPreview = async (asset: SkillAsset) => {
     if (operationInFlight.current) return;
     setSelectedAssetId(asset.id); setActiveTab("preview");
-    setPreview(null); setPreviewContent("");
-    await run(async () => {
+    setPreview(null); setPreviewFile("SKILL.md"); setPreviewContent(null);
+    await inspect(async () => {
       const next = await invoke<SkillPreview>("skill_center_preview", { skillId: asset.id });
+      if (next.skillId !== asset.id) throw new Error("预览与当前 Skill 不匹配");
       setPreview(next);
-      setPreviewFile("SKILL.md");
       setPreviewContent(next.skillMd);
     });
   };
 
   const readPreviewFile = async (path: string) => {
-    if (!selectedAsset) return;
-    await run(async () => {
+    if (!selectedAsset || !currentPreview) return;
+    await inspect(async () => {
       const content = await invoke<string>("skill_center_read_file", {
         skillId: selectedAsset.id,
         relativePath: path,
@@ -322,7 +353,7 @@ export function SkillCenterPanel({ projects }: Props) {
 
   const applySet = async (set: SkillSetRecord) => {
     const untrusted = set.items
-      .map((item) => snapshot?.assets.find((asset) => asset.id === item.skillId))
+      .map(item => byId.get(item.skillId))
       .filter((asset): asset is SkillAsset => Boolean(asset && asset.trustState !== "trusted"));
     if (untrusted.length && !window.confirm(`配置集包含尚未信任的 Skill：${untrusted.map((asset) => asset.name).join("、")}。确认审阅并信任后应用？`)) return;
     await run(async () => { await invoke("skill_center_apply_set", { id: set.id, trustConfirmed: true }); }, `已应用“${set.name}”`);
@@ -375,7 +406,7 @@ export function SkillCenterPanel({ projects }: Props) {
       }}>{snapshot.runtimes.map(runtime => <button type="button" data-runtime={runtime.runtime} className={selectedRuntimes.includes(runtime) ? "active" : ""} aria-pressed={selectedRuntimes.includes(runtime)} key={runtime.runtime} disabled={busy} onClick={() => toggleRuntime(runtime.runtime)}>
         {RUNTIME_LOGOS[runtime.runtime as AgentRuntimeKind] ? <img src={RUNTIME_LOGOS[runtime.runtime as AgentRuntimeKind]} alt="" /> : <Package />}<span>{runtime.label}</span><Check className="skill-runtime-check" size={14} aria-hidden="true" />
       </button>)}</div></div>}
-      <div className={`skill-center-scopebar${activeTab === "market" || activeTab === "updates" ? " hidden" : ""}`}>
+      <div className="skill-center-scopebar">
         <label>{t("作用域")}<select aria-label={t("作用域")} value={scope} onChange={(event) => setScope(event.target.value as typeof scope)}><option value="global">{t("全局")}</option><option value="project">{t("项目")}</option><option value="task">{t("任务 / Agent")}</option></select></label>
         {scope === "project" && <label>{t("项目")}<select value={projectPath} onChange={(event) => setProjectPath(event.target.value)}><option value="">{t("选择项目")}</option>{projects.map((project) => <option key={project.id} value={project.path}>{project.name}</option>)}</select></label>}
         {scope === "task" && <><label>{t("独立工作目录")}<input value={taskWorkspacePath} onChange={(event) => setTaskWorkspacePath(event.target.value)} placeholder={t("任务 Worktree 绝对路径")} /></label><button className="btn" type="button" onClick={() => void run(async () => { const path = await open({ directory: true, title: "选择任务 Worktree" }); if (typeof path === "string") setTaskWorkspacePath(path); })}>{t("选择目录")}</button><label>{t("任务 ID")}<input value={taskId} onChange={(event) => setTaskId(event.target.value)} placeholder={t("可选")} /></label><label>Agent ID<input value={agentId} onChange={(event) => setAgentId(event.target.value)} placeholder={t("可选")} /></label></>}
@@ -402,13 +433,16 @@ export function SkillCenterPanel({ projects }: Props) {
       {activeTab === "matrix" && (
         <>
         <div className="skill-library-grid" role="list" aria-label={t("我的 Skills")}>
-          {visibleAssets.map(asset => {
+          <DeferredRows items={visibleAssets} batchSize={12} estimatedHeight={218} scrollParent=".skill-distribution-body"
+            reveal={asset => asset.id === rowActionsId || asset.id === selectedAssetId}>{(asset, index) => {
             const Icon = skillIcon(asset.name);
-            return <article key={asset.id} role="listitem" className={`skill-library-card${selectedSkillIds.has(asset.id) ? " selected" : ""}`} aria-label={asset.name}>
+            return <article key={asset.id} role="listitem" aria-setsize={visibleAssets.length} aria-posinset={index + 1}
+              className={`skill-library-card${selectedSkillIds.has(asset.id) ? " selected" : ""}`} aria-label={asset.name}>
               <div className="skill-library-icon" aria-hidden="true"><Icon size={32} weight="light" /></div>
               <input className="skill-card-checkbox" type="checkbox" aria-label={t("选择 {name}", { name: asset.name })} checked={selectedSkillIds.has(asset.id)} onChange={() => toggleSkill(asset.id)} />
               <div className="skill-library-card-copy">
-                <button className="skill-card-title" title={t("查看 {name} 文件与信任状态", { name: asset.name })} onClick={() => void showPreview(asset)}>{asset.name}</button>
+                <button ref={asset.id === selectedAssetId ? previewSource : undefined} className="skill-card-title"
+                  title={t("查看 {name} 文件与信任状态", { name: asset.name })} onClick={() => void showPreview(asset)}>{asset.name}</button>
                 <p className="skill-card-description" title={asset.description}>{asset.description || t("未提供描述，可打开文件预览查看 SKILL.md。")}</p>
                 <p className="skill-card-metadata"><span title={asset.sourceRef ?? undefined}>{t(SOURCE_LABELS[asset.sourceType] ?? "其他来源")}</span><span aria-hidden="true">·</span><span className={`skill-trust-label ${asset.trustState === "trusted" ? "ok" : asset.trustState === "blocked" ? "danger" : "warn"}`}>{asset.trustState === "trusted" ? t("已信任") : asset.trustState === "blocked" ? t("已阻止") : t("待审阅")}</span></p>
                 <div className="skill-card-deployments" aria-label={t("{name} 分发状态", { name: asset.name })}>{selectedRuntimes.length ? selectedRuntimes.map(runtime => {
@@ -419,7 +453,7 @@ export function SkillCenterPanel({ projects }: Props) {
               </div>
               <button type="button" className="skill-card-more icon-btn" aria-label={t("{name} 更多操作", { name: asset.name })} onClick={() => setRowActionsId(asset.id)}><DotsThree size={21} /></button>
             </article>;
-          })}
+          }}</DeferredRows>
         </div>
         {!snapshot.assets.length && <EmptyState className="skill-center-empty" icon={<Package size={28} />} title={t("还没有 Skills")} description={t("导入目录、压缩包或 Git 仓库，也可以从更多菜单扫描已有 Skills。")} descriptionAs="span" />}
         {!!snapshot.assets.length && !visibleAssets.length && <p className="skill-center-empty">{t("没有匹配的 Skill，请调整搜索或状态筛选。")}</p>}
@@ -432,8 +466,15 @@ export function SkillCenterPanel({ projects }: Props) {
       </div>}
 
       {activeTab === "preview" && <div className="skill-preview-layout">
-        <aside className="skill-asset-list">{snapshot.assets.map((asset) => <button key={asset.id} className={asset.id === selectedAssetId ? "active" : ""} onClick={() => void showPreview(asset)}><strong>{asset.name}</strong><small>{asset.sourceType} · {asset.fileCount} {t("文件")}</small></button>)}</aside>
-        <section className="skill-preview-main">{selectedAsset ? <><header><div><h3>{selectedAsset.name}</h3><p>{selectedAsset.description || t("未提供描述")}</p></div><div className="skill-trust-actions"><button className={selectedAsset.trustState === "trusted" ? "active" : ""} onClick={() => void trust("trusted")}><ShieldCheck />{t("信任")}</button><button className={selectedAsset.trustState === "blocked" ? "blocked" : ""} onClick={() => void trust("blocked")}><Warning />{t("阻止")}</button><button className="icon-btn danger" onClick={() => { if (window.confirm("删除中央库中的 Skill？")) void run(async () => { await invoke("skill_center_delete_asset", { skillId: selectedAsset.id }); }); }}><Trash /></button></div></header><div className="skill-risk-strip"><span>{t("来源：")}{selectedAsset.sourceRef ?? selectedAsset.centralPath}</span>{selectedAsset.sourceRevision && <span>{t("版本：")}{selectedAsset.sourceRevision}</span>}<span>SHA-256：{selectedAsset.contentHash}</span><span>{selectedAsset.scriptCount} {t("个脚本")}</span></div>{selectedAsset.riskSummary.map((risk) => <div className="skill-risk" key={risk}><Warning />{risk}</div>)}<div className="skill-preview-columns"><div className="skill-preview-code"><strong>{previewFile}</strong><pre>{previewContent || preview?.skillMd || t("选择 Skill 读取 SKILL.md")}</pre></div><aside>{preview?.files.map((file) => <button type="button" key={file.path} className={previewFile === file.path ? "active" : ""} onClick={() => void readPreviewFile(file.path)}><FileCode /><span>{file.path}</span><small>{Math.ceil(file.size / 1024)} KB</small></button>)}</aside></div></> : <div className="skill-center-empty">{t("选择一个 Skill")}</div>}</section>
+        <aside className="skill-asset-list" ref={previewList}>
+          <DeferredRows items={snapshot.assets} scrollParent=".skill-asset-list" batchSize={24} estimatedHeight={61}
+            reveal={asset => asset.id === selectedAssetId}>{asset => (
+            <button key={asset.id} className={asset.id === selectedAssetId ? "active" : ""} onClick={() => void showPreview(asset)}>
+              <strong>{asset.name}</strong><small>{asset.sourceType} · {asset.fileCount} {t("文件")}</small>
+            </button>
+          )}</DeferredRows>
+        </aside>
+        <section className="skill-preview-main" aria-busy={busy}>{selectedAsset ? <><header><div><h3>{selectedAsset.name}</h3><p>{selectedAsset.description || t("未提供描述")}</p></div><div className="skill-trust-actions"><button className={selectedAsset.trustState === "trusted" ? "active" : ""} onClick={() => void trust("trusted")}><ShieldCheck />{t("信任")}</button><button className={selectedAsset.trustState === "blocked" ? "blocked" : ""} onClick={() => void trust("blocked")}><Warning />{t("阻止")}</button><button className="icon-btn danger" onClick={() => { if (window.confirm("删除中央库中的 Skill？")) void run(async () => { await invoke("skill_center_delete_asset", { skillId: selectedAsset.id }); }); }}><Trash /></button></div></header><div className="skill-risk-strip"><span>{t("来源：")}{selectedAsset.sourceRef ?? selectedAsset.centralPath}</span>{selectedAsset.sourceRevision && <span>{t("版本：")}{selectedAsset.sourceRevision}</span>}<span>SHA-256：{selectedAsset.contentHash}</span><span>{selectedAsset.scriptCount} {t("个脚本")}</span></div>{selectedAsset.riskSummary.map((risk) => <div className="skill-risk" key={risk}><Warning />{risk}</div>)}<div className="skill-preview-columns"><div className="skill-preview-code"><strong>{previewFile}</strong><pre>{currentPreview ? previewContent : t(busy ? "正在读取…" : "选择 Skill 读取 SKILL.md")}</pre></div><aside>{currentPreview && <DeferredRows items={currentPreview.files} batchSize={24} estimatedHeight={34} scrollParent=".skill-preview-columns aside" reveal={file => file.path === previewFile}>{file => <button type="button" key={file.path} className={previewFile === file.path ? "active" : ""} onClick={() => void readPreviewFile(file.path)}><FileCode /><span>{file.path}</span><small>{Math.ceil(file.size / 1024)} KB</small></button>}</DeferredRows>}</aside></div></> : <div className="skill-center-empty">{t("选择一个 Skill")}</div>}</section>
       </div>}
 
       </div>
@@ -472,7 +513,7 @@ export function SkillCenterPanel({ projects }: Props) {
       {showDiscovery && createPortal(<Modal className="skill-center-modal skill-runtime-modal discovery" ariaLabel={t("Runtime 中发现的 Skill")} onClose={() => { if (!busy) setShowDiscovery(false); }}>
         <h3>{t("Runtime 中发现的 Skill")}</h3><p>{t("扫描只读取目录；点击“纳管”后才复制进中央库，不会删除原目录。")}</p>
         {message?.tone === "error" && <p role="alert"><LocalizedErrorText source={message.text} /></p>}
-        <div className="skill-discovery-list">{discovered.map((item) => <article key={`${item.runtime}:${item.path}`}><div><strong>{item.name}</strong><p>{item.runtime} · {item.path}</p></div>{item.alreadyManaged ? <span className="status-chip ok">{t("已纳管")}</span> : <button className="btn" disabled={busy} onClick={() => void adopt(item)}>{t("纳管")}</button>}</article>)}</div><footer><span>{discovered.length} {t("个发现结果")}</span><button className="btn primary" disabled={busy} onClick={() => setShowDiscovery(false)}>{t("完成")}</button></footer>
+        <div className="skill-discovery-list"><DeferredRows items={discovered} batchSize={16} estimatedHeight={72} scrollParent=".skill-discovery-list">{item => <article key={`${item.runtime}:${item.path}`}><div><strong>{item.name}</strong><p>{item.runtime} · {item.path}</p></div>{item.alreadyManaged ? <span className="status-chip ok">{t("已纳管")}</span> : <button className="btn" disabled={busy} onClick={() => void adopt(item)}>{t("纳管")}</button>}</article>}</DeferredRows></div><footer><span>{discovered.length} {t("个发现结果")}</span><button className="btn primary" disabled={busy} onClick={() => setShowDiscovery(false)}>{t("完成")}</button></footer>
       </Modal>, document.body)}
       </fieldset>
     </section>

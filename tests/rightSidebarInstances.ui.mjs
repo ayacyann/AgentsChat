@@ -46,5 +46,23 @@ try {
     await tabs.nth(0).click();
     assert.equal(await tabs.nth(0).getAttribute("aria-selected"), "true");
   }
+  const english = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  english.setDefaultTimeout(5000);
+  await english.addInitScript(() => localStorage.setItem("crewvela-interface-language", "en"));
+  await english.goto(page.url());
+  await english.getByRole("button", { name: "Toggle right sidebar", exact: true }).click();
+  const panel = english.getByRole("complementary", { name: "Right sidebar", exact: true });
+  await panel.getByRole("button", { name: "Git", exact: true }).click();
+  await panel.locator(".git-source-sidebar").waitFor();
+  assert.equal(await panel.getByRole("button", { name: "Close source control" }).count(), 0,
+    "the embedded Git view has no second close button which hides the whole sidebar");
+  await panel.getByRole("button", { name: "Close Git tab" }).click();
+  await panel.getByRole("tab", { name: "Start", exact: true, selected: true }).waitFor();
+  await panel.getByRole("button", { name: "New tool panel tab" }).click();
+  await panel.getByRole("menuitem", { name: "Source control" }).click();
+  await panel.getByRole("tab", { name: "Git", exact: true, selected: true }).waitFor();
+  await panel.getByRole("button", { name: "Maximize tool panel" }).click();
+  await panel.getByRole("button", { name: "Restore tool panel" }).click();
+  await english.close();
   console.log("PASS: repeat create, independent selection/browser URL state, close sibling retention for files/Git/browser (preview; native WebView not exercised)");
 } finally { await browser.close(); }

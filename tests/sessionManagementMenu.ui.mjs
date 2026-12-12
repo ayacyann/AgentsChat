@@ -105,5 +105,36 @@ try {
  assert.deepEqual((await calls(chats,'roundtable_manage_thread')).map(item=>item.sessionId).sort(),['active-chat','idle-chat','new-chat']);
  assert.deepEqual(await chats.evaluate(()=>window.appSessionMock.bulkChats().map(thread=>thread.id).sort()),['archived-chat','external-chat']);
  await chats.close();
+ const recovering = await fresh('chats');
+ await recovering.evaluate(() => {
+   const mock = window.appSessionMock, invoke = mock.invoke.bind(mock);
+   window.listFailures = 0;
+   mock.invoke = async (command, args) => {
+     if (command === 'roundtable_list' && !window.allowChatList) {
+       window.listFailures++;
+       throw Error('chat list unavailable');
+     }
+     return invoke(command, args);
+   };
+   window.returnToApp = () => {
+     Object.defineProperty(document, 'hidden', { configurable:true, value:true });
+     document.dispatchEvent(new Event('visibilitychange'));
+     delete document.hidden;
+     document.dispatchEvent(new Event('visibilitychange'));
+   };
+   window.returnToApp();
+ });
+ await recovering.getByText(/chat list unavailable/).first().waitFor();
+ await recovering.evaluate(() => window.returnToApp());
+ await recovering.waitForFunction(() => window.listFailures >= 2);
+ assert.equal(await recovering.getByText(/chat list unavailable/).count(), 1, 'repeated polling errors are deduplicated');
+ assert.equal(await recovering.locator('.session-chat-item').count(), 3, 'a failed refresh preserves the last good list');
+ await recovering.evaluate(() => {
+   window.allowChatList = true;
+   window.appSessionMock.addBulkChat();
+   window.returnToApp();
+ });
+ await recovering.getByText('新到聊天', { exact:true }).waitFor({ timeout:1200 });
+ await recovering.close();
  assert.deepEqual(errors,[]);console.log('PASS: session filters, matching stop targets, typed delete confirmation, stale requests, and explicitly scoped shared chats');
 }finally {await browser.close();}

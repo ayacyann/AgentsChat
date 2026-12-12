@@ -1,5 +1,6 @@
 import { useTranslation } from "../useInterfaceLanguage";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { pollWhileVisible } from "../stablePollState";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Archive, ArrowSquareOut, BookmarkSimple, CaretDown, CaretRight, DotsThree, FileText, FolderSimple, MagnifyingGlass, PencilSimple, Play, Plus, Stop, X } from "@phosphor-icons/react";
@@ -11,6 +12,7 @@ import {
 } from "./ProjectManagementCreativeViews";
 import { Modal } from "./ui/Modal";
 import { ProjectMemoryDialog } from "./ProjectMemoryDialog";
+import { DeferredRows } from "./ui/DeferredRows";
 import "../styles/project-management.css";
 
 interface Props {
@@ -19,7 +21,7 @@ interface Props {
   services?: LocalProjectServices;
   onAdd?: () => void;
   onChanged?: (project: Project) => void;
-  onOpen?: (project: Project) => Promise<void>;
+  onOpen?: (project: Project, signal: AbortSignal) => Promise<void>;
   onBrowse?: (url: string) => void;
   viewStyle?: ProjectManagementStyle;
   onViewStyleChange?: (style: ProjectManagementStyle) => void;
@@ -102,19 +104,13 @@ function ServiceLog({ project, onClose }: { project: Project; onClose: () => voi
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
-    let pending = false;
-    const refresh = async () => {
-      if (pending) return;
-      pending = true;
+    const stop = pollWhileVisible(async () => {
       try {
         const status = await invoke<LocalProjectServiceStatus>("local_project_service_logs", { id: project.id });
         if (active) { setLog(status.logs ?? ""); setError(""); }
       } catch (reason) { if (active) setError(String(reason)); }
-      finally { pending = false; }
-    };
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 1500);
-    return () => { active = false; window.clearInterval(timer); };
+    }, 1500);
+    return () => { active = false; stop(); };
   }, [project.id]);
   return <Modal className="project-management-dialog project-management-log" ariaLabel={`${project.name}的开发服务日志`} onClose={onClose}>
     <header><h3>{project.name} · 服务日志</h3><button type="button" className="icon-button" aria-label={t("关闭日志")} onClick={onClose}><X size={18} /></button></header>
@@ -143,6 +139,8 @@ export function ProjectManagementPanel({
   const [logs, setLogs] = useState<Project | null>(null);
   const [error, setError] = useState("");
   const [opening, setOpening] = useState<string | null>(null);
+  const pendingOpen = useRef<AbortController>();
+  useLayoutEffect(() => () => pendingOpen.current?.abort(), []);
   const listId = useId();
   const search = query.trim().toLocaleLowerCase();
   const matches = [...projects].filter(project => `${project.name} ${project.path}`.toLocaleLowerCase().includes(search))
@@ -155,10 +153,18 @@ export function ProjectManagementPanel({
   };
 
   const openProject = async (project: Project) => {
-    if (!onOpen || opening) return;
+    if (!onOpen || pendingOpen.current) return;
+    const request = new AbortController();
+    pendingOpen.current = request;
     setOpening(project.id); setError("");
-    try { await onOpen(project); } catch (reason) { setError(String(reason)); }
-    finally { setOpening(null); }
+    try {
+      await onOpen(project, request.signal);
+    } catch (reason) {
+      if (!request.signal.aborted) setError(String(reason));
+    } finally {
+      pendingOpen.current = undefined;
+      if (!request.signal.aborted) setOpening(null);
+    }
   };
   const changeService = async (id: string, action: "start" | "stop" | "recheck") => {
     setError("");
@@ -179,7 +185,7 @@ export function ProjectManagementPanel({
           <span><strong>{project.name}</strong><small title={project.path}>{project.path}</small></span>
           {status?.state === "running" && !isOpen && <span className="project-management-dot" title={t("运行中")} />}
         </button>
-        {!archived && onOpen && <button className={`btn${isOpen ? " primary" : ""}`} type="button" disabled={opening !== null} onClick={() => void openProject(project)}><ArrowSquareOut size={17} />{t("打开工作区")}</button>}
+        {!archived && onOpen && <button className={`btn${isOpen ? " primary" : ""}`} type="button" disabled={opening !== null} aria-busy={opening === project.id || undefined} onClick={() => void openProject(project)}><ArrowSquareOut size={17} />{opening === project.id ? t("正在打开…") : t("打开工作区")}</button>}
         <details className="project-management-menu">
           <summary aria-label={`${project.name}的项目操作`}><DotsThree size={21} /></summary>
           <div>
@@ -244,9 +250,16 @@ export function ProjectManagementPanel({
     {!matches.length && <p className="project-management-empty">{search ? "没有匹配的项目。" : "添加本地目录后即可管理项目。"}</p>}
     {matches.length > 0 && viewStyle === "classic" && (
       <>
-        {active.map(renderProject)}
+        <DeferredRows items={active} batchSize={16} estimatedHeight={92} scrollParent=".settings-content"
+          reveal={project => project.id === expanded || project.id === opening}>
+          {renderProject}
+        </DeferredRows>
         {archived.length > 0 && <details className="project-management-archived" open={search ? true : undefined}>
-          <summary>{t("已归档")}</summary>{archived.map(renderProject)}
+          <summary>{t("已归档")}</summary>
+          <DeferredRows items={archived} batchSize={16} estimatedHeight={92} scrollParent=".settings-content"
+            reveal={project => project.id === expanded}>
+            {renderProject}
+          </DeferredRows>
         </details>}
       </>
     )}

@@ -223,16 +223,22 @@ export function applyAppearanceToRoot(
 ): void {
   const root = document.documentElement;
   const transparent = appearance.terminalTransparent === true ? "true" : "false";
-  root.dataset.theme = resolveBaseTheme(resolvedTheme);
-  root.dataset.appearanceTheme = resolvedTheme;
-  root.dataset.appearanceBackground = appearance.background;
-  root.dataset.appearanceAccent = appearance.accent;
-  root.dataset.terminalTransparent = transparent;
-  root.dataset.globalTransparent = transparent;
-  root.style.setProperty(
-    "--terminal-pane-opacity",
-    `${Math.round((appearance.terminalOpacity ?? 0.65) * 100)}%`,
-  );
+  // Changing a settings subview should not invalidate root theme selectors.
+  const attributes = {
+    theme: resolveBaseTheme(resolvedTheme),
+    appearanceTheme: resolvedTheme,
+    appearanceBackground: appearance.background,
+    appearanceAccent: appearance.accent,
+    terminalTransparent: transparent,
+    globalTransparent: transparent,
+  };
+  for (const [key, value] of Object.entries(attributes)) {
+    if (root.dataset[key] !== value) root.dataset[key] = value;
+  }
+  const opacity = `${Math.round((appearance.terminalOpacity ?? 0.65) * 100)}%`;
+  if (root.style.getPropertyValue("--terminal-pane-opacity") !== opacity) {
+    root.style.setProperty("--terminal-pane-opacity", opacity);
+  }
 }
 
 export function saveAppearance(

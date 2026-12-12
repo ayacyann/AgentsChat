@@ -41,6 +41,7 @@
     "resources": {
       "../LICENSE": "licenses/CrewVela-LICENSE.txt",
       "../THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
+      "../THIRD_PARTY_NOTICES/codemirror-LICENSES.txt": "licenses/codemirror-LICENSES.txt",
       "../THIRD_PARTY_NOTICES/markdown-LICENSES.txt": "licenses/markdown-LICENSES.txt",
       "../THIRD_PARTY_NOTICES/devicon-LICENSE.txt": "licenses/devicon-LICENSE.txt",
       "../THIRD_PARTY_NOTICES/phosphor-icons-LICENSE": "licenses/phosphor-icons-LICENSE.txt",

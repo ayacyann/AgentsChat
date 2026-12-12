@@ -47,6 +47,30 @@ try {
   await detail.getByRole("button", { name: "复制当前画面" }).click();
   await detail.getByText("已复制终端输出。").waitFor();
   assert.match(await page.evaluate(() => window.terminalMock.copied), /^line 0\n/);
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__, invoke = api.invoke.bind(api);
+    window.outputRequests = [];
+    api.invoke = (command, args) => {
+      if (["plugin:clipboard-manager|write_text", "cli_export_terminal_text"].includes(command)) {
+        return new Promise((resolve, reject) => window.outputRequests.push({ command, resolve, reject }));
+      }
+      return invoke(command, args);
+    };
+  });
+  const copyRecent = detail.getByRole("button", { name: "复制最近输出" });
+  const exportRecent = detail.getByRole("button", { name: "导出最近输出" });
+  await copyRecent.evaluate(button => { button.click(); button.click(); });
+  await detail.getByText("正在复制…", { exact: true }).waitFor();
+  assert.equal(await exportRecent.isDisabled(), true);
+  assert.equal(await page.evaluate(() => window.outputRequests.length), 1);
+  await page.evaluate(() => window.outputRequests.shift().reject(Error("clipboard unavailable")));
+  await detail.getByText("无法复制终端输出，请重试。", { exact: true }).waitFor();
+  await exportRecent.click();
+  await detail.getByText("正在导出…", { exact: true }).waitFor();
+  assert.equal(await copyRecent.isDisabled(), true);
+  await page.evaluate(() => window.outputRequests.shift().resolve(false));
+  await detail.locator(".pane-status-detail-output[aria-busy=false]").waitFor();
+  assert.equal(await detail.getByText(/已导出/).count(), 0, "a cancelled export must not show stale success");
   await page.keyboard.press("Escape");
   await detail.waitFor({ state: "detached" });
   assert.equal(await trigger.evaluate(node => document.activeElement === node), true);

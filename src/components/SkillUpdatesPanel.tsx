@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { DeferredRows } from "./ui/DeferredRows";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import "../skillUpdates.css";
@@ -78,7 +79,12 @@ export function SkillUpdatesPanel({
   const [reviewed, setReviewed] = useState(false);
   const [targets, setTargets] = useState<string[]>([]);
   const asset = assets.find((item) => item.id === selected);
-  const check = checks.find((item) => item.skillId === selected);
+  const latestChecks = useMemo(() => {
+    const result = new Map<string, Check>();
+    for (const row of checks) if (!result.has(row.skillId)) result.set(row.skillId, row);
+    return result;
+  }, [checks]);
+  const check = latestChecks.get(selected);
   const deployed = deployments.filter((item) => item.skillId === selected);
 
   const reload = async () => {
@@ -205,8 +211,9 @@ export function SkillUpdatesPanel({
       )}
       <div className="skill-update-layout">
         <aside aria-label="Skill 更新列表">
-          {assets.map((item) => {
-            const status = checks.find((c) => c.skillId === item.id);
+          <DeferredRows items={assets} batchSize={16} estimatedHeight={133} scrollParent=".settings-content"
+            reveal={item => item.id === selected}>{item => {
+            const status = latestChecks.get(item.id);
             return (
               <article
                 key={item.id}
@@ -233,7 +240,7 @@ export function SkillUpdatesPanel({
                 </button>
               </article>
             );
-          })}
+          }}</DeferredRows>
           {!assets.length && <p>请先导入 Skill。</p>}
         </aside>
         <main>

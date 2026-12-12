@@ -1,6 +1,7 @@
 // Fixture-only interaction regression. No real credentials or Agent processes.
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
+import { visitLongArchive } from "./fixtures/visit-archive.mjs";
 
 const base = process.env.CREWVELA_UI_URL || "http://127.0.0.1:1420";
 const browser = await chromium.launch({ channel: process.env.CREWVELA_BROWSER_CHANNEL || "chrome" });
@@ -36,6 +37,7 @@ try {
   await opener.click();
   const nav = page.getByRole("navigation", { name: "设置分类" });
   await nav.getByRole("button", { name: "归档会话", exact: true }).click();
+  await visitLongArchive(page);
   assert.equal(await page.locator(".archived-settings-row").count(), 100);
   await page.locator(".settings-content").evaluate(el => { el.scrollTop = el.scrollHeight; });
   assert.ok(await page.locator(".settings-content").evaluate(el => el.scrollTop > 0));

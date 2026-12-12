@@ -4,6 +4,7 @@ import { Modal } from "./ui/Modal";
 import { CLI_RUNTIMES } from "../runtimeLaunch";
 import { RUNTIME_LABELS } from "../runtimeLogos";
 import { useRuntimeAvailability } from "../runtimeAvailability";
+import { pollWhileVisible } from "../stablePollState";
 import type { SessionRecord } from "../types";
 import "../styles/terminal-handoff.css";
 
@@ -40,13 +41,23 @@ export function TerminalHandoffDialog({session,onClose,onRecords,onTarget}: Prop
     return () => { live = false; };
   },[session.id]);
   useEffect(() => {
-    if (record?.phase !== "dispatching") return;
-    const timer = window.setInterval(() => { handoffList().then(all => {
-      const next = all.find(r => r.id === record.id);
-      if(next && next.phase !== "dispatching"){setRecord(next);onRecords(all);}
-    }).catch(e => setError(String(e))); },900);
-    return () => clearInterval(timer);
-  },[record?.id,record?.phase,onRecords]);
+    if (busy || record?.phase !== "dispatching") return;
+    let live = true;
+    const stop = pollWhileVisible(async () => {
+      try {
+        const all = await handoffList();
+        if (!live || requestInFlight.current) return;
+        const next = all.find(r => r.id === record.id);
+        if (next && next.phase !== "dispatching") {
+          setRecord(next);
+          onRecords(all);
+        }
+      } catch (reason) {
+        if (live && !requestInFlight.current) setError(String(reason));
+      }
+    }, 900);
+    return () => { live = false; stop(); };
+  }, [busy, record?.id, record?.phase, onRecords]);
   async function perform(action: "preview"|"confirm"|"restore"|"return") {
     if(requestInFlight.current) return;
     requestInFlight.current=true;

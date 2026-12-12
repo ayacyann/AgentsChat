@@ -10,8 +10,8 @@ try {
   await page.addInitScript(() => {
     if (!localStorage.getItem("crewvela-workspace-tabs")) localStorage.setItem("crewvela-workspace-tabs", JSON.stringify({
       activeTabId: "desk-a", assignments: {},
-      tabs: [{ id: "desk-a", title: "报表 A", directory: { path: "C:/fixture/a", name: "报表 A" } },
-        { id: "desk-b", title: "报表 B", directory: { path: "C:/fixture/b", name: "报表 B" } }],
+      tabs: [{ id: "desk-a", title: "报表 A", surface: "roundtable", directory: { path: "C:/fixture/a", name: "报表 A" } },
+        { id: "desk-b", title: "报表 B", surface: "roundtable", directory: { path: "C:/fixture/b", name: "报表 B" } }],
     }));
     let id = 100, launched;
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };

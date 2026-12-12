@@ -11,6 +11,7 @@ try {
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await page.goto(`${base}/?ui-preview=1`);
+    await page.getByRole("button", { name: "总览", exact: true }).click();
     await page.locator(".pane-head .session-pet").first().waitFor({ state: "attached" });
     const panes = await page.locator(".pane-head").evaluateAll((heads) => heads.map((head) => {
       const title = head.querySelector(".pane-id strong");

@@ -32,6 +32,7 @@ export function RuntimeInstallWizard({ kind, onBack }: {
   const completed = useRef<string | null>(null);
   const requestPending = useRef(false);
   const operationRevision = useRef(0);
+  const refreshStatus = useRef<(() => Promise<void>) | null>(null);
   const environmentRequest = useRef<Promise<void> | null>(null);
   const latestRequest = useRef<Promise<void> | null>(null);
   const lastPolledJob = useRef<RuntimeInstallJob | null>(null);
@@ -73,11 +74,11 @@ export function RuntimeInstallWizard({ kind, onBack }: {
   useEffect(() => {
     alive.current = true;
     let firstFrame = 0, backgroundFrame = 0, timer = 0;
-    let polling = false;
+    let polling: number | undefined;
     const poll = async () => {
-      if (polling) return;
-      polling = true;
       const revision = operationRevision.current;
+      if (polling === revision) return;
+      polling = revision;
       try {
         const next = await invoke<RuntimeInstallJob | null>("runtime_install_status", { kind });
         if (!alive.current || revision !== operationRevision.current || requestPending.current) return;
@@ -94,9 +95,13 @@ export function RuntimeInstallWizard({ kind, onBack }: {
             void refreshLatest();
           }
         }
-      } catch (reason) { if (alive.current) setStatusError(`读取安装状态失败：${String(reason)}`); }
-      finally { polling = false; }
+      } catch (reason) {
+        if (alive.current && revision === operationRevision.current) setStatusError(`读取安装状态失败：${String(reason)}`);
+      } finally {
+        if (polling === revision) polling = undefined;
+      }
     };
+    refreshStatus.current = poll;
     // Give the dialog a painted frame before starting CLI processes or IPC.
     firstFrame = requestAnimationFrame(() => {
       backgroundFrame = requestAnimationFrame(() => {
@@ -106,8 +111,24 @@ export function RuntimeInstallWizard({ kind, onBack }: {
         timer = window.setInterval(() => void poll(), 600);
       });
     });
-    return () => { alive.current = false; generation.current += 1; environmentRequest.current = null; latestRequest.current = null; window.cancelAnimationFrame(firstFrame); window.cancelAnimationFrame(backgroundFrame); window.clearInterval(timer); };
+    return () => {
+      alive.current = false;
+      generation.current += 1;
+      operationRevision.current += 1;
+      refreshStatus.current = null;
+      environmentRequest.current = null;
+      latestRequest.current = null;
+      window.cancelAnimationFrame(firstFrame);
+      window.cancelAnimationFrame(backgroundFrame);
+      window.clearInterval(timer);
+    };
   }, [kind, isLocalCli, refresh, refreshLatest]);
+  useEffect(() => {
+    if (!cancelling || !running) return;
+    // The download task may finish just after the cancellation acknowledgement.
+    const timer = window.setTimeout(() => void refreshStatus.current?.(), 64);
+    return () => window.clearTimeout(timer);
+  }, [cancelling, running]);
   const changeLocalCli = async (reset = false) => {
     if (requestPending.current || loading || !environment?.localCli?.canSelect) return;
     requestPending.current = true;
@@ -136,10 +157,21 @@ export function RuntimeInstallWizard({ kind, onBack }: {
     finally { requestPending.current = false; if (alive.current) setStarting(false); }
   };
   const cancel = async () => {
-    if (!job || cancelling) return;
+    if (!job || !running || cancelling) return;
+    const revision = operationRevision.current;
     setCancelling(true); setError(null);
-    try { await invoke("runtime_install_cancel", { id: job.id }); }
-    catch (reason) { if (alive.current) { setError(String(reason)); setCancelling(false); } }
+    try {
+      await invoke("runtime_install_cancel", { id: job.id });
+      if (!alive.current || revision !== operationRevision.current) return;
+      // Invalidate an older, still pending poll. Only status can confirm cancellation.
+      operationRevision.current += 1;
+      void refreshStatus.current?.();
+    } catch (reason) {
+      if (alive.current && revision === operationRevision.current) {
+        setError(String(reason));
+        setCancelling(false);
+      }
+    }
   };
   const login = async () => {
     if (!installed || busy || loginBusy) return;

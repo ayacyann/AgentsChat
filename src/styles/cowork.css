@@ -103,7 +103,7 @@ body {
   border-radius: 0;
   background: transparent;
   color: var(--text-dim);
-  transition: color 140ms ease;
+  transition: color var(--control-feedback) ease;
 }
 
 .sidebar-new-session-button:hover .sidebar-new-session-icon,
@@ -204,7 +204,7 @@ body {
   display: grid;
   place-items: center;
   color: var(--text-dim);
-  transition: color 140ms ease;
+  transition: color var(--control-feedback) ease;
 }
 
 .unified-sidebar .session-filter-trigger:hover,
@@ -245,7 +245,7 @@ body {
   border: 1px solid var(--border-strong);
   border-radius: 13px;
   background: var(--bg-popover, var(--bg-elev));
-  box-shadow: var(--shadow-md, 0 16px 38px rgba(0, 0, 0, 0.36));
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -350,7 +350,7 @@ body {
   font: 500 14px/1.4 var(--display-font);
   letter-spacing: 0;
   text-transform: none;
-  transition: background-color 140ms ease;
+  transition: background-color var(--control-feedback) ease;
 }
 
 .session-projects-toolbar:hover {
@@ -360,7 +360,7 @@ body {
 .session-projects-toolbar button {
   opacity: 0;
   color: var(--text-dim);
-  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+  transition: opacity var(--control-feedback) ease, background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 
 .session-projects-toolbar:hover button,
@@ -416,7 +416,8 @@ body {
 
 .status-dot.running {
   background: var(--success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 18%, transparent);
+  box-shadow: none;
+  outline: 3px solid color-mix(in srgb, var(--success) 18%, transparent);
 }
 
 .status-dot.completed {
@@ -499,10 +500,6 @@ body {
   border-color: var(--border);
   border-radius: 12px;
   background: var(--terminal-bg);
-  box-shadow: var(--shadow-card);
-}
-
-.pane-vacant {
   box-shadow: none;
 }
 
@@ -514,7 +511,7 @@ body {
 
 .pane-maximized {
   border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent), var(--shadow-card);
+  outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 :is(.pane-maximize, .pane-handoff),
@@ -550,8 +547,7 @@ body {
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--bg-popover);
-  box-shadow: var(--shadow-md);
-  transition: border-color 180ms ease, box-shadow 180ms ease;
+  transition: border-color var(--control-feedback) ease;
 }
 
 .ews-card:is(:hover, :focus-within, [data-expanded="true"]) {
@@ -645,7 +641,7 @@ body {
   opacity: 0.72;
   overflow: hidden;
   pointer-events: none;
-  transition: height 180ms ease, margin-top 180ms ease, opacity 140ms ease;
+  transition: opacity 70ms ease;
 }
 
 .ews-peek-bar {
@@ -666,7 +662,7 @@ body {
   grid-template-rows: 0fr;
   opacity: 0;
   pointer-events: none;
-  transition: grid-template-rows 220ms cubic-bezier(0.16, 1, 0.3, 1), opacity 160ms ease;
+  transition: opacity 75ms ease-out;
 }
 
 .ews-actions-inner {
@@ -678,6 +674,12 @@ body {
   grid-template-rows: 1fr;
   opacity: 1;
   pointer-events: auto;
+}
+
+/* Touch and keyboard users should not need a preparatory hover. */
+@media (hover: none) {
+  .ews-peek-cue { display: none; }
+  .ews-actions-collapse { grid-template-rows: 1fr; opacity: 1; pointer-events: auto; }
 }
 
 .ews-divider {
@@ -739,24 +741,24 @@ body {
 }
 
 .right-sidebar-new-menu {
-  border-color: var(--border);
+  border-color: var(--border-strong);
   border-radius: 12px;
   background: var(--bg-popover);
-  box-shadow: var(--shadow-md);
+  box-shadow: none;
 }
 
 .right-sidebar-new-menu > button {
   border-radius: 8px;
 }
 
-/* ---------- 菜单与弹层：统一圆角、底色与阴影 ---------- */
+/* ---------- 菜单与弹层 ---------- */
 .unified-tools-menu,
 .rail-new-menu,
 .rail-new-menu.unified-new-menu {
-  border-color: var(--border);
+  border-color: var(--border-strong);
   border-radius: 12px;
   background: var(--bg-popover);
-  box-shadow: var(--shadow-md);
+  box-shadow: none;
 }
 
 .unified-tools-menu > button,
@@ -794,7 +796,14 @@ body {
 .settings-native-overlay > .settings-dialog.settings-native {
   border-color: var(--border);
   border-radius: 16px;
-  box-shadow: var(--shadow-md);
+  box-shadow: none;
+}
+
+/* Keep the two independently scrolling panels out of a rounded GPU clip.
+   Only the fixed title bar reaches the curved top corners. */
+:root[data-platform="windows"] .settings-native-overlay > .settings-dialog.settings-native {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
 }
 
 .settings-dialog .settings-heading h2 {

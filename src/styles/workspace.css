@@ -286,7 +286,7 @@
 
 .session-filter-caret {
   color: var(--text-dim);
-  transition: transform 140ms ease;
+  transition: transform var(--control-feedback) ease;
 }
 
 .session-filter-select.open .session-filter-caret {
@@ -967,7 +967,7 @@
   cursor: pointer;
 }
 
-.rail-new-preset:hover .rail-new-preset-delete {
+.rail-new-preset:is(:hover, :focus-within) .rail-new-preset-delete {
   display: block;
 }
 
@@ -1155,7 +1155,7 @@
   border-radius: var(--radius-md, 8px);
   background: var(--bg-elev);
   color: var(--text);
-  box-shadow: 0 10px 26px #0004;
+  box-shadow: 0 2px 0 rgb(0 0 0 / 18%);
   font-size: 13px;
 }
 .pane-status-details:focus { outline: none; }
@@ -1173,6 +1173,7 @@
 .pane-status-details dd { margin: 0; }
 .pane-status-detail-output { border-top: 1px solid var(--border); margin-top: 9px; padding-top: 8px; }
 .pane-status-details button { background: var(--bg-hover); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 3px 6px; }
+.pane-status-detail-output[aria-busy="true"] button { color: var(--text-dim); cursor: wait; }
 
 .pane-head-actions {
   gap: 5px;

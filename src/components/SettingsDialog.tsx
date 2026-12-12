@@ -64,7 +64,7 @@ import { PlugIcon } from "@phosphor-icons/react/dist/csr/Plug";
 import { searchSettingControls, type SettingControl } from "../settingsSearch";
 import { BotsSettingsPanel } from "./BotsSettingsPanel";
 import type { BotManagementTarget, BotTarget } from "../botsClient";
-import { RuntimeManagementSettings } from "./RuntimeManagementDialog";
+import { preloadRuntimeRowLogos, RuntimeManagementSettings } from "./RuntimeManagementDialog";
 import { RobotIcon } from "@phosphor-icons/react/dist/csr/Robot";
 import { GeneralSettingsPanel } from "./GeneralSettingsPanel";
 import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
@@ -171,6 +171,11 @@ export function SettingsDialog({
     loadSidebarShortcuts(),
   );
   useEffect(() => subscribeSidebarShortcuts(setPinnedShortcuts), []);
+  useEffect(() => {
+    // 首次进入 Runtime 前只预取随包图标，不提前探测本机 CLI。
+    const frame = requestAnimationFrame(preloadRuntimeRowLogos);
+    return () => cancelAnimationFrame(frame);
+  }, []);
   const togglePinShortcut = (id: SettingsSection) => {
     const next = pinnedShortcuts.includes(id)
       ? pinnedShortcuts.filter((item) => item !== id)
@@ -674,7 +679,7 @@ export function SettingsDialog({
                 onNavigate={destination => { privacyNavigationTarget.current = destination; setNavQuery(""); setActiveSection(destination); }}
               />
             ) : activeSection === "agentManagement" ? (
-              <RuntimeManagementSettings />
+              <RuntimeManagementSettings sessions={sessions} />
             ) : activeSection === "agentDiagnostics" ? (
               <AgentDiagnosticsPanel
                 viewStyle={resolveAgentDiagnosticsSettingsStyle(appearance)}

@@ -1,5 +1,6 @@
 import { LocalizedErrorText } from "./LocalizedErrorText";
 import { useTranslation } from "../useInterfaceLanguage";
+import { useClipboardCopy } from "../hooks/useClipboardCopy";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -9,6 +10,7 @@ import { CopyIcon } from "@phosphor-icons/react/dist/csr/Copy";
 import { FolderOpenIcon } from "@phosphor-icons/react/dist/csr/FolderOpen";
 import { GitBranchIcon } from "@phosphor-icons/react/dist/csr/GitBranch";
 import { WorktreeLifecycleControls } from "./WorktreeLifecycleControls";
+import { DeferredRows } from "./ui/DeferredRows";
 import { RUNTIME_LABELS } from "../runtimeLogos";
 import type { AgentRuntimeKind, WorktreeSettingsStyle } from "../types";
 import "../styles/worktree-settings.css";
@@ -93,20 +95,23 @@ export function WorktreeSettingsPanel({
   const [repository, setRepository] = useState("");
   const [confirming, setConfirming] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const { copied: copiedKey, copy, pending: copying, failed: copyFailed } = useClipboardCopy();
+  const [reloading, setReloading] = useState(false);
   const sequence = useRef(0);
   const action = useRef(false);
-  const copyTimer = useRef<number | null>(null);
   const repoSectionRef = useRef<HTMLElement>(null);
 
   const reload = useCallback(async () => {
     const current = ++sequence.current;
+    setReloading(true);
     try {
       const data = await invoke<Overview>("worktree_overview");
       if (!data || !Array.isArray(data.entries)) throw Error("应用未返回工作树列表");
       if (current === sequence.current) { setOverview(data); setError(""); }
     } catch (reason) {
       if (current === sequence.current) setError(String(reason));
+    } finally {
+      if (current === sequence.current) setReloading(false);
     }
   }, []);
 
@@ -114,7 +119,6 @@ export function WorktreeSettingsPanel({
     void reload();
     return () => {
       sequence.current++;
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
     };
   }, [reload]);
 
@@ -123,16 +127,6 @@ export function WorktreeSettingsPanel({
     action.current = true; setBusy(true); setError(""); setNotice("");
     try { await task(); } catch (reason) { setError(String(reason)); }
     finally { action.current = false; setBusy(false); }
-  };
-
-  const copyPath = (key: string, value: string) => {
-    if (!value) return;
-    void navigator.clipboard?.writeText(value).catch(() => {});
-    setCopiedKey(key);
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
-    copyTimer.current = window.setTimeout(() => {
-      setCopiedKey((current) => (current === key ? null : current));
-    }, 1500);
   };
 
   const chooseRoot = (reset = false) => act(async () => {
@@ -148,7 +142,7 @@ export function WorktreeSettingsPanel({
     setRepository(entry.repoRoot);
     setConfirming(null);
     window.requestAnimationFrame(() => {
-      repoSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      repoSectionRef.current?.scrollIntoView({ behavior: "auto", block: "nearest" });
     });
   };
 
@@ -160,10 +154,12 @@ export function WorktreeSettingsPanel({
   });
 
   const allEntries = overview?.entries ?? [];
+  const revealEntry = (entry: Entry) => !!entry.sessionId && (entry.sessionId === selected || entry.sessionId === confirming);
   const selectedEntry = selected ? allEntries.find((entry) => entry.sessionId === selected) ?? null : null;
 
   return (
     <div className="worktree-settings">
+      {copyFailed && <p role="alert" className="worktree-banner error-text">{t("无法复制到剪贴板")}</p>}
       {error && <p role="alert" className="worktree-banner error-text"><LocalizedErrorText source={error} /></p>}
       {notice && !error && (
         <p role="status" className="worktree-banner worktree-notice">
@@ -189,7 +185,8 @@ export function WorktreeSettingsPanel({
               type="button"
               className={`worktree-path-copy${copiedKey === "root" ? " copied" : ""}`}
               title={t("{path}（点击复制）", { path: overview.root })}
-              onClick={() => copyPath("root", overview.root)}
+              disabled={!!copying} aria-busy={copying === "root" || undefined}
+              onClick={() => void copy(overview.root, "root")}
             >
               <code>{overview.root}</code>
               <span className="worktree-copy-hint" aria-hidden="true">
@@ -205,9 +202,10 @@ export function WorktreeSettingsPanel({
           <div className="worktree-list-heading-left">
             <h3>{t("托管工作树")}</h3>
           </div>
-          <button type="button" className="btn secondary worktree-btn-quiet" disabled={busy} onClick={() => void reload()}>
+          <button type="button" className="btn secondary worktree-btn-quiet" disabled={busy || reloading}
+            aria-busy={reloading || undefined} aria-label={t("刷新")} onClick={() => void reload()}>
             <ArrowsClockwiseIcon size={13} aria-hidden="true" />
-            <span>{t("刷新")}</span>
+            <span>{t(reloading ? "正在读取工作树…" : "刷新")}</span>
           </button>
         </div>
 
@@ -218,7 +216,7 @@ export function WorktreeSettingsPanel({
 
         {allEntries.length > 0 && viewStyle === "greenhouse" && (
           <div className="wt-greenhouse-grid" aria-label={t("工作树温室苗圃架")}>
-            {allEntries.map((entry) => {
+            <DeferredRows items={allEntries} scrollParent=".settings-content" batchSize={12} estimatedHeight={264} reveal={revealEntry}>{entry => {
               const entryKey = entry.sessionId || entry.path;
               const subdir = resolveSubdirectory(entry.path, entry.cwd);
               const isSelected = !!entry.sessionId && selected === entry.sessionId;
@@ -266,7 +264,8 @@ export function WorktreeSettingsPanel({
                         type="button"
                         className={`worktree-path-copy${isCopied ? " copied" : ""}`}
                         title={t("{path}（点击复制）", { path: entry.path })}
-                        onClick={() => copyPath(entryKey, entry.path)}
+                        disabled={!!copying} aria-busy={copying === entryKey || undefined}
+                        onClick={() => void copy(entry.path, entryKey)}
                       >
                         <code>{entry.path}</code>
                         <span className="worktree-copy-hint" aria-hidden="true">
@@ -326,13 +325,13 @@ export function WorktreeSettingsPanel({
                   </div>
                 </article>
               );
-            })}
+            }}</DeferredRows>
           </div>
         )}
 
         {allEntries.length > 0 && viewStyle !== "greenhouse" && (
           <div className="worktree-entries">
-            {allEntries.map((entry) => {
+            <DeferredRows items={allEntries} scrollParent=".settings-content" batchSize={16} estimatedHeight={116} reveal={revealEntry}>{entry => {
               const entryKey = entry.sessionId || entry.path;
               const subdir = resolveSubdirectory(entry.path, entry.cwd);
               const isSelected = !!entry.sessionId && selected === entry.sessionId;
@@ -355,7 +354,8 @@ export function WorktreeSettingsPanel({
                         type="button"
                         className={`worktree-path-copy${isCopied ? " copied" : ""}`}
                         title={t("{path}（点击复制）", { path: entry.path })}
-                        onClick={() => copyPath(entryKey, entry.path)}
+                        disabled={!!copying} aria-busy={copying === entryKey || undefined}
+                        onClick={() => void copy(entry.path, entryKey)}
                       >
                         <code>{entry.path}</code>
                         <span className="worktree-copy-hint" aria-hidden="true">
@@ -416,7 +416,7 @@ export function WorktreeSettingsPanel({
                   )}
                 </article>
               );
-            })}
+            }}</DeferredRows>
           </div>
         )}
       </section>

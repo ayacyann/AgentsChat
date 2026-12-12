@@ -22,6 +22,7 @@ function harness() {
       if (id === "react") return {
         useState(value) { const index = hookIndex++; if (!(index in hooks)) hooks[index] = value; return [hooks[index], (next) => { hooks[index] = typeof next === "function" ? next(hooks[index]) : next; }]; },
         useRef(value) { const index = hookIndex++; return hooks[index] ??= { current: value }; },
+        useMemo(read) { return read(); },
         // The browser installer tests exercise the runtime probe effect and its IPC.
         useEffect() {},
       };
@@ -34,16 +35,30 @@ function harness() {
       if (id === "@phosphor-icons/react") return { ArrowUp: "up-icon", ArrowDown: "down-icon", DotsSixVertical: "drag-icon", X: "close-icon" };
       if (id === "./RuntimeInstallWizard") return { RuntimeInstallWizard: "runtime-installer" };
       if (id === "../runtimeLaunch") return launch;
+      if (id === "../stablePollState") return { pollWhileVisible: () => assert.fail("Preview should not poll for live sessions") };
       if (id === "../runtimeAvailability") return { useRuntimeAvailability: () => ({ prefs: { disabledRuntimes: [...disabled] }, ready: true, error: null, isRuntimeEnabled: (kind) => !disabled.has(kind), setRuntimeEnabled: async (...args) => toggles.push(args) }) };
       if (id === "../runtimeLogos") return { RUNTIME_LABELS: labels, RUNTIME_LOGOS: {} };
-      if (id === "../sessionCapabilities" || id === "../newSessionAgents" || id === "../runtimePreferences") return {};
+      if (id === "../sessionCapabilities") return { isSessionActive: session => session.status === "running" };
+      if (id === "../newSessionAgents") return { TERMINAL_AGENTS: ["claude_code", "codex", "pi"] };
+      if (id === "../runtimePreferences") return { useRuntimeOrder: order => ({ order }) };
       if (id === "./ui/Modal") return { Modal: "modal" };
       if (id.endsWith(".css")) return {};
       throw new Error(`Unexpected import: ${id}`);
     },
   });
-  return { render: (props) => { hookIndex = 0; return exports.RuntimeManagementPanel(props); }, toggles };
+  return { render: (props) => { hookIndex = 0; return exports.RuntimeManagementPanel(props); }, settings: exports.RuntimeManagementSettings, toggles };
 }
+test("设置页用完整会话快照判断运行中的 Runtime，兼容旧版 Claude 会话", () => {
+  const h = harness();
+  const sessions = [
+    { status: "running", agentRuntimeKind: "codex" },
+    { status: "running", kind: "claude" },
+    { status: "completed", agentRuntimeKind: "pi" },
+    { status: "running", kind: "terminal" },
+  ];
+  assert.deepEqual([...h.settings({ sessions }).props.activeRuntimes], ["codex", "claude_code"]);
+  assert.equal(h.settings({ sessions: [] }).props.activeRuntimes.size, 0);
+});
 function nodes(root) {
   if (Array.isArray(root)) return root.flatMap(nodes);
   if (!root || typeof root !== "object") return [];

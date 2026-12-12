@@ -117,8 +117,40 @@ fn ensure_unique_directory(projects: &[Project], id: Option<&str>, path: &Path) 
     Ok(())
 }
 
+type LockedFile = (std::sync::MutexGuard<'static, ()>, ProjectsFile);
+
+fn locked_file(path: &Path) -> Result<LockedFile> {
+    let guard = STORE_LOCK.lock().map_err(|_| anyhow!("项目配置锁不可用"))?;
+    Ok((guard, load_from(path)?))
+}
+
+// Canonicalizing a disconnected directory can take seconds. Validate outside
+// the write lock, then merge into the latest file. A concurrent move, archive,
+// registration or deletion must invalidate the corresponding directory check.
+fn checked_file(
+    path: &Path,
+    target: Option<&str>,
+    mut validate: impl FnMut(&[Project]) -> Result<()>,
+) -> Result<LockedFile> {
+    let mut snapshot = load_from(path)?;
+    loop {
+        validate(&snapshot.projects)?;
+        let (guard, latest) = locked_file(path)?;
+        let relevant = |project: &&Project| target.is_none_or(|id| id == project.id);
+        if snapshot.projects.iter().filter(relevant).map(directory_key)
+            .eq(latest.projects.iter().filter(relevant).map(directory_key)) {
+            return Ok((guard, latest));
+        }
+        drop(guard);
+        snapshot = latest;
+    }
+}
+
+fn directory_key(project: &Project) -> (&str, &str, Option<u64>) {
+    (&project.id, &project.path, project.archived_at)
+}
+
 fn create_at(path: &std::path::Path, name: Option<&str>, dir: &str) -> Result<Project> {
-    let _guard = STORE_LOCK.lock().map_err(|_| anyhow!("项目配置锁不可用"))?;
     let dir = dir.trim();
     if dir.is_empty() {
         return Err(anyhow!("项目目录不能为空"));
@@ -133,8 +165,9 @@ fn create_at(path: &std::path::Path, name: Option<&str>, dir: &str) -> Result<Pr
         .map(str::to_string)
         .unwrap_or_else(|| default_name(dir));
 
-    let mut file = load_from(path)?;
-    ensure_unique_directory(&file.projects, None, &checked_directory(dir)?)?;
+    let (_guard, mut file) = checked_file(path, None, |projects| {
+        ensure_unique_directory(projects, None, &checked_directory(dir)?)
+    })?;
     let now = now_millis();
     let project = Project {
         id: uuid::Uuid::new_v4().to_string(),
@@ -162,8 +195,7 @@ fn update_at(
     name: Option<&str>,
     badge_color: Option<&str>,
 ) -> Result<Project> {
-    let _guard = STORE_LOCK.lock().map_err(|_| anyhow!("项目配置锁不可用"))?;
-    let mut file = load_from(path)?;
+    let (_guard, mut file) = locked_file(path)?;
     let project = file
         .projects
         .iter_mut()
@@ -186,26 +218,32 @@ pub fn update(id: &str, name: Option<&str>, badge_color: Option<&str>) -> Result
 }
 
 pub(crate) fn edit_at(file_path: &Path, id: &str, edit: ProjectEdit) -> Result<Project> {
-    let _guard = STORE_LOCK.lock().map_err(|_| anyhow!("项目配置锁不可用"))?;
-    let mut file = load_from(file_path)?;
-    let index = file.projects.iter().position(|project| project.id == id)
-        .with_context(|| format!("未找到项目: {id}"))?;
-    if let ProjectEdit::Directory { path } = &edit {
-        ensure_unique_directory(&file.projects, Some(id), &checked_directory(path.trim())?)?;
-    }
+    let find = |projects: &[Project]| projects.iter().position(|project| project.id == id)
+        .with_context(|| format!("未找到项目: {id}"));
+    let (_guard, mut file) = match &edit {
+        ProjectEdit::Directory { path } => checked_file(file_path, None, |projects| {
+            find(projects)?;
+            ensure_unique_directory(projects, Some(id), &checked_directory(path.trim())?)
+        })?,
+        ProjectEdit::Launch { config: Some(config) } => checked_file(file_path, Some(id), |projects| {
+            config.validate(Path::new(&projects[find(projects)?].path))?;
+            Ok(())
+        })?,
+        ProjectEdit::Opened => checked_file(file_path, Some(id), |projects| {
+            let project = &projects[find(projects)?];
+            ensure!(project.archived_at.is_none(), "请先恢复已归档的项目");
+            checked_directory(&project.path)?;
+            Ok(())
+        })?,
+        ProjectEdit::Archive { .. } | ProjectEdit::Launch { config: None } => locked_file(file_path)?,
+    };
+    let index = find(&file.projects)?;
     let project = &mut file.projects[index];
     match edit {
         ProjectEdit::Directory { path } => project.path = path.trim().to_owned(),
         ProjectEdit::Archive { archived } => project.archived_at = archived.then(now_millis),
-        ProjectEdit::Launch { config } => {
-            if let Some(config) = &config { config.validate(Path::new(&project.path))?; }
-            project.launch = config;
-        }
-        ProjectEdit::Opened => {
-            ensure!(project.archived_at.is_none(), "请先恢复已归档的项目");
-            checked_directory(&project.path)?;
-            project.last_opened_at = Some(now_millis());
-        }
+        ProjectEdit::Launch { config } => project.launch = config,
+        ProjectEdit::Opened => project.last_opened_at = Some(now_millis()),
     }
     project.updated_at = now_millis();
     let updated = project.clone();
@@ -218,8 +256,7 @@ pub(crate) fn edit(id: &str, edit: ProjectEdit) -> Result<Project> {
 }
 
 fn delete_at(path: &std::path::Path, id: &str) -> Result<()> {
-    let _guard = STORE_LOCK.lock().map_err(|_| anyhow!("项目配置锁不可用"))?;
-    let mut file = load_from(path)?;
+    let (_guard, mut file) = locked_file(path)?;
     let before = file.projects.len();
     file.projects.retain(|project| project.id != id);
     if file.projects.len() == before {
@@ -244,6 +281,58 @@ fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_validation_allows_concurrent_writes_and_rechecks_moved_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("projects.json");
+        let moved = root.path().join("moved");
+        fs::create_dir(&moved).unwrap();
+        let project = create_at(&store, Some("original"), root.path().to_str().unwrap()).unwrap();
+        let id = project.id.as_str();
+        let timeout = std::time::Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let (start, ready) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let file = &store;
+            let check = scope.spawn(move || {
+                let mut inspected = Vec::new();
+                let (_guard, current) = checked_file(file, Some(id), |projects| {
+                    if inspected.is_empty() {
+                        start.send(())?;
+                        wait.recv_timeout(timeout)?;
+                    }
+                    inspected.push(projects[0].path.clone());
+                    Ok(())
+                }).unwrap();
+                (inspected, current.projects[0].clone())
+            });
+            ready.recv_timeout(timeout).unwrap();
+            update_at(&store, id, Some("renamed"), None).unwrap();
+            edit_at(&store, id, ProjectEdit::Directory { path: moved.display().to_string() }).unwrap();
+            resume.send(()).unwrap();
+            let (paths, latest) = check.join().unwrap();
+            assert_eq!(paths, [project.path, moved.display().to_string()]);
+            assert_eq!(latest.name, "renamed");
+        });
+    }
+
+    #[test]
+    fn concurrent_duplicate_registrations_only_save_one_project() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("projects.json");
+        let directory = root.path().to_str().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let register = || { barrier.wait(); create_at(&store, None, directory) };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(register);
+            let first = register();
+            let second = other.join().unwrap();
+            assert_ne!(first.is_ok(), second.is_ok());
+            assert!(first.err().or_else(|| second.err()).unwrap().to_string().contains("已添加"));
+        });
+        assert_eq!(list_at(&store).unwrap().len(), 1);
+    }
 
     #[test]
     fn audit_concurrent_project_creates_preserve_every_successful_write() {

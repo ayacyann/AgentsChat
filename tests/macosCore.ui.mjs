@@ -25,8 +25,7 @@ try {
   await panel.uncheck();
   assert.equal(await panel.isChecked(),false);
   await panel.check();
-  if(platform === "MacIntel") await page.getByText("内置电脑控制暂未适配",{exact:false}).waitFor();
-  else await page.getByRole("switch", {name: /^内置电脑控制/}).waitFor();
+  assert.equal(await page.getByRole("switch", {name: /^内置电脑控制/}).count(),0,"retired computer control must not be offered on either platform");
   assert.deepEqual(errors,[]);
   await page.screenshot({path:`.scratch/macos-apple-silicon-core/ui-${platform}.png`,fullPage:true});
   await page.goto(new URL("/tests/fixtures/crewvela-settings-frame-ui.html?open=1&section=browserControl&mock=browser&theme=dark", process.env.CREWVELA_UI_URL || "http://127.0.0.1:1432").href);

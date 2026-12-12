@@ -67,6 +67,26 @@ try {
   await update.getByRole('button', { name: '更新', exact: true }).click();
   await update.getByRole('button', { name: '修复安装', exact: true }).waitFor();
   await updatePage.close();
+  const cancellation = await browser.newPage();
+  cancellation.on('pageerror', error => errors.push(error.message));
+  const cancelling = await open(cancellation, 'codex', 'defer-cancel');
+  await cancelling.getByRole('button', { name: '开始安装', exact: true }).click();
+  await cancellation.evaluate(() => { window.runtimeInstallerFixture.holdStatus = true; });
+  await cancellation.waitForFunction(() => !!window.runtimeInstallerFixture.releaseStatus);
+  await cancelling.getByRole('button', { name: '取消安装', exact: true }).click();
+  await cancellation.waitForFunction(() => {
+    const calls = window.runtimeInstallerFixture.calls.map(call => call.command);
+    return calls.lastIndexOf('runtime_install_status') > calls.lastIndexOf('runtime_install_cancel');
+  });
+  assert.equal(await cancelling.getByRole('button', { name: '正在取消…' }).isDisabled(), true);
+  assert.equal(await cancelling.getByRole('heading', { name: '安装已取消' }).count(), 0);
+  await cancellation.evaluate(() => window.runtimeInstallerFixture.finish('cancelled'));
+  await cancelling.getByRole('heading', { name: '安装已取消' }).waitFor();
+  await cancellation.evaluate(() => window.runtimeInstallerFixture.releaseStatus());
+  await cancellation.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await cancelling.getByRole('button', { name: '重试安装', exact: true }).isEnabled(), true);
+  assert.equal(await cancelling.getByRole('progressbar').count(), 0);
+  await cancellation.close();
   const zcodePage = await browser.newPage({ viewport: { width: 600, height: 650 } });
   await zcodePage.goto(`${base}/tests/fixtures/runtime-installer-ui.html?theme=light&no-zcode=1`);
   const zcode = zcodePage.getByRole('dialog', { name: '管理 Runtime', exact: true });

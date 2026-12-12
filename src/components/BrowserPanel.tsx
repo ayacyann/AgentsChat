@@ -21,7 +21,7 @@ import {
   normalizeAddressInput,
   saveBrowserPanelState,
 } from "../browserPanelState";
-import { hasOpenModal } from "./ui/modalStack";
+import { hasOpenModal, subscribeModalVisibility } from "./ui/modalStack";
 
 interface Props {
   active: boolean;
@@ -65,6 +65,7 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
   const [currentUrl, setCurrentUrl] = useState(() => (panelId ? "" : loadBrowserPanelState().url));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [navigationReady, setNavigationReady] = useState(false);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const addressFocusedRef = useRef(false);
@@ -120,6 +121,7 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
           return;
         }
         createdRef.current = true;
+        setNavigationReady(true);
         setError("");
         // open 在后台创建完会显示；等待期间可能已切走或打开弹窗，按最新状态补隐藏。
         overlayRef.current = hasOpenModal();
@@ -169,6 +171,7 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
     }).catch(() => {});
     const closed = listen("browser-panel-agent-closed", () => {
       createdRef.current = false;
+      setNavigationReady(false);
       startedRef.current = false;
       currentUrlRef.current = "";
       lastRectRef.current = null;
@@ -212,7 +215,7 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
       return;
     }
     openOrCreatePanel();
-  }, [active, started, openOrCreatePanel]);
+  }, [active, started, openOrCreatePanel, panelInvoke]);
 
   // 尺寸同步：ResizeObserver 抓尺寸变化（拖右栏宽度、窗口缩放）。
   // 面板尚未创建时，首帧回调兼任创建重试（宿主 rect 首次布局完成后）。
@@ -241,19 +244,31 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
     };
   }, [started, syncBounds, openOrCreatePanel]);
 
-  // 低频巡检：全屏弹窗开关 + 位置漂移（左侧栏拖宽只改位置不改尺寸，
-  // ResizeObserver 抓不到）。原生 HWND 无法被 CSS 遮罩盖住，弹窗期间必须隐藏。
-  // 面板尚未创建时兼任创建重试：冷启动早期 add_child 可能失败（WebView2
-  // 环境竞态），open 的失败路径不会自动重来，由巡检兜底直到创建成功。
+  // 弹窗开关同步通知原生视图。轮询只补偿位置漂移和失败的原生调用。
   useEffect(() => {
     if (!started || !active) return;
+    let live = true;
+    let retry = false;
+    const syncVisibility = (open: boolean) => {
+      if (!live || !activeRef.current || !startedRef.current) return;
+      overlayRef.current = open;
+      retry = false;
+      if (!createdRef.current) {
+        if (!open) openOrCreatePanel();
+        return;
+      }
+      if (!open) syncBounds();
+      void panelInvoke("browser_panel_set_visible", { visible: !open }).catch(reason => {
+        if (!live || overlayRef.current !== open) return;
+        retry = true;
+        console.error("浏览器面板显隐同步失败", reason);
+      });
+    };
+    const unsubscribe = subscribeModalVisibility(syncVisibility);
     const timer = window.setInterval(() => {
       const overlayOpen = hasOpenModal();
-      if (overlayOpen !== overlayRef.current) {
-        overlayRef.current = overlayOpen;
-        void panelInvoke("browser_panel_set_visible", {
-          visible: !overlayOpen && activeRef.current,
-        }).catch(() => {});
+      if (retry || overlayOpen !== overlayRef.current) {
+        syncVisibility(overlayOpen);
         return;
       }
       if (!overlayRef.current) {
@@ -264,8 +279,8 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
         syncBounds();
       }
     }, 400);
-    return () => window.clearInterval(timer);
-  }, [started, active, syncBounds, openOrCreatePanel]);
+    return () => { live = false; unsubscribe(); window.clearInterval(timer); };
+  }, [started, active, syncBounds, openOrCreatePanel, panelInvoke]);
 
   // 地址栏跟随页面跳转（仅输入框未聚焦时回填），并持久化恢复点。
   useEffect(() => {
@@ -373,7 +388,7 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
           type="button"
           aria-label="后退"
           title="后退"
-          disabled={!started}
+          disabled={!navigationReady}
           onClick={() => runHistory("back")}
         >
           <ArrowLeftIcon size={16} />
@@ -382,7 +397,7 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
           type="button"
           aria-label="前进"
           title="前进"
-          disabled={!started}
+          disabled={!navigationReady}
           onClick={() => runHistory("forward")}
         >
           <ArrowRightIcon size={16} />
@@ -391,7 +406,7 @@ export function BrowserPanel({ active, panelId, useLivePage = false }: Props) {
           type="button"
           aria-label="刷新"
           title="刷新"
-          disabled={!started}
+          disabled={!navigationReady}
           onClick={() => runHistory("reload")}
         >
           <ArrowClockwiseIcon size={15} />

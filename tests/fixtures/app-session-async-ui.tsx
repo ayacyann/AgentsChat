@@ -155,6 +155,8 @@ const api = {
     }
   },
   async invoke(command: string, args?: Record<string, unknown>) {
+    if (command === "roundtable_search_messages") return args?.query === "fixture-malformed" ? null : [];
+    if (command === "workspace_quick_open") return { entries: [], truncated: false };
     if (command === "session_transcript" && coldRestore === "chat") return [{role:"user",text:"Archived conversation text",timestamp:null}];
     if (coldRestore) {
       if (command === "resume_session" || command === "start_codex_chat_session") {

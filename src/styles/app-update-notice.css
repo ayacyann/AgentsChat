@@ -16,6 +16,10 @@
   font: 13px/1.5 var(--display-font);
 }
 
+.app-update-notice[data-progress] {
+  border-color: var(--accent);
+}
+
 .app-update-notice-row {
   display: flex;
   align-items: center;

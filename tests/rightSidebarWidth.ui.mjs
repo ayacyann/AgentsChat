@@ -68,7 +68,8 @@ try {
   await sidebarToggle.click();
   await equalWidth(resized + 24, "collapse maximized panel and reopen at saved width");
   await page.reload();
-  await page.getByRole("button", { name: "切换右侧栏", exact: true }).click();
+  await sidebar.waitFor();
+  assert.equal(await sidebarToggle.getAttribute("aria-pressed"), "true", "reload restores the open panel");
   await equalWidth(resized + 24, "reload persistence");
   await page.locator(".right-sidebar-resizer").dblclick();
   await equalWidth(initial, "double-click resets the shared default");
@@ -106,7 +107,8 @@ try {
   await sidebar.getByRole("button", { name: "恢复工作面板", exact: true }).click();
   await equalWidth(splitLimit(await workspaceWidth()), "restore after narrowing a maximized window");
   await page.reload();
-  await page.getByRole("button", { name: "切换右侧栏", exact: true }).click();
+  await sidebar.waitFor();
+  assert.equal(await sidebarToggle.getAttribute("aria-pressed"), "true");
   await equalWidth(splitLimit(await workspaceWidth()), "narrow restart keeps the split");
   await page.setViewportSize({ width: 1600, height: 1000 });
   await equalWidth(desiredSplit, "widening after a restart restores the saved split");
@@ -128,7 +130,8 @@ try {
   await legacySidebar.getByRole("button", { name: "新建工作面板标签", exact: true }).click();
   await legacySidebar.getByRole("menuitem", { name: "源代码控制", exact: true }).click();
   await legacyPage.reload();
-  await legacyPage.getByRole("button", { name: "切换右侧栏", exact: true }).click();
+  await legacySidebar.waitFor();
+  assert.equal(await legacyPage.getByRole("button", { name: "切换右侧栏", exact: true }).getAttribute("aria-pressed"), "true");
   await legacyPage.waitForTimeout(250);
   assert.equal(await legacySidebar.evaluate(element => element.getBoundingClientRect().width), 760,
     "legacy width survives switching tabs and reloading before any manual resize");

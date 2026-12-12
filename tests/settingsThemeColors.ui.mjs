@@ -49,7 +49,7 @@ try {
     // Sand and dark palettes must inherit the actual selected theme tokens.
     if (id !== "light") assert.equal(palette.settingsBg, palette.rootBg, `${label}: settings overrides selected palette`);
     assert.equal(palette.header, id === "ocean" ? "rgb(19, 18, 17)" : id === "purple" ? "rgb(25, 26, 28)" : palette.canvas, `${label}: header palette`);
-    assert.equal(palette.nav, id === "aurora" ? "rgb(235, 229, 224)" : id === "ocean" ? "rgb(19, 18, 17)" : id === "purple" ? "rgb(25, 26, 28)" : palette.canvas, `${label}: navigation palette`);
+    assert.equal(palette.nav, id === "dark" ? "rgb(25, 25, 25)" : id === "aurora" ? "rgb(235, 229, 224)" : id === "ocean" ? "rgb(19, 18, 17)" : id === "purple" ? "rgb(25, 26, 28)" : palette.canvas, `${label}: navigation palette`);
     assert.equal(palette.inputBg, palette.settingsBg, `${label}: input palette tokens`);
     assert.ok([palette.canvas, id === "ocean" ? "rgb(36, 34, 31)" : id === "purple" ? "rgb(40, 42, 45)" : palette.canvas, "rgba(0, 0, 0, 0)"].includes(palette.input), `${label}: input surface`);
     assert.deepEqual(palette.box, palettes.light.box, `${label}: fixed frame size`);

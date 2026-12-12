@@ -12,7 +12,7 @@ try {
     const continueSession = cold.getByRole("button", { name: "恢复会话", exact: true });
     for (let launch = 0; launch < 2; launch++) {
       if (launch > 0) await cold.reload();
-      await cold.getByRole("heading", { name: "fixture-one", level: 1 }).waitFor();
+      await cold.locator(".session-placeholder").getByRole("heading", { name: "fixture-one", level: 2 }).waitFor();
       await continueSession.waitFor();
       assert.deepEqual(await cold.evaluate(() => window.appSessionMock.runtimeStarts), [], kind + " must stay stopped when restoring the view");
     }
@@ -25,7 +25,7 @@ try {
   const legacy = await browser.newPage();
   legacy.setDefaultTimeout(8000);
   await legacy.goto(new URL("/tests/fixtures/app-session-async-ui.html?cold-restore=chat", base).href);
-  await legacy.getByRole("heading", { name: "fixture-two", level: 1 }).waitFor();
+  await legacy.locator(".session-placeholder").getByRole("heading", { name: "fixture-two", level: 2 }).waitFor();
   await legacy.evaluate(() => {
     const tauri = window.__TAURI_INTERNALS__;
     const original = tauri.invoke.bind(tauri);

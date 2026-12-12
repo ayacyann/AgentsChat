@@ -56,6 +56,17 @@ test('only acknowledge delivered snapshots and keep handling output, work and ex
   assert.equal(received.length, 4);
   stop();
 });
+test('PTY forwards exact versions without dropping output when a snapshot is declined', async () => {
+  const p = mountPolling(), versions = [];
+  const stop = p.subscribe((_, version) => { versions.push(version); return false; });
+  const pending = p.tick();
+  p.resolve({ chunks: { 7: { data: 'first', running: true } }, sessions: [], sessionVersion: 42 });
+  await pending;
+  assert.deepEqual(versions, [42]);
+  assert.equal(p.recentOutput(7), 'first');
+  stop();
+});
+
 test('主网格和多个侧栏终端共享一次消费，隐藏终端仍收到完整分发', async () => {
   const p = mountPolling(); const snapshots = [[], [], []];
   const stops = snapshots.map(list => p.subscribe(sessions => list.push(sessions)));

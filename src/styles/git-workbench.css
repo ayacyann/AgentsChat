@@ -50,7 +50,7 @@
   width: 1px;
   background: transparent;
   content: "";
-  transition: background 120ms ease;
+  transition: background var(--control-feedback) ease;
 }
 
 .left-sidebar-resizer:hover::after,
@@ -93,7 +93,7 @@
   width: 1px;
   background: transparent;
   content: "";
-  transition: background 120ms ease;
+  transition: background var(--control-feedback) ease;
 }
 
 .right-sidebar-resizer:hover::after,
@@ -208,7 +208,7 @@
   width: 1px;
   background: transparent;
   content: "";
-  transition: background 120ms ease;
+  transition: background var(--control-feedback) ease;
 }
 
 .file-preview-divider:hover::after,
@@ -379,7 +379,7 @@
 
 .file-tree-row > svg:first-child {
   flex: 0 0 auto;
-  transition: transform 120ms ease;
+  transition: transform var(--control-feedback) ease;
 }
 
 .file-tree-row > svg:first-child.expanded {
@@ -639,6 +639,18 @@
   white-space: pre;
 }
 
+/* Keep source text selectable while skipping layout for distant lines. */
+.file-preview-code pre > .deferred-preview {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--deferred-count) * 1lh);
+}
+
+.file-preview-code .deferred-inline {
+  display: inline-block;
+  vertical-align: top;
+  content-visibility: auto;
+}
+
 .file-preview-code .keyword { color: #c792ea; }
 .file-preview-code .string { color: #c3e88d; }
 .file-preview-code .comment { color: #697386; }
@@ -655,10 +667,6 @@
 .unified-right-sidebar-content > * {
   width: 100%;
   height: 100%;
-}
-
-.unified-right-sidebar-content button[aria-label="关闭源代码控制"] {
-  display: none;
 }
 
 @media (max-width: 1040px) {
@@ -703,7 +711,7 @@
   background: color-mix(in srgb, var(--bg-elev) 96%, transparent);
   color: var(--text);
   box-shadow: -12px 0 28px rgba(0, 0, 0, 0.18);
-  animation: control-drawer-enter 180ms ease-out;
+  animation: control-drawer-enter var(--control-feedback) ease-out;
 }
 
 .git-source-sidebar button,
@@ -860,11 +868,13 @@
   z-index: var(--z-overlay);
   display: grid;
   min-width: 150px;
+  max-height: var(--git-menu-height, 60vh);
+  overflow: auto;
   padding: 5px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   background: var(--bg-elev);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.34);
+  box-shadow: 0 2px 0 rgb(0 0 0 / 14%);
 }
 
 .git-source-sidebar-overflow > div {
@@ -1076,13 +1086,15 @@
 }
 
 .git-source-sidebar-primary details > summary {
-  width: 34px;
+  /* Overlap the adjoining borders instead of rasterizing an asymmetric
+     rounded border. Keep the outer width and split-button hit area intact. */
+  width: 35px;
+  margin-left: -1px;
   height: 30px;
   display: grid;
   place-items: center;
   box-sizing: border-box;
   border: 1px solid var(--border-strong);
-  border-left: 0;
   border-radius: 0 var(--radius) var(--radius) 0;
   color: var(--text-dim);
   cursor: pointer;
@@ -1095,7 +1107,13 @@
 
 .git-source-sidebar-primary details > div {
   right: 0;
-  bottom: 34px;
+  top: 34px;
+}
+
+.git-source-sidebar-overflow[data-side="above"] > div,
+.git-source-sidebar-primary details[data-side="above"] > div {
+  top: auto;
+  bottom: calc(100% + 4px);
 }
 
 .git-source-sidebar-list {
@@ -1466,7 +1484,7 @@
   color: var(--accent);
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
-  transition: color 160ms ease, background-color 160ms ease, border-color 160ms ease;
+  transition: color var(--control-feedback) ease, background-color var(--control-feedback) ease, border-color var(--control-feedback) ease;
 }
 
 .git-settings-section-head strong {
@@ -1540,7 +1558,7 @@
   font: 12.5px var(--mono-font);
   outline: none;
   box-sizing: border-box;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: border-color var(--control-feedback) ease, box-shadow var(--control-feedback) ease;
 }
 
 .git-prefix-control input:focus {
@@ -1601,13 +1619,24 @@
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: background-color var(--control-feedback) ease, border-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 
 .git-segmented-btn code {
   font-family: var(--mono-font);
   font-size: 10.5px;
   opacity: 0.78;
+}
+
+/* Use the local fixed-width face for these short flags. Avoid a translucent
+   text layer inside each disabled button during the first settings paint. */
+:root[data-platform="windows"] .git-settings-only {
+  --mono-font: Consolas, monospace;
+}
+
+:root[data-platform="windows"] .git-settings-only .git-segmented-btn code {
+  color: var(--text-dim);
+  opacity: 1;
 }
 
 .git-segmented-btn:hover:not(:disabled):not(.active) {
@@ -1634,7 +1663,7 @@
   border-radius: 9px;
   background: var(--bg-sunken);
   overflow: hidden;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: border-color var(--control-feedback) ease, box-shadow var(--control-feedback) ease;
 }
 
 .git-commit-editor:focus-within {
@@ -1705,7 +1734,7 @@
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  transition: border-color var(--control-feedback) ease, background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 
 .git-preset-chip:hover:not(:disabled) {
@@ -1757,7 +1786,7 @@
   flex: none;
   margin-top: 2px;
   color: var(--accent);
-  transition: color 160ms ease;
+  transition: color var(--control-feedback) ease;
 }
 
 .git-settings-guarantees > li strong {
@@ -2199,7 +2228,7 @@
   font-weight: 400;
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease;
+  transition: background var(--control-feedback) ease;
 }
 .right-sidebar-start-tools > button:hover:not(:disabled) { background: var(--bg-hover); }
 .right-sidebar-start-icon {
@@ -2208,7 +2237,7 @@
   align-items: center;
   justify-content: center;
   color: var(--text-faint);
-  transition: color 120ms ease;
+  transition: color var(--control-feedback) ease;
 }
 .right-sidebar-start-tools > button:hover:not(:disabled) .right-sidebar-start-icon {
   color: var(--text);
@@ -2223,7 +2252,7 @@
   color: var(--text-faint);
   opacity: 0;
   transform: translateX(-2px);
-  transition: opacity 120ms ease, transform 120ms ease, color 120ms ease;
+  transition: opacity var(--control-feedback) ease, transform var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .right-sidebar-start-tools > button:hover:not(:disabled) .right-sidebar-start-arrow-pill {
   opacity: 1;
@@ -2258,7 +2287,7 @@
   gap: 5px;
   cursor: pointer;
   opacity: 0.46;
-  transition: opacity 160ms ease, border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+  transition: opacity var(--control-feedback) ease, border-color var(--control-feedback) ease, color var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 .right-sidebar-start:hover .rs-start-diy-trigger,
 .rs-start-diy-trigger:hover,
@@ -2305,7 +2334,7 @@
   gap: 8px;
   cursor: pointer;
   text-align: left;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--control-feedback) ease, color var(--control-feedback) ease;
 }
 .rs-start-diy-option:hover {
   background: var(--bg-hover);
@@ -2341,7 +2370,7 @@
   padding: 0 20px 56px;
   background: var(--bg-sidebar);
   overflow: hidden;
-  transition: background-color 360ms ease;
+  transition: background-color var(--control-feedback) ease;
 }
 .right-sidebar-start--lamp.is-lights-off .rs-lamp-stage {
   background: var(--bg-sunken);
@@ -2353,16 +2382,12 @@
   width: 500px;
   height: 540px;
   transform: translateX(calc(-50% + (var(--rs-beam-shift, 0) * 3px))) rotate(calc(var(--rs-beam-shift, 0) * 0.4deg));
-  background: radial-gradient(
-    ellipse 54% 74% at 50% 0%,
-    color-mix(in srgb, var(--accent) 26%, rgba(255, 214, 158, 0.2)) 0%,
-    color-mix(in srgb, var(--accent) 10%, transparent) 48%,
-    transparent 76%
-  );
+  background: color-mix(in srgb, var(--accent) 26%, rgba(255, 214, 158, 0.2));
+  mask: var(--sidebar-lamp, radial-gradient(ellipse 41% 56% at 50% 0%, black, transparent)) center / 100% 100% no-repeat;
   clip-path: polygon(41% 0%, 59% 0%, 96% 100%, 4% 100%);
   pointer-events: none;
   opacity: 1;
-  transition: opacity 340ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity var(--control-feedback) ease, transform var(--control-feedback) cubic-bezier(0.22, 1, 0.36, 1);
   z-index: 1;
 }
 .right-sidebar-start--lamp.is-lights-off .rs-lamp-beam {
@@ -2370,15 +2395,15 @@
 }
 .rs-lamp-flashlight {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  width: 182px;
+  height: 182px;
   pointer-events: none;
   opacity: 0;
-  background: radial-gradient(
-    circle 126px at var(--rs-flash-x, 50%) var(--rs-flash-y, 50%),
-    color-mix(in srgb, var(--accent) 18%, transparent),
-    transparent 72%
-  );
-  transition: opacity 220ms ease;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  mask: var(--preview-spot, radial-gradient(circle at center, black, transparent 50%)) center / 100% 100% no-repeat;
+  transition: opacity var(--control-feedback) ease;
   z-index: 2;
 }
 .right-sidebar-start--lamp.is-lights-off .rs-lamp-stage[data-flash-active="true"] .rs-lamp-flashlight {
@@ -2403,7 +2428,7 @@
 .rs-lamp-inner {
   fill: color-mix(in srgb, var(--accent) 28%, #ffe1b5);
   opacity: 0.9;
-  transition: opacity 280ms ease, fill 280ms ease;
+  transition: opacity var(--control-feedback) ease, fill var(--control-feedback) ease;
 }
 .right-sidebar-start--lamp.is-lights-off .rs-lamp-inner {
   fill: var(--bg-hover);
@@ -2411,7 +2436,7 @@
 }
 .rs-lamp-bulb {
   fill: #fff3de;
-  transition: fill 280ms ease;
+  transition: fill var(--control-feedback) ease;
 }
 .right-sidebar-start--lamp.is-lights-off .rs-lamp-bulb {
   fill: var(--border-strong);
@@ -2436,8 +2461,8 @@
 .rs-lamp-cord-hit:active { cursor: grabbing; }
 .rs-lamp-cord-string {
   width: 1.5px;
-  background: linear-gradient(180deg, var(--text-faint), var(--accent));
-  transition: height 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  background: color-mix(in srgb, var(--accent) 55%, var(--text-faint));
+  transition: height var(--control-feedback) cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 .rs-lamp-cord-hit.is-dragging .rs-lamp-cord-string {
   transition: none;
@@ -2448,15 +2473,14 @@
   border-radius: 6px 6px 8px 8px;
   background: var(--accent);
   border: 1px solid rgba(255, 255, 255, 0.3);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .right-sidebar-start--lamp.is-lights-off .rs-lamp-cord-bead {
-  box-shadow: 0 0 11px var(--accent), 0 0 20px var(--accent-soft);
   animation: rsLampBeadBreath 2.4s ease-in-out infinite;
 }
 @keyframes rsLampBeadBreath {
-  0%, 100% { filter: brightness(0.9); transform: scale(0.97); }
-  50% { filter: brightness(1.25); transform: scale(1.06); }
+  0%, 100% { transform: scale(0.97); }
+  50% { transform: scale(1.06); }
 }
 .rs-lamp-status {
   position: relative;
@@ -2502,7 +2526,8 @@
   border-radius: 10px;
   background: color-mix(in srgb, var(--bg-elev) 78%, transparent);
   padding: 9px 13px;
-  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease, transform 180ms ease;
+  transition: background-color var(--control-feedback) ease, border-color var(--control-feedback) ease,
+    color var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 .rs-lamp-tools > button .right-sidebar-start-icon {
   color: var(--accent);
@@ -2579,7 +2604,7 @@
 }
 .rs-hanger-wrap {
   transform-origin: 50% 0%;
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform var(--control-feedback) cubic-bezier(0.22, 1, 0.36, 1);
 }
 .right-sidebar-start--clothesline.is-breeze-on .rs-hanger-wrap {
   animation: rsGentleSway var(--rs-sway-dur, 4.3s) ease-in-out infinite;
@@ -2599,9 +2624,8 @@
 .rs-hanger-wrap.is-gusting {
   animation: rsWindGust 1.3s cubic-bezier(0.22, 1, 0.36, 1) forwards !important;
 }
-.rs-hanger-wrap:hover {
-  animation: none !important;
-  transform: rotate(3deg);
+.rs-hanger-wrap:is(:hover, :focus-within) {
+  animation-play-state: paused !important;
   z-index: 6;
 }
 .rs-hanger-btn {
@@ -2639,7 +2663,7 @@
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  transition: border-color 160ms ease, transform 180ms ease;
+  transition: border-color var(--control-feedback) ease, transform var(--control-feedback) ease;
 }
 .rs-hanger-btn:hover:not(:disabled) .rs-hanger-tag {
   border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
@@ -2679,7 +2703,7 @@
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 .rs-mini-toy-btn:hover {
   border-color: var(--border-strong);
@@ -2736,7 +2760,7 @@
   border-radius: 7px;
   background: var(--bg-elev);
   overflow: hidden;
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, background-color 160ms ease;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color var(--control-feedback) ease, background-color var(--control-feedback) ease;
 }
 .rs-tape-rack > button.rs-tape-item:hover:not(:disabled) {
   background: var(--bg-hover);

@@ -4,7 +4,8 @@
 .automation-filters button[aria-pressed="true"] { background:var(--bg-hover); color:var(--text); border-color:var(--text-dim); }
 .automation-filters button span { margin-left:7px; opacity:.65; font-size:11px; }
 .automation-filters .automation-refresh { margin-left:auto; }
-.automation-executions .automation-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.automation-executions .automation-list { --deferred-columns:2; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.automation-executions [data-deferred-spacer] { grid-column:1 / -1; }
 .automation-executions .automation-card { padding:18px; border:1px solid var(--border); border-radius:14px; min-width:0; background:var(--bg); margin:0; }
 .automation-executions .automation-card header { display:flex; align-items:flex-start; gap:12px; justify-content:space-between; }
 .automation-card-title { display:flex; gap:10px; min-width:0; align-items:flex-start; }
@@ -42,4 +43,4 @@
 .automation-target-receipt { display:grid; gap:7px; padding:12px; border:1px solid var(--border); border-radius:8px; margin-top:10px; }
 .automation-target-receipt button { justify-self:start; }
 .automation-executions button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-@container (max-width:760px) { .automation-executions .automation-list { grid-template-columns:minmax(0,1fr); } }
+@container (max-width:760px) { .automation-executions .automation-list { --deferred-columns:1; grid-template-columns:minmax(0,1fr); } }

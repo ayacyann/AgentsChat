@@ -1,5 +1,6 @@
 import { useTranslation } from "../useInterfaceLanguage";
-import { type Dispatch, type SetStateAction } from "react";
+import { appearanceSwatches } from "../projectArtwork";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { CheckIcon } from "@phosphor-icons/react/dist/csr/Check";
 import { Switch } from "./ui/Switch";
 import { SettingsSection } from "./ui/SettingsSection";
@@ -475,6 +476,13 @@ function StartStylePreview({ style }: { style: RightSidebarStartStyle }) {
 
 export function AppearanceSettingsPanel({ appearance, onChange, onOpenTerminalFont }: Props) {
   const t = useTranslation();
+  // A sidebar shortcut can open this panel before any settings have been
+  // painted. Lay out themes first, then the terminal and style previews.
+  const [previewsReady, setPreviewsReady] = useState(false);
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setPreviewsReady(true));
+    return () => cancelAnimationFrame(frame);
+  }, []);
   const selectTheme = (theme: AppearanceTheme) => {
     onChange((current) => ({ ...current, theme, followSystem: false }));
   };
@@ -655,7 +663,7 @@ export function AppearanceSettingsPanel({ appearance, onChange, onOpenTerminalFo
   ];
 
   return (
-    <div className="appearance-settings-panel">
+    <div className="appearance-settings-panel" style={previewsReady ? appearanceSwatches() : undefined}>
       <SettingsSection className="appearance-settings-section appearance-theme-section" title={t("主题")} description={t("选择深色或浅色界面调色板，切换后立即应用至全局工作区。")}>
         <div className="appearance-theme-grid">
           {THEME_OPTIONS.map((option) => {
@@ -782,6 +790,7 @@ export function AppearanceSettingsPanel({ appearance, onChange, onOpenTerminalFo
         </Switch>
       </section>
 
+      {previewsReady && <>
       <section className="appearance-settings-section appearance-terminal-section">
         <Switch
           className="appearance-terminal-toggle"
@@ -1052,6 +1061,7 @@ export function AppearanceSettingsPanel({ appearance, onChange, onOpenTerminalFo
           })}
         </div>
       </SettingsSection>
+      </>}
     </div>
   );
 }

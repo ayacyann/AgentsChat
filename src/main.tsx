@@ -10,17 +10,12 @@ const view =
   new URLSearchParams(window.location.search).get("view") ??
   (window.location.hash === "#notification" ? "notification" : null);
 document.documentElement.dataset.view = view ?? "main";
+if (/^Win/i.test(navigator.platform)) document.documentElement.dataset.platform = "windows";
 void initializeStorage().then(async () => {
-  const [{ default: App }, { NotificationOverlay }] = await Promise.all([
-    import("./App"), import("./components/NotificationOverlay"),
-  ]);
-  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-    view === "notification" || view === "notification-preview" ? (
-      <NotificationOverlay />
-    ) : (
-      <App />
-    ),
-  );
+  const WindowView = view === "notification" || view === "notification-preview"
+    ? (await import("./components/NotificationOverlay")).NotificationOverlay
+    : (await import("./App")).default;
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(<WindowView />);
 }).catch((error: unknown) => {
   console.error("CrewVela 加载失败", error);
   const root = document.getElementById("root");

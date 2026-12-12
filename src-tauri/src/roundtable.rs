@@ -800,6 +800,37 @@ pub(crate) struct RoundtableManager {
 /// workspace and settings should still open and report this error on demand.
 pub(crate) struct RoundtableState(Result<RoundtableManager, String>);
 
+/// Short-lived view of the threads referenced by one Bot list or dispatch.
+/// A thread document contains *all* its turns. Decode it once per pass while
+/// continuing to require a receipt for the exact (thread, request) pair.
+pub(crate) struct BotRoundReader<'a> {
+    manager: &'a RoundtableManager,
+    threads: HashMap<String, HashMap<String, Round>>,
+}
+
+impl BotRoundReader<'_> {
+    pub(crate) fn snapshot(&mut self, thread_id: &str, request_id: &str) -> Result<Option<serde_json::Value>> {
+        if !self.manager.has_bot_request(thread_id, request_id)? {
+            return Ok(None);
+        }
+        if !self.threads.contains_key(thread_id) {
+            let thread = self.manager.thread(thread_id)?;
+            if thread.rounds.len() == 1 {
+                let only = &thread.rounds[0];
+                ensure!(only.request_id == request_id, "找不到 Bot 执行记录");
+                return Ok(Some(serde_json::to_value(only)?));
+            }
+            let rounds = thread.rounds.into_iter().map(|round| (round.request_id.clone(), round)).collect();
+            self.threads.insert(thread_id.to_owned(), rounds);
+        }
+        if let Some(round) = self.threads[thread_id].get(request_id) {
+            return Ok(Some(serde_json::to_value(round)?));
+        }
+        // A new receipt may have arrived after loading an older turn.
+        self.manager.bot_round_snapshot(thread_id, request_id)
+    }
+}
+
 impl RoundtableState {
     #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Self {
@@ -1551,12 +1582,20 @@ impl RoundtableManager {
         }
     }
 
-    pub(crate) fn bot_round_snapshot(&self, thread_id: &str, request_id: &str) -> Result<Option<serde_json::Value>> {
-        let exists = self.lock()?.connection.query_row(
+    pub(crate) fn bot_round_reader(&self) -> BotRoundReader<'_> {
+        BotRoundReader { manager: self, threads: HashMap::new() }
+    }
+
+    fn has_bot_request(&self, thread_id: &str, request_id: &str) -> Result<bool> {
+        let inner = self.lock()?;
+        let mut statement = inner.connection.prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM roundtable_requests WHERE id = ?1 AND thread_id = ?2)",
-            params![request_id, thread_id], |row| row.get::<_, bool>(0),
         )?;
-        if !exists { return Ok(None); }
+        Ok(statement.query_row(params![request_id, thread_id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn bot_round_snapshot(&self, thread_id: &str, request_id: &str) -> Result<Option<serde_json::Value>> {
+        if !self.has_bot_request(thread_id, request_id)? { return Ok(None); }
         let thread = self.thread(thread_id)?;
         let round = thread.rounds.iter().find(|round| round.request_id == request_id)
             .context("找不到 Bot 执行记录")?;

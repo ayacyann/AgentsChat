@@ -67,6 +67,7 @@ export function Modal({
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         if (event.target instanceof Element && event.target.closest('.model-combobox.open')) return;
+        if (dialogRef.current?.querySelector("[data-settings-style-menu]")) return;
         // Close an open local disclosure before its containing dialog, including
         // keyboard events dispatched from the dialog rather than its summary.
         const disclosureSelector = '.skill-import-menu[open], .skill-tools-menu[open], .skill-filter-menu[open], .automation-card-menu[open], .model-provider-more[open], .project-management-menu[open], .bot-management-create[open]';

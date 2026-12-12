@@ -85,6 +85,8 @@ try {
   const bots = page.getByRole("region", { name: "Bots 工作台" });
   const botsComposer = bots.locator(".bots-composer");
   const botInput = botsComposer.getByRole("textbox", { name: "Bot 消息" });
+  // New → Bot opens creation even when this workspace already has groups.
+  await bots.locator(".bot-list-row").filter({ hasText: "附件群" }).click();
   await bots.getByRole("heading", { name: "附件群", exact: true }).waitFor();
   await drop(botInput, [audio]);
   await removeButton(botsComposer, audio.name).waitFor();

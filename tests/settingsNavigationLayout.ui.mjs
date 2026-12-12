@@ -86,6 +86,29 @@ try {
         compare(await geometry(page), baseline, `${label}/${section}`, size);
       }
 
+      for (const [section, selector] of [["自动化", ".cv-style-trigger"], ["项目管理", ".pm-style-trigger"]]) {
+        await nav.getByRole("button", { name: section, exact: true }).click();
+        const mode = page.locator(selector);
+        await mode.click();
+        const popup = page.locator("[data-settings-style-menu]");
+        await popup.waitFor();
+        const option = popup.getByRole("menuitemradio").nth(1);
+        await option.scrollIntoViewIfNeeded();
+        assert.ok(await option.evaluate(button => {
+          const { x, y, width, height } = button.getBoundingClientRect();
+          return button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+        }), label + "/" + section + " menu is clipped");
+        await mode.press("ArrowDown");
+        assert.ok(await popup.getByRole("menuitemradio").first().evaluate(node => node === document.activeElement));
+        await page.keyboard.press("Escape");
+        await popup.waitFor({ state: "detached" });
+        assert.ok(await nav.isVisible(), "Escape must dismiss only the open mode picker");
+        assert.ok(await mode.evaluate(trigger => trigger === document.activeElement), "Restore mode button focus");
+        await mode.click();
+        await option.click();
+        await popup.waitFor({ state: "detached" });
+        assert.ok(await nav.isVisible());
+      }
       const search = nav.getByRole("searchbox", { name: "搜索设置" });
       await search.fill("worktree");
       const worktrees = nav.getByRole("button", { name: "Worktrees", exact: true });
@@ -96,7 +119,7 @@ try {
       await page.screenshot({ path: output + "/" + label + "-navigation.png", animations: "disabled" });
       await page.mouse.click(3, size.height / 2);
       await nav.waitFor({ state: "detached" });
-      await page.getByRole("button", { name: "独立会话与终端", exact: true }).click();
+      await page.getByRole("button", { name: "总览", exact: true }).click();
       const trigger = page.getByRole("button", { name: "设置", exact: true });
       await trigger.click();
       await nav.waitFor();

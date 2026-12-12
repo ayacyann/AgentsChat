@@ -1,5 +1,7 @@
 import { useTranslation } from "../useInterfaceLanguage";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { projectCover, projectCoverShade } from "../projectArtwork";
+import { useState, type CSSProperties } from "react";
+import { useSettingsStyleMenu } from "./SettingsStyleMenu";
 import {
   Archive,
   ArrowCounterClockwise,
@@ -33,6 +35,7 @@ import type {
   ProjectManagementStyle,
 } from "../types";
 import { Modal } from "./ui/Modal";
+import { DeferredRows } from "./ui/DeferredRows";
 import "../styles/project-management-creative.css";
 
 export type ProjectEditKind = "rename" | "directory" | "archive" | "memory";
@@ -79,15 +82,7 @@ function resolveProjectColors(project: Project): readonly [string, string] {
 }
 
 function buildCoverGradient(project: Project): CSSProperties {
-  const [c1, c2] = resolveProjectColors(project);
-  return {
-    background: [
-      `radial-gradient(ellipse 78% 74% at 88% 14%, ${c2}e6 0%, transparent 62%)`,
-      `radial-gradient(ellipse 84% 78% at 12% 86%, ${c1}f2 0%, transparent 66%)`,
-      `radial-gradient(ellipse 52% 46% at 52% 40%, rgba(255,255,255,0.14) 0%, transparent 62%)`,
-      `linear-gradient(135deg, ${c1} 0%, #151519 100%)`,
-    ].join(", "),
-  };
+  return projectCover(...resolveProjectColors(project));
 }
 
 function shortPath(path: string): string {
@@ -124,26 +119,7 @@ export function ProjectManagementStyleSwitcher({
   onOpenAppearanceSettings?: () => void;
 }) {
   const t = useTranslation();
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
+  const { rootRef, open, setOpen } = useSettingsStyleMenu();
 
   return (
     <div className="pm-style-switcher" ref={rootRef}>
@@ -160,7 +136,7 @@ export function ProjectManagementStyleSwitcher({
         <span>{t("模式")}</span>
       </button>
       {open && (
-        <div className="pm-style-popover" role="menu" aria-label={t("切换项目管理模式")}>
+        <div className="pm-style-popover" role="menu" data-settings-style-menu="" aria-label={t("切换项目管理模式")}>
           <div className="pm-style-popover-title">{t("项目管理模式")}</div>
           {PROJECT_STYLE_MENU.map((option) => {
             const active = style === option.id;
@@ -283,7 +259,8 @@ function ArchivedStrip({
     <details className="pm-archived-strip" open={search ? true : undefined}>
       <summary>{t("已归档（")}{archived.length}）</summary>
       <div className="pm-archived-grid">
-        {archived.map((project) => {
+        <DeferredRows items={archived} batchSize={24} estimatedHeight={60} scrollParent=".settings-content">
+        {(project) => {
           const [c1] = resolveProjectColors(project);
           return (
             <div className="pm-archived-chip" key={project.id}>
@@ -301,7 +278,8 @@ function ArchivedStrip({
               </button>
             </div>
           );
-        })}
+        }}
+        </DeferredRows>
       </div>
     </details>
   );
@@ -381,7 +359,9 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
         </div>
 
         <div className={`pm-gallery-grid density-${density}`}>
-          {active.map((project, index) => {
+          <DeferredRows items={active} batchSize={24} scrollParent=".settings-content"
+            estimatedHeight={density === "large" ? 228 : density === "compact" ? 164 : 198}>
+          {(project, index) => {
             const { status, running, working, serviceError } = getServiceInfo(project);
             const isHero = index === 0 && !search && density !== "compact" && active.length > 1;
             return (
@@ -391,7 +371,7 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                 onClick={() => setSheetId(project.id)}
               >
                 <div className="pm-cover-art" style={buildCoverGradient(project)} aria-hidden="true" />
-                <div className="pm-cover-scrim" aria-hidden="true" />
+                <div className="pm-cover-scrim" style={projectCoverShade()} aria-hidden="true" />
 
                 <div className="pm-gallery-top">
                   <span className="pm-glass-pill">
@@ -424,16 +404,24 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                       type="button"
                       className="pm-glass-btn"
                       disabled={opening !== null}
+                      aria-busy={opening === project.id || undefined}
                       onClick={() => onOpenProject(project)}
                     >
-                      <span>{t("打开")}</span>
+                      <span>{opening === project.id ? t("正在打开…") : t("打开")}</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="pm-gallery-bottom">
                   <div className="pm-gallery-copy">
-                    <strong>{project.name}</strong>
+                    <button
+                      type="button"
+                      className="pm-gallery-details"
+                      aria-haspopup="dialog"
+                      aria-label={t("{project} 项目详情", { project: project.name })}
+                    >
+                      {project.name}
+                    </button>
                     <small title={project.path}>
                       {shortPath(project.path)} · {formatRecency(project)}
                     </small>
@@ -441,7 +429,8 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                 </div>
               </article>
             );
-          })}
+          }}
+          </DeferredRows>
         </div>
 
         <ArchivedStrip archived={archived} search={search} onOpenDialog={onOpenDialog} />
@@ -451,12 +440,12 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
           return (
             <Modal
               className="pm-gallery-sheet"
-              ariaLabel={`${sheetProject.name} 项目详情`}
+              ariaLabel={t("{project} 项目详情", { project: sheetProject.name })}
               onClose={() => setSheetId(null)}
             >
               <div className="pm-sheet-hero">
                 <div className="pm-cover-art" style={buildCoverGradient(sheetProject)} aria-hidden="true" />
-                <div className="pm-cover-scrim" aria-hidden="true" />
+                <div className="pm-cover-scrim" style={projectCoverShade()} aria-hidden="true" />
                 <button
                   type="button"
                   className="pm-glass-btn pm-sheet-close"
@@ -572,13 +561,14 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                     type="button"
                     className="btn primary"
                     disabled={opening !== null}
+                    aria-busy={opening === sheetProject.id || undefined}
                     onClick={() => {
                       setSheetId(null);
                       onOpenProject(sheetProject);
                     }}
                   >
                     <ArrowSquareOut size={15} />
-                    {t("打开工作区")}
+                    {opening === sheetProject.id ? t("正在打开…") : t("打开工作区")}
                   </button>
                 </footer>
               </div>
@@ -601,7 +591,9 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
         </div>
 
         <div className="pm-vinyl-grid">
-          {active.map((project) => {
+          <DeferredRows items={active} batchSize={24} estimatedHeight={170} scrollParent=".settings-content"
+            reveal={project => project.id === selected?.id}>
+          {(project) => {
             const { running } = getServiceInfo(project);
             const [c1] = resolveProjectColors(project);
             const isSelected = selected?.id === project.id;
@@ -609,6 +601,16 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
               <article
                 key={project.id}
                 className={`pm-vinyl-card${running ? " spinning" : ""}${isSelected ? " selected" : ""}`}
+                role="button"
+                tabIndex={0}
+                aria-label={project.name}
+                aria-pressed={isSelected}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    setVinylSelectedId(project.id);
+                  }
+                }}
                 onClick={() => setVinylSelectedId(project.id)}
               >
                 <div
@@ -617,7 +619,7 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                   aria-hidden="true"
                 />
                 <div className="pm-vinyl-sleeve" style={buildCoverGradient(project)}>
-                  <div className="pm-cover-scrim" aria-hidden="true" />
+                  <div className="pm-cover-scrim" style={projectCoverShade()} aria-hidden="true" />
                   <div className="pm-vinyl-sleeve-top">
                     <span>SIDE A</span>
                     <span>{running ? "● ON AIR" : "33 RPM"}</span>
@@ -629,7 +631,8 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                 </div>
               </article>
             );
-          })}
+          }}
+          </DeferredRows>
         </div>
 
         {selected && selectedInfo && (
@@ -670,10 +673,11 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                   type="button"
                   className="btn primary"
                   disabled={opening !== null}
+                  aria-busy={opening === selected.id || undefined}
                   onClick={() => onOpenProject(selected)}
                 >
                   <ArrowSquareOut size={15} />
-                  {t("打开工作区")}
+                  {opening === selected.id ? t("正在打开…") : t("打开工作区")}
                 </button>
                 {selectedInfo.status?.state === "running" && selectedInfo.status.url && onBrowse && (
                   <button
@@ -746,7 +750,8 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
         </div>
 
         <div className="pm-corkboard">
-          {active.map((project, index) => {
+          <DeferredRows items={active} batchSize={24} estimatedHeight={225} scrollParent=".settings-content">
+          {(project, index) => {
             const { status, running, working, serviceError } = getServiceInfo(project);
             const [c1] = resolveProjectColors(project);
             const tilt = pinboardNeat ? 0 : tilts[index % tilts.length];
@@ -761,6 +766,9 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                   className="pm-photo-frame"
                   style={buildCoverGradient(project)}
                   onClick={() => onOpenProject(project)}
+                  aria-label={`${t("打开工作区")} · ${project.name}`}
+                  aria-disabled={opening !== null}
+                  aria-busy={opening === project.id || undefined}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(event) => {
@@ -770,7 +778,7 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                     }
                   }}
                 >
-                  <div className="pm-cover-scrim" aria-hidden="true" />
+                  <div className="pm-cover-scrim" style={projectCoverShade()} aria-hidden="true" />
                   <div className="pm-photo-frame-top">
                     <span className="pm-glass-pill">{formatRecency(project)}</span>
                     {running && (
@@ -830,9 +838,10 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                       type="button"
                       className="btn secondary pm-mini-btn"
                       disabled={opening !== null}
+                      aria-busy={opening === project.id || undefined}
                       onClick={() => onOpenProject(project)}
                     >
-                      {t("工作区")}
+                      {opening === project.id ? t("正在打开…") : t("工作区")}
                     </button>
                     {status?.state === "running" && status.url && onBrowse && (
                       <button
@@ -857,7 +866,8 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                 </div>
               </article>
             );
-          })}
+          }}
+          </DeferredRows>
         </div>
 
         <ArchivedStrip archived={archived} search={search} onOpenDialog={onOpenDialog} />
@@ -883,7 +893,8 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
       </div>
 
       <div className="pm-studio-grid">
-        {active.map((project, index) => {
+        <DeferredRows items={active} batchSize={16} estimatedHeight={178} scrollParent=".settings-content">
+        {(project, index) => {
           const { status, running, working, serviceError } = getServiceInfo(project);
           const [c1] = resolveProjectColors(project);
 
@@ -953,10 +964,11 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
                     type="button"
                     className="btn secondary pm-mini-btn"
                     disabled={opening !== null}
+                    aria-busy={opening === project.id || undefined}
                     onClick={() => onOpenProject(project)}
                   >
                     <ArrowSquareOut size={14} />
-                    <span>{t("打开工作区")}</span>
+                    <span>{opening === project.id ? t("正在打开…") : t("打开工作区")}</span>
                   </button>
                   {status?.state === "running" && status.url && onBrowse && (
                     <button
@@ -991,7 +1003,8 @@ export function ProjectManagementCreativeViews(props: CreativeViewProps) {
               </footer>
             </article>
           );
-        })}
+        }}
+        </DeferredRows>
       </div>
 
       <ArchivedStrip archived={archived} search={search} onOpenDialog={onOpenDialog} />

@@ -6,7 +6,7 @@ export function sessionSnapshotRevision(): number {
   return revision;
 }
 
-/** A completed launch makes earlier session-list requests obsolete. */
+/** A local session change makes earlier session-list requests obsolete. */
 export function invalidateSessionSnapshots(): void {
   ++revision;
 }

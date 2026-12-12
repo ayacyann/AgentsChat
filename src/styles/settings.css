@@ -107,9 +107,9 @@
   text-align: left;
   cursor: pointer;
   transition:
-    border-color 140ms ease,
-    background 140ms ease,
-    transform 140ms ease;
+    border-color var(--control-feedback) ease,
+    background var(--control-feedback) ease,
+    transform var(--control-feedback) ease;
 }
 
 .provider-preset-card:last-child {
@@ -323,7 +323,7 @@
 
 .provider-advanced-toggle i {
   font-style: normal;
-  transition: transform 140ms ease;
+  transition: transform var(--control-feedback) ease;
 }
 
 .provider-advanced.open .provider-advanced-toggle i {
@@ -1010,7 +1010,6 @@
   justify-content: center;
   padding: 28px;
   background: var(--overlay);
-  backdrop-filter: blur(8px);
 }
 
 .dialog-heading {
@@ -1247,10 +1246,10 @@
   background: var(--bg);
   overflow: hidden;
   transition:
-    border-color 140ms ease,
-    opacity 140ms ease,
-    transform 140ms ease,
-    box-shadow 140ms ease;
+    border-color var(--control-feedback) ease,
+    opacity var(--control-feedback) ease,
+    transform var(--control-feedback) ease,
+    box-shadow var(--control-feedback) ease;
   cursor: grab;
 }
 

@@ -378,15 +378,23 @@ fn status_from(settings: GeneralSettings) -> GeneralSettingsStatus {
 }
 
 #[tauri::command]
-pub fn general_settings_get() -> Result<GeneralSettingsStatus, String> {
-    Ok(status_from((*load_cached()).clone()))
+pub async fn general_settings_get() -> Result<GeneralSettingsStatus, String> {
+    crate::blocking_command(|| Ok(status_from((*load_cached()).clone()))).await
 }
 
 #[tauri::command]
-pub fn general_settings_save(
+pub async fn general_settings_save(
     app: AppHandle,
     settings: GeneralSettings,
 ) -> Result<GeneralSettingsStatus, String> {
+    crate::blocking_command(move || persist_and_apply(&app, settings)).await
+}
+
+fn persist_and_apply(app: &AppHandle, settings: GeneralSettings) -> Result<GeneralSettingsStatus, String> {
+    // A save publishes one coherent change to disk, the cache and child-process
+    // environment even if two windows make requests at nearly the same time.
+    static SAVE: Mutex<()> = Mutex::new(());
+    let _save = SAVE.lock().map_err(|_| "通用设置保存锁异常".to_string())?;
     validate_at(&settings).map_err(|error| format!("{error:#}"))?;
     let config_dir = crate::providers::config_dir().map_err(|error| format!("{error:#}"))?;
     save_settings_at(&settings_path_at(&config_dir), &settings)

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 export type SonarTargetState = "ok" | "warn" | "err";
 
@@ -25,6 +25,7 @@ interface Props {
 const CX = 110;
 const CY = 110;
 const SCREEN_R = 78;
+const DIAGONAL = SCREEN_R * Math.SQRT1_2;
 const SWEEP_SPAN = 64;
 const SWEEP_STEPS = 14;
 
@@ -80,7 +81,6 @@ export function SonarCompassRadar({
   fastSweep = false,
   ariaLabel,
 }: Props) {
-  const uid = useId().replace(/:/g, "");
   const sweepGroupRef = useRef<SVGGElement>(null);
   const haloRefs = useRef<Array<SVGCircleElement | null>>([]);
   const angleRef = useRef(40);
@@ -142,15 +142,33 @@ export function SonarCompassRadar({
         const isSelected = i === activeIdx;
         const haloR = 5.5 + flash * 5.5 + (isSelected ? 2.4 : 0);
         const opacity = Math.min(0.95, 0.24 + flash * 0.72 + (isSelected ? 0.3 : 0)) * 0.34;
-        halo.setAttribute("r", haloR.toFixed(2));
-        halo.setAttribute("fill-opacity", opacity.toFixed(3));
+        const radius = haloR.toFixed(2);
+        const alpha = opacity.toFixed(3);
+        if (halo.getAttribute("r") !== radius) halo.setAttribute("r", radius);
+        if (halo.getAttribute("fill-opacity") !== alpha) halo.setAttribute("fill-opacity", alpha);
       }
 
       rafId = window.requestAnimationFrame(frame);
     };
 
-    rafId = window.requestAnimationFrame(frame);
-    return () => window.cancelAnimationFrame(rafId);
+    const dial = sweepGroupRef.current?.ownerSVGElement;
+    let observer: IntersectionObserver | undefined;
+    if (dial && typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(([entry]) => {
+        window.cancelAnimationFrame(rafId);
+        if (entry.isIntersecting && sweepGroupRef.current) {
+          lastTs = performance.now();
+          rafId = window.requestAnimationFrame(frame);
+        }
+      });
+      observer.observe(dial);
+    } else {
+      rafId = window.requestAnimationFrame(frame);
+    }
+    return () => {
+      observer?.disconnect();
+      window.cancelAnimationFrame(rafId);
+    };
   }, []);
 
   const selected = points[selectedIndex] ?? points[0] ?? null;
@@ -163,41 +181,12 @@ export function SonarCompassRadar({
         role="img"
         aria-label={ariaLabel}
       >
-        <defs>
-          <linearGradient id={`sonar-bezel-${uid}`} x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#37434a" />
-            <stop offset="32%" stopColor="#1a2126" />
-            <stop offset="68%" stopColor="#28333a" />
-            <stop offset="100%" stopColor="#11161a" />
-          </linearGradient>
-          <radialGradient id={`sonar-screen-${uid}`} cx="50%" cy="46%" r="55%">
-            <stop offset="0%" stopColor="#0e2c30" />
-            <stop offset="68%" stopColor="#07191d" />
-            <stop offset="100%" stopColor="#040d10" />
-          </radialGradient>
-          <clipPath id={`sonar-clip-${uid}`}>
-            <circle cx={CX} cy={CY} r={SCREEN_R} />
-          </clipPath>
-          <filter id={`sonar-glow-${uid}`} x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="2.1" result="blur" />
-            <feMerge>
-              <feMergeNode in="blur" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
-          </filter>
-          <linearGradient id={`sonar-glass-${uid}`} x1="0" y1="0" x2="0.6" y2="0.9">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.16" />
-            <stop offset="38%" stopColor="#ffffff" stopOpacity="0.03" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </linearGradient>
-        </defs>
-
         {/* 双层倒角深空钛金属表圈 */}
         <circle
           cx={CX}
           cy={CY}
           r="107"
-          fill={`url(#sonar-bezel-${uid})`}
+          fill="#242e35"
           stroke="rgba(255,255,255,0.13)"
           strokeWidth="1"
         />
@@ -245,26 +234,27 @@ export function SonarCompassRadar({
           cx={CX}
           cy={CY}
           r={SCREEN_R}
-          fill={`url(#sonar-screen-${uid})`}
+          fill="#071b20"
           stroke="#2dd4bf"
           strokeOpacity="0.45"
           strokeWidth="1.2"
         />
 
-        <g clipPath={`url(#sonar-clip-${uid})`}>
+        <g>
           {/* 同心距标环与纤细十字准星 */}
           <circle cx={CX} cy={CY} r={(SCREEN_R * 0.34).toFixed(1)} fill="none" stroke="#2dd4bf" strokeOpacity="0.2" strokeWidth="0.85" />
           <circle cx={CX} cy={CY} r={(SCREEN_R * 0.67).toFixed(1)} fill="none" stroke="#2dd4bf" strokeOpacity="0.22" strokeWidth="0.85" strokeDasharray="3 3" />
           <line x1={CX} y1={CY - SCREEN_R} x2={CX} y2={CY + SCREEN_R} stroke="#2dd4bf" strokeOpacity="0.16" strokeWidth="0.8" />
           <line x1={CX - SCREEN_R} y1={CY} x2={CX + SCREEN_R} y2={CY} stroke="#2dd4bf" strokeOpacity="0.16" strokeWidth="0.8" />
-          <line x1={CX - 56} y1={CY - 56} x2={CX + 56} y2={CY + 56} stroke="#2dd4bf" strokeOpacity="0.09" strokeWidth="0.7" />
-          <line x1={CX + 56} y1={CY - 56} x2={CX - 56} y2={CY + 56} stroke="#2dd4bf" strokeOpacity="0.09" strokeWidth="0.7" />
+          <line x1={CX - DIAGONAL} y1={CY - DIAGONAL} x2={CX + DIAGONAL} y2={CY + DIAGONAL} stroke="#2dd4bf" strokeOpacity="0.09" strokeWidth="0.7" />
+          <line x1={CX + DIAGONAL} y1={CY - DIAGONAL} x2={CX - DIAGONAL} y2={CY + DIAGONAL} stroke="#2dd4bf" strokeOpacity="0.09" strokeWidth="0.7" />
 
           {/* 旋转激光扫描前沿 + 64° 余晖扇面 */}
           <g ref={sweepGroupRef} transform={`rotate(40 ${CX} ${CY})`}>
             {SWEEP_SEGMENTS.map((seg, i) => (
               <path key={i} d={seg.d} fill="#2dd4bf" fillOpacity={seg.opacity.toFixed(3)} />
             ))}
+            <line x1={CX} y1={CY} x2={CX} y2={CY - SCREEN_R} stroke="#5eead4" strokeWidth="5" strokeOpacity="0.14" />
             <line
               x1={CX}
               y1={CY}
@@ -273,7 +263,6 @@ export function SonarCompassRadar({
               stroke="#5eead4"
               strokeWidth="1.6"
               strokeLinecap="round"
-              filter={`url(#sonar-glow-${uid})`}
             />
           </g>
 
@@ -370,7 +359,7 @@ export function SonarCompassRadar({
           {/* 蓝宝石弧面玻璃反光镀膜 */}
           <path
             d={`M ${CX - SCREEN_R} ${CY - 8} A ${SCREEN_R} ${SCREEN_R} 0 0 1 ${CX + SCREEN_R * 0.72} ${CY - SCREEN_R * 0.68} Q ${CX - 10} ${CY - 22} ${CX - SCREEN_R} ${CY - 8} Z`}
-            fill={`url(#sonar-glass-${uid})`}
+            fill="rgba(255,255,255,0.045)"
             pointerEvents="none"
           />
         </g>

@@ -12,6 +12,7 @@ try {
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await page.goto(`${base}/?ui-preview=1`);
+    if (width < 680) await page.getByRole("button", { name: "展开侧栏", exact: true }).click();
     await page.getByRole("button", { name: "设置", exact: true }).click();
     const nav = page.getByRole("navigation", { name: "设置分类" });
     const frame = async () => {

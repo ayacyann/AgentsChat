@@ -1,4 +1,5 @@
 import { getInterfaceLanguage } from "../interfaceLanguage";
+import { DeferredRows } from "./ui/DeferredRows";
 import { useTranslation } from "../useInterfaceLanguage";
 import { canReadSessionTranscript, sessionDisplayTitle, sessionDisplayProvider } from "../sessionCapabilities";
 import { directoryKey, ROUNDTABLE_LABELS, type RoundtableSummary } from "../roundtableModel";
@@ -20,8 +21,8 @@ import "../styles/settings-creative-modes.css";
 interface Props {
   sessions: SessionRecord[];
   archivedChats?: RoundtableSummary[];
-  onRestoreChat?: (thread: RoundtableSummary) => void;
-  onDeleteChat?: (thread: RoundtableSummary) => void;
+  onRestoreChat?: (thread: RoundtableSummary) => void | Promise<void>;
+  onDeleteChat?: (thread: RoundtableSummary) => void | Promise<void>;
   projects: Project[];
   onRestore: (session: SessionRecord) => void | Promise<void>;
   onDelete: (session: SessionRecord) => void | Promise<void>;
@@ -62,6 +63,7 @@ export function ArchivedSessionsPanel({
   const [query, setQuery] = useState("");
   const [projectId, setProjectId] = useState("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [pending, setPending] = useState<ReadonlyMap<string, "restore" | "delete">>(new Map());
   const records = useMemo(() => {
     const projectsByDirectory = new Map(projects.map(project => [directoryKey(project.path), project.id]));
     return [
@@ -82,6 +84,18 @@ export function ArchivedSessionsPanel({
       })),
     ];
   }, [sessions, projects, archivedChats, onRestore, onDelete, onViewTranscript, onRestoreChat, onDeleteChat, t]);
+  const changeArchive = async (record: typeof records[number], action: "restore" | "delete") => {
+    if (pending.has(record.id)) return;
+    setPending(current => new Map(current).set(record.id, action));
+    try { await record[action](); }
+    finally {
+      setPending(current => {
+        const next = new Map(current);
+        next.delete(record.id);
+        return next;
+      });
+    }
+  };
   const filteredSessions = useMemo(
     () => filterArchivedSessions(records, projects, query, projectId),
     [records, projects, query, projectId],
@@ -90,35 +104,20 @@ export function ArchivedSessionsPanel({
     () => groupArchivedSessions(filteredSessions, projects),
     [filteredSessions, projects],
   );
+  // A large set of small projects can have as many rows as one long archive.
+  const groupsPerBatch = Math.max(1, Math.min(6, Math.floor(18 * groups.length / Math.max(1, filteredSessions.length))));
   const archivedProjectIds = useMemo(
     () => new Set(records.flatMap((session) => (session.projectId ? [session.projectId] : []))),
     [records],
   );
   const hasUngrouped = records.some((session) => !session.projectId);
 
-  const sessionIndexMap = useMemo(() => {
-    const map = new Map<string, string>();
-    filteredSessions.forEach((session, idx) => {
-      map.set(session.id, formatTinNumber(idx));
-    });
-    return map;
-  }, [filteredSessions]);
-
-  const selectedSession = useMemo(() => {
-    if (filteredSessions.length === 0) return null;
-    return filteredSessions.find((s) => s.id === selectedId) ?? filteredSessions[0];
-  }, [filteredSessions, selectedId]);
-
-  const projectNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    projects.forEach((project) => map.set(project.id, project.name));
-    return map;
-  }, [projects]);
-
   if (viewStyle === "tea") {
-    const selectedTinNo = selectedSession ? (sessionIndexMap.get(selectedSession.id) ?? "01") : "01";
+    const index = selectedId === null ? 0 : Math.max(0, filteredSessions.findIndex(item => item.id === selectedId));
+    const selectedSession = filteredSessions[index];
+    const selectedTinNo = formatTinNumber(index);
     const selectedProjectName = selectedSession?.projectId
-      ? (projectNameById.get(selectedSession.projectId) ?? "未分组")
+      ? (projects.find(project => project.id === selectedSession.projectId)?.name ?? "未分组")
       : "未分组";
     const selectedProviderLabel = selectedSession?.providerLabel ?? "";
 
@@ -167,13 +166,6 @@ export function ArchivedSessionsPanel({
             <section className="archived-tea-stage unsealed" aria-label={t("当前启盖查看的归档会话")}>
               <div className="archived-tea-visual">
                 <svg className="archived-tea-svg" viewBox="0 0 248 150" aria-hidden="true">
-                  <defs>
-                    <linearGradient id="cvTeaBodyGrad" x1="0" y1="0" x2="1" y2="1">
-                      <stop offset="0%" stopColor="var(--bg-hover)" />
-                      <stop offset="55%" stopColor="var(--bg-elev)" />
-                      <stop offset="100%" stopColor="var(--bg-sunken)" />
-                    </linearGradient>
-                  </defs>
                   <rect x="22" y="130" width="204" height="10" rx="5" fill="var(--bg-hover)" stroke="var(--border-strong)" strokeWidth="1.1" />
                   <ellipse cx="124" cy="130" rx="48" ry="6" fill="rgba(0,0,0,0.22)" />
                   <g opacity="0.45">
@@ -187,7 +179,7 @@ export function ArchivedSessionsPanel({
                     <path className="steam-2" d="M146 53 C153 41, 145 30, 154 16" />
                     <path className="steam-3" d="M157 55 C163 45, 157 35, 164 25" />
                   </g>
-                  <rect x="86" y="56" width="76" height="74" rx="14" fill="url(#cvTeaBodyGrad)" stroke="var(--accent)" strokeOpacity="0.52" strokeWidth="1.5" />
+                  <rect x="86" y="56" width="76" height="74" rx="14" fill="var(--bg-hover)" stroke="var(--accent)" strokeOpacity="0.52" strokeWidth="1.5" />
                   <rect x="96" y="51" width="56" height="8" rx="3" fill="var(--bg-hover)" stroke="var(--border-strong)" />
                   <rect x="112" y="65" width="24" height="54" rx="4" fill="#f1e6d2" opacity="0.92" />
                   <line x1="124" y1="73" x2="124" y2="108" stroke="var(--accent)" strokeWidth="1.35" strokeDasharray="3 3" />
@@ -233,25 +225,30 @@ export function ArchivedSessionsPanel({
                   <button
                     type="button"
                     className="archived-action-restore"
-                    onClick={() => void selectedSession.restore()}
+                    disabled={pending.has(selectedSession.id)} aria-busy={pending.get(selectedSession.id) === "restore" || undefined}
+                    onClick={() => void changeArchive(selectedSession, "restore")}
                   >
                     <ArrowCounterClockwiseIcon size={14} aria-hidden="true" />
-                    {t("取消归档")}
+                    {t(pending.get(selectedSession.id) === "restore" ? "处理中…" : "取消归档")}
                   </button>
                   <button
                     type="button"
                     className="danger archived-action-delete"
-                    onClick={() => void selectedSession.delete()}
+                    disabled={pending.has(selectedSession.id)} aria-busy={pending.get(selectedSession.id) === "delete" || undefined}
+                    onClick={() => void changeArchive(selectedSession, "delete")}
                   >
                     <TrashIcon size={14} aria-hidden="true" />
-                    {t("永久删除")}
+                    {t(pending.get(selectedSession.id) === "delete" ? "处理中…" : "永久删除")}
                   </button>
                 </div>
               </div>
             </section>
 
             <div className="archived-tea-shelves">
-              {groups.map((group) => (
+              <DeferredRows items={groups} scrollParent=".settings-content" batchSize={groupsPerBatch}
+                estimatedHeight={group => 60 + 40 * group.sessions.length}
+                reveal={group => group.sessions.some(item => item.id === selectedSession?.id)}>
+              {group => (
                 <section className="archived-tea-shelf" key={group.projectId}>
                   <header className="archived-tea-shelf-head">
                     <FolderIcon size={15} aria-hidden="true" />
@@ -259,7 +256,9 @@ export function ArchivedSessionsPanel({
                     <span>{group.sessions.length} {t("罐")}</span>
                   </header>
                   <div className="archived-tea-plank">
-                    {group.sessions.map((session) => {
+                    <DeferredRows items={group.sessions} scrollParent=".settings-content" estimatedHeight={80} batchSize={12}
+                      reveal={session => session.id === selectedSession?.id}>
+                    {session => {
                       const providerLabel = session.providerLabel;
                       const isSelected = selectedSession.id === session.id;
                       return (
@@ -314,10 +313,12 @@ export function ArchivedSessionsPanel({
                           </span>
                         </button>
                       );
-                    })}
+                    }}
+                    </DeferredRows>
                   </div>
                 </section>
-              ))}
+              )}
+              </DeferredRows>
             </div>
           </>
         )}
@@ -367,7 +368,9 @@ export function ArchivedSessionsPanel({
         </div>
       ) : (
         <div className="archived-settings-groups">
-          {groups.map((group) => (
+          <DeferredRows items={groups} scrollParent=".settings-content" batchSize={groupsPerBatch}
+            estimatedHeight={group => 48 + 90 * group.sessions.length}>
+          {group => (
             <section className="archived-settings-group" key={group.projectId}>
               <header>
                 <FolderIcon size={15} aria-hidden="true" />
@@ -375,7 +378,8 @@ export function ArchivedSessionsPanel({
                 <span>{group.sessions.length}</span>
               </header>
               <div className="archived-settings-list">
-                {group.sessions.map((session) => {
+                <DeferredRows items={group.sessions} scrollParent=".settings-content" estimatedHeight={88} batchSize={18}>
+                {session => {
                   const providerLabel = session.providerLabel;
                   return (
                     <article className="archived-settings-row" key={session.id}>
@@ -396,25 +400,30 @@ export function ArchivedSessionsPanel({
                             {t("查看记录")}
                           </button>
                         )}
-                        <button type="button" className="archived-action-restore" onClick={() => void session.restore()}>
+                        <button type="button" className="archived-action-restore" disabled={pending.has(session.id)}
+                          aria-busy={pending.get(session.id) === "restore" || undefined}
+                          onClick={() => void changeArchive(session, "restore")}>
                           <ArrowCounterClockwiseIcon size={14} aria-hidden="true" />
-                          {t("取消归档")}
+                          {t(pending.get(session.id) === "restore" ? "处理中…" : "取消归档")}
                         </button>
                         <button
                           className="danger archived-action-delete"
                           type="button"
-                          onClick={() => void session.delete()}
+                          disabled={pending.has(session.id)} aria-busy={pending.get(session.id) === "delete" || undefined}
+                          onClick={() => void changeArchive(session, "delete")}
                         >
                           <TrashIcon size={14} aria-hidden="true" />
-                          {t("永久删除")}
+                          {t(pending.get(session.id) === "delete" ? "处理中…" : "永久删除")}
                         </button>
                       </div>
                     </article>
                   );
-                })}
+                }}
+                </DeferredRows>
               </div>
             </section>
-          ))}
+          )}
+          </DeferredRows>
         </div>
       )}
     </div>

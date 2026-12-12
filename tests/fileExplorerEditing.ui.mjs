@@ -17,6 +17,50 @@ const pending = (root, command) => page.waitForFunction(([root, command]) => win
 try {
   await page.goto(new URL("/tests/fixtures/file-explorer-editing-ui.html", baseUrl).href);
   await row("a.txt").click();
+  await page.locator(".file-preview-code").getByText("A original").waitFor();
+  const splitter = page.getByRole("separator", { name: "调整文件树宽度" });
+  const width = () => splitter.evaluate(node => Number(node.getAttribute("aria-valuenow")));
+  const before = await width();
+  const grip = await splitter.boundingBox();
+  await page.mouse.move(grip.x + 3, grip.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(grip.x - 197, grip.y + 10, { steps: 12 });
+  await page.mouse.up();
+  assert.equal(await width(), before + 200);
+  await page.setViewportSize({ width: 380, height: 780 });
+  await page.waitForFunction(() => {
+    const panel = document.querySelector(".file-explorer-panel");
+    const divider = panel.querySelector('[role="separator"]');
+    return Number(divider.getAttribute("aria-valuemax")) === panel.clientWidth && divider.getBoundingClientRect().x > 0;
+  });
+  assert.ok(await width() < 380, "a saved wide tree must not hide the preview on a narrower panel");
+  await page.setViewportSize({ width: 1180, height: 780 });
+  await page.waitForFunction(w => Number(document.querySelector(".file-preview-divider").getAttribute("aria-valuenow")) === w, before + 200);
+  await splitter.press("ArrowRight");
+  assert.equal(await width(), before + 176);
+  await splitter.dblclick();
+  assert.equal(await width(), before);
+  await hold("A", "workspace_reveal_path");
+  const reveal = page.getByRole("button", { name: "打开所在目录" });
+  await reveal.click();
+  await pending("A", "workspace_reveal_path");
+  assert.equal(await reveal.isDisabled(), true);
+  assert.equal(await reveal.getAttribute("aria-busy"), "true");
+  await row("b.txt").click();
+  await release("A", "workspace_reveal_path", "old file denied");
+  await unhold("A", "workspace_reveal_path");
+  await page.locator(".file-preview-code").getByText("B original").waitFor();
+  assert.equal(await page.getByText("old file denied").count(), 0);
+  await row("a.txt").click();
+  await hold("A", "workspace_open_path");
+  await page.getByRole("button", { name: "使用系统应用打开" }).click();
+  await pending("A", "workspace_open_path");
+  await release("A", "workspace_open_path", "viewer unavailable");
+  await unhold("A", "workspace_open_path");
+  await page.getByRole("alert").filter({ hasText: "viewer unavailable" }).waitFor();
+  await page.locator(".file-preview-code").getByText("A original").waitFor();
+  await row("b.txt").click();
+  await row("a.txt").click();
   // Independent browser failures stay visible without replacing a valid preview.
   await hold("A", "workspace_list_directory");
   await row("folder").click(); await pending("A", "workspace_list_directory");
@@ -34,6 +78,12 @@ try {
   await unhold("A", "workspace_search_files");
   await page.getByPlaceholder("筛选文件…").fill("recovered"); await row("recovered.txt").waitFor();
   assert.equal(await page.getByRole("alert").count(), 0);
+  await page.getByPlaceholder("筛选文件…").fill("folder");
+  await page.locator(".file-search-result").filter({ hasText: "folder" }).click();
+  await row("nested.txt").waitFor();
+  assert.equal(await page.getByPlaceholder("筛选文件…").inputValue(), "");
+  assert.equal(await row("folder").getAttribute("aria-expanded"), "true");
+  assert.ok(await row("folder").evaluate(node => node === document.activeElement));
   await page.getByPlaceholder("筛选文件…").fill("");
   await row("a.txt").click();
   await page.getByRole("button", { name: "文件预览设置" }).click();
@@ -144,6 +194,37 @@ try {
   await page.screenshot({ path: "output/playwright/file-explorer-conflict.png", fullPage: true });
   assert.deepEqual(runtimeErrors, []);
   await page.screenshot({ path: "output/playwright/file-explorer-editing.png", fullPage: true });
+
+  // Off-screen rows stay selectable, including a very wide line and the final newline.
+  await page.goto(new URL("/tests/fixtures/file-explorer-editing-ui.html", baseUrl).href);
+  await page.evaluate(() => {
+    const lines = Array.from({length: 8000}, (_, i) => "第 " + i + " 行\t保留尾部空格 😀  ");
+    lines[1] = lines[2] = lines[63] = lines[64] = "";
+    lines[4499] = "const wide = '" + "测试数据".repeat(1000) + "';";
+    window.fileExplorerMock.files.set("A/a.txt", lines.join("\r\n") + "\r\n\r\n");
+  });
+  await row("a.txt").click();
+  await page.getByRole("button", { name: "启用预览", exact: true }).click();
+  const source = page.locator(".file-preview-code pre");
+  await source.locator('[data-source-line="1"]').waitFor();
+  const copyPreview = () => source.evaluate(pre => {
+    const selection = window.getSelection();
+    selection.selectAllChildren(pre);
+    const value = selection.toString();
+    selection.removeAllRanges();
+    return value === window.fileExplorerMock.files.get("A/a.txt").replaceAll("\r\n", "\n");
+  });
+  assert.equal(await copyPreview(), true, "Select all includes spaces, tabs, non-BMP characters and empty lines");
+  await source.evaluate(pre => { pre.scrollTop = pre.scrollHeight * .56; });
+  const wide = source.locator('[data-source-line="4500"]');
+  await wide.waitFor();
+  assert.equal(await source.evaluate(pre => {
+    pre.scrollLeft = pre.scrollWidth;
+    return pre.scrollLeft > 1000;
+  }), true, "a previously off-screen long line is horizontally scrollable");
+  await source.evaluate(pre => { pre.scrollTop = pre.scrollHeight; pre.scrollLeft = 0; });
+  await source.locator('[data-source-line="8002"]').waitFor();
+  assert.equal(await copyPreview(), true, "Expanding more source rows preserves the selected text");
 
   // The file panel shares the chat parser while resolving document links within the workspace.
   const badge = "https://example.test/badge.png";

@@ -48,6 +48,7 @@ pub(super) fn suggestions(
     let by_id: std::collections::HashMap<_, _> =
         history.iter().map(|entry| (entry.id, entry)).collect();
     let mut batches: Vec<(Uuid, Uuid, String, BTreeSet<_>, Vec<Sample>)> = Vec::new();
+    let mut rounds = manager.bot_round_reader();
     for entry in history.iter().rev().take(70).rev() {
         let origin = match entry.reply_to {
             None => entry,
@@ -75,7 +76,7 @@ pub(super) fn suggestions(
             if !checked.insert(run.bot_id) {
                 continue;
             }
-            let Some(round) = manager.bot_round_snapshot(&run.thread_id, &run.id.to_string())?
+            let Some(round) = rounds.snapshot(&run.thread_id, &run.id.to_string())?
             else {
                 continue;
             };

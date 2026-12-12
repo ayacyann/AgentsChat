@@ -27,8 +27,8 @@ import {
   Robot,
   X,
 } from "@phosphor-icons/react";
-import { invoke, isTauri } from "@tauri-apps/api/core";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { invoke } from "@tauri-apps/api/core";
+import { useClipboardCopy } from "../hooks/useClipboardCopy";
 import {
   BOT_AGENT_NAMES,
   botsClient,
@@ -49,6 +49,8 @@ import { nativeRoundtableClient } from "../roundtableClient";
 import { roundtableTitle, supportsReadOnlyParallel, type RoundtableAttachment, type RoundtableMessageLocation, type RoundtableSkillDraft } from "../roundtableModel";
 import type { RoundtableEvidenceSelection } from "../roundtableStorage";
 import { useRoundtableText } from "../roundtableText";
+import { DeferredRows } from "./ui/DeferredRows";
+import { keepIfUnchanged, pollWhileVisible } from "../stablePollState";
 import { useChatVoiceInput } from "../useChatVoiceInput";
 import type { Project } from "../types";
 import { BotAvatar, BotDrawer, BotGroupForm, BotMemoryPanel, BotProfileForm, newBotGroupDraft, newBotProfileDraft } from "./BotConfiguration";
@@ -139,69 +141,29 @@ function statusTone(status: string) {
   return "neutral";
 }
 
-async function copyBotText(text: string): Promise<boolean> {
-  if (isTauri()) {
-    try {
-      await writeText(text);
-      return true;
-    } catch {
-      // Fall through to browser clipboard API.
-    }
-  }
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to textarea fallback.
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 function BotCopyButton({ text, size = 14 }: { text: string; size?: number }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number>();
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
-  const handleCopy = () => {
-    void copyBotText(text).then(ok => {
-      if (!ok) return;
-      setCopied(true);
-      window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-    });
-  };
-  const label = copied ? "已复制" : "复制";
+  const { copy, pending, copied, failed } = useClipboardCopy();
+  const label = pending ? "正在复制…" : failed ? "无法复制到剪贴板" : copied ? "已复制" : "复制";
   return (
     <button
       type="button"
       className={`bot-action-btn bot-icon-action${copied ? " is-copied" : ""}`}
       aria-label={label}
       data-tooltip={label}
-      onClick={handleCopy}
+      disabled={!!pending} aria-busy={pending ? true : undefined}
+      onClick={() => void copy(text)}
     >
       {copied ? <Check size={size} weight="bold" aria-hidden="true" /> : <Copy size={size} aria-hidden="true" />}
     </button>
   );
 }
 
+const turnTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+
 function formatTurnTime(timestamp: number) {
   const date = new Date(timestamp);
   const now = new Date();
-  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const time = turnTime.format(date);
   const sameDay = date.getFullYear() === now.getFullYear()
     && date.getMonth() === now.getMonth()
     && date.getDate() === now.getDate();
@@ -219,7 +181,7 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
   run: BotRun; group: BotProfile[]; isGroup: boolean; directory?: string; onOpenFile?: RoundtableOpenFile;
   lead?: string;
   message: BotMessage;
-  onChange: (retry: boolean, assignee?: string) => void;
+  onChange: (retry: boolean, assignee?: string) => Promise<void>;
   onEvidence: (source: RoundtableEvidenceSelection) => void;
   onMemory: (memory: BotMemory) => void;
   onSkill: (source: SkillDraftSource) => void;
@@ -229,6 +191,13 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
 }) {
   const t = useRoundtableText();
   const body = useRef<HTMLDivElement>(null);
+  const [changing, setChanging] = useState(false);
+  const change = async (retry: boolean, assignee?: string) => {
+    if (changing) return;
+    setChanging(true);
+    try { await onChange(retry, assignee); }
+    finally { setChanging(false); }
+  };
   const profile = group.find(item => item.id === run.botId);
   const status = runStatus(run);
   const tone = statusTone(status);
@@ -252,8 +221,9 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
         <strong>{run.botName}</strong>
         <span className="bot-plan-hint">按成员职责规划子任务 · {status}</span>
         {active && (
-          <button type="button" className="bot-action-btn bot-action-danger" onClick={() => onChange(false)}>
-            停止
+          <button type="button" className="bot-action-btn bot-action-danger" aria-label="停止"
+            disabled={changing} aria-busy={changing || undefined} onClick={() => void change(false)}>
+            {changing ? "正在停止…" : "停止"}
           </button>
         )}
       </article>
@@ -378,21 +348,24 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
             </button>
           )}
           {active && (
-            <button type="button" className="bot-action-btn bot-action-danger" onClick={() => onChange(false)}>
-              <Stop size={12} aria-hidden="true" /> 停止
+            <button type="button" className="bot-action-btn bot-action-danger" aria-label="停止"
+              disabled={changing} aria-busy={changing || undefined} onClick={() => void change(false)}>
+              <Stop size={12} aria-hidden="true" /> {changing ? "正在停止…" : "停止"}
             </button>
           )}
           {retryable && (
-            <button type="button" className="bot-action-btn bot-action-chip" onClick={() => onChange(true)}>
-              <ArrowClockwise size={12} aria-hidden="true" /> 重试
+            <button type="button" className="bot-action-btn bot-action-chip" aria-label="重试"
+              disabled={changing} aria-busy={changing || undefined} onClick={() => void change(true)}>
+              <ArrowClockwise size={12} aria-hidden="true" /> {changing ? "处理中…" : "重试"}
             </button>
           )}
           {retryable && group.length > 1 && (
             <select
               aria-label="改派成员"
+              disabled={changing}
               value=""
               onChange={event => {
-                if (event.target.value) onChange(true, event.target.value);
+                if (event.target.value) void change(true, event.target.value);
               }}
             >
               <option value="">改派给…</option>
@@ -441,10 +414,13 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   const [showMembers, setShowMembers] = useState(false);
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
   const [skill, setSkill] = useState("");
-  const [composerBusy, setComposerBusy] = useState(false);
-  const submitting = useRef(false);
+  const conversationRevision = useRef(0);
+  const submitting = useRef(new Set<string>());
+  const [pendingSends, setPendingSends] = useState<ReadonlySet<string>>(new Set());
+  const composerBusy = !!scope && pendingSends.has(scope.kind + ":" + scope.id);
   const [error, setError] = useState("");
   const timeline = useRef<HTMLDivElement>(null);
+  const followConversation = useRef(true);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const composerMenusRef = useRef<HTMLDivElement>(null);
   const [draftDescription, setDraftDescription] = useState("");
@@ -473,61 +449,56 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   }, [startOnCreate, scope, data]);
 
   useEffect(() => {
-    if (!scope) return;
+    if (!active || !scope) return;
     let alive = true;
-    let timer: number | undefined;
-    const poll = async () => {
+    const stop = pollWhileVisible(async () => {
       try {
         const result = await botsClient.load(scope);
-        if (alive) { setMessages(result); setConversationReady(true); }
+        if (alive) { setMessages(previous => keepIfUnchanged(previous, result)); setConversationReady(true); }
       } catch (reason) {
         if (alive) { fail(reason); setConversationReady(true); }
-      } finally {
-        if (alive) timer = window.setTimeout(() => void poll(), 1100);
       }
-    };
-    void poll();
-    return () => { alive = false; window.clearTimeout(timer); };
-  }, [scope, refreshToken]);
+    }, 1100);
+    return () => { alive = false; stop(); };
+  }, [active, scope, refreshToken]);
 
-  const completedRuns = messages.reduce(
+  const completedRuns = useMemo(() => messages.reduce(
     (count, message) => count + message.runs.filter(run => !run.planOnly && run.round?.status === "completed").length,
     0,
-  );
+  ), [messages]);
 
   useEffect(() => {
-    if (!scope) return;
-    let active = true;
-    void botsClient.suggestions(scope).then(items => { if (active) setSuggestionsCount(items?.length ?? 0); }).catch(() => {});
-    return () => { active = false; };
+    if (!scope || !active) return;
+    let live = true;
+    void botsClient.suggestions(scope).then(items => { if (live) setSuggestionsCount(items?.length ?? 0); }).catch(() => {});
+    return () => { live = false; };
   }, [scope, active, completedRuns, drawer?.kind === "memory"]);
 
   useEffect(() => {
     if (!active) return;
     let live = true;
-    let timer: number | undefined;
-    const poll = async () => {
+    const stop = pollWhileVisible(async () => {
       try {
         const result = await botsClient.inbox();
-        if (live && result) { setInboxState(result); setInboxError(""); }
+        if (live && result) { setInboxState(previous => keepIfUnchanged(previous, result)); setInboxError(""); }
       } catch (reason) {
         if (live) setInboxError(String(reason));
-      } finally {
-        if (live) timer = window.setTimeout(() => void poll(), drawer?.kind === "inbox" ? 2500 : 8000);
       }
-    };
-    void poll();
-    return () => { live = false; window.clearTimeout(timer); };
+    }, drawer?.kind === "inbox" ? 2500 : 8000);
+    return () => { live = false; stop(); };
   }, [active, drawer?.kind, refreshToken, messages.length, completedRuns]);
 
-  useEffect(() => {
-    if (timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
-  }, [scope, messages.length]);
+  useLayoutEffect(() => {
+    if (active && timeline.current && followConversation.current) {
+      timeline.current.scrollTop = timeline.current.scrollHeight;
+    }
+  }, [active, scope, messages]);
 
   useEffect(() => {
     if (!jump || !messages.some(message => message.id === jump)) return;
     const targetEl = document.getElementById(`bot-message-${jump}`);
     if (targetEl) {
+      followConversation.current = false;
       targetEl.scrollIntoView({ block: "center" });
       targetEl.classList.add("bot-message-flash");
     }
@@ -626,6 +597,8 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
 
   const choose = (next: BotScope, target?: BotTarget) => {
     voice.cancel();
+    ++conversationRevision.current;
+    followConversation.current = true;
     setScope(next);
     setMessages([]);
     setConversationReady(false);
@@ -657,19 +630,38 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
     draft: newBotGroupDraft(data?.settings, initialDirectory ?? projects[0]?.path),
   });
 
-  const send = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!scope || !canAttach || !hasMessage || parallelBlocked || attachmentInput.pending || submitting.current || voice.phase) return;
-    submitting.current = true;
-    setComposerBusy(true);
+  const submit = async (input: Parameters<typeof botsClient.send>[0], accepted: () => void) => {
+    const key = input.scope.kind + ":" + input.scope.id;
+    if (submitting.current.has(key)) return;
+    const revision = conversationRevision.current;
+    submitting.current.add(key);
+    setPendingSends(new Set(submitting.current));
     setError("");
     try {
-      await botsClient.send({
-        id: crypto.randomUUID(), scope, text, recipients, replyTo: replyTo?.id, skill: skill || undefined, reportBack,
-        ...(parallel && { parallel: true }),
-        ...(attachments.length > 0 && { attachments: attachments.map(file => file.path) }),
-      });
-      setText("");
+      await botsClient.send(input);
+      if (revision === conversationRevision.current) {
+        followConversation.current = true;
+        accepted();
+        refreshConversation();
+      }
+      void refreshWorkspace().catch(fail);
+    } catch (reason) {
+      fail(revision === conversationRevision.current ? reason : `${targetName ?? key} · ${String(reason)}`);
+    } finally {
+      submitting.current.delete(key);
+      setPendingSends(new Set(submitting.current));
+    }
+  };
+
+  const send = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!scope || !canAttach || !hasMessage || parallelBlocked || attachmentInput.pending || voice.phase) return;
+    await submit({
+      id: crypto.randomUUID(), scope, text, recipients, replyTo: replyTo?.id, skill: skill || undefined, reportBack,
+      ...(parallel && { parallel: true }),
+      ...(attachments.length > 0 && { attachments: attachments.map(file => file.path) }),
+    }, () => {
+      setText(current => current === text ? "" : current);
       setAttachments([]);
       setShowAddMenu(false);
       setRecipients([]);
@@ -678,14 +670,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
       setShowMembers(false);
       setShowSkillsMenu(false);
       setReportBack(false);
-      refreshConversation();
-      void refreshWorkspace().catch(fail);
-    } catch (reason) {
-      fail(reason);
-    } finally {
-      submitting.current = false;
-      setComposerBusy(false);
-    }
+    });
   };
 
   const generateDraftFromDesc = () => {
@@ -702,31 +687,18 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   };
 
   const submitEditedMessage = async (nextText: string, original: BotMessage) => {
-    if (!scope || !nextText.trim() || submitting.current || group?.archived || !directory || voice.phase) return;
-    submitting.current = true;
-    setComposerBusy(true);
-    setError("");
-    try {
-      await botsClient.send({
-        id: crypto.randomUUID(),
-        scope,
-        text: nextText,
-        attachments: original.attachments,
-        recipients: original.parallel ? original.runs.filter(run => !run.supersedes).map(run => run.botId) : recipients,
-        ...(original.parallel
-          ? { parallel: true, replyTo: original.replyTo ?? undefined }
-          : { skill: skill || undefined }),
-        reportBack: false,
-      });
-      setEditingMessageId(undefined);
-      refreshConversation();
-      void refreshWorkspace().catch(fail);
-    } catch (reason) {
-      fail(reason);
-    } finally {
-      submitting.current = false;
-      setComposerBusy(false);
-    }
+    if (!scope || !nextText.trim() || composerBusy || group?.archived || !directory || voice.phase) return;
+    await submit({
+      id: crypto.randomUUID(),
+      scope,
+      text: nextText,
+      attachments: original.attachments,
+      recipients: original.parallel ? original.runs.filter(run => !run.supersedes).map(run => run.botId) : recipients,
+      ...(original.parallel
+        ? { parallel: true, replyTo: original.replyTo ?? undefined }
+        : { skill: skill || undefined }),
+      reportBack: false,
+    }, () => setEditingMessageId(current => current === original.id ? undefined : current));
   };
 
   const activeGroups = (data?.groups ?? []).filter(item => item.id && !item.archived);
@@ -1017,7 +989,10 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
               </header>
             </div>
 
-            <div className="bots-timeline" ref={timeline}>
+            <div className="bots-timeline" ref={timeline} onScroll={event => {
+              const node = event.currentTarget;
+              followConversation.current = node.scrollHeight - node.scrollTop - node.clientHeight < 65;
+            }}>
               {!conversationReady && <p className="bot-empty-message">正在读取会话…</p>}
               {conversationReady && !messages.length && (
                 <div className="bot-empty-message">
@@ -1027,7 +1002,11 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                 </div>
               )}
 
-              {messages.map((message, index) => {
+              <DeferredRows key={scope && scope.kind + ":" + scope.id} items={messages}
+                scrollParent=".bots-timeline" batchSize={8} estimatedHeight={270} newestLast
+                reveal={message => message.id === jump || message.id === editingMessageId
+                  || message.runs.some(run => run.round?.status === "running" || run.round?.status === "queued")}>
+              {(message, index) => {
                 const prev = index > 0 ? messages[index - 1] : undefined;
                 const showTime = !prev || message.createdAt - prev.createdAt > 5 * 60 * 1000;
 
@@ -1098,8 +1077,13 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                             lead={members.find(item => item.id === group?.lead)?.name}
                             directory={directory}
                             onOpenFile={onOpenFile}
-                            onChange={(retry, assignee) => {
-                              if (scope) void botsClient.changeRun(scope, run.id, retry, assignee).then(refreshConversation).catch(fail);
+                            onChange={async (retry, assignee) => {
+                              if (!scope) return;
+                              const revision = conversationRevision.current;
+                              try {
+                                await botsClient.changeRun(scope, run.id, retry, assignee);
+                                if (revision === conversationRevision.current) refreshConversation();
+                              } catch (reason) { fail(reason); }
                             }}
                             onEvidence={source => setDrawer({ kind: "evidence", source })}
                             onSkill={source => { setLearning(undefined); setSkillSource(source); }}
@@ -1146,7 +1130,8 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                     )} />}
                   </section>
                 );
-              })}
+              }}
+              </DeferredRows>
               {scope && <BotConnectorReceipts key={scope.id} scope={scope} jobs={connectorJobs.filter(job =>
                 !messages.some(message => message.runs.some(run =>
                   run.threadId === job.source.threadId && run.round?.id === job.source.roundId)),
@@ -1406,6 +1391,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                       type="submit"
                       className="bots-composer-send"
                       aria-label="发送"
+                      aria-busy={composerBusy || undefined}
                       title="发送（Enter）"
                       disabled={!canAttach || parallelBlocked || attachmentInput.pending || !!voice.phase || !hasMessage}
                     >

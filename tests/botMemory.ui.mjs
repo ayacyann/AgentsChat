@@ -16,8 +16,10 @@ try {
   await workspace.getByLabel("名称", { exact: true }).fill("发布检查 Bot");
   await workspace.getByLabel("职责", { exact: true }).fill("检查发布");
   await workspace.getByRole("button", { name: "保存 Bot", exact: true }).click();
-  await workspace.getByRole("navigation", { name: "会话工具" }).getByRole("button", { name: "记忆", exact: true }).click();
-  const drawer = workspace.getByRole("complementary", { name: "Bot 私有记忆" });
+  await workspace.getByRole("button", { name: "Bots 设置", exact: true }).click();
+  await page.getByRole("button", { name: "管理 发布检查 Bot", exact: true }).click();
+  const drawer = page.getByRole("region", { name: "管理 Bot 或群聊" });
+  await drawer.getByRole("button", { name: "记忆", exact: true }).click();
   await drawer.getByRole("button", { name: "添加记忆", exact: true }).click();
   await drawer.getByLabel("标题", { exact: true }).fill("人工约定");
   await drawer.getByLabel("内容", { exact: true }).fill("CSV 表头必须保持原始列顺序");
@@ -36,9 +38,16 @@ try {
   await drawer.getByText("添加记忆 · 后台回顾").waitFor();
   await drawer.getByRole("button", { name: "采纳建议" }).click();
   await drawer.getByText("添加记忆 · 后台回顾").waitFor({ state: "hidden" });
+  await drawer.getByRole("tab", { name: /全部记忆.*2/ }).click();
   await drawer.getByText("发布留档", { exact: true }).waitFor();
   await drawer.getByText("人工约定", { exact: true }).waitFor();
-  await workspace.getByRole("complementary", { name: "当前会话上下文速览" }).getByText("Bot 私有记忆（2）", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+  await workspace.getByRole("button", { name: "切换右侧上下文速览" }).click();
+  const glance = workspace.getByRole("complementary", { name: "当前会话上下文速览" });
+  await glance.getByText("Bot 私有记忆", { exact: true }).waitFor();
+  await glance.getByText("发布留档", { exact: true }).waitFor();
+  await glance.getByText("人工约定", { exact: true }).waitFor();
+  assert.equal(await glance.locator(".bots-glance-mem-item").count(), 2);
   assert.deepEqual(errors, []);
   console.log("PASS: Bot memory content search, review settings, review proposal and approval");
 } finally { await browser.close(); }

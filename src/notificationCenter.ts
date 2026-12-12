@@ -71,7 +71,7 @@ export async function deliverDesktopNotice(
     category: notice.category ?? "general",
     createdAt: Date.now(),
     url: notice.url,
-  });
+  }, false);
   try {
     const windows = /Windows/i.test(navigator.userAgent);
     if (windows) {

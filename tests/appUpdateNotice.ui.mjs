@@ -30,7 +30,20 @@ try {
   assert.equal(await manual.notice.getByRole("button", { name: "发布页", exact: true }).count(), 0);
   assert.equal(await manual.notice.getByRole("button", { name: "更新", exact: true }).count(), 0);
   assert.equal(await manual.notice.getByText("在浏览器下载安装包后，手动安装更新。", { exact: true }).isVisible(), true);
+  await manual.page.evaluate(() => {
+    const mock = window.appSessionMock;
+    const invoke = mock.invoke.bind(mock);
+    mock.invoke = async (command, args) => {
+      if (command === "plugin:opener|open_url") {
+        await new Promise(resolve => { window.finishOpening = resolve; });
+      }
+      return invoke(command, args);
+    };
+  });
   await manual.notice.getByRole("button", { name: "手动下载安装包", exact: true }).click();
+  await manual.notice.getByRole("progressbar", { name: "正在打开…" }).waitFor();
+  assert.equal(await manual.notice.getByRole("button").count(), 0);
+  await manual.page.evaluate(() => window.finishOpening());
   await manual.notice.waitFor({ state: "detached" });
   assert.deepEqual(await requests(manual.page), { opens: [installer], downloads: [], installs: [] });
   await manual.page.close();
@@ -51,6 +64,33 @@ try {
   await signed.notice.getByRole("button", { name: "重启安装", exact: true }).waitFor();
   assert.deepEqual(await requests(signed.page), { opens: [], downloads: ["0.1.2-beta.1"], installs: ["0.1.2-beta.1"] });
   await signed.page.close();
+
+  const retry = await openNotice({});
+  await retry.notice.getByRole("button", { name: "更新", exact: true }).click();
+  await retry.notice.getByRole("progressbar", { name: "下载中" }).waitFor();
+  await retry.page.evaluate(() => {
+    const mock = window.appSessionMock;
+    mock.updateNotice.fail = true;
+    mock.updateNotice.finish();
+    const original = mock.invoke.bind(mock);
+    mock.invoke = async (command, args) => {
+      if (command === "app_check_update") {
+        await new Promise(resolve => { window.finishCheck = resolve; });
+      }
+      return original(command, args);
+    };
+  });
+  await retry.notice.getByRole("button", { name: "重试", exact: true }).click();
+  await retry.notice.getByRole("progressbar", { name: "正在检查 CrewVela 更新…" }).waitFor();
+  assert.equal(await retry.notice.getByRole("button").count(), 0, "do not offer another install while rechecking");
+  assert.deepEqual((await requests(retry.page)).downloads, ["0.1.2-beta.1"]);
+  await retry.page.evaluate(() => window.finishCheck());
+  await retry.notice.getByRole("progressbar", { name: "下载中" }).waitFor();
+  await retry.page.evaluate(() => window.appSessionMock.updateNotice.finish());
+  await retry.notice.getByRole("button", { name: "手动下载安装包" }).click();
+  await retry.notice.waitFor({ state: "detached" });
+  assert.deepEqual(await requests(retry.page), { opens: [installer], downloads: ["0.1.2-beta.1", "0.1.2-beta.1"], installs: [] });
+  await retry.page.close();
 
   const invalid = await openNotice({ "manual-only": "1", "invalid-installer": "1" });
   await invalid.notice.waitFor({ state: "detached" });

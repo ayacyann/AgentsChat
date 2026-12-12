@@ -9,18 +9,28 @@ export interface ModalStackEntry {
 
 const stack: ModalStackEntry[] = [];
 let nextModalId = 1;
+const visibilityListeners = new Set<(open: boolean) => void>();
+
+/** Native child views sit above CSS overlays, so they need the edge immediately. */
+export function subscribeModalVisibility(listener: (open: boolean) => void): () => void {
+  visibilityListeners.add(listener);
+  return () => { visibilityListeners.delete(listener); };
+}
 
 /** Push a new modal; returns its id. The newest id is the stack top. */
 export function pushModal(): number {
   const id = nextModalId++;
   stack.push({ id });
+  if (stack.length === 1) for (const listener of visibilityListeners) listener(true);
   return id;
 }
 
 /** Remove a modal by id (no-op if absent, e.g. already unmounted). */
 export function removeModal(id: number): void {
   const index = stack.findIndex((entry) => entry.id === id);
-  if (index >= 0) stack.splice(index, 1);
+  if (index < 0) return;
+  stack.splice(index, 1);
+  if (!stack.length) for (const listener of visibilityListeners) listener(false);
 }
 
 /** Only the stack-top modal may respond to Escape. */

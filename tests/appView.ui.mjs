@@ -46,7 +46,7 @@ try {
     window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:(_event,id)=>callbacks.delete(id)};
   });
   await page.goto(`${base}/?ui-preview=1`);
-  await page.getByRole("button",{name:"独立会话与终端",exact:true}).click();
+  await page.getByRole("button",{name:"总览",exact:true}).click();
   let menu=await openView(page);
   assert.deepEqual(await menu.getByRole("menuitem").allTextContents(),["全屏"]);
   assert.equal(await menu.getByRole("menuitemcheckbox").count(),0);
@@ -128,7 +128,7 @@ try {
 
  const empty=await browser.newPage({viewport:{width:1000,height:720}});
  await empty.goto(`${base}/?ui-preview=1&sessions=empty`);
- await empty.getByRole("button",{name:"独立会话与终端",exact:true}).click();
+ await empty.getByRole("button",{name:"总览",exact:true}).click();
  let emptyMenu=await openView(empty);assert.deepEqual(await emptyMenu.getByRole("menuitem").allTextContents(),["全屏"]);
  await empty.keyboard.press("Escape");await empty.keyboard.press("Escape");
  // Browser preview uses the real browser fullscreen API rather than CSS maximization.

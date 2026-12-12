@@ -36,6 +36,7 @@ try {
         if (command === "browser_panel_set_visible") { if (window.__qaViews[id]) window.__qaViews[id].visible = args.visible; return; }
         if (command === "browser_panel_navigate") { window.__qaViews[id].url = args.url; return; }
         if (command === "browser_panel_history") return;
+        if (command === "plugin:opener|open_url") return;
         throw new Error(`Unexpected IPC ${command}`);
       },
     };
@@ -55,9 +56,28 @@ try {
   await input("a").fill("discard this draft");
   await input("a").press("Escape");
   assert.equal(await input("a").inputValue(), "https://example.com/a");
+  const toolbar = page.locator('[data-id="a"]');
+  for (const name of ["后退", "前进", "刷新", "在系统浏览器打开"]) {
+    await toolbar.getByRole("button", { name, exact: true }).click();
+  }
+  assert.deepEqual(await page.evaluate(() => window.__qaCalls.filter(c => c.command === "browser_panel_history")
+    .map(c => [c.args.panelId, c.args.action])), [["a", "back"], ["a", "forward"], ["a", "reload"]]);
+  assert.equal(await page.evaluate(() => window.__qaCalls.find(c => c.command === "plugin:opener|open_url")?.args.url),
+    "https://example.com/a", "opening externally uses the last confirmed address");
   await page.evaluate(() => window.__qaRender("b"));
   await navigate("b", "https://example.com/b");
   await page.waitForFunction(() => window.__qaViews.a.visible === false && window.__qaViews.b.visible === true);
+  const visible = await page.evaluate(async () => {
+    const modal = await import('/src/components/ui/modalStack.ts');
+    const first = modal.pushModal(), states = [window.__qaViews.b.visible];
+    const second = modal.pushModal();
+    modal.removeModal(second);
+    states.push(window.__qaViews.b.visible);
+    modal.removeModal(first);
+    states.push(window.__qaViews.b.visible, window.__qaViews.a.visible);
+    return states;
+  });
+  assert.deepEqual(visible, [false, false, true, false], "nested dialogs synchronously hide only the active native panel");
   await page.evaluate(() => window.__qaEmit("browser-panel-navigated", { panelId: "a", url: "https://example.com/a/next" }));
   assert.equal(await input("b").inputValue(), "https://example.com/b", "foreign navigation must not overwrite b");
   await page.evaluate(() => window.__qaRender("a"));
@@ -66,6 +86,8 @@ try {
   await input("c").fill("https://example.com/c");
   await input("c").press("Enter");
   await page.waitForFunction(() => typeof window.__qaRelease === "function");
+  assert.equal(await page.locator('[data-id="c"]').getByRole("button", { name: "刷新", exact: true }).isEnabled(), false,
+    "an opening panel must not offer navigation that would silently do nothing");
   await page.evaluate(() => window.__qaRender("b", ["c"]));
   await page.waitForFunction(() => !document.querySelector('[data-id="c"]'));
   await page.evaluate(() => { window.__qaHold = null; window.__qaRelease(); });
