@@ -1,6 +1,11 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type SetStateAction } from "react";
 import {
   ArrowLeft,
+  Clock,
+  FileText,
+  ListChecks,
+  PaperPlaneRight,
+  XCircle,
   At,
   BookmarkSimple,
   CaretRight,
@@ -60,7 +65,13 @@ import { useChatAttachmentInput } from "../useChatAttachmentInput";
 import { BotInbox, needsBotAttention } from "./BotInbox";
 import { BotMemorySource } from "./BotMemorySource";
 import { BotLearningSuggestions } from "./BotLearningSuggestions";
-import { BotGithub } from "./BotRoutines";
+import { BotGithub, BotRoutineReview } from "./BotRoutines";
+import { BotGroupTasks } from "./BotGroupTasks";
+import { BotMessageSearch } from "./BotMessageSearch";
+import { BotTaskTemplates } from "./BotTaskTemplates";
+import { BotReports } from "./BotReports";
+import type { BotReportTarget } from "../botReports";
+import { BotFeatureDrawer, BotReportStrip, MissedRoutinesLink, useBotOverview } from "./BotWorkspaceTools";
 import { BotCliConnectors, BotConnectorReceipts, useBotConnectorJobs } from "./BotCliConnectors";
 import { BotConversationCard, priorBotArtifacts } from "./BotConversationCards";
 import { InlineMessageEditor } from "./InlineMessageEditor";
@@ -68,15 +79,7 @@ import { RoundtableEvidence, type RoundtableOpenFile } from "./RoundtableEvidenc
 import { RoundtableSkillDraftDialog, type SkillDraftSource } from "./RoundtableSkillDraftDialog";
 import { ApprovalCard, ReplyMarkdown } from "./RoundtableTimeline";
 import "../styles/bots.css";
-
-function EnterSendIcon() {
-  return (
-    <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M13.5 4.25v4.25a2.5 2.5 0 0 1-2.5 2.5H4.5" />
-      <path d="M7.5 8 4.5 11l3 3" />
-    </svg>
-  );
-}
+import "../styles/bot-workspace-tools.css";
 
 function HandoffMemberIcon() {
   return (
@@ -90,12 +93,16 @@ function HandoffMemberIcon() {
 }
 
 type Drawer =
+  | { kind: "search"; query: string }
+  | { kind: "reports" }
+  | { kind: "templates"; source?: BotMessage }
+  | { kind: "routines"; id?: string }
   | { kind: "new" }
   | { kind: "profile"; draft: BotProfile }
   | { kind: "group"; draft: BotGroup }
   | { kind: "memory"; initial?: BotMemory }
   | { kind: "inbox" }
-  | { kind: "github"; comment?: string }
+  | { kind: "github"; comment?: string; writeId?: string }
   | { kind: "connector"; connector: BotConnectorKind }
   | { kind: "source"; source: RoundtableMessageLocation }
   | { kind: "evidence"; source: RoundtableEvidenceSelection };
@@ -177,7 +184,7 @@ function formatTurnTime(timestamp: number) {
   return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
 }
 
-function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, onChange, onEvidence, onMemory, onSkill, onHandoff, onGithubComment, onFollowUp }: {
+function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, onChange, onEvidence, onMemory, onSkill, onHandoff, onGithubComment, onFollowUp, onExecution }: {
   run: BotRun; group: BotProfile[]; isGroup: boolean; directory?: string; onOpenFile?: RoundtableOpenFile;
   lead?: string;
   message: BotMessage;
@@ -188,6 +195,7 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
   onHandoff?: () => void;
   onFollowUp: () => void;
   onGithubComment: (text: string) => void;
+  onExecution?: () => void;
 }) {
   const t = useRoundtableText();
   const body = useRef<HTMLDivElement>(null);
@@ -204,10 +212,17 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
   const round = run.round;
   const step = round?.steps[0];
   const text = run.planOnly ? null : step?.text || "";
+  const failure = run.error || step?.error;
+  // A runner sometimes repeats the failure in the first sentence of its reply.
+  const prefix = failure && text ? text.indexOf(failure) : -1;
+  const split = failure && text && prefix >= 0 && prefix <= 32
+    && (prefix === 0 || /^[\p{L}\d ]+[，：:]\s*$/u.test(text.slice(0, prefix))) ? prefix + failure.length : 0;
+  const errorMessage = split ? text?.slice(0, split) : failure;
+  const replyText = split ? text?.slice(split).trimStart() : text;
   const preview = run.planOnly ? null : step?.progress?.preview || "";
   const source = round && step && { threadId: run.threadId, roundId: round.id, stepId: step.id };
   const retryable = !run.planOnly && ["失败", "已中断", "已取消"].includes(status) && !step?.submissionUncertain
-    && (!message.parallel || !message.runs.some(attempt => attempt.supersedes === run.id));
+    && !message.runs.some(attempt => attempt.supersedes === run.id);
   const active = ["排队中", "执行中", "等待审批", "等待回答"].includes(status);
   const waitingForUser = run.actions?.some(card =>
     (card.kind === "browser" || card.kind === "connector") && (card.phase === "pending" || card.phase === "taken"));
@@ -243,8 +258,9 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
     <article className="bot-run" data-status={status} data-tone={tone} data-pinned-actions={pinActions || undefined}>
       {showSender && (
         <header className="bot-run-sender">
-          <BotAvatar name={profile?.avatar} size={20} />
+          <BotAvatar name={profile?.avatar} size={isGroup ? 34 : 22} />
           <strong className="bot-run-author">{run.botName}</strong>
+          {isGroup && <time>{turnTime.format(step?.finishedAt ?? step?.startedAt ?? message.createdAt)}</time>}
           {isAttentionStatus && (
             <span className="bot-run-state" data-tone={tone}>{status}</span>
           )}
@@ -264,11 +280,15 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
         </section>
       )}
 
-      {text && (
-        <div className="bot-bubble">
-          <div className="bot-run-markdown">
-            <ReplyMarkdown text={text} t={t} bodyRef={body} directory={directory} onOpenFile={onOpenFile} />
-          </div>
+      {(text || errorMessage) && (
+        <div className={errorMessage ? "bot-bubble has-error" : "bot-bubble"}>
+          {errorMessage && <div className="bot-run-alert" role="status">
+            <XCircle size={18} weight="fill" aria-hidden="true" /><span>{errorMessage}</span>
+          </div>}
+          {replyText && <div className="bot-run-markdown">
+            <ReplyMarkdown text={replyText} t={t} bodyRef={body} directory={directory} onOpenFile={onOpenFile} />
+          </div>}
+          {errorMessage && onExecution && <button type="button" className="bot-open-execution" onClick={onExecution}>执行明细</button>}
         </div>
       )}
 
@@ -277,10 +297,6 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
           <i className="bot-running-dot" aria-hidden="true" />
           <span>{preview || (status === "排队中" ? "排队等待中…" : "正在思考…")}</span>
         </div>
-      )}
-
-      {(run.error || step?.error) && (
-        <p className="bot-bubble-error" role="status">{run.error || step?.error}</p>
       )}
 
       {source && step?.pendingApproval && (
@@ -380,6 +396,21 @@ function RunCard({ run, message, group, isGroup, lead, directory, onOpenFile, on
   );
 }
 
+type ComposerDraft = {
+  text: string;
+  attachments: RoundtableAttachment[];
+  attachmentDirectory?: string;
+  replyTo?: Pick<BotMessage, "id" | "text" | "attachments">;
+  recipients: string[];
+  parallel: boolean;
+  reportBack: boolean;
+  skill: string;
+};
+
+const emptyComposerDraft: ComposerDraft = {
+  text: "", attachments: [], recipients: [], parallel: false, reportBack: false, skill: "",
+};
+
 export function BotsWorkspace({ active = true, projects, initialDirectory, onBack, onSettings, onOpenVoiceSettings, onOpenFile, onOpenBrowser, initialTarget, startOnCreate = false }: Props) {
   const t = useRoundtableText();
   const [data, setData] = useState<BotWorkspaceData>();
@@ -392,28 +423,67 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   const [messages, setMessages] = useState<BotMessage[]>([]);
   const messagesById = useMemo(() => new Map(messages.map(message => [message.id, message])), [messages]);
   const [conversationReady, setConversationReady] = useState(false);
+  const [conversationLoaded, setConversationLoaded] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
-  const [text, setText] = useState("");
-  const [attachments, setAttachments] = useState<RoundtableAttachment[]>([]);
+  const scopeKey = scope && `${scope.kind}:${scope.id}`;
+  const activeScopeKey = useRef(scopeKey);
+  activeScopeKey.current = scopeKey;
+  const [drafts, setDrafts] = useState(() => new Map<string, ComposerDraft>());
+  const [sendErrors, setSendErrors] = useState(() => new Map<string, string>());
+  const draft = (scopeKey ? drafts.get(scopeKey) : undefined) ?? emptyComposerDraft;
+  const sendError = scopeKey && sendErrors.get(scopeKey);
+  const { text, attachments, replyTo, recipients, parallel, reportBack, skill } = draft;
+  const updateDraft = (update: (current: ComposerDraft) => ComposerDraft) => {
+    if (!scopeKey) return;
+    setDrafts(previous => {
+      const before = previous.get(scopeKey) ?? emptyComposerDraft;
+      const next = update(before);
+      if (next === before) return previous;
+      return new Map(previous).set(scopeKey, next);
+    });
+  };
+  const draftField = <Key extends keyof ComposerDraft>(key: Key, value: SetStateAction<ComposerDraft[Key]>) =>
+    updateDraft(current => {
+      const next = typeof value === "function" ? value(current[key]) : value;
+      return Object.is(next, current[key]) ? current : { ...current, [key]: next };
+    });
+  const setText = (next: SetStateAction<string>) => draftField("text", next);
+  const setRecipients = (next: SetStateAction<string[]>) => draftField("recipients", next);
+  const setParallel = (next: boolean) => draftField("parallel", next);
+  const setReportBack = (next: boolean) => draftField("reportBack", next);
+  const setSkill = (next: SetStateAction<string>) => draftField("skill", next);
+  const setReplyTo = (message?: BotMessage) => draftField("replyTo", message
+    ? { id: message.id, text: message.text, attachments: message.attachments } : undefined);
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [attachmentDialogOpen, setAttachmentDialogOpen] = useState(false);
   const [editingMessageId, setEditingMessageId] = useState<string>();
-  const [replyTo, setReplyTo] = useState<BotMessage>();
-  const [reportBack, setReportBack] = useState(false);
   const [skillSource, setSkillSource] = useState<SkillDraftSource>();
   const [learning, setLearning] = useState<{ scope: BotScope; id: string; examples: Pick<SkillDraftSource, "request" | "reply">[] }>();
   const [suggestionsCount, setSuggestionsCount] = useState(0);
   const [inboxState, setInboxState] = useState<{ tasks: BotInboxItem[]; github: GithubWrite[] }>();
   const [inboxError, setInboxError] = useState("");
-  const [showGlance, setShowGlance] = useState(false);
-  const [headerHovered, setHeaderHovered] = useState(false);
-  const headerLeaveTimer = useRef<number>();
-  const [recipients, setRecipients] = useState<string[]>([]);
-  const [parallel, setParallel] = useState(false);
+  const workspace = useRef<HTMLElement>(null);
+  const [panel, setPanel] = useState<"auto" | "closed" | "tasks" | "glance">("auto");
+  const [taskTarget, setTaskTarget] = useState<{ taskId?: string; messageId?: string; serial: number }>();
+  const [layout, setLayout] = useState<"narrow" | "regular" | "wide">("regular");
+  const [showList, setShowList] = useState(false);
+  const [jumpRun, setJumpRun] = useState<{ id: string; artifact: boolean }>();
+  const summary = useBotOverview(scope, active);
+  const showGlance = panel === "glance";
+  useLayoutEffect(() => {
+    const root = workspace.current;
+    if (!root) return;
+    const resize = (width: number) => {
+      if (width) setLayout(width < 560 ? "narrow" : width < 1130 ? "regular" : "wide");
+    };
+    resize(root.clientWidth);
+    const observer = new ResizeObserver(entries => resize(entries[0].contentRect.width));
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, []);
   const replyModeId = useId();
   const [showMembers, setShowMembers] = useState(false);
   const [showSkillsMenu, setShowSkillsMenu] = useState(false);
-  const [skill, setSkill] = useState("");
   const conversationRevision = useRef(0);
   const submitting = useRef(new Set<string>());
   const [pendingSends, setPendingSends] = useState<ReadonlySet<string>>(new Set());
@@ -454,7 +524,11 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
     const stop = pollWhileVisible(async () => {
       try {
         const result = await botsClient.load(scope);
-        if (alive) { setMessages(previous => keepIfUnchanged(previous, result)); setConversationReady(true); }
+        if (alive) {
+          setMessages(previous => keepIfUnchanged(previous, result));
+          setConversationLoaded(true);
+          setConversationReady(true);
+        }
       } catch (reason) {
         if (alive) { fail(reason); setConversationReady(true); }
       }
@@ -495,15 +569,30 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   }, [active, scope, messages]);
 
   useEffect(() => {
-    if (!jump || !messages.some(message => message.id === jump)) return;
-    const targetEl = document.getElementById(`bot-message-${jump}`);
+    if (!active || !jump || !conversationReady) return;
+    if (!messagesById.has(jump)) {
+      const timeout = window.setTimeout(() => {
+        setError("未找到对应的原消息，请刷新会话后重试");
+        setJump(undefined);
+        setJumpRun(undefined);
+      }, 3000);
+      return () => window.clearTimeout(timeout);
+    }
+    const root = document.getElementById(`bot-message-${jump}`);
+    // The run wrapper uses display: contents. Only its rendered cards can scroll or flash.
+    const run = jumpRun && root?.querySelector<HTMLElement>(`[data-bot-run="${CSS.escape(jumpRun.id)}"]`);
+    const artifact = jumpRun?.artifact && run?.querySelector<HTMLElement>('.bot-conversation-card[aria-label="Bot 产物"]');
+    const targetEl = artifact || run?.querySelector<HTMLElement>(".bot-run, .bot-plan-bar") || root;
     if (targetEl) {
       followConversation.current = false;
-      targetEl.scrollIntoView({ block: "center" });
+      const anchor = targetEl === root ? root.querySelector(".bot-user-row") ?? targetEl : targetEl;
+      anchor.scrollIntoView({ block: anchor.clientHeight > (timeline.current?.clientHeight ?? 0) ? "start" : "center" });
       targetEl.classList.add("bot-message-flash");
+      window.setTimeout(() => targetEl.classList.remove("bot-message-flash"), 1700);
     }
     setJump(undefined);
-  }, [jump, messages]);
+    setJumpRun(undefined);
+  }, [active, jump, jumpRun, conversationReady, messagesById]);
 
   useEffect(() => {
     if (!showAddMenu && !showMembers && !showSkillsMenu) return;
@@ -534,23 +623,54 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   const directory = profile?.directory || group?.directory || undefined;
   const members = group ? data?.profiles.filter(item => item.id && group.members.includes(item.id)) ?? [] : profile ? [profile] : [];
   const targetName = profile?.name ?? group?.name;
+  const showTasks = !!group && (panel === "tasks" || (panel === "auto" && layout === "wide"));
+  const overlayTasks = showTasks && layout !== "wide";
+  useEffect(() => {
+    if (!active || drawer || (!overlayTasks && !showList)) return;
+    const escapePanel = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (showList) setShowList(false);
+      else setPanel("closed");
+    };
+    document.addEventListener("keydown", escapePanel);
+    return () => document.removeEventListener("keydown", escapePanel);
+  }, [active, drawer, overlayTasks, showList]);
   const optionSkills = profile?.skills ?? [];
   const matches = (name: string) => name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
 
   const canAttach = Boolean(directory && !group?.archived && !composerBusy);
   const hasMessage = Boolean(text.trim() || attachments.length);
   const selectedMembers = members.filter(member => member.id && recipients.includes(member.id));
+  const invalidRecipients = recipients.filter(id => !selectedMembers.some(member => member.id === id));
+  const staleAttachments = attachments.length > 0 && draft.attachmentDirectory !== directory;
+  const missingQuote = Boolean(replyTo && !messagesById.has(replyTo.id));
+  const draftIssue = invalidRecipients.length > 0 ? "有选中的 Bot 已离开群聊，请检查收件成员。"
+    : staleAttachments ? "工作目录已变更，请移除原附件后重新添加。"
+    : missingQuote && conversationLoaded ? "原引用消息已不可用，请取消引用后再发送。"
+    : missingQuote && conversationReady ? "暂时无法核实原引用消息，请等待会话刷新或取消引用。"
+    : missingQuote ? "正在核实引用消息…"
+    : skill && !optionSkills.includes(skill) ? "此 Skill 已不可用，请移除后再发送。"
+    : reportBack && (!replyTo || !recipients.length) ? "请先选择接手成员和引用消息。"
+    : "";
   const parallelHint = selectedMembers.length < 2 ? t("并行问答至少需要两位回复成员")
     : selectedMembers.some(member => !supportsReadOnlyParallel(member.agent)) ? t("当前所选 Agent 请使用按顺序回复")
     : reportBack ? t("汇报给负责人时请使用按顺序回复") : undefined;
   const parallelBlocked = parallel && Boolean(parallelHint);
+  const setAttachments = (value: SetStateAction<RoundtableAttachment[]>) => updateDraft(current => {
+    const next = typeof value === "function" ? value(current.attachments) : value;
+    if (next === current.attachments) return current;
+    const originalDirectory = current.attachments.length ? current.attachmentDirectory : directory;
+    const attachmentDirectory = next.length ? originalDirectory : undefined;
+    return { ...current, attachments: next, attachmentDirectory };
+  });
   const addAttachments = (incoming: RoundtableAttachment[]) => setAttachments(current => mergeChatAttachments(current, incoming));
   const attachmentInput = useChatAttachmentInput(JSON.stringify([scope?.kind, scope?.id, directory]),
-    active && canAttach, addAttachments);
+    active && canAttach && !staleAttachments, addAttachments);
   const voiceEnabled = Boolean(active && targetName && canAttach && !drawer && !skillSource && !attachmentDialogOpen);
   const voice = useChatVoiceInput(voiceEnabled, onOpenVoiceSettings);
   const voiceLabel = t(voice.phase === "starting" ? "正在启动语音输入…"
     : voice.phase === "recording" ? "停止录音" : voice.phase === "stopping" ? "正在转写…" : "语音输入");
+  const canSend = canAttach && hasMessage && !parallelBlocked && !draftIssue && !attachmentInput.pending && !voice.phase;
   const textRef = useRef(text);
   textRef.current = text;
 
@@ -596,28 +716,74 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   };
 
   const choose = (next: BotScope, target?: BotTarget) => {
+    setShowList(false);
+    setQuery("");
+    const archived = next.kind === "group" && data?.groups.find(item => item.id === next.id)?.archived;
+    if (archived) setListFilter("archived");
+    else if (listFilter !== "all" && listFilter !== next.kind) setListFilter("all");
+    setJumpRun(undefined);
+    if (scope?.kind === next.kind && scope.id === next.id) {
+      setDrawer(targetDrawer(target));
+      setJump(target?.messageId);
+      return;
+    }
     voice.cancel();
+    setPanel("auto");
+    setTaskTarget(undefined);
     ++conversationRevision.current;
     followConversation.current = true;
     setScope(next);
     setMessages([]);
     setConversationReady(false);
-    setText("");
-    setAttachments([]);
+    setConversationLoaded(false);
     setShowAddMenu(false);
     setAttachmentDialogOpen(false);
     setEditingMessageId(undefined);
-    setReplyTo(undefined);
-    setSkill("");
-    setRecipients([]);
-    setParallel(false);
     setShowMembers(false);
     setShowSkillsMenu(false);
-    setReportBack(false);
     setError("");
     setSuggestionsCount(0);
     setJump(target?.messageId);
     setDrawer(targetDrawer(target));
+  };
+
+  const openSearch = () => setDrawer({ kind: "search", query: query.trim() });
+  const openReports = () => setDrawer({ kind: "reports" });
+  const openRoutines = () => setDrawer({ kind: "routines" });
+  const openTemplates = () => setDrawer({ kind: "templates" });
+  const openTasks = (target: { messageId?: string; taskId?: string } = {}) => {
+    setShowList(false);
+    setPanel("tasks");
+    setTaskTarget(old => ({ ...target, serial: (old?.serial ?? 0) + 1 }));
+  };
+  const openOriginal = (messageId: string) => {
+    closeDrawer();
+    setShowList(false);
+    if (layout !== "wide") setPanel("closed");
+    setJump(messageId);
+  };
+  const fromReport = (target: BotReportTarget) => {
+    choose(target.scope, { messageId: target.kind === "message" ? target.messageId : undefined });
+    if (target.kind === "groupTask") openTasks({ taskId: target.taskId, messageId: target.messageId });
+    if (target.kind === "routine") setDrawer({ kind: "routines", id: target.routineId });
+    if (target.kind === "github") setDrawer({ kind: "github", writeId: target.githubWriteId });
+    if (target.kind === "message" && layout !== "wide") setPanel("closed");
+  };
+  const applyTemplate = (prompt: string) => {
+    if (!canAttach || voice.phase) throw new Error("请先选择可用的会话和工作目录");
+    const draft = textRef.current;
+    const next = draft ? draft + "\n" + prompt : prompt;
+    if (Array.from(next).length > 12000) throw new Error("原草稿加上模板后超过 12000 字，请先缩短内容");
+    setText(next);
+    closeDrawer();
+    setShowList(false);
+    requestAnimationFrame(() => {
+      const input = composerInputRef.current;
+      if (input?.value === next) {
+        input.focus();
+        input.setSelectionRange(next.length, next.length);
+      }
+    });
   };
 
   const newProfile = (template?: BotProfile) => setDrawer({
@@ -630,23 +796,34 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
     draft: newBotGroupDraft(data?.settings, initialDirectory ?? projects[0]?.path),
   });
 
-  const submit = async (input: Parameters<typeof botsClient.send>[0], accepted: () => void) => {
+  const submit = async (input: Parameters<typeof botsClient.send>[0], accepted: (sameVisit: boolean) => void, fromComposer = false) => {
     const key = input.scope.kind + ":" + input.scope.id;
     if (submitting.current.has(key)) return;
     const revision = conversationRevision.current;
     submitting.current.add(key);
     setPendingSends(new Set(submitting.current));
     setError("");
+    if (fromComposer) setSendErrors(previous => {
+      if (!previous.has(key)) return previous;
+      const next = new Map(previous);
+      next.delete(key);
+      return next;
+    });
     try {
       await botsClient.send(input);
-      if (revision === conversationRevision.current) {
-        followConversation.current = true;
-        accepted();
+      const sameVisit = revision === conversationRevision.current;
+      if (fromComposer || sameVisit) accepted(sameVisit);
+      if (key === activeScopeKey.current) {
+        if (sameVisit) followConversation.current = true;
         refreshConversation();
       }
       void refreshWorkspace().catch(fail);
     } catch (reason) {
-      fail(revision === conversationRevision.current ? reason : `${targetName ?? key} · ${String(reason)}`);
+      if (fromComposer) {
+        setSendErrors(previous => new Map(previous).set(key, reason instanceof Error ? reason.message : String(reason)));
+      } else {
+        fail(revision === conversationRevision.current ? reason : `${targetName ?? key} · ${String(reason)}`);
+      }
     } finally {
       submitting.current.delete(key);
       setPendingSends(new Set(submitting.current));
@@ -655,22 +832,27 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
 
   const send = async (event: FormEvent) => {
     event.preventDefault();
-    if (!scope || !canAttach || !hasMessage || parallelBlocked || attachmentInput.pending || voice.phase) return;
+    if (!scope || !scopeKey || !canSend) return;
     await submit({
       id: crypto.randomUUID(), scope, text, recipients, replyTo: replyTo?.id, skill: skill || undefined, reportBack,
       ...(parallel && { parallel: true }),
       ...(attachments.length > 0 && { attachments: attachments.map(file => file.path) }),
-    }, () => {
-      setText(current => current === text ? "" : current);
-      setAttachments([]);
-      setShowAddMenu(false);
-      setRecipients([]);
-      setParallel(false);
-      setReplyTo(undefined);
-      setShowMembers(false);
-      setShowSkillsMenu(false);
-      setReportBack(false);
-    });
+    }, sameVisit => {
+      // The accepted send owns only its submitted draft. The map entry may
+      // have been edited or reopened in the meantime.
+      setDrafts(previous => {
+        if (previous.get(scopeKey) !== draft) return previous;
+        const next = new Map(previous);
+        if (skill) next.set(scopeKey, { ...emptyComposerDraft, skill });
+        else next.delete(scopeKey);
+        return next;
+      });
+      if (sameVisit) {
+        setShowAddMenu(false);
+        setShowMembers(false);
+        setShowSkillsMenu(false);
+      }
+    }, true);
   };
 
   const generateDraftFromDesc = () => {
@@ -751,97 +933,217 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
     return map;
   }, [inboxState]);
 
-  const pinnedItems: ({ kind: "group"; item: BotGroup } | { kind: "bot"; item: BotProfile })[] = [];
-  if (activeGroups[0]) pinnedItems.push({ kind: "group", item: activeGroups[0] });
-  for (const item of allProfiles.slice(0, 3 - pinnedItems.length)) {
-    pinnedItems.push({ kind: "bot", item });
-  }
-
-  const openHeader = () => {
-    if (headerLeaveTimer.current) {
-      window.clearTimeout(headerLeaveTimer.current);
-      headerLeaveTimer.current = undefined;
-    }
-    setHeaderHovered(true);
-  };
-  const closeHeaderSoon = () => {
-    if (headerLeaveTimer.current) window.clearTimeout(headerLeaveTimer.current);
-    headerLeaveTimer.current = window.setTimeout(() => {
-      headerLeaveTimer.current = undefined;
-      setHeaderHovered(false);
-    }, 260);
-  };
-  useEffect(() => () => {
-    if (headerLeaveTimer.current) window.clearTimeout(headerLeaveTimer.current);
-  }, []);
-
-  const headerExpanded = headerHovered || Boolean(drawer);
-  const headerHasAlert = inboxTotal > 0 || suggestionsCount > 0;
+  const pinnedItems = allProfiles.slice().sort((a, b) =>
+    (data?.previews?.[`bot:${b.id}`]?.createdAt ?? 0) - (data?.previews?.[`bot:${a.id}`]?.createdAt ?? 0)
+  ).slice(0, 3);
+  const listOnly = layout === "narrow" && showList;
+  const showingTools = drawer?.kind === "reports" || drawer?.kind === "templates"
+    || drawer?.kind === "search" || drawer?.kind === "routines";
   const glanceRefreshKey = refreshToken + completedRuns + (drawer ? 1 : 0) * 1000;
 
+  // Typing changes the composer independently of the conversation. Keep
+  // mounted Markdown, cards and long-history batches stable between keystrokes.
+  const historyRows = useMemo(() => (
+    <>
+      <DeferredRows key={scope && scope.kind + ":" + scope.id} items={messages}
+        scrollParent=".bots-timeline" batchSize={8} estimatedHeight={270} newestLast
+        reveal={message => message.id === jump || message.id === editingMessageId
+          || message.runs.some(run => run.round?.status === "running" || run.round?.status === "queued")}>
+      {(message, index) => {
+        const prev = index > 0 ? messages[index - 1] : undefined;
+        const showTime = !prev || message.createdAt - prev.createdAt > 5 * 60 * 1000;
+
+        return (
+          <section className="bot-message" key={message.id} id={`bot-message-${message.id}`}>
+            {showTime && (
+              <time className="bot-turn-time" title={new Date(message.createdAt).toLocaleString()}>
+                {formatTurnTime(message.createdAt)}
+              </time>
+            )}
+
+            {editingMessageId === message.id ? (
+              <InlineMessageEditor
+                initialText={message.text}
+                ariaLabel="编辑"
+                disabled={!directory || !!group?.archived || composerBusy || !!voice.phase}
+                onCancel={() => setEditingMessageId(undefined)}
+                onSubmit={nextText => submitEditedMessage(nextText, message)}
+              />
+            ) : (
+              <div className="bot-user-row">
+                <div className="bot-user-message" title={new Date(message.createdAt).toLocaleString()}>
+                  {message.text && <p className="bot-prompt-text">{message.text}</p>}
+                  {!!message.attachments?.length && (
+                    <div className="bots-message-attachments" aria-label={t("上传或添加文件")}>
+                      {message.attachments.map(path => (
+                        <span key={path} className="bots-composer-chip" title={path}>
+                          <AttachmentIcon name={roundtableTitle(path)} />
+                          <span className="bots-composer-chip-text">{roundtableTitle(path)}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="bot-user-meta">
+                  {group && <button type="button" className="bot-action-btn bot-icon-action" aria-label="查看消息执行明细"
+                    data-tooltip="执行明细" onClick={() => openTasks({ messageId: message.id })}><ListChecks size={15} /></button>}
+                  {message.text && <BotCopyButton text={message.text} size={14} />}
+                  <button
+                    type="button"
+                    className="bot-action-btn bot-icon-action"
+                    aria-label="编辑"
+                    data-tooltip="编辑"
+                    onClick={() => setEditingMessageId(message.id)}
+                  >
+                    <PencilSimple size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="bot-action-btn bot-icon-action"
+                    aria-label="引用"
+                    data-tooltip="引用"
+                    onClick={() => setReplyTo(message)}
+                  >
+                    <Quotes size={14} aria-hidden="true" />
+                  </button>
+                  {!!message.text.trim() && !group?.archived && (
+                    <button type="button" className="bot-save-template" onClick={() => setDrawer({ kind: "templates", source: message })}>
+                      <BookmarkSimple size={16} />收藏为模板
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {message.runs.length > 0 && (
+              <div className="bot-runs-stack">
+                {message.runs.map(run => (
+                  <div key={run.id} data-bot-run={run.id} className="bot-conversation-run">
+                    <RunCard
+                      run={run}
+                      onExecution={group ? () => openTasks({ messageId: message.id }) : undefined}
+                      message={message}
+                      group={members}
+                      isGroup={Boolean(group)}
+                      lead={members.find(item => item.id === group?.lead)?.name}
+                      directory={directory}
+                      onOpenFile={onOpenFile}
+                      onChange={async (retry, assignee) => {
+                        if (!scope) return;
+                        const revision = conversationRevision.current;
+                        try {
+                          await botsClient.changeRun(scope, run.id, retry, assignee);
+                          if (revision === conversationRevision.current) refreshConversation();
+                        } catch (reason) { fail(reason); }
+                      }}
+                      onEvidence={source => setDrawer({ kind: "evidence", source })}
+                      onSkill={source => { setLearning(undefined); setSkillSource(source); }}
+                      onGithubComment={comment => setDrawer({ kind: "github", comment: comment.slice(0, 8000) })}
+                      onHandoff={!run.planOnly && group && members.length > 1 ? () => {
+                        setReplyTo(message);
+                        setParallel(false);
+                        setShowMembers(true);
+                        setReportBack(true);
+                      } : undefined}
+                      onMemory={initial => setDrawer({ kind: "memory", initial })}
+                      onFollowUp={() => {
+                        setReplyTo(message);
+                        setRecipients([run.botId]);
+                        setParallel(false);
+                        setReportBack(false);
+                      }}
+                    />
+                    {scope && run.actions?.map(card => <BotConversationCard key={card.id} card={card} run={run}
+                      destination={targetName ?? "当前对话"} directory={directory} onOpenFile={onOpenFile}
+                      onConfigure={connector => setDrawer({ kind: "connector", connector })}
+                      onOpenBrowser={onOpenBrowser}
+                      onDecide={async decision => {
+                        await botsClient.decideConversationAction(scope, card.id, decision);
+                        refreshConversation();
+                      }}
+                      onEvidence={run.round && card.source.stepId ? () => setDrawer({ kind: "evidence",
+                        source: { threadId: card.source.threadId, roundId: card.source.roundId, stepId: card.source.stepId! },
+                      }) : undefined}
+                      previousArtifacts={card.kind === "artifact" ? priorBotArtifacts(message, run, messagesById) : []}
+                      onRevise={() => {
+                        setReplyTo(message);
+                        setRecipients([run.botId]);
+                        setParallel(false);
+                        setReportBack(false);
+                        setText(value => value || "请修订这份产物：");
+                      }} />)}
+                  </div>
+                ))}
+              </div>
+            )}
+            {scope && <BotConnectorReceipts scope={scope} jobs={connectorJobs.filter(job =>
+              message.runs.some(run => run.threadId === job.source.threadId && run.round?.id === job.source.roundId),
+            )} />}
+          </section>
+        );
+      }}
+      </DeferredRows>
+      {scope && <BotConnectorReceipts key={scope.id} scope={scope} jobs={connectorJobs.filter(job =>
+        !messages.some(message => message.runs.some(run =>
+          run.threadId === job.source.threadId && run.round?.id === job.source.roundId)),
+      )} />}
+    </>
+  ), [scope, data, messages, messagesById, jump, editingMessageId, composerBusy, voice.phase,
+    recipients, skill, connectorJobs, onOpenFile, onOpenBrowser, t]);
+
   return (
-    <section className={`bots-workspace${targetName && showGlance ? " with-glance" : ""}`} aria-label="Bots 工作台">
+    <section ref={workspace} data-layout={layout} data-list-open={listOnly || undefined}
+      className={`bots-workspace bot-hub${targetName && showGlance ? " with-glance" : ""}${showTasks ? " with-tasks" : ""}`}
+      aria-label="Bots 工作台">
       <aside className="bots-list" aria-label="Bot 和群聊">
         <header className="bots-list-head">
-          <label className="bots-search">
-            <MagnifyingGlass size={14} aria-hidden="true" />
-            <input
-              aria-label="搜索 Bot 和群聊"
-              type="text"
-              placeholder="搜索 Bot 和群聊…"
-              value={query}
-              onChange={event => setQuery(event.target.value)}
-              onKeyDown={event => {
-                if (event.key === "Escape" && query) setQuery("");
-              }}
-            />
-            {query && (
-              <button
-                type="button"
-                className="bots-search-clear"
-                aria-label="清空搜索"
-                onClick={() => setQuery("")}
-              >
-                <X size={13} aria-hidden="true" />
-              </button>
-            )}
-          </label>
-          <button
-            type="button"
-            className="bots-head-circle"
-            aria-label="新建 Bot 或群聊"
-            title="新建 Bot 或群聊"
-            onClick={() => setDrawer({ kind: "new" })}
-          >
-            <Plus size={14} weight="bold" />
+          <strong>Bots</strong>
+          <button type="button" className="bots-head-circle" aria-label="新建 Bot 或群聊"
+            title="新建 Bot 或群聊" onClick={() => { setShowList(false); setDrawer({ kind: "new" }); }}>
+            <Plus size={18} weight="bold" />
           </button>
+          {listOnly && <button type="button" className="bots-head-circle" aria-label="返回对话"
+            onClick={() => setShowList(false)}><X size={17} /></button>}
         </header>
+        <div className="bots-search">
+          <button type="button" className="bot-hub-search-open" aria-label="跨会话搜索"
+            title="搜索所有会话消息" disabled={!data} onClick={openSearch}><MagnifyingGlass size={17} /></button>
+          <input aria-label="搜索 Bot 和群聊" type="text" placeholder="搜索所有会话消息" value={query}
+            title="输入名称筛选会话，按 Enter 搜索所有消息"
+            onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Escape" && query) { event.preventDefault(); setQuery(""); }
+              if (event.key === "Enter" && data) openSearch();
+            }} />
+          {query && <button type="button" className="bots-search-clear" aria-label="清空搜索"
+            onClick={() => setQuery("")}><X size={13} /></button>}
+        </div>
+        {query.trim() ? <button type="button" className="bot-hub-find" onClick={openSearch} disabled={!data}>
+          <MagnifyingGlass size={16} /><span>在消息中搜索“{query.trim()}”</span><CaretRight size={14} />
+        </button> : <div className="bot-hub-shortcuts">
+          <button type="button" aria-label="Bot 日报" onClick={openReports}>
+            <FileText size={18} /><span>Bot 日报</span>
+            {summary.unread > 0 ? <i className="bot-hub-unread" title={`${summary.unread} 份未读日报`} /> : <CaretRight size={14} />}
+          </button>
+          <button type="button" onClick={openTemplates} disabled={!targetName} title={targetName ? "使用当前会话的任务模板" : "请先选择会话"}>
+            <BookmarkSimple size={18} /><span>任务模板</span><CaretRight size={14} />
+          </button>
+        </div>}
 
         {!query.trim() && listFilter === "all" && pinnedItems.length > 0 && (
           <div className="bots-pinned">
+            <strong>常用 Bot</strong>
             <div className="bots-pinned-grid">
-              {pinnedItems.map(entry => {
-                const key = `${entry.kind}:${entry.item.id}`;
-                const badge = badgeByScope.get(key);
-                const isSelected = scope?.kind === entry.kind && scope.id === entry.item.id;
-                const grpMembers = entry.kind === "group"
-                  ? allProfiles.filter(item => item.id && entry.item.members.includes(item.id))
-                  : [];
+              {pinnedItems.map(item => {
+                const badge = badgeByScope.get(`bot:${item.id}`);
                 return (
-                  <button
-                    key={key}
-                    type="button"
-                    className="bots-pinned-tile"
-                    aria-current={isSelected || undefined}
-                    onClick={() => choose({ kind: entry.kind, id: entry.item.id! })}
-                  >
-                    {entry.kind === "group" ? (
-                      <BotAvatar group members={grpMembers} size={46} />
-                    ) : (
-                      <BotAvatar name={entry.item.avatar} size={46} />
-                    )}
-                    {badge && badge.waiting > 0 && <i className="bots-pin-dot" aria-hidden="true" />}
-                    <span className="bots-pinned-name">{entry.item.name}</span>
+                  <button key={item.id} type="button" className="bots-pinned-tile"
+                    aria-current={scope?.kind === "bot" && scope.id === item.id ? "true" : undefined}
+                    onClick={() => choose({ kind: "bot", id: item.id! })}>
+                    <BotAvatar name={item.avatar} size={30} />
+                    <span className="bots-pinned-name">{item.name}</span>
+                    {badge && badge.waiting > 0 && <i className="bot-row-dot waiting" aria-hidden="true" />}
                   </button>
                 );
               })}
@@ -907,40 +1209,33 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
       <main className="bots-conversation">
         {targetName ? (
           <>
-            <div
-              className="bots-island-wrap"
-              data-expanded={headerExpanded || undefined}
-              onMouseEnter={openHeader}
-              onMouseLeave={closeHeaderSoon}
-              onFocusCapture={openHeader}
-              onBlurCapture={event => {
-                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                  closeHeaderSoon();
-                }
-              }}
-            >
-              <div className="bots-island-pill" aria-hidden="true">
-                <BotAvatar name={profile?.avatar} group={!!group} members={members} size={18} />
-                <span className="bots-island-pill-name">{targetName}</span>
-                {headerHasAlert && (
-                  <i className={`bots-island-pill-dot${inboxTotal > 0 ? " warn" : " info"}`} />
-                )}
-              </div>
-
+            <div className="bots-island-wrap" data-expanded>
               <header className="bots-conversation-head">
+                {layout === "narrow" && <button type="button" className="btn ghost bot-icon"
+                  aria-label="打开会话列表" onClick={() => setShowList(true)}><ListBullets size={18} /></button>}
                 <div className="bots-island-left">
                   <BotAvatar name={profile?.avatar} group={!!group} members={members} size={34} />
                   <div className="bots-island-title">
                     <h2><button type="button" className="bots-title-button" title="打开会话详情" onClick={() => scope && onSettings({ scope })}>{targetName}</button></h2>
                     <p>
                       {group
-                        ? `${group.members.length} 位 Bot · ${members.find(item => item.id === group.lead)?.name ?? ""} 负责${group.archived ? " · 已归档" : ""}`
+                        ? `${members.map(item => item.name).join("、")}${group.archived ? " · 已归档" : ""}`
                         : `${BOT_AGENT_NAMES[profile!.agent]}${profile?.model ? ` · ${profile.model}` : ""}`}
                     </p>
                   </div>
                 </div>
 
                 <nav aria-label="会话工具">
+                  <button type="button" className="bot-hub-tool" aria-label="漏跑核对" title="定时任务漏跑核对" onClick={openRoutines}>
+                    <Clock size={17} /><span>漏跑核对</span>
+                    {!!summary.misses && <i className="bot-hub-unread" />}
+                  </button>
+                  {group && <button type="button" className="bot-hub-tool" aria-expanded={showTasks}
+                    aria-label={showTasks ? "查看最近执行明细" : "打开共享任务"}
+                    title={showTasks ? "查看最近执行明细" : "打开共享任务"}
+                    onClick={() => openTasks(showTasks ? { messageId: messages[messages.length - 1]?.id } : {})}>
+                    <ListChecks size={18} /><span>{showTasks ? "执行明细" : "共享任务"}</span>
+                  </button>}
                   <button
                     type="button"
                     className="btn ghost bot-icon bots-nav-tip"
@@ -981,7 +1276,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                     aria-label="切换右侧上下文速览"
                     data-tooltip={showGlance ? "收起右侧栏" : "展开右侧栏"}
                     aria-expanded={showGlance}
-                    onClick={() => setShowGlance(value => !value)}
+                    onClick={() => setPanel(showGlance ? "auto" : "glance")}
                   >
                     <SidebarSimple size={16} aria-hidden="true" />
                   </button>
@@ -989,6 +1284,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
               </header>
             </div>
 
+            {summary.latest && <BotReportStrip report={summary.latest} open={openReports} />}
             <div className="bots-timeline" ref={timeline} onScroll={event => {
               const node = event.currentTarget;
               followConversation.current = node.scrollHeight - node.scrollTop - node.clientHeight < 65;
@@ -1002,140 +1298,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                 </div>
               )}
 
-              <DeferredRows key={scope && scope.kind + ":" + scope.id} items={messages}
-                scrollParent=".bots-timeline" batchSize={8} estimatedHeight={270} newestLast
-                reveal={message => message.id === jump || message.id === editingMessageId
-                  || message.runs.some(run => run.round?.status === "running" || run.round?.status === "queued")}>
-              {(message, index) => {
-                const prev = index > 0 ? messages[index - 1] : undefined;
-                const showTime = !prev || message.createdAt - prev.createdAt > 5 * 60 * 1000;
-
-                return (
-                  <section className="bot-message" key={message.id} id={`bot-message-${message.id}`}>
-                    {showTime && (
-                      <time className="bot-turn-time" title={new Date(message.createdAt).toLocaleString()}>
-                        {formatTurnTime(message.createdAt)}
-                      </time>
-                    )}
-
-                    {editingMessageId === message.id ? (
-                      <InlineMessageEditor
-                        initialText={message.text}
-                        ariaLabel="编辑"
-                        disabled={!directory || !!group?.archived || composerBusy || !!voice.phase}
-                        onCancel={() => setEditingMessageId(undefined)}
-                        onSubmit={nextText => submitEditedMessage(nextText, message)}
-                      />
-                    ) : (
-                      <div className="bot-user-row">
-                        <div className="bot-user-message" title={new Date(message.createdAt).toLocaleString()}>
-                          {message.text && <p className="bot-prompt-text">{message.text}</p>}
-                          {!!message.attachments?.length && (
-                            <div className="bots-message-attachments" aria-label={t("上传或添加文件")}>
-                              {message.attachments.map(path => (
-                                <span key={path} className="bots-composer-chip" title={path}>
-                                  <AttachmentIcon name={roundtableTitle(path)} />
-                                  <span className="bots-composer-chip-text">{roundtableTitle(path)}</span>
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                        <div className="bot-user-meta">
-                          {message.text && <BotCopyButton text={message.text} size={14} />}
-                          <button
-                            type="button"
-                            className="bot-action-btn bot-icon-action"
-                            aria-label="编辑"
-                            data-tooltip="编辑"
-                            onClick={() => setEditingMessageId(message.id)}
-                          >
-                            <PencilSimple size={14} aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            className="bot-action-btn bot-icon-action"
-                            aria-label="引用"
-                            data-tooltip="引用"
-                            onClick={() => setReplyTo(message)}
-                          >
-                            <Quotes size={14} aria-hidden="true" />
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {message.runs.length > 0 && (
-                      <div className="bot-runs-stack">
-                        {message.runs.map(run => (
-                          <div key={run.id} className="bot-conversation-run">
-                          <RunCard
-                            run={run}
-                            message={message}
-                            group={members}
-                            isGroup={Boolean(group)}
-                            lead={members.find(item => item.id === group?.lead)?.name}
-                            directory={directory}
-                            onOpenFile={onOpenFile}
-                            onChange={async (retry, assignee) => {
-                              if (!scope) return;
-                              const revision = conversationRevision.current;
-                              try {
-                                await botsClient.changeRun(scope, run.id, retry, assignee);
-                                if (revision === conversationRevision.current) refreshConversation();
-                              } catch (reason) { fail(reason); }
-                            }}
-                            onEvidence={source => setDrawer({ kind: "evidence", source })}
-                            onSkill={source => { setLearning(undefined); setSkillSource(source); }}
-                            onGithubComment={comment => setDrawer({ kind: "github", comment: comment.slice(0, 8000) })}
-                            onHandoff={!run.planOnly && group && members.length > 1 ? () => {
-                              setReplyTo(message);
-                              setParallel(false);
-                              setShowMembers(true);
-                              setReportBack(true);
-                            } : undefined}
-                            onMemory={initial => setDrawer({ kind: "memory", initial })}
-                            onFollowUp={() => {
-                              setReplyTo(message);
-                              setRecipients([run.botId]);
-                              setParallel(false);
-                              setReportBack(false);
-                            }}
-                          />
-                          {scope && run.actions?.map(card => <BotConversationCard key={card.id} card={card} run={run}
-                            destination={targetName ?? "当前对话"} directory={directory} onOpenFile={onOpenFile}
-                            onConfigure={connector => setDrawer({ kind: "connector", connector })}
-                            onOpenBrowser={onOpenBrowser}
-                            onDecide={async decision => {
-                              await botsClient.decideConversationAction(scope, card.id, decision);
-                              refreshConversation();
-                            }}
-                            onEvidence={run.round && card.source.stepId ? () => setDrawer({ kind: "evidence",
-                              source: { threadId: card.source.threadId, roundId: card.source.roundId, stepId: card.source.stepId! },
-                            }) : undefined}
-                            previousArtifacts={card.kind === "artifact" ? priorBotArtifacts(message, run, messagesById) : []}
-                            onRevise={() => {
-                              setReplyTo(message);
-                              setRecipients([run.botId]);
-                              setParallel(false);
-                              setReportBack(false);
-                              setText(value => value || "请修订这份产物：");
-                            }} />)}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {scope && <BotConnectorReceipts scope={scope} jobs={connectorJobs.filter(job =>
-                      message.runs.some(run => run.threadId === job.source.threadId && run.round?.id === job.source.roundId),
-                    )} />}
-                  </section>
-                );
-              }}
-              </DeferredRows>
-              {scope && <BotConnectorReceipts key={scope.id} scope={scope} jobs={connectorJobs.filter(job =>
-                !messages.some(message => message.runs.some(run =>
-                  run.threadId === job.source.threadId && run.round?.id === job.source.roundId)),
-              )} />}
+              {historyRows}
             </div>
 
             <div className="bots-composer-wrap">
@@ -1188,11 +1351,15 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                 )}
 
                 <div className="bots-composer-input">
+                  <button type="button" className="bot-use-template" aria-label="用模板" title="用模板"
+                    disabled={!canAttach || !!voice.phase} onClick={openTemplates}>
+                    <BookmarkSimple size={17} /><span>用模板</span>
+                  </button>
                   <textarea
                     ref={composerInputRef}
                     rows={1}
                     aria-label="Bot 消息"
-                    placeholder={group?.archived ? "恢复群聊后可以发送" : directory ? (group ? "发消息给群成员…" : `发消息给${targetName}…`) : "请在会话详情选择工作目录"}
+                    placeholder={group?.archived ? "恢复群聊后可以发送" : directory ? `发送消息给${targetName}…` : "请在会话详情选择工作目录"}
                     disabled={!directory || group?.archived}
                     maxLength={12000}
                     value={text}
@@ -1226,7 +1393,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                       }
                       if (event.key === "Enter" && !event.shiftKey) {
                         event.preventDefault();
-                        if (!canAttach || !hasMessage || parallelBlocked || attachmentInput.pending) return;
+                        if (!canSend) return;
                         event.currentTarget.form?.requestSubmit();
                       }
                     }}
@@ -1242,7 +1409,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                         aria-label={t("添加内容")}
                         title={t("添加内容")}
                         aria-expanded={showAddMenu}
-                        disabled={!canAttach || !!voice.phase}
+                        disabled={!canAttach || staleAttachments || !!voice.phase}
                         onClick={() => {
                           setShowMembers(false);
                           setShowSkillsMenu(false);
@@ -1393,13 +1560,19 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                       aria-label="发送"
                       aria-busy={composerBusy || undefined}
                       title="发送（Enter）"
-                      disabled={!canAttach || parallelBlocked || attachmentInput.pending || !!voice.phase || !hasMessage}
+                      disabled={!canSend}
                     >
-                      <EnterSendIcon />
+                      <PaperPlaneRight size={18} weight="fill" />
                     </button>
                   </div>
                 </div>
                 {voice.error && <p className="bots-composer-note" role="alert">{t(voice.error)}</p>}
+                {sendError && <p className="bots-composer-note" role="alert">发送失败，草稿已保留。{sendError}</p>}
+                {draftIssue && <p className="bots-composer-note" role="status">
+                  {draftIssue}
+                  {invalidRecipients.length > 0 && <button type="button" className="btn ghost"
+                    onClick={() => setRecipients(selectedMembers.map(member => member.id!))}>移除失效成员</button>}
+                </p>}
                 {parallelBlocked && <p className="bots-composer-note" role="status">{parallelHint}</p>}
                 {attachmentInput.pending && <p className="bots-composer-note" role="status">{t("正在添加附件…")}</p>}
                 {attachmentInput.error && <p className="bots-composer-note" role="alert">{t("添加附件失败")} · {attachmentInput.error}</p>}
@@ -1421,6 +1594,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
               <p>给 Bot 一个明确的职责和工作目录，再和它私聊或加入已有群聊。</p>
             </div>
 
+            {layout === "narrow" && <button type="button" className="btn secondary" onClick={() => setShowList(true)}>打开会话列表</button>}
             <div className="bots-welcome-ai-bar">
               <Sparkle size={16} />
               <input
@@ -1595,7 +1769,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
 
         {drawer?.kind === "github" && scope && (
           <BotDrawer title="GitHub 写入审批" onClose={closeDrawer} active={active}>
-            <BotGithub key={scope.id} scope={scope} initialComment={drawer.comment} conversationActions onManage={() => onSettings({ scope, tab: "github" })} />
+            <BotGithub key={scope.id} scope={scope} writeId={drawer.writeId} initialComment={drawer.comment} conversationActions onManage={() => onSettings({ scope, tab: "github" })} />
           </BotDrawer>
         )}
         {drawer?.kind === "connector" && scope && (
@@ -1646,7 +1820,35 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
         )}
       </main>
 
-      {targetName && scope && showGlance && (
+      {drawer?.kind === "search" && data && <BotFeatureDrawer title="跨会话搜索" active={active} onClose={closeDrawer}>
+        <BotMessageSearch data={data} initialQuery={drawer.query} onJump={hit => {
+          choose(hit.scope, { messageId: hit.messageId });
+          if (hit.runId) setJumpRun({ id: hit.runId, artifact: hit.kind === "artifact" });
+          if (layout !== "wide") setPanel("closed");
+        }} />
+      </BotFeatureDrawer>}
+      {drawer?.kind === "reports" && <BotFeatureDrawer title="Bot 日报" active={active} onClose={closeDrawer}>
+        <BotReports active={active} onOpen={fromReport} onRefresh={summary.refresh} />
+      </BotFeatureDrawer>}
+      {drawer?.kind === "templates" && scope && <BotFeatureDrawer title="任务模板" active={active} onClose={closeDrawer}>
+        <BotTaskTemplates scope={scope} source={drawer.source} archived={!!group?.archived}
+          onUse={applyTemplate} onJump={openOriginal} />
+      </BotFeatureDrawer>}
+      {drawer?.kind === "routines" && scope && <BotFeatureDrawer title="漏跑核对" active={active} onClose={closeDrawer}>
+        <BotRoutineReview scope={scope} initialId={drawer.id} onMessage={openOriginal}
+          onRefresh={() => { summary.refresh(); refreshConversation(); }} />
+      </BotFeatureDrawer>}
+
+      {showTasks && group && !listOnly && <>
+        {overlayTasks && <button type="button" className="bot-task-scrim" tabIndex={-1}
+          aria-label="收起任务面板" onClick={() => setPanel("closed")} />}
+        <BotGroupTasks group={group} members={members} active={active && !showingTools}
+          target={taskTarget} onJump={openOriginal}
+          onChanged={() => { refreshConversation(); void refreshWorkspace().catch(fail); }}
+          onClose={() => setPanel("closed")}
+          footer={<MissedRoutinesLink count={summary.misses} open={openRoutines} />} />
+      </>}
+      {targetName && scope && showGlance && !listOnly && (
         <BotContextGlance
           key={`${scope.kind}:${scope.id}`}
           scope={scope}

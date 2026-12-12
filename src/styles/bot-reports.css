@@ -1,0 +1,204 @@
+.bot-report-view,
+.bot-routine-review {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  color: var(--ob-text, var(--fg));
+  font-size: 13px;
+}
+
+.bot-recovery-toolbar,
+.bot-report-meta,
+.bot-report-document-head,
+.bot-report-detail-label,
+.bot-report-entry,
+.bot-routine-review-title,
+.bot-routine-miss-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bot-recovery-toolbar,
+.bot-report-document-head,
+.bot-routine-review-title,
+.bot-report-entry {
+  justify-content: space-between;
+}
+
+.bot-report-detail-label {
+  font-weight: 600;
+}
+
+.bot-report-detail-label svg,
+.bot-report-fold summary > svg {
+  color: var(--ob-accent-text, var(--accent));
+}
+
+.bot-report-fold,
+.bot-routine-miss,
+.bot-routine-review-status {
+  margin: 0;
+  border: 1px solid var(--ob-border, var(--border));
+  border-radius: 10px;
+  background: var(--ob-surface, var(--bg-elev));
+  min-width: 0;
+}
+
+.bot-report-fold > summary {
+  list-style-position: inside;
+  padding: 10px 12px;
+  cursor: pointer;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.bot-report-fold > summary > svg {
+  vertical-align: text-bottom;
+}
+
+.bot-report-fold > summary > span {
+  display: inline-block;
+  margin-inline-start: 6px;
+  color: var(--ob-text-muted, var(--fg-muted));
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.bot-report-fold-body,
+.bot-report-settings,
+.bot-report-feedback,
+.bot-report-document,
+.bot-routine-miss,
+.bot-routine-review-status {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bot-report-fold-body,
+.bot-routine-miss,
+.bot-routine-review-status {
+  padding: 10px 12px;
+}
+
+.bot-report-fold-body {
+  border-top: 1px solid var(--ob-border, var(--border));
+}
+
+.bot-report-settings {
+  align-items: end;
+}
+
+.bot-report-settings input[type="time"] {
+  width: min(100%, 168px);
+}
+
+.bot-report-settings .bot-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bot-report-history,
+.bot-report-section ul,
+.bot-routine-miss-log {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.bot-report-history {
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.bot-report-history .btn {
+  justify-content: space-between;
+  width: 100%;
+}
+
+.bot-report-history .btn[aria-pressed="true"] {
+  border-color: var(--ob-accent-text, var(--accent));
+  color: var(--ob-accent-text, var(--accent));
+}
+
+.bot-report-meta,
+.bot-routine-miss-log .bot-muted {
+  margin: 2px 0 0;
+  color: var(--ob-text-muted, var(--fg-muted));
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.bot-report-document,
+.bot-report-section {
+  border-top: 1px solid var(--ob-border, var(--border));
+  padding-top: 10px;
+}
+
+.bot-report-document h4,
+.bot-routine-review h4,
+.bot-report-section p,
+.bot-routine-review p,
+.bot-report-feedback p {
+  margin: 0;
+}
+
+.bot-report-section h4 > span {
+  margin-inline-start: 3px;
+  color: var(--ob-text-muted, var(--fg-muted));
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.bot-report-entry,
+.bot-routine-miss-log li {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--ob-border, var(--border));
+  overflow-wrap: anywhere;
+}
+
+.bot-report-entry:last-child,
+.bot-routine-miss-log li:last-child {
+  border-bottom: 0;
+}
+
+.bot-report-entry > div {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.bot-report-entry button {
+  flex-shrink: 0;
+}
+
+.bot-routine-miss .bot-miss-timestamp select {
+  width: 100%;
+  max-width: 340px;
+}
+
+.bot-routine-miss-confirm {
+  padding: 9px;
+  border: 1px solid var(--ob-border, var(--border));
+  border-radius: 7px;
+  display: grid;
+  gap: 7px;
+  background: var(--ob-accent-soft, var(--bg-elev));
+}
+
+.bot-routine-miss-log li > button {
+  margin-inline-start: 6px;
+}
+
+.bot-routine-review .bot-alert-inline {
+  overflow-wrap: anywhere;
+}

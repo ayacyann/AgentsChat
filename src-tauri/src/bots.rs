@@ -26,9 +26,13 @@ pub(crate) mod inbox;
 pub(crate) mod memory;
 pub(crate) mod memory_review;
 pub(crate) mod memory_tools;
+pub(crate) mod reports;
 pub(crate) mod routines;
 mod routing;
+pub(crate) mod search;
 pub(crate) mod suggestions;
+pub(crate) mod task_templates;
+pub(crate) mod tasks;
 
 pub(crate) struct BotStore {
     path: PathBuf,
@@ -142,6 +146,8 @@ struct BotMessage {
     handoff: bool,
     #[serde(default)]
     delegation: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegated_message_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feishu_session: Option<Uuid>,
     runs: Vec<BotRun>,
@@ -422,6 +428,10 @@ impl BotStore {
         )?;
         connection.execute_batch(connectors::SCHEMA)?;
         connection.execute_batch(conversation_actions::SCHEMA)?;
+        connection.execute_batch(reports::SCHEMA)?;
+        connection.execute_batch(task_templates::SCHEMA)?;
+        connection.execute_batch(tasks::SCHEMA)?;
+        routines::ensure_schema(&connection)?;
         Ok(connection)
     }
 
@@ -553,7 +563,10 @@ impl BotStore {
             find_profile(&transaction, *member)?.context("群成员不存在")?;
         }
         let id = if let Some(id) = group.id {
-            find_group(&transaction, id)?.context("要更新的群聊不存在")?;
+            let previous = find_group(&transaction, id)?.context("要更新的群聊不存在")?;
+            if previous.archived && !group.archived {
+                routines::close_archived_period(&transaction, id, crate::automation::now_millis())?;
+            }
             id
         } else {
             Uuid::new_v4()
@@ -798,6 +811,7 @@ impl BotStore {
             report,
             handoff: input.report_back,
             delegation: coordinator.then(Uuid::new_v4),
+            delegated_message_id: None,
             feishu_session,
             runs,
         };
@@ -927,6 +941,19 @@ impl BotStore {
                 if let (Some(id), Ok(runs)) = (message.delegation, &runs) {
                     match routing::finish(&connection, scope, &message, id, runs) {
                         Ok(true) => {
+                            // Retain only the verified child. A cancelled plan can
+                            // finish without ever creating its execution message.
+                            let created = connection.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE scope=?1 AND id=?2
+                                 AND json_extract(payload,'$.replyTo')=?3)",
+                                params![scope.key(), id.to_string(), message.id.to_string()],
+                                |row| row.get::<_, bool>(0),
+                            );
+                            match created {
+                                Ok(true) => message.delegated_message_id = Some(id),
+                                Ok(false) => {}
+                                Err(error) => return Some(Err(error.into())),
+                            }
                             message.delegation = None;
                             if let Err(error) = Self::update_message(&connection, scope, &message) {
                                 return Some(Err(error));
@@ -968,10 +995,9 @@ impl BotStore {
                 }
             }
             match runs {
-                Ok(runs) if message.quiet && !runs.is_empty() && runs.iter().all(|run| {
-                    run.round.as_ref().is_some_and(|round| round["status"] == "completed"
-                        && round["steps"][0]["text"].as_str().is_some_and(|text| text.trim() == "[[no-update]]"))
-                }) => None,
+                Ok(runs) if search::quiet_message_hidden(
+                    &message, runs.iter().map(|entry| (&entry.run, entry.round.as_ref())),
+                ) && !runs.iter().any(|entry| entry.actions.iter().any(|action| action.awaiting_resume())) => None,
                 Ok(runs) => Some(Ok(BotMessageView {
                     id: message.id,
                     text: message.text,
@@ -1187,8 +1213,15 @@ impl BotStore {
         manager: &RoundtableManager,
     ) -> Result<()> {
         let _dispatch = BOT_RUN_DISPATCH.lock().ok().context("Bot 派发暂不可用")?;
-        let connection = self.connect()?;
-        let mut message = Self::messages(&connection, scope)?
+        let db = self.connect()?;
+        // A retry both checks the current checklist and enqueues a new run.
+        // Keep the stop path outside the write transaction because it signals
+        // the live worker and may wait on tools that also use this database.
+        let transaction = retry
+            .then(|| rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Immediate))
+            .transpose()?;
+        let connection = transaction.as_deref().unwrap_or(&db);
+        let mut message = Self::messages(connection, scope)?
             .into_iter()
             .find(|message| message.runs.iter().any(|run| run.id == id))
             .context("找不到这一项任务")?;
@@ -1211,10 +1244,10 @@ impl BotStore {
                     Some("failed" | "cancelled" | "interrupted")
                 );
             ensure!(retryable, "只能重试已失败或取消的任务");
-            ensure!(!message.parallel || message.runs.iter().all(|attempt| attempt.supersedes != Some(id)), "这一项任务已重试");
+            ensure!(message.runs.iter().all(|attempt| attempt.supersedes != Some(id)), "这一项任务已重试");
             let target = assignee.unwrap_or(run.bot_id);
             if let MemoryScope::Group { id } = scope {
-                let group = find_group(&connection, id)?.context("群聊不存在")?;
+                let group = find_group(connection, id)?.context("群聊不存在")?;
                 ensure!(
                     !group.archived && group.members.contains(&target),
                     "请选择当前群成员"
@@ -1222,10 +1255,13 @@ impl BotStore {
             } else {
                 ensure!(target == run.bot_id, "私聊任务不能改派");
             }
-            let profile = find_profile(&connection, target)?.context("Bot 不存在")?;
+            let profile = find_profile(connection, target)?.context("Bot 不存在")?;
             ensure!(message.feishu_session.is_none() || profile.agent.supports_read_only_parallel(), "接收飞书消息需要支持只读运行的 Agent");
             ensure!(!run.plan_only, "请引用原请求重新分派");
             ensure!(!message.parallel || profile.agent.supports_read_only_parallel(), "当前所选 Agent 请使用按顺序回复");
+            if let MemoryScope::Group { id } = scope {
+                tasks::prepare_group_retry(connection, id, &message, run.bot_id, target, manager)?;
+            }
             let mut retry = new_run(profile, scope, &message.directory, target);
             if run.read_only {
                 retry.read_only = true;
@@ -1246,7 +1282,11 @@ impl BotStore {
         } else {
             message.runs[run_index].cancelled = true;
         }
-        Self::update_message(&connection, scope, &message)
+        Self::update_message(connection, scope, &message)?;
+        if let Some(transaction) = transaction {
+            transaction.commit()?;
+        }
+        Ok(())
     }
 }
 
@@ -1652,6 +1692,39 @@ pub(crate) async fn change_bot_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequential_retry_only_replaces_each_failed_attempt_once() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BotStore::new(root.path().join("bots.db"));
+        let manager = RoundtableManager::open(&root.path().join("chat.db")).unwrap();
+        let mut profile = templates().remove(0);
+        profile.directory = Some(root.path().to_owned());
+        let scope = MemoryScope::Bot { id: store.save_profile(profile).unwrap().id.unwrap() };
+        store.send(BotMessageInput {
+            id: Uuid::new_v4(),
+            scope,
+            text: "检查版本号".into(),
+            attachments: vec![],
+            recipients: vec![],
+            reply_to: None,
+            skill: None,
+            parallel: false,
+            report_back: false,
+        }).unwrap();
+        let db = store.connect().unwrap();
+        let runs = || BotStore::messages(&db, scope).unwrap().remove(0).runs;
+        let original = runs()[0].id;
+        store.change_run(scope, original, false, None, &manager).unwrap();
+        store.change_run(scope, original, true, None, &manager).unwrap();
+        let stale = store.change_run(scope, original, true, None, &manager).unwrap_err();
+        assert!(stale.to_string().contains("已重试"));
+        assert_eq!(runs().len(), 2);
+        let next = runs()[1].id;
+        store.change_run(scope, next, false, None, &manager).unwrap();
+        store.change_run(scope, next, true, None, &manager).unwrap();
+        assert_eq!(runs()[2].supersedes, Some(next));
+    }
 
     #[test]
     fn avatar_catalog_round_trips_through_profiles_and_templates() {

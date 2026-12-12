@@ -3,6 +3,9 @@ use crate::automation::{now_millis, schedule_initial, AutomationTrigger};
 use serde_json::{json, Value};
 use std::process::Command;
 
+mod recovery;
+pub(super) use recovery::ensure_schema;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Routine {
@@ -34,6 +37,8 @@ pub(crate) struct Routine {
     last_error: Option<String>,
     #[serde(default)]
     recent: Vec<RoutineReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missed_count: Option<u64>,
     #[serde(default, skip_serializing)]
     last_github_state: Option<String>,
 }
@@ -45,6 +50,25 @@ struct RoutineReceipt {
     manual: bool,
     message_id: Option<Uuid>,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduled_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<RoutineStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feishu_notice: Option<Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RoutineStatus {
+    Dispatched,
+    Failed,
+    Unchanged,
+    DeliveryPending,
+    Delivered,
+    DeliveryUnknown,
+    Cancelled,
+    Unknown,
 }
 
 static TICK: Mutex<()> = Mutex::new(());
@@ -52,7 +76,8 @@ static TICK: Mutex<()> = Mutex::new(());
 pub(super) fn proposed(scope: MemoryScope, recipient: Uuid, name: String, prompt: String, trigger: AutomationTrigger, github: bool, notify_only: bool, quiet: bool) -> Routine {
     Routine { id: None, scope, name, prompt, trigger, enabled: true, github, notify_only, recipient: Some(recipient),
         feishu_binding: None, feishu_notice: None, feishu_delivery: None,
-        quiet, next_run_at: None, last_run_at: None, last_message_id: None, last_error: None, recent: Vec::new(), last_github_state: None }
+        quiet, next_run_at: None, last_run_at: None, last_message_id: None, last_error: None,
+        recent: Vec::new(), missed_count: None, last_github_state: None }
 }
 
 pub(super) fn config(path: &Path, scope: MemoryScope) -> Result<Vec<Routine>> {
@@ -63,12 +88,47 @@ pub(super) fn config(path: &Path, scope: MemoryScope) -> Result<Vec<Routine>> {
         "SELECT payload FROM bot_routines WHERE scope = ?1 ORDER BY rowid",
         [scope.key()],
     )?;
+    let missed_counts = recovery::pending_by_routine(&connection, scope)?;
     for routine in &mut routines {
+        routine.missed_count = routine.id.and_then(|id| missed_counts.get(&id).copied());
         if let Some(notice) = routine.feishu_notice {
             routine.feishu_delivery = connection.query_row(
                 "SELECT phase FROM bot_lark_replies WHERE id=?1 AND scope=?2",
                 params![notice.to_string(), scope.key()], |row| row.get(0),
             ).optional()?;
+        }
+        let latest_notice = routine.feishu_notice;
+        let latest_delivery = routine.feishu_delivery.as_deref();
+        for (index, receipt) in routine.recent.iter_mut().enumerate() {
+            let delivery = if let Some(notice) = receipt.feishu_notice {
+                if Some(notice) == latest_notice {
+                    Some(latest_delivery.map(str::to_owned))
+                } else {
+                    Some(connection.query_row(
+                        "SELECT phase FROM bot_lark_replies WHERE id=?1 AND scope=?2",
+                        params![notice.to_string(), scope.key()], |row| row.get::<_, String>(0),
+                    ).optional()?)
+                }
+            } else if index == 0 && latest_notice.is_some() && receipt.status.is_none() {
+                Some(latest_delivery.map(str::to_owned))
+            } else {
+                None
+            };
+            receipt.status = Some(match delivery.as_ref().map(|value| value.as_deref()) {
+                Some(Some("pending")) => RoutineStatus::DeliveryPending,
+                Some(Some("sent")) => RoutineStatus::Delivered,
+                Some(Some("cancelled")) => RoutineStatus::Cancelled,
+                Some(_) => RoutineStatus::DeliveryUnknown,
+                None => receipt.status.unwrap_or_else(|| {
+                    if receipt.error.is_some() {
+                        RoutineStatus::Failed
+                    } else if receipt.message_id.is_some() {
+                        RoutineStatus::Dispatched
+                    } else {
+                        RoutineStatus::Unknown
+                    }
+                }),
+            });
         }
     }
     Ok(routines)
@@ -120,6 +180,8 @@ pub(super) fn save_feishu_reminder(transaction: &Connection, scope: MemoryScope,
 }
 
 fn update_with_delivery(transaction: &Connection, mut routine: Routine, feishu_binding: Option<Uuid>) -> Result<Routine> {
+    let now = now_millis();
+    routine.missed_count = None;
     clean_text(&mut routine.name, 80, "任务名称")?;
     clean_text(&mut routine.prompt, 8000, "任务要求")?;
     let valid = match &routine.trigger {
@@ -141,6 +203,11 @@ fn update_with_delivery(transaction: &Connection, mut routine: Routine, feishu_b
     }
     if let Some(id) = routine.id {
         let previous = read(&transaction, routine.scope, id)?;
+        // Editing or pausing resets nextRunAt. Preserve previously due slots
+        // whose execution was never recorded before replacing that schedule.
+        if let Some(due) = previous.next_run_at.filter(|_| previous.enabled) {
+            recovery::record_range(transaction, &previous, Some(due), now)?;
+        }
         routine.feishu_binding = previous.feishu_binding;
         routine.feishu_notice = previous.feishu_notice;
         routine.last_run_at = previous.last_run_at;
@@ -164,7 +231,6 @@ fn update_with_delivery(transaction: &Connection, mut routine: Routine, feishu_b
         ensure!(routine.prompt.chars().count() <= 1_500 && !crate::handoff_privacy::contains_secret(&format!("{}\n{}", routine.name, routine.prompt)),
             "飞书提醒正文过长或含有敏感信息");
     }
-    let now = now_millis();
     routine.next_run_at = routine
         .enabled
         .then(|| schedule_initial(&routine.trigger, now))
@@ -290,8 +356,51 @@ pub(super) fn repository(connection: &Connection, scope: MemoryScope) -> Result<
         .optional()?)
 }
 
+// Archiving suspends the schedule intentionally. Never turn those occurrences
+// into an automatic send when the group is restored, even after a restart.
+fn cancel_archived_due(db: &Connection, mut routine: Routine, now: u64) -> Result<()> {
+    let Some(at) = routine.next_run_at.filter(|at| routine.enabled && *at <= now) else {
+        return Ok(());
+    };
+    if matches!(routine.trigger, AutomationTrigger::Once { .. }) {
+        routine.enabled = false;
+        routine.next_run_at = None;
+    } else {
+        routine.next_run_at = schedule_initial(&routine.trigger, now);
+    }
+    routine.last_error = None;
+    routine.last_message_id = None;
+    routine.feishu_notice = None;
+    routine.recent.insert(0, RoutineReceipt {
+        at: now,
+        scheduled_at: Some(at),
+        manual: false,
+        message_id: None,
+        error: None,
+        status: Some(RoutineStatus::Cancelled),
+        feishu_notice: None,
+    });
+    routine.recent.truncate(12);
+    persist(db, &routine)
+}
+
+pub(super) fn close_archived_period(db: &Connection, group_id: Uuid, now: u64) -> Result<()> {
+    let scope = MemoryScope::Group { id: group_id };
+    let due: Vec<Routine> = list_json(
+        db,
+        "SELECT payload FROM bot_routines WHERE scope=?1
+         AND json_extract(payload, '$.enabled')=1 AND json_extract(payload, '$.nextRunAt')<=?2",
+        params![scope.key(), i64::try_from(now)?],
+    )?;
+    for routine in due {
+        ensure!(routine.scope == scope, "定时任务与群聊不匹配");
+        cancel_archived_due(db, routine, now)?;
+    }
+    Ok(())
+}
+
 pub(super) fn run(store: &BotStore, scope: MemoryScope, id: Uuid, manual: bool, now: u64) -> Result<()> {
-    let connection = store.connect()?;
+    let mut connection = store.connect()?;
     let original = read(&connection, scope, id)?;
     if !manual && (!original.enabled || original.next_run_at.is_none_or(|time| time > now)) {
         return Ok(());
@@ -299,6 +408,11 @@ pub(super) fn run(store: &BotStore, scope: MemoryScope, id: Uuid, manual: bool, 
     if matches!(scope, MemoryScope::Group { id } if find_group(&connection, id)?.is_some_and(|group| group.archived))
     {
         ensure!(!manual, "请先恢复群聊");
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if matches!(scope, MemoryScope::Group { id } if find_group(&tx, id)?.is_some_and(|group| group.archived)) {
+            cancel_archived_due(&tx, read(&tx, scope, id)?, now)?;
+        }
+        tx.commit()?;
         return Ok(());
     }
     let repo = repository(&connection, scope)?;
@@ -316,6 +430,17 @@ pub(super) fn run(store: &BotStore, scope: MemoryScope, id: Uuid, manual: bool, 
     if !manual && (!routine.enabled || routine.next_run_at != original.next_run_at) {
         return Ok(());
     }
+    if recovery::definition(&routine)? != recovery::definition(&original)? {
+        ensure!(!manual, "定时任务设置已变更，请重新试跑");
+        return Ok(());
+    }
+    if matches!(scope, MemoryScope::Group { id } if find_group(&transaction, id)?.is_some_and(|group| group.archived))
+    {
+        ensure!(!manual, "请先恢复群聊");
+        cancel_archived_due(&transaction, routine, now)?;
+        transaction.commit()?;
+        return Ok(());
+    }
     ensure!(!manual || routine.feishu_binding.is_none(), "飞书提醒仅在约定时间发送");
     if routine.github {
         ensure!(
@@ -323,9 +448,10 @@ pub(super) fn run(store: &BotStore, scope: MemoryScope, id: Uuid, manual: bool, 
             "GitHub 绑定已变化，请重新运行"
         );
     }
-    routine.last_run_at = Some(now);
-    routine.last_message_id = None;
+    let mut scheduled_at = None;
     if !manual {
+        scheduled_at = routine.next_run_at;
+        recovery::record_range(&transaction, &routine, scheduled_at.and_then(|at| recovery::next_slot(&routine.trigger, at)), now)?;
         routine.next_run_at = match routine.trigger {
             AutomationTrigger::Once { .. } => {
                 routine.enabled = false;
@@ -334,6 +460,28 @@ pub(super) fn run(store: &BotStore, scope: MemoryScope, id: Uuid, manual: bool, 
             _ => schedule_initial(&routine.trigger, now),
         };
     }
+    let receipt = dispatch(&transaction, &mut routine, manual, scheduled_at, now, data)?;
+    persist(&transaction, &routine)?;
+    transaction.commit()?;
+    if manual {
+        if let Some(failure) = receipt.error {
+            anyhow::bail!("{failure}");
+        }
+    }
+    Ok(())
+}
+
+fn dispatch(
+    transaction: &Connection,
+    routine: &mut Routine,
+    manual: bool,
+    scheduled_at: Option<u64>,
+    now: u64,
+    data: Result<Option<Value>>,
+) -> Result<RoutineReceipt> {
+    let scope = routine.scope;
+    routine.last_run_at = Some(now);
+    routine.last_message_id = None;
     match (routine.feishu_binding, data) {
         (Some(binding), _) => {
             routine.feishu_notice = None;
@@ -402,25 +550,26 @@ pub(super) fn run(store: &BotStore, scope: MemoryScope, id: Uuid, manual: bool, 
             }
         }
     }
-    let failure = routine.last_error.clone();
-    routine.recent.insert(
-        0,
-        RoutineReceipt {
-            at: now,
-            manual,
-            message_id: routine.last_message_id,
-            error: failure.clone(),
-        },
-    );
+    let receipt = RoutineReceipt {
+        at: now,
+        manual,
+        message_id: routine.last_message_id,
+        error: routine.last_error.clone(),
+        scheduled_at,
+        status: Some(if routine.last_error.is_some() {
+            RoutineStatus::Failed
+        } else if routine.feishu_notice.is_some() {
+            RoutineStatus::DeliveryPending
+        } else if routine.last_message_id.is_some() {
+            RoutineStatus::Dispatched
+        } else {
+            RoutineStatus::Unchanged
+        }),
+        feishu_notice: routine.feishu_notice,
+    };
+    routine.recent.insert(0, receipt.clone());
     routine.recent.truncate(12);
-    persist(&transaction, &routine)?;
-    transaction.commit()?;
-    if manual {
-        if let Some(failure) = failure {
-            anyhow::bail!("{failure}");
-        }
-    }
-    Ok(())
+    Ok(receipt)
 }
 
 pub(crate) fn tick(
@@ -434,15 +583,31 @@ pub(crate) fn tick(
     let Ok(_tick) = TICK.try_lock() else {
         return Ok(());
     };
-    let connection = store.connect()?;
+    let mut connection = store.connect()?;
     let now = now_millis();
+    let scheduled = run_due(store, manager, sessions, &connection, now);
+    // A failed repository check or conversation dispatch must not suppress
+    // the independent local digest. Preserve the original scheduling error.
+    if let Err(error) = super::reports::tick(&mut connection, manager) {
+        tracing::warn!("无法生成 Bots 日报：{error:#}");
+    }
+    scheduled
+}
+
+fn run_due(
+    store: &BotStore,
+    manager: &RoundtableManager,
+    sessions: &SessionManager,
+    connection: &Connection,
+    now: u64,
+) -> Result<()> {
     super::connectors::jobs::tick(store);
     super::connectors::feishu::tick(store, manager);
     if let Err(error) = super::memory_review::schedule(store, manager) {
         tracing::warn!("无法安排 Bot 记忆回顾：{error:#}");
     }
     super::github::poll_due(store, now)?;
-    let routines: Vec<Routine> = list_json(&connection,
+    let routines: Vec<Routine> = list_json(connection,
         "SELECT payload FROM bot_routines WHERE json_extract(payload, '$.enabled') = 1 AND json_extract(payload, '$.nextRunAt') <= ?1 ORDER BY rowid", [i64::try_from(now)?])?;
     for routine in routines {
         if let Some(id) = routine.id {
@@ -503,6 +668,41 @@ pub(crate) async fn list_bot_routines(
 }
 
 #[tauri::command]
+pub(crate) async fn list_bot_routine_misses(
+    scope: MemoryScope,
+    id: Uuid,
+    offset: Option<u32>,
+    store: State<'_, BotStore>,
+) -> Result<recovery::MissList, String> {
+    let path = store.path.clone();
+    crate::blocking_command(move || {
+        let store = BotStore::new(path);
+        let mut connection = store.connect().map_err(crate::to_err)?;
+        let transaction = connection.transaction().map_err(crate::to_err)?;
+        recovery::list(&transaction, scope, id, offset.unwrap_or_default()).map_err(crate::to_err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_bot_routine_miss(
+    scope: MemoryScope,
+    id: Uuid,
+    batch_id: Uuid,
+    action: recovery::MissAction,
+    scheduled_at: Option<u64>,
+    confirmed: bool,
+    store: State<'_, BotStore>,
+) -> Result<recovery::MissList, String> {
+    let path = store.path.clone();
+    crate::blocking_command(move || {
+        recovery::resolve(&BotStore::new(path), scope, id, batch_id, action, scheduled_at, confirmed)
+            .map_err(crate::to_err)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn save_bot_routine(
     routine: Routine,
     store: State<'_, BotStore>,
@@ -534,10 +734,14 @@ pub(crate) async fn delete_bot_routine(
     let path = store.path.clone();
     crate::blocking_command(move || {
         (|| -> Result<()> {
-            BotStore::new(path).connect()?.execute(
+            let mut connection = BotStore::new(path).connect()?;
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
                 "DELETE FROM bot_routines WHERE scope = ?1 AND id = ?2",
                 params![scope.key(), id.to_string()],
             )?;
+            recovery::delete_for_routine(&transaction, scope, id)?;
+            transaction.commit()?;
             Ok(())
         })()
         .map_err(crate::to_err)
@@ -630,6 +834,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restoring_a_group_never_dispatches_reminders_due_while_archived() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = BotStore::new(temp.path().join("bots.db"));
+        let mut profile = templates().remove(0);
+        profile.directory = Some(temp.path().to_owned());
+        profile.agent = Agent::Codex;
+        let member = store.save_profile(profile).unwrap().id.unwrap();
+        let mut group = store.save_group(BotGroup {
+            id: None,
+            name: "值班群".into(),
+            directory: temp.path().to_owned(),
+            members: vec![member],
+            lead: member,
+            auto_assign: false,
+            archived: false,
+        }).unwrap();
+        let scope = MemoryScope::Group { id: group.id.unwrap() };
+        let db = store.connect().unwrap();
+        let binding = Uuid::new_v4();
+        db.execute("INSERT INTO bot_cli_connections VALUES(?1,'feishu',?2,NULL,?3)", params![
+            scope.key(), binding.to_string(),
+            r#"{"profile":"work","target":"oc_test","senderId":"ou_test","listen":true,"autoReply":true}"#,
+        ]).unwrap();
+        let future = now_millis() + 60_000;
+        let once = save_feishu_reminder(&db, scope, binding, member, "检查".into(), "检查更新".into(), future).unwrap();
+        let mut interval = update(&store, proposed(
+            scope, member, "周期检查".into(), "状态".into(),
+            AutomationTrigger::Interval { minutes: 1 }, false, false, false,
+        )).unwrap();
+        group.archived = true;
+        store.save_group(group.clone()).unwrap();
+        let once_id = once.id.unwrap();
+        run(&store, scope, once_id, false, future).unwrap();
+        let cancelled = read(&db, scope, once_id).unwrap();
+        assert!(!cancelled.enabled);
+        assert_eq!(cancelled.recent[0].status, Some(RoutineStatus::Cancelled));
+        assert_eq!(cancelled.recent[0].scheduled_at, Some(future));
+        // Simulate closing the app while the periodic schedule was due.
+        interval.next_run_at = Some(now_millis() - 180_000);
+        persist(&db, &interval).unwrap();
+        group.archived = false;
+        store.save_group(group).unwrap();
+        let now = now_millis();
+        run(&store, scope, once_id, false, future + 60_000).unwrap();
+        run(&store, scope, interval.id.unwrap(), false, now).unwrap();
+        let restored = read(&db, scope, interval.id.unwrap()).unwrap();
+        assert!(restored.next_run_at.unwrap() > now);
+        assert_eq!(restored.recent[0].status, Some(RoutineStatus::Cancelled));
+        assert!(BotStore::messages(&db, scope).unwrap().is_empty());
+        assert_eq!(db.query_row("SELECT count(*) FROM bot_lark_replies", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
     fn a_due_once_task_persists_one_inbox_message_and_disables_the_schedule() {
         let temp = tempfile::tempdir().unwrap();
         let store = BotStore::new(temp.path().join("bots.db"));
@@ -660,6 +917,7 @@ mod tests {
                 last_message_id: None,
                 last_error: None,
                 recent: Vec::new(),
+                missed_count: None,
                 last_github_state: None,
             },
         )

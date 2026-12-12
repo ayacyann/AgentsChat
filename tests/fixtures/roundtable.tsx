@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { createBotCollaborationFixture } from "./bot-collaboration";
 import { Roundtable } from "../../src/components/Roundtable";
 import { ProjectManagementPanel } from "../../src/components/ProjectManagementPanel";
 import { Modal } from "../../src/components/ui/Modal";
@@ -46,6 +47,7 @@ const botNotes = new Map<string, BotMemory[]>();
 const botReview = new Map<string, BotMemoryReview>();
 const botMemoryProposals = new Map<string, BotMemoryProposal[]>();
 const botRoutines = new Map<string, Array<{ id: string; [key: string]: unknown }>>();
+const botHub = params.has("bot-hub") ? createBotCollaborationFixture(botWorkspace, botConversations, botRoutines) : undefined;
 const botRepositories = new Map<string, string>();
 const botCliSettings = new Map<string, { settings: unknown; hasKey: boolean }>();
 const feishuImBindings = new Map<string, { revision: string; profile: string; target: string; senderId: string; autoReply: boolean }>();
@@ -329,8 +331,11 @@ const invoke = async (command: string, payload: Record<string, unknown>, options
     return;
   }
   calls.push({ command, payload });
+  if (botHub?.handles(command)) return botHub.invoke(command, payload);
   const threads = load();
   switch (command) {
+    case "list_bot_reports": return { reports: [], unreadCount: 0, hasMore: false };
+    case "list_bot_group_tasks": return [];
     case "list_bot_workspace": return botWorkspace;
     case "list_bot_suggestions": {
       const entries = botConversations.get((payload.scope as BotScope).id) ?? [];
@@ -1059,7 +1064,8 @@ function Fixture() {
 }
 if (params.has("app")) {
   localStorage.setItem("crewvela-appearance", JSON.stringify({
-    theme: params.get("theme") === "dark" ? "dark" : "light", accent: "purple", background: "solid",
+    theme: botHub ? (params.get("theme") ?? "aurora") : params.get("theme") === "dark" ? "dark" : "light",
+    accent: botHub ? "clay" : "purple", background: "solid",
   }));
   if (handoffTest) {
     const scope = "crewvela-roundtable:v1:" + roundtableProjectKey("app-a", exampleDirectory);
@@ -1067,7 +1073,12 @@ if (params.has("app")) {
       selected: null, drafts: { new: { text: "继续处理客户下载后的乱码" } },
     }));
   }
-  if (!localStorage.getItem("crewvela-workspace-tabs")) {
+  if (botHub) {
+    localStorage.setItem("crewvela-workspace-tabs", JSON.stringify({
+      tabs: [{ id: "app-a", title: "工作区 1", surface: "bots", directory: { name: "销售报表", path: exampleDirectory } }],
+      activeTabId: "app-a", assignments: {},
+    }));
+  } else if (!localStorage.getItem("crewvela-workspace-tabs")) {
     const tabs = [{ id: "app-a", title: "销售报表工作区", surface: "roundtable", directory: { name: "销售报表", path: exampleDirectory } }];
     if (params.has("scope-race")) tabs.push({ id: "app-b", title: "新建项目工作区", surface: "roundtable" } as typeof tabs[number]);
     localStorage.setItem("crewvela-workspace-tabs", JSON.stringify({ tabs, activeTabId: "app-a", assignments: {} }));
