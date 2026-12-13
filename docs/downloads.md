@@ -4,6 +4,8 @@
 
 [Windows x64 v0.1.22 Beta](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.22-beta.20261213) · [macOS Apple Silicon v0.1.10 Beta](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.10-beta.20261201)
 
+想使用 v0.1.22 中的 Bots 搜索、模板、日报和共享任务，可以从会话顶部的工具箱进入。[查看 Bots 操作说明](user-guide.md#从会话顶部打开-bots-功能) · [查看更新记录](../CHANGELOG.md#v0122-beta--2026-12-13)
+
 | 资产 | 用途与当前状态 |
 | --- | --- |
 | [CrewVela-0.1.22-beta.20261213-windows-x64-setup.exe](https://github.com/token-hunter/CrewVela/releases/download/v0.1.22-beta.20261213/CrewVela-0.1.22-beta.20261213-windows-x64-setup.exe) | Windows x64 当前用户安装向导，提供简体中文和 English。应用本体可从源码单独构建 |

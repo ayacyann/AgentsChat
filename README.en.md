@@ -6,7 +6,7 @@
 
 ### Multiple agents. One workspace.
 
-Work with Claude Code, Codex, and other coding agents on your desktop, save recurring roles as Bots, and ask them questions from Feishu groups.
+Work with Claude Code, Codex, and other agents on your desktop. Give recurring roles their own Bots, assign work in a Bot group, and ask questions from Feishu.
 
 [![Version 0.1.22 Beta](https://img.shields.io/badge/version-0.1.22--beta-8B6CEF?style=flat-square)](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.22-beta.20261213)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8D8?style=flat-square)](src-tauri/Cargo.toml)
@@ -19,7 +19,7 @@ Work with Claude Code, Codex, and other coding agents on your desktop, save recu
 
 </div>
 
-In **multi-agent chat**, switch the primary agent or ask several members to reply sequentially or in read-only parallel mode. Use **Bots** to save recurring roles, start direct or group chats, and configure GitHub and CLI connectors. Built with **Tauri 2, React, and Rust**, CrewVela also provides standalone terminals, project tools, and session handoffs. Each agent uses its existing local installation, account, and permission controls.
+In **multi-agent chat**, switch the primary agent or ask several members to reply sequentially or in read-only parallel mode. In **Bots**, search past messages, reuse task templates, view daily reports, and track assignments in group task lists. Standalone terminals support cross-session messaging and handoffs. Each agent uses its existing local installation, account, and permission controls.
 
 > **The latest Windows x64 build is v0.1.22-beta.20261213.** [Download the Windows installer](https://github.com/token-hunter/CrewVela/releases/download/v0.1.22-beta.20261213/CrewVela-0.1.22-beta.20261213-windows-x64-setup.exe) · [Checksums and setup](docs/downloads.en.md)
 >
@@ -40,6 +40,8 @@ Preparing a release can involve sharing evidence, reviewing changes, checking pr
 | Your workflow | How to organize it |
 | --- | --- |
 | Split work among recurring roles | Add code review and project briefing Bots to one group and `@` mention whoever should reply |
+| Track a release | Assign owners and dependencies in a Bot group, then check execution details or retry failed work |
+| Find and reuse earlier work | Search across Bot conversations and save a useful prompt as a template from **More message actions** |
 | Ask a Bot from Feishu | Connect a Feishu group and `@` mention the bot. Its reply quotes your original message |
 | Share reproduction materials | Drop or paste logs, screenshots, or archives into the composer in Chat or Bots, then send them with your message |
 | Implement and review with different agents | Open standalone CLI sessions and exchange changes and review findings |
@@ -67,9 +69,10 @@ Use Chat when you need several agents to answer the same question. Use a Bot gro
 | --- | --- |
 | **Multi-agent chat** | Switch the primary agent, choose reply members and reply mode from the composer, set per-agent permissions, and edit and resend messages |
 | **Bot direct messages and groups** | Give each Bot a role, working directory, runtime, permissions, and avatar. Groups support `@` mentions, sequential replies, and read-only parallel replies for eligible members |
+| **Bot search and tasks** | Use the toolbox to search messages, apply templates, read local reports, review missed runs, or track work in a Bot group |
 | **Bot management and connectors** | Create Bots and groups in **Settings → Bots**, configure memory, schedules, GitHub, and built-in CLI connectors, and install supported connector CLIs from the interface |
 | **Feishu messaging** | Connect a Feishu group to a CrewVela Bot or group for quoted replies, streaming cards with progress when available, and scheduled group reminders |
-| **Attachments and file previews** | Attach files in Chat and Bots, open files or jump to a code line from a reply, and preview CSV or TSV files in the Files pane. Paste an image into a standalone Claude Code terminal and click its thumbnail to enlarge it |
+| **Attachments and file editing** | Attach files in Chat and Bots, open files or jump to a line from a reply, and preview CSV or TSV files or edit source files in the Files pane. Paste an image into a standalone Claude Code terminal and click its thumbnail to enlarge it |
 | **Cross-agent messaging and handoff** | Exchange messages between supported CLI sessions, preview a handoff, and bring the resulting progress back to the original session |
 | **Chat branches and side chats** | Start a new chat from a reply or take a follow-up question to the sidebar |
 | **Project handoff and memory** | Review the sources for project decisions, verification results, and next steps before adding them to a draft |
@@ -80,6 +83,19 @@ Use Chat when you need several agents to answer the same question. Use a Bot gro
 ### Save reusable roles with Bots
 
 Choose **New → Bot** to go directly to the Bot creation screen. Start from a template such as code review or project briefing, or create a blank Bot, then choose a working directory, agent, and permissions. Manage existing Bots and groups in **Settings → Bots**. Add Bots to a group and `@` mention the members you want to reply.
+
+Move the pointer to the top of a Bot conversation and click the toolbox labeled **Tools**.
+
+| Tool | What you can do |
+| --- | --- |
+| **Search conversations** | Search local direct messages, group chats, and archived conversations for messages, replies, attachment names, or deliverables. Open a match in its original conversation |
+| **Task templates** | Save recurring prompts, fill placeholders such as `{{version}}`, and preview the text before adding it to your draft |
+| **Bot daily reports** | Review completed work, failures, approvals, and pending items from local records. Generate a report on demand or turn on daily generation at a local time |
+| **Missed runs** | Review skipped schedules in the current conversation and choose to replay or ignore them. Replay checks the original working directory and recipients |
+| **Execution details** | See member status, elapsed time, reported token usage, and deliverables in a Bot group. Retry or reassign eligible failed runs |
+| **Shared tasks** | Track owners, dependencies, and results in a Bot group. Dispatch a task once its prerequisites are complete |
+
+Open **More message actions** to save a prompt as a template or view execution details for that message. [Bots guide (Chinese)](docs/user-guide.md#从会话顶部打开-bots-功能)
 
 Bots can use their selected agent's native tools under the same permissions. They can also use configured connectors. The built-in options include GitHub and CLI connectors for Firecrawl, Context7, Youdao Note, Feishu, MiniMax, ComfyUI, agent-desktop, Agent Reach, Scrapling, BOSS Zhipin, the Douyin Open Platform, Vercel, and LibTV. Use the connector settings to supply credentials or authorize the account when required.
 

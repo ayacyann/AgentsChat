@@ -4,6 +4,8 @@
 
 [Windows x64 v0.1.22 Beta](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.22-beta.20261213) · [macOS Apple Silicon v0.1.10 Beta](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.10-beta.20261201)
 
+In v0.1.22, open the toolbox at the top of a Bot conversation to find search, templates, reports, and shared tasks. [Bots guide (Chinese)](user-guide.md#从会话顶部打开-bots-功能) · [Release notes](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.22-beta.20261213)
+
 ## Windows x64
 
 The Windows installer was built from the [v0.1.22-beta.20261213 tag](https://github.com/token-hunter/CrewVela/tree/v0.1.22-beta.20261213).
