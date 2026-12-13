@@ -1,5 +1,4 @@
 .bot-group-tasks {
-  --task-surface: var(--ob-surface, var(--bg-elev, Canvas));
   --task-text: var(--ob-text, var(--text, CanvasText));
   --task-muted: var(--ob-text-muted, var(--text-muted, GrayText));
   --task-border: var(--ob-border-strong, var(--border-strong, rgba(115, 115, 115, .32)));
@@ -13,12 +12,9 @@
   --task-warning: var(--ob-warning, #a36525);
   display: flex;
   flex-direction: column;
-  height: 100%;
   min-height: 0;
   min-width: 0;
-  background: var(--task-surface);
   color: var(--task-text);
-  border-inline-start: 1px solid var(--task-rule);
   font-size: .85rem;
   line-height: 1.4;
   container: bot-tasks / inline-size;
@@ -30,25 +26,6 @@
   outline-offset: 2px;
 }
 
-.bot-group-tasks-head {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 62px;
-  margin: 0 18px;
-  border-bottom: 1px solid var(--task-rule);
-}
-
-.bot-group-tasks .bot-group-tasks-head h2 {
-  margin: 0;
-  font-size: 1.24rem;
-  letter-spacing: -.02em;
-  font-weight: 650;
-}
-
-.bot-group-tasks-head-actions,
 .bot-task-actions,
 .bot-task-detail-title,
 .bot-task-run-person,
@@ -59,32 +36,7 @@
   gap: 8px;
 }
 
-.bot-task-icon {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 1px solid var(--task-rule);
-  background: transparent;
-  border-radius: 50%;
-  color: inherit;
-  cursor: pointer;
-}
-
-.bot-task-close { border-color: transparent; color: var(--task-muted); }
-.bot-task-icon:hover:not(:disabled) { background: var(--task-hover); }
-.bot-task-icon:disabled,
 .bot-task-button:disabled { opacity: .52; cursor: not-allowed; }
-
-.bot-group-tasks-scroll {
-  min-height: 0;
-  flex: 1 1 auto;
-  overflow: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  padding: 13px 14px 20px;
-}
 
 .bot-group-tasks-caption {
   justify-content: space-between;
@@ -342,15 +294,7 @@
 .bot-task-reassign { display: flex; align-items: end; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
 .bot-task-reassign label { flex: 1 1 118px; }
 
-.bot-group-tasks-footer {
-  margin: 15px 1px 0;
-  padding-top: 13px;
-  border-top: 1px solid var(--task-rule);
-}
-
 @container bot-tasks (max-width: 333px) {
-  .bot-group-tasks-head { margin-inline: 12px; }
-  .bot-group-tasks-scroll { padding-inline: 9px; }
   .bot-task-row { grid-template-columns: 20px minmax(0, 1fr) minmax(0, .65fr) 13px; gap: 6px; }
   .bot-task-row-meta { display: none; }
 }

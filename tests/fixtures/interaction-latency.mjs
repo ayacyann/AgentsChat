@@ -331,10 +331,6 @@ export function installWorkspace({ size, delay, projects = 1, longLists = false,
             members: ["codex"],
           };
         }
-        case "list_bot_reports":
-          return { reports: [], unreadCount: 0, hasMore: false };
-        case "list_bot_group_tasks":
-          return [];
         case "list_bot_workspace":
           return {
             profiles,

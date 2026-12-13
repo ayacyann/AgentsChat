@@ -9,7 +9,20 @@ const button = (start, name) => start.getByRole("button", { name, exact: typeof 
 const option = (start, name) => start.getByRole("combobox", { name, exact: true });
 const textbox = (start, name) => start.getByRole("textbox", { name, exact: true });
 const field = (start, name) => start.getByLabel(name, { exact: true });
-const drawer = (start, name) => start.getByRole("complementary", { name, exact: true });
+const drawer = (start, name) => {
+  const options = { name, exact: typeof name === "string" };
+  return start.getByRole("dialog", options).or(start.getByRole("complementary", options));
+};
+async function openTool(bots, name) {
+  const trigger = button(bots, "功能");
+  await trigger.hover();
+  await trigger.click();
+  await button(drawer(bots, "Bot 功能"), new RegExp("^" + name + "(?: |$)")).click();
+}
+async function openMessageAction(bots, message, action) {
+  await button(message.locator(".bot-user-meta"), "更多消息操作").click();
+  await button(drawer(bots, "更多消息操作"), action).click();
+}
 const getCalls = (page, command) => page.evaluate(name =>
   window.roundtableFixture.calls.filter(call => call.command === name).map(call => call.payload),
 command);
@@ -32,17 +45,18 @@ async function verifyRelatedFlows(errors) {
   try {
     const bots = await openHub(page);
     const original = bots.locator("#bot-message-release-request");
-    const board = drawer(bots, "共享任务");
+    const board = drawer(bots, /^(共享任务|执行明细)$/);
     const search = drawer(bots, "跨会话搜索");
     const composer = textbox(bots, "Bot 消息");
-    const miss = board.locator(".bot-missed-link").getByText("1 次漏跑", { exact: true });
+    const toolMenu = drawer(bots, "Bot 功能");
+    const miss = toolMenu.getByText("1 次漏跑", { exact: true });
     const groupRow = board.locator(".bot-task-row");
     const taskEditor = board.locator(".bot-task-editor");
     const reportPanel = drawer(bots, "Bot 日报");
     const report = reportPanel.getByRole("article", { name: "2026-12-12 日报" });
 
     // Open the exact GitHub item linked by the digest. Reject only that item.
-    await button(bots, "查看日报").click();
+    await openTool(bots, "Bot 日报");
     await button(report.getByRole("listitem").filter({ hasText: "安装包签名审批" }), "查看审批").click();
     const approval = drawer(bots, "GitHub 写入审批");
     const approvals = approval.locator(".bot-gh-write-card");
@@ -56,7 +70,7 @@ async function verifyRelatedFlows(errors) {
     console.log("PASS 日报定位同群指定 GitHub 审批，拒绝操作只影响目标记录");
 
     // A historical task may have been removed while its originating message remains.
-    await button(bots, "查看日报").click();
+    await openTool(bots, "Bot 日报");
     const history = reportPanel.locator("details").filter({ has: page.locator("summary").filter({ hasText: "日报历史" }) });
     await history.locator("summary").click();
     await button(history, /^2026-12-11/).click();
@@ -68,7 +82,6 @@ async function verifyRelatedFlows(errors) {
     console.log("PASS 历史日报中的任务删除后仍可定位原消息");
 
     // Hold the history scope's miss response while the active scope moves back to release.
-    await miss.waitFor();
     await page.evaluate(() => {
       const internals = window.__TAURI_INTERNALS__;
       const invoke = internals.invoke;
@@ -85,7 +98,7 @@ async function verifyRelatedFlows(errors) {
       };
     });
     const browse = async (query, result) => {
-      await button(bots, "跨会话搜索").click();
+      await openTool(bots, "跨会话搜索");
       await search.getByRole("searchbox", { name: "搜索所有会话消息" }).fill(query);
       await button(search.getByRole("list", { name: "搜索结果", exact: true }), result).click();
       await search.waitFor({ state: "detached" });
@@ -100,18 +113,19 @@ async function verifyRelatedFlows(errors) {
 
     await browse("归档旧版本安装包", /历史发布群/);
     await bots.locator("#bot-message-archive-group-first").waitFor();
-    await page.waitForFunction(() => window.roundtableFixture.calls.some(({ command, payload }) =>
-      command === "list_bot_routines" && payload.scope?.id === "archive-group"));
     await browse("帮我完成 Windows 发布检查", /发布工作群/);
     await original.waitFor();
     assert.equal(await composer.inputValue(), "查看原任务后并行补充");
     await bots.locator(".bots-quote-chip").getByText(/帮我完成 Windows 发布检查/).waitFor();
+    await button(bots, "功能").hover();
+    await button(bots, "功能").click();
     await miss.waitFor();
     await page.evaluate(async () => {
       window.resumeBotArchivedRoutines();
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
     assert.equal(await miss.isVisible(), true);
+    await button(toolMenu, "关闭").click();
     await button(bots.locator(".bots-composer-left"), /2 位成员.*并行/).click();
     assert.ok(await mode.getByRole("radio", { name: "并行问答", exact: true }).isChecked());
     assert.ok(await bots.getByRole("checkbox", { name: "构建助手", exact: true }).isChecked());
@@ -125,6 +139,7 @@ async function verifyRelatedFlows(errors) {
     assert.equal(input.parallel, true);
     console.log("PASS 跨群搜索保留引用、指定成员与并行问答，迟到的跨群响应不清空漏跑提示");
 
+    await openTool(bots, "共享任务");
     await groupRow.filter({ hasText: "核对版本号" }).click();
     await button(board.getByRole("region", { name: "共享任务详情" }), "编辑").click();
     await option(taskEditor, "状态").selectOption("open");
@@ -134,7 +149,8 @@ async function verifyRelatedFlows(errors) {
     await blocked.getByText("缺少 release.json。", { exact: true }).waitFor();
     assert.equal(await button(blocked, "重试").count(), 0);
     assert.equal(await button(blocked, "改派").count(), 0);
-    await button(original, "查看消息执行明细").click();
+    await button(board, "关闭").click();
+    await openMessageAction(bots, original, "查看执行明细");
     const execution = board.getByRole("region", { name: "群消息执行明细" });
     await execution.getByText("缺少 release.json。", { exact: true }).waitFor();
     assert.equal(await button(execution, "重试").count(), 0);
@@ -257,25 +273,45 @@ try {
   page.on("pageerror", error => errors.push(error.message));
   const bots = await openHub(page);
   const original = bots.locator("#bot-message-release-request");
-  const board = drawer(bots, "共享任务");
+  const board = drawer(bots, /^(共享任务|执行明细)$/);
   const composer = bots.getByRole("textbox", { name: "Bot 消息" });
   const row = name => board.locator(".bot-task-row").filter({ hasText: name });
   const detail = () => board.getByRole("region", { name: "共享任务详情" });
   const close = panel => button(panel, "关闭").click();
 
-  // Start from the approved layout and retain the old composer while switching conversations.
+  // Match the neighboring icon buttons and reveal the label only on interaction.
+  const trigger = button(bots, "功能");
+  assert.equal((await trigger.textContent()).trim(), "");
+  assert.equal(await trigger.getAttribute("title"), null);
+  assert.equal(await trigger.evaluate(node => getComputedStyle(node, "::after").opacity), "0");
+  await trigger.hover();
+  await page.waitForFunction(() => {
+    const node = document.querySelector(".bot-tools-trigger");
+    if (!node) return false;
+    const tooltip = getComputedStyle(node, "::after");
+    return tooltip.content === '"功能"' && Number(tooltip.opacity) > .95;
+  });
+
+  // The tools overlay the existing workspace and leave all existing columns in place.
+  await button(bots, "切换右侧上下文速览").hover();
+  await button(bots, "切换右侧上下文速览").click();
+  const bounds = () => page.evaluate(() => [".bots-list", ".bots-timeline", ".bots-composer", ".bots-glance"]
+    .map(selector => document.querySelector(".bots-workspace " + selector)?.getBoundingClientRect().toJSON()));
+  const before = await bounds();
+  assert.ok(before.every(Boolean));
+  assert.equal(await board.count(), 0);
+  await openTool(bots, "共享任务");
+  assert.deepEqual(await bounds(), before);
   await row(/构建安装包/).click();
   await detail().getByText("缺少 release.json。", { exact: true }).waitFor();
-  await button(bots, "查看日报").getByText("完成 4 项，异常 1 项", { exact: true }).waitFor();
-  assert.ok((await board.boundingBox()).x > (await composer.boundingBox()).x);
   if (process.env.CREWVELA_BOT_COLLAB_SCREENSHOT) {
     await page.screenshot({ path: process.env.CREWVELA_BOT_COLLAB_SCREENSHOT });
   }
+  await close(board);
   await composer.fill("原草稿");
-  const sidebarInput = bots.getByRole("textbox", { name: "搜索 Bot 和群聊" });
-  await sidebarInput.fill("安装包");
-  await sidebarInput.press("Enter");
+  await openTool(bots, "跨会话搜索");
   const search = drawer(bots, "跨会话搜索");
+  await search.getByRole("searchbox", { name: "搜索所有会话消息" }).fill("安装包");
   const results = search.getByRole("list", { name: "搜索结果", exact: true });
   await results.getByRole("button").first().waitFor();
   assert.equal(await search.getByRole("searchbox", { name: "搜索所有会话消息" }).inputValue(), "安装包");
@@ -297,8 +333,8 @@ try {
   await button(bots.locator(".bots-list-scroll"), /^发布工作群/).click();
   await original.waitFor();
   assert.equal(await composer.inputValue(), "原草稿");
-  await sidebarInput.fill("发布清单已准备好");
-  await sidebarInput.press("Enter");
+  await openTool(bots, "跨会话搜索");
+  await search.getByRole("searchbox", { name: "搜索所有会话消息" }).fill("发布清单已准备好");
   await button(results, /发布工作群/).click();
   const matchedReply = original.locator('[data-bot-run="release-needs"] .bot-run.bot-message-flash');
   await matchedReply.waitFor();
@@ -310,7 +346,7 @@ try {
   console.log("PASS 搜索跨群和私聊，中文高亮、分页、筛选、原消息跳转和会话草稿保留");
 
   // Saving an existing prompt carries its source ID, and applying its parameters only changes the draft.
-  await button(original, "收藏为模板").click();
+  await openMessageAction(bots, original, "收藏为模板");
   const templates = drawer(bots, "任务模板");
   assert.equal(await textbox(templates, "任务指令").inputValue(), "帮我完成 Windows 发布检查");
   await field(templates, "模板名称").fill("验收复用模板");
@@ -329,7 +365,7 @@ try {
   await templates.waitFor({ state: "detached" });
   assert.equal(await composer.inputValue(), "原草稿\n打包 2.1.0 并保存检查结果");
   assert.deepEqual(await getCalls(page, "send_bot_message"), []);
-  await button(bots, "任务模板").click();
+  await openTool(bots, "任务模板");
   await button(template, "编辑模板").click();
   await field(templates, "模板名称").fill("验收模板改名");
   await button(templates, "保存模板").click();
@@ -345,7 +381,7 @@ try {
   console.log("PASS 收藏带原消息，能编辑、删除、填参和预览，复用保留已有草稿且不发送");
 
   // Check local digest changes and the original-message navigation from the failed group run.
-  await button(bots, "查看日报").click();
+  await openTool(bots, "Bot 日报");
   const reports = drawer(bots, "Bot 日报");
   const report = reports.getByRole("article", { name: "2026-12-12 日报" });
   await report.waitFor();
@@ -372,7 +408,7 @@ try {
   console.log("PASS 日报汇总、时间设置、手动刷新、已读回执和原消息回跳");
 
   // Recovery requires a confirmation and a delayed receipt must keep the action disabled.
-  await button(bots.getByRole("navigation", { name: "会话工具" }), "漏跑核对").click();
+  await openTool(bots, "漏跑核对");
   const recovery = drawer(bots, "漏跑核对");
   await option(recovery, "定时任务").waitFor();
   assert.equal(await option(recovery, "定时任务").inputValue(), "release-daily");
@@ -412,7 +448,7 @@ try {
   console.log("PASS 漏跑取消无副作用，确认后写入指定计划，等待回执时禁止重复派发");
 
   // Sidebar details work both for an existing group message and for a shared task.
-  await button(original, "查看消息执行明细").click();
+  await openMessageAction(bots, original, "查看执行明细");
   const execution = board.getByRole("region", { name: "群消息执行明细" });
   await execution.getByText("缺少 release.json。", { exact: true }).waitFor();
   assert.ok(await execution.getByText("未上报", { exact: true }).count() > 0);
@@ -421,7 +457,7 @@ try {
   ));
   await button(execution, "原消息").click();
   await original.waitFor();
-  await button(execution, "返回清单").click();
+  await openTool(bots, "共享任务");
   await row(/验证安装/).click();
   assert.equal(await button(detail(), "派发给负责人").isDisabled(), true);
   await row(/构建安装包/).click();
@@ -474,24 +510,20 @@ try {
   const mobileBots = await openHub(narrow, "dark");
   const mobileBoard = drawer(mobileBots, "共享任务");
   assert.equal(await mobileBoard.count(), 0);
-  await button(mobileBots, "打开共享任务").click();
+  await openTool(mobileBots, "共享任务");
   await mobileBoard.locator(".bot-task-list").waitFor();
   const boardBox = await mobileBoard.boundingBox();
   assert.ok(boardBox.x >= 0 && boardBox.x + boardBox.width <= 391, "任务面板应完整位于窄窗口内");
   await narrow.keyboard.press("Escape");
   await mobileBoard.waitFor({ state: "detached" });
-  await button(mobileBots, "打开会话列表").click();
-  await button(mobileBots, "新建 Bot 或群聊").click();
-  await button(mobileBots, "空白 Bot").waitFor();
-  await button(drawer(mobileBots, "新建"), "关闭").click();
-  await button(mobileBots, "打开会话列表").click();
-  await button(mobileBots, "跨会话搜索").click();
+  assert.ok(await button(mobileBots, "功能").evaluate(node => node === document.activeElement));
+  await openTool(mobileBots, "跨会话搜索");
   const mobileSearch = drawer(mobileBots, "跨会话搜索");
   await mobileSearch.getByRole("searchbox", { name: "搜索所有会话消息" }).fill("归档");
   await button(mobileSearch, /历史发布群/).click();
   await mobileBots.locator("#bot-message-archive-group-first").waitFor();
   assert.equal(await mobileBots.getByRole("textbox", { name: "Bot 消息" }).isDisabled(), true);
-  await button(mobileBots, "打开共享任务").click();
+  await openTool(mobileBots, "共享任务");
   await mobileBoard.getByText("群聊已归档", { exact: true }).waitFor();
   assert.equal(await button(mobileBoard, "添加共享任务").isDisabled(), true);
   assert.deepEqual(errors, []);

@@ -1,99 +1,156 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, BookmarkSimple, CalendarDots, CaretRight, ClipboardText, Clock, ListChecks, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { invoke } from "@tauri-apps/api/core";
-import { CalendarBlank, CaretRight, Clock } from "@phosphor-icons/react";
-import type { BotScope } from "../botsClient";
-import { botReportsClient, type BotReportList } from "../botReports";
-import { keepIfUnchanged, pollWhileVisible } from "../stablePollState";
-import { BotDrawer } from "./BotConfiguration";
+import type { BotMessage, BotScope } from "../botsClient";
+import { useTranslation } from "../useInterfaceLanguage";
+import "../styles/bot-workspace-tools.css";
 
-// Preview only the latest report. The full history and missed time slots
-// are fetched on demand by their drawers.
-export function useBotOverview(scope: BotScope | undefined, active: boolean) {
-  const [revision, setRevision] = useState(0);
-  const refresh = useCallback(() => setRevision(value => value + 1), []);
-  const [reports, setReports] = useState<BotReportList>();
-  const [misses, setMisses] = useState<{ scope: BotScope; count: number }>();
-  useEffect(() => {
-    if (!active) return;
-    let current = true;
-    const stop = pollWhileVisible(async () => {
-      try {
-        const result = await botReportsClient.list(undefined, 1);
-        if (current) setReports(old => keepIfUnchanged(old, result));
-      } catch (error) {
-        if (current) {
-          setReports(undefined);
-          console.warn("读取 Bot 日报摘要失败", error);
-        }
-      }
-    }, 30000);
-    return () => { current = false; stop(); };
-  }, [active, revision]);
-  useEffect(() => {
-    if (!scope || !active) return;
-    let current = true;
-    const stop = pollWhileVisible(async () => {
-      try {
-        const rows = await invoke<{ missedCount?: number }[]>("list_bot_routines", { scope });
-        if (current) setMisses(old => keepIfUnchanged(old, { scope, count: rows.reduce((sum, row) => sum + (row.missedCount ?? 0), 0) }));
-      } catch (error) {
-        if (current) {
-          setMisses(undefined);
-          console.warn("读取 Bot 漏跑摘要失败", error);
-        }
-      }
-    }, 30000);
-    return () => { current = false; stop(); };
-  }, [scope, active, revision]);
-  return {
-    refresh,
-    latest: reports?.reports[0],
-    unread: reports?.unreadCount ?? 0,
-    misses: misses && misses.scope.kind === scope?.kind && misses.scope.id === scope.id ? misses.count : undefined,
-  };
-}
+export type BotToolPage =
+  | { kind: "menu" }
+  | { kind: "message"; source: BotMessage }
+  | { kind: "search" }
+  | { kind: "templates"; source?: BotMessage }
+  | { kind: "report" }
+  | { kind: "misses"; routineId?: string }
+  | { kind: "execution"; messageId: string }
+  | { kind: "tasks"; taskId?: string; messageId?: string };
 
-export function BotReportStrip({ report, open }: { report: BotReportList["reports"][number]; open: () => void }) {
-  const completed = report.counts.find(row => row.kind === "completed")?.total ?? 0;
-  const errors = report.counts.find(row => row.kind === "problem")?.total ?? 0;
-  const now = new Date();
-  const today = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
-  return <button type="button" className="bot-report-strip" onClick={open} aria-label="查看日报">
-    <CalendarBlank size={20} aria-hidden="true" />
-    <strong>{report.date === today ? "今日汇报" : report.date + " 汇报"}</strong>
-    <span>完成 {completed} 项，异常 {errors} 项</span>
-    <b>查看日报 <CaretRight size={14} aria-hidden="true" /></b>
-  </button>;
-}
+const titleByKind = {
+  menu: "Bot 功能",
+  message: "更多消息操作",
+  search: "跨会话搜索",
+  templates: "任务模板",
+  report: "Bot 日报",
+  misses: "漏跑核对",
+  execution: "执行明细",
+  tasks: "共享任务",
+} as const;
 
-export function MissedRoutinesLink({ count, open }: { count?: number; open: () => void }) {
-  return <div className="bot-missed-link">
-    <Clock size={18} aria-hidden="true" /><strong>定时任务</strong>
-    {count != null && count > 0 && <b>{count} 次漏跑</b>}
-    <button type="button" onClick={open}>核对</button>
-  </div>;
-}
-
-export function BotFeatureDrawer({ title, active, onClose, children }: {
-  title: string; active: boolean; onClose: () => void; children: ReactNode;
+export function BotToolPanel({ page, active, canGoBack, onBack, onClose, children }: {
+  page: BotToolPage;
+  active: boolean;
+  canGoBack: boolean;
+  onBack: () => void;
+  onClose: () => void;
+  children: ReactNode;
 }) {
-  const host = useRef<HTMLDivElement>(null);
+  const t = useTranslation();
+  const pane = useRef<HTMLElement>(null);
+  const title = useId();
+
   useLayoutEffect(() => {
-    const node = host.current;
-    if (!active || !node?.parentElement) return;
-    const before = document.activeElement;
-    const siblings = Array.from(node.parentElement.children).filter((el): el is HTMLElement =>
-      el !== node && el instanceof HTMLElement && !el.inert);
+    const node = pane.current;
+    if (!active || !node?.parentElement?.parentElement) return;
+    const before = node.ownerDocument.activeElement;
+    const root = node.parentElement.parentElement;
+    const siblings = Array.from(root.children).filter((el): el is HTMLElement =>
+      el instanceof HTMLElement && el !== node.parentElement && !el.inert);
     for (const el of siblings) el.inert = true;
-    const focusable = node.querySelector<HTMLElement>(".bot-drawer-body input:not(:disabled),.bot-drawer-body button:not(:disabled)")
-      ?? node.querySelector<HTMLElement>(".bot-drawer-head button");
-    focusable?.focus({ preventScroll: true });
     return () => {
       for (const el of siblings) el.inert = false;
-      if (before instanceof HTMLElement && before.isConnected && !before.closest("[inert]")) before.focus({ preventScroll: true });
+      if (before instanceof HTMLElement && before.isConnected && !before.closest("[inert]")) {
+        before.focus({ preventScroll: true });
+      }
     };
   }, [active]);
-  return <div className="bot-feature-layer" ref={host}>
-    <BotDrawer title={title} wide active={active} onClose={onClose}>{children}</BotDrawer>
+
+  useLayoutEffect(() => {
+    if (!active) return;
+    const node = pane.current;
+    if (!node) return;
+    const content = node.querySelector(".bot-tool-content");
+    if (content) content.scrollTop = 0;
+    const field = node.querySelector<HTMLElement>(".bot-message-search input[type=search]");
+    (field ?? node).focus({ preventScroll: true });
+  }, [active, page.kind]);
+
+  return <div className="bot-tool-layer" hidden={!active}
+    onPointerDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <section className="bot-tool-panel" data-page={page.kind} ref={pane} tabIndex={-1}
+      role="dialog" aria-modal="true" aria-labelledby={title}
+      onKeyDown={event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }
+        if (event.key !== "Tab") return;
+        const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, a[href], [tabindex="0"]',
+        )).filter(el => el.getClientRects().length);
+        const index = controls.indexOf(event.currentTarget.ownerDocument.activeElement as HTMLElement);
+        if (index < 0 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
+          event.preventDefault();
+          (event.shiftKey ? controls[controls.length - 1] : controls[0])?.focus({ preventScroll: true });
+        }
+      }}>
+      <header className="bot-tool-head">
+        {canGoBack && <button type="button" className="btn ghost bot-icon" aria-label={t("返回工具")}
+          title={t("返回工具")} onClick={onBack}><ArrowLeft size={16} aria-hidden="true" /></button>}
+        <h3 id={title}>{t(titleByKind[page.kind])}</h3>
+        <button type="button" className="btn ghost bot-icon" aria-label={t("关闭")} title={t("关闭")}
+          onClick={onClose}><X size={16} aria-hidden="true" /></button>
+      </header>
+      <div className="bot-tool-content">{children}</div>
+    </section>
   </div>;
+}
+
+export function BotToolMenu({ scope, latest, onOpen }: {
+  scope: BotScope;
+  latest?: BotMessage;
+  onOpen: (page: BotToolPage) => void;
+}) {
+  const t = useTranslation();
+  const [misses, setMisses] = useState<{ scope: BotScope; count: number }>();
+  useEffect(() => {
+    let live = true;
+    void invoke<{ missedCount?: number }[]>("list_bot_routines", { scope }).then(rows => {
+      if (live) setMisses({ scope, count: rows.reduce((sum, row) => sum + (row.missedCount ?? 0), 0) });
+    }).catch(() => { if (live) setMisses(undefined); });
+    return () => { live = false; };
+  }, [scope]);
+  const pending = misses?.scope.kind === scope.kind && misses.scope.id === scope.id ? misses.count : 0;
+  const rows = [
+    { kind: "search", icon: MagnifyingGlass, help: "查私聊、群聊与历史消息" },
+    { kind: "templates", icon: BookmarkSimple, help: "收藏指令、填参并带入草稿" },
+    { kind: "report", icon: CalendarDots, help: "查看完成项、异常和待处理事项" },
+    { kind: "misses", icon: Clock, help: "检查错过的定时任务" },
+    { kind: "execution", icon: ClipboardText, help: scope.kind !== "group" ? "在群聊中使用" : latest ? "查看成员耗时、失败原因与重试" : "当前群聊暂无执行记录" },
+    { kind: "tasks", icon: ListChecks, help: scope.kind === "group" ? "分工、设置前置任务和跟进结果" : "在群聊中使用" },
+  ] as const;
+  return <ul className="bot-tool-list">
+    {rows.map(({ kind, icon: Icon, help }) => <li key={kind}>
+      <button type="button" disabled={kind === "tasks" ? scope.kind !== "group"
+        : kind === "execution" && (scope.kind !== "group" || !latest)}
+        onClick={() => {
+          if (kind === "execution") {
+            if (latest && scope.kind === "group") onOpen({ kind, messageId: latest.id });
+          } else onOpen({ kind });
+        }}>
+        <Icon size={18} aria-hidden="true" />
+        <span><strong>{t(titleByKind[kind])}</strong><small>{t(help)}</small></span>
+        {kind === "misses" && pending > 0
+          ? <b>{t("{count} 次漏跑", { count: pending })}</b>
+          : <CaretRight size={14} aria-hidden="true" />}
+      </button>
+    </li>)}
+  </ul>;
+}
+
+export function BotMessageToolMenu({ message, canSave, canInspect, onOpen }: {
+  message: BotMessage;
+  canSave: boolean;
+  canInspect: boolean;
+  onOpen: (page: BotToolPage) => void;
+}) {
+  const t = useTranslation();
+  return <ul className="bot-tool-list">
+    {canSave && <li><button type="button" onClick={() => onOpen({ kind: "templates", source: message })}>
+      <BookmarkSimple size={18} aria-hidden="true" /><strong>{t("收藏为模板")}</strong><CaretRight size={14} aria-hidden="true" />
+    </button></li>}
+    {canInspect && <li><button type="button" onClick={() => onOpen({ kind: "execution", messageId: message.id })}>
+      <ClipboardText size={18} aria-hidden="true" /><strong>{t("查看执行明细")}</strong><CaretRight size={14} aria-hidden="true" />
+    </button></li>}
+  </ul>;
 }

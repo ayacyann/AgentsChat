@@ -58,10 +58,9 @@ function ReportSection({ count, entries, onOpen }: {
   );
 }
 
-export function BotReports({ active, onOpen, onRefresh }: {
+export function BotReports({ active, onOpen }: {
   active: boolean;
   onOpen: (target: BotReportTarget) => void;
-  onRefresh: () => void;
 }) {
   const [history, setHistory] = useState(EMPTY_HISTORY);
   const [selectedDate, setSelectedDate] = useState<string>();
@@ -142,7 +141,6 @@ export function BotReports({ active, onOpen, onRefresh }: {
     }
     try {
       await work(isCurrent);
-      onRefresh();
     } catch (reason) {
       if (isCurrent()) setActionError(String(reason));
     } finally {

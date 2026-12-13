@@ -66,7 +66,7 @@ export function BotMessageSearch({
       <div className="bot-product-search">
         <MagnifyingGlass size={19} aria-hidden="true" />
         <input
-          type="search" autoFocus value={query}
+          type="search" value={query}
           aria-label={t("搜索所有会话消息")}
           placeholder={t("搜索所有会话消息")}
           onChange={event => setQuery(event.target.value)}

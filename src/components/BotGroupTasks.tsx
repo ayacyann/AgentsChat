@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowClockwise, CaretRight, Check, Circle, Clock, ListChecks, PencilSimple, Plus, X } from "@phosphor-icons/react";
 import { botsClient, type BotGroup, type BotProfile } from "../botsClient";
 import { keepIfUnchanged, pollWhileVisible } from "../stablePollState";
@@ -17,8 +17,6 @@ interface Props {
   target?: { taskId?: string; messageId?: string; serial: number };
   onJump: (messageId: string) => void;
   onChanged: () => void;
-  onClose: () => void;
-  footer?: ReactNode;
 }
 
 type Selection = { kind: "task" | "message"; id: string };
@@ -31,7 +29,7 @@ export function BotGroupTasks(props: Props) {
   return <GroupBoard key={props.group.id} {...props} />;
 }
 
-function GroupBoard({ group, members, active, target, onJump, onChanged, onClose, footer }: Props) {
+function GroupBoard({ group, members, active, target, onJump, onChanged }: Props) {
   const heading = useId();
   const { id: groupId } = group;
   const [list, setList] = useState<BotGroupTaskView[]>();
@@ -249,20 +247,12 @@ function GroupBoard({ group, members, active, target, onJump, onChanged, onClose
 
 
   return (
-    <aside className="bot-group-tasks" aria-labelledby={heading}>
-      <header className="bot-group-tasks-head">
-        <h2 id={heading}>共享任务</h2>
-        <div className="bot-group-tasks-head-actions">
-          <button type="button" className="bot-task-icon" title="添加共享任务" aria-label="添加共享任务"
-            disabled={!writeAllowed || pending || !list} onClick={() => enterDraft()}><Plus size={17} aria-hidden="true" /></button>
-          <button type="button" className="bot-task-icon bot-task-close" title="关闭共享任务" aria-label="关闭共享任务"
-            onClick={onClose}><X size={16} aria-hidden="true" /></button>
-        </div>
-      </header>
+    <section className="bot-group-tasks" aria-label="群任务与执行记录">
       <div className="bot-group-tasks-scroll">
         <div className="bot-group-tasks-caption">
-          <strong title={group.name}>{group.name}清单</strong>
-          <span>{list ? `${list.length} 项` : ""}</span>
+          <strong title={group.name}>{group.name}{messageId ? "" : "清单"}</strong>
+          {!messageId && <button type="button" className="bot-task-button" aria-label="添加共享任务"
+            disabled={!writeAllowed || pending || !list} onClick={() => enterDraft()}><Plus size={14} aria-hidden="true" /> 添加任务</button>}
         </div>
         {group.archived && <p className="bot-task-note">群聊已归档</p>}
         {loadError && <TaskLoadError text={loadError} reload={() => setGeneration(value => value + 1)} />}
@@ -340,9 +330,8 @@ function GroupBoard({ group, members, active, target, onJump, onChanged, onClose
           {target?.taskId === selected.id && target.messageId &&
             <button type="button" className="bot-task-button" onClick={() => onJump(target.messageId!)}>原消息</button>}
         </div>}
-        {footer && <footer className="bot-group-tasks-footer">{footer}</footer>}
       </div>
-    </aside>
+    </section>
   );
 }
 

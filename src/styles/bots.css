@@ -628,23 +628,82 @@
   overflow: hidden;
 }
 
-/* The current group and its tools stay visible as the transcript scrolls. */
+/* Auto-hide conversation header and collapsed title */
 .bots-island-wrap {
-  position: relative;
-  flex: none;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
   z-index: 16;
-  padding-inline: 20px;
-  background: var(--ob-stage);
+  padding: 12px 18px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-height: 54px;
 }
+.bots-island-pill {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  max-width: min(260px, 60vw);
+  padding: 0 12px 0 6px;
+  border-radius: var(--ob-r-pill);
+  background: var(--ob-surface);
+  border: 1px solid var(--ob-border-strong);
+  color: var(--ob-text);
+  font-size: 12.5px;
+  font-weight: 560;
+  line-height: 1;
+  transition: opacity var(--control-feedback) ease, transform var(--control-feedback) var(--ob-ease);
+  user-select: none;
+}
+.bots-island-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bots-island-pill-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 99px;
+  flex: none;
+}
+.bots-island-pill-dot.warn {
+  background: var(--ob-warning);
+  animation: botsPulseDot 1.6s ease-in-out infinite;
+}
+.bots-island-pill-dot.info {
+  background: var(--ob-info);
+}
+.bots-island-wrap:is([data-expanded], :hover, :focus-within) .bots-island-pill {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.95);
+  pointer-events: none;
+}
+
 .bots-conversation-head {
+  position: absolute;
+  inset: 10px 18px auto;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  min-height: 70px;
-  padding-block: 10px;
-  background: var(--ob-stage);
-  border-bottom: 1px solid var(--ob-border);
+  min-height: 50px;
+  padding: 6px 10px 6px 12px;
+  border-radius: 16px;
+  background: var(--ob-surface);
+  border: 1px solid var(--ob-border-strong);
+  opacity: 0;
+  transform: translateY(-6px) scale(0.985);
+  transition: opacity var(--control-feedback) ease, transform var(--control-feedback) var(--ob-ease);
+}
+.bots-island-wrap:is([data-expanded], :hover, :focus-within) .bots-conversation-head {
+  opacity: 1;
+  transform: translateY(0) scale(1);
 }
 .bots-island-left {
   display: flex;
