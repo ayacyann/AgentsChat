@@ -2,6 +2,14 @@
 
 各平台最新公开安装包与校验文件见[下载与安装](docs/downloads.md)。
 
+## v0.1.22 Beta · 2026-12-13
+
+[Windows x64 Beta 发布说明](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.22-beta.20261213)。
+
+- **Bots 工具** 从会话顶部的工具箱打开跨会话搜索、任务模板、日报、漏跑核对、执行明细和群聊共享任务。消息旁的「更多消息操作」可收藏模板或查看执行明细。
+- **可靠性** 修复终端、自动化和工作区中的状态恢复与并发问题。补跑时校验原会话、工作目录和派发对象。
+- **响应速度** 减少切换会话和操作工作区时的阻塞，补充多数页面的交互响应时间回归。
+
 ## v0.1.21 Beta · 2026-12-11
 
 [Windows x64 Beta 发布说明](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.21-beta.20261211)。
