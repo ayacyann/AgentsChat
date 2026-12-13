@@ -2,6 +2,13 @@
 
 各平台最新公开安装包与校验文件见[下载与安装](docs/downloads.md)。
 
+## v0.1.23 Beta · 2026-12-13
+
+[Windows x64 Beta 发布说明](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.23-beta.20261213)。
+
+- **Telegram** 在 IM即时通信中配置 Bot Token，配对账号和指定群聊。私聊直接提问，群聊用命令触发，两种聊天均支持流式文字回复。
+- **Discord** 在 IM即时通信中邀请机器人进入服务器，绑定私聊或指定频道。在频道中提及机器人即可提问，答案会在同一条回复里逐步显示。
+
 ## v0.1.22 Beta · 2026-12-13
 
 [Windows x64 Beta 发布说明](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.22-beta.20261213)。

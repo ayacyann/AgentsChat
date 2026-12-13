@@ -8,7 +8,7 @@
 
 Work with Claude Code, Codex, and other agents on your desktop. Give recurring roles their own Bots, assign work in a Bot group, and ask questions from Feishu.
 
-[![Version 0.1.22 Beta](https://img.shields.io/badge/version-0.1.22--beta-8B6CEF?style=flat-square)](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.22-beta.20261213)
+[![Version 0.1.23 Beta](https://img.shields.io/badge/version-0.1.23--beta-8B6CEF?style=flat-square)](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.23-beta.20261213)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8D8?style=flat-square)](src-tauri/Cargo.toml)
 [![React and TypeScript](https://img.shields.io/badge/React-TypeScript-3178C6?style=flat-square)](package.json)
 [![MIT license](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
@@ -21,7 +21,7 @@ Work with Claude Code, Codex, and other agents on your desktop. Give recurring r
 
 In **multi-agent chat**, switch the primary agent or ask several members to reply sequentially or in read-only parallel mode. In **Bots**, search past messages, reuse task templates, view daily reports, and track assignments in group task lists. Standalone terminals support cross-session messaging and handoffs. Each agent uses its existing local installation, account, and permission controls.
 
-> **The latest Windows x64 build is v0.1.22-beta.20261213.** [Download the Windows installer](https://github.com/token-hunter/CrewVela/releases/download/v0.1.22-beta.20261213/CrewVela-0.1.22-beta.20261213-windows-x64-setup.exe) · [Checksums and setup](docs/downloads.en.md)
+> **The latest Windows x64 build is v0.1.23-beta.20261213.** [Download the Windows installer](https://github.com/token-hunter/CrewVela/releases/download/v0.1.23-beta.20261213/CrewVela-0.1.23-beta.20261213-windows-x64-setup.exe) · [Checksums and setup](docs/downloads.en.md)
 >
 > When a compatible signed update is available, Windows x64 release builds show **Update** in the bottom-right corner. Click it to download, verify, install, and restart automatically. When in-app installation is unavailable, the notice offers a separate **Download installer manually** action. [Update and installation details](docs/downloads.en.md#windows-x64)
 
@@ -71,7 +71,7 @@ Use Chat when you need several agents to answer the same question. Use a Bot gro
 | **Bot direct messages and groups** | Give each Bot a role, working directory, runtime, permissions, and avatar. Groups support `@` mentions, sequential replies, and read-only parallel replies for eligible members |
 | **Bot search and tasks** | Use the toolbox to search messages, apply templates, read local reports, review missed runs, or track work in a Bot group |
 | **Bot management and connectors** | Create Bots and groups in **Settings → Bots**, configure memory, schedules, GitHub, and built-in CLI connectors, and install supported connector CLIs from the interface |
-| **Feishu messaging** | Connect a Feishu group to a CrewVela Bot or group for quoted replies, streaming cards with progress when available, and scheduled group reminders |
+| **Instant messaging** | Use CrewVela Bots in Feishu groups, Telegram private chats and groups, and Discord private chats and channels. All three support streaming replies. Feishu groups also support work progress and reminders |
 | **Attachments and file editing** | Attach files in Chat and Bots, open files or jump to a line from a reply, and preview CSV or TSV files or edit source files in the Files pane. Paste an image into a standalone Claude Code terminal and click its thumbnail to enlarge it |
 | **Cross-agent messaging and handoff** | Exchange messages between supported CLI sessions, preview a handoff, and bring the resulting progress back to the original session |
 | **Chat branches and side chats** | Start a new chat from a reply or take a follow-up question to the sidebar |

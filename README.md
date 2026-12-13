@@ -8,7 +8,7 @@
 
 在桌面上用 Claude Code、Codex 等 Agent 协作。把常用角色组进 Bots 群聊，分派任务、查看执行结果，也能在飞书群里直接提问。
 
-[![版本 0.1.22 Beta](https://img.shields.io/badge/version-0.1.22--beta-8B6CEF?style=flat-square)](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.22-beta.20261213)
+[![版本 0.1.23 Beta](https://img.shields.io/badge/version-0.1.23--beta-8B6CEF?style=flat-square)](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.23-beta.20261213)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8D8?style=flat-square)](src-tauri/Cargo.toml)
 [![React 与 TypeScript](https://img.shields.io/badge/React-TypeScript-3178C6?style=flat-square)](package.json)
 [![MIT 许可](https://img.shields.io/badge/license-MIT-64748B?style=flat-square)](LICENSE)
@@ -21,7 +21,7 @@
 
 在 **多 Agent 聊天**中切换主 Agent，或请多位成员按顺序回复、进行只读并行问答。在 **Bots** 中搜索历史消息、复用任务模板、查看日报，或用群聊共享任务清单跟进分工。独立终端提供跨会话通信和工作交接。各 Agent 沿用自己的本机安装、账号和权限机制。
 
-> **Windows x64 最新版为 v0.1.22-beta.20261213。** [下载 Windows 安装包](https://github.com/token-hunter/CrewVela/releases/download/v0.1.22-beta.20261213/CrewVela-0.1.22-beta.20261213-windows-x64-setup.exe) · [校验与安装说明](docs/downloads.md)
+> **Windows x64 最新版为 v0.1.23-beta.20261213。** [下载 Windows 安装包](https://github.com/token-hunter/CrewVela/releases/download/v0.1.23-beta.20261213/CrewVela-0.1.23-beta.20261213-windows-x64-setup.exe) · [校验与安装说明](docs/downloads.md)
 >
 > Windows x64 发布构建检测到带签名的兼容新版后，点击右下角的「更新」即可自动下载、校验、安装并重启。无法在应用内安装时，提醒会提供单独的「手动下载安装包」入口。详见[更新与安装说明](docs/downloads.md#windows)。
 
@@ -71,7 +71,7 @@ https://github.com/user-attachments/assets/a3eb08ee-a30e-4619-92aa-b2854f8d690f
 | **Bots 私聊与群聊** | 为每个 Bot 设置职责、工作目录、运行 Agent、权限和头像。群聊支持 `@` 点名和按顺序回复，符合条件的成员可用只读并行问答 |
 | **Bots 搜索与任务** | 从会话顶部的工具箱搜索消息、使用模板、查看本地日报、核对漏跑，或在群聊中跟进共享任务与执行结果 |
 | **Bot 管理与连接器** | 在「设置 → Bots」新建或管理 Bot 和群聊，配置记忆、定时任务、GitHub 和内置 CLI 连接器。适用的连接器 CLI 可从界面安装 |
-| **飞书 IM即时通信** | 将飞书群绑定到 CrewVela Bot 或 Bots 群聊，支持 `@` 提问、引用原消息回复、流式卡片、工作进度和群内定时提醒 |
+| **IM即时通信** | 在飞书群、Telegram 私聊与群聊、Discord 私聊与频道中使用 CrewVela Bots，支持流式回复。飞书群还支持工作进度和定时提醒 |
 | **附件与文件编辑** | 在聊天和 Bots 中添加附件，从回复打开文件或跳到指定代码行。右侧「文件」支持 CSV、TSV 表格预览和源文件编辑。Claude Code 独立终端可粘贴图片并点击缩略图放大 |
 | **跨 Agent 会话通信与交接** | 在受支持的独立 CLI 会话间互发消息、预览交接资料，再把接手期间的进展带回原会话 |
 | **聊天分支与侧聊** | 从一条回复分支到新聊天，或把追问放到侧栏单独聊 |
