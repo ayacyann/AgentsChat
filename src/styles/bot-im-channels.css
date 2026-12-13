@@ -1,0 +1,60 @@
+.bot-im-channel {
+  margin-top: 18px;
+}
+
+.bot-im-channel-logo {
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  height: 44px;
+  border-radius: 11px;
+  color: #fff;
+  background: #0879aa;
+}
+
+.bot-im-channel-logo.discord {
+  background: #4e55c9;
+}
+
+.bot-im-binding {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.bot-im-binding p {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.bot-im-binding > button {
+  justify-self: start;
+}
+
+.bot-im-field {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.bot-im-field input,
+.bot-im-field select {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg-sunken);
+  color: var(--text);
+  font: inherit;
+}
+
+.bot-im-command {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-sunken);
+  font-family: var(--mono-font);
+  overflow-wrap: anywhere;
+  user-select: text;
+}

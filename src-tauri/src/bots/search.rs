@@ -648,6 +648,8 @@ mod tests {
             delegation: None,
             delegated_message_id: None,
             feishu_session: None,
+            telegram_session: None,
+            discord_session: None,
             runs: Vec::new(),
         }
     }

@@ -59,6 +59,8 @@ import { ProjectManagementPanel } from "./ProjectManagementPanel";
 import { SkillCenterPanel } from "./SkillCenterPanel";
 import { BrowserControlSettingsPanel } from "./BrowserControlSettingsPanel";
 import { FeishuImSettings } from "./FeishuImSettings";
+import { TelegramImSettings } from "./TelegramImSettings";
+import { DiscordImSettings } from "./DiscordImSettings";
 import { RoundtableMcpPanel } from "./RoundtableMcpPanel";
 import { PlugIcon } from "@phosphor-icons/react/dist/csr/Plug";
 import { searchSettingControls, type SettingControl } from "../settingsSearch";
@@ -325,7 +327,7 @@ export function SettingsDialog({
           keywords: "Skill 技能 中央库 分发 项目 Agent",
           icon: <ScrollIcon size={16} weight="regular" />,
         },
-        { id: "feishuIm" as const, label: "IM即时通信", keywords: "IM 飞书 feishu lark 即时通信 机器人 自动回复 群绑定",
+        { id: "feishuIm" as const, label: "IM即时通信", keywords: "IM 飞书 feishu lark Telegram 电报 Discord 即时通信 机器人 自动回复 群绑定",
           icon: <ChatCircleDotsIcon size={16} /> },
       ],
     },
@@ -741,7 +743,10 @@ export function SettingsDialog({
             ) : activeSection === "worktrees" ? (
               <WorktreeSettingsPanel viewStyle={resolveWorktreeSettingsStyle(appearance)} />
             ) : activeSection === "feishuIm" ? (
-              <FeishuImSettings onOpenBots={() => setActiveSection("bots")} />
+              <FeishuImSettings onOpenBots={() => setActiveSection("bots")}>
+                <TelegramImSettings />
+                <DiscordImSettings />
+              </FeishuImSettings>
             ) : activeSection === "browserControl" ? (
               <BrowserControlSettingsPanel
                 viewStyle={resolveBrowserControlSettingsStyle(appearance)}

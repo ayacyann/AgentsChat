@@ -180,7 +180,7 @@ fn route(store: &BotStore, profile: &str, bot_id: Option<&str>, event: Event) ->
                 false,
                 &[],
                 true,
-                Some(config.id),
+                Some(crate::bots::ExternalSession::Feishu(config.id)),
             )?;
             if config.settings.auto_reply {
                 replies::enqueue(&transaction, scope, config.id, id, &event.message_id, now)?;

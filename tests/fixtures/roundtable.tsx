@@ -51,6 +51,22 @@ const botHub = params.has("bot-hub") ? createBotCollaborationFixture(botWorkspac
 const botRepositories = new Map<string, string>();
 const botCliSettings = new Map<string, { settings: unknown; hasKey: boolean }>();
 const feishuImBindings = new Map<string, { revision: string; profile: string; target: string; senderId: string; autoReply: boolean }>();
+const telegramIm = {
+  username: null as string | null,
+  private: null as { id: string; scope: BotScope; label: string; verified: boolean } | null,
+  group: null as { id: string; scope: BotScope; label: string; verified: boolean } | null,
+};
+const telegramPairing: Partial<Record<"private" | "group", BotScope>> = {};
+const discordIm = {
+  username: null as string | null,
+  private: null as { id: string; scope: BotScope; label: string; verified: boolean; url: string } | null,
+  channel: null as { id: string; scope: BotScope; label: string; verified: boolean; url: string } | null,
+};
+const discordPairing: Partial<Record<"private" | "channel", BotScope>> = {};
+if (params.has("telegram-saved")) {
+  telegramIm.username = "crewvela_fixture_bot";
+  telegramIm.private = { id: "private", scope: { kind: "bot", id: "reviewer" }, label: "Telegram 已绑定账号", verified: true };
+}
 let feishuImReplyChecks = 0;
 const feishuScenario = params.get("feishu-onboarding");
 let feishuAuthorizationChecks = 0;
@@ -198,6 +214,19 @@ const save = (threads: RoundtableThread[]) => localStorage.setItem(book, JSON.st
 const calls: { command: string; payload: unknown }[] = [];
 const attachmentUploads = new Map<string, number>();
 const fixture = {
+  acceptDiscordPairing(kind: "private" | "channel") {
+    const scope = discordPairing[kind];
+    if (!scope) throw Error("Missing Discord pairing");
+    discordIm[kind] = { id: kind, scope, label: kind === "private" ? "Discord 测试账号" : "#发布频道", verified: true,
+      url: kind === "private" ? "https://discord.com/channels/@me/400" : "https://discord.com/channels/500/600" };
+    delete discordPairing[kind];
+  },
+  acceptTelegramPairing(kind: "private" | "group") {
+    const scope = telegramPairing[kind];
+    if (!scope) throw Error("Missing Telegram pairing");
+    telegramIm[kind] = { id: kind, scope, label: kind === "private" ? "Telegram 测试账号" : "Telegram 测试群", verified: true };
+    delete telegramPairing[kind];
+  },
   botInboxTaskState: "failed" as "running" | "queued" | "failed",
   nextBotReply: undefined as string | undefined,
   calls,
@@ -495,6 +524,48 @@ const invoke = async (command: string, payload: Record<string, unknown>, options
       return;
     }
     case "feishu_im_cli_ready": return feishuScenario !== "new" || botCliInstallations.get("feishu")?.phase === "ready";
+    case "telegram_im_status": return { ...telegramIm, health: telegramIm.username ? "online" : "disconnected" };
+    case "telegram_im_destinations": return [
+      { scope: { kind: "bot", id: "reviewer" }, name: "代码审查" },
+      { scope: { kind: "group", id: "release" }, name: "发布群" },
+    ];
+    case "telegram_im_configure":
+      if (payload.token !== "123:fixture-token-only") throw new Error("Telegram Bot Token 无效");
+      telegramIm.username = "crewvela_fixture_bot";
+      return;
+    case "telegram_im_pair": {
+      const kind = payload.kind as "private" | "group";
+      telegramPairing[kind] = payload.scope as BotScope;
+      const expires = Math.floor(Date.now() / 1000) + 600;
+      return kind === "private"
+        ? { expires, url: "https://t.me/crewvela_fixture_bot?start=fixture", command: null }
+        : { expires, url: null, command: "/bind@crewvela_fixture_bot fixture" };
+    }
+    case "telegram_im_remove":
+      telegramIm.group = null;
+      if (payload.kind !== "group") telegramIm.private = null;
+      if (!payload.kind) telegramIm.username = null;
+      return;
+    case "discord_im_status": return { ...discordIm, health: discordIm.username ? "online" : "disconnected",
+      inviteUrl: discordIm.username ? "https://discord.com/oauth2/authorize?client_id=901&scope=bot&permissions=68608" : null };
+    case "discord_im_destinations": return [
+      { scope: { kind: "bot", id: "reviewer" }, name: "代码审查" },
+      { scope: { kind: "group", id: "release" }, name: "发布群" },
+    ];
+    case "discord_im_configure":
+      if (payload.token !== "fixture.discord.token") throw new Error("Discord Bot Token 无效");
+      discordIm.username = "crewvela_discord_fixture";
+      return;
+    case "discord_im_pair": {
+      const kind = payload.kind as "private" | "channel";
+      discordPairing[kind] = payload.scope as BotScope;
+      return { command: `!bind fixture-${kind}`, expires: Math.floor(Date.now() / 1000) + 600 };
+    }
+    case "discord_im_remove":
+      discordIm.channel = null;
+      if (payload.kind !== "channel") discordIm.private = null;
+      if (!payload.kind) discordIm.username = null;
+      return;
     case "list_feishu_im_profiles": return feishuScenario === "new" && !feishuAuthorized ? [] : [{ name: "work", active: true }];
     case "list_feishu_im_chats": return feishuScenario === "choice"
       ? [{ chat_id: "oc_allowed", name: "新闻资讯" }, { chat_id: "oc_other", name: "项目讨论" }]

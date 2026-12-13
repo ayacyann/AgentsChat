@@ -3572,6 +3572,10 @@ pub fn run() {
             // Isolated macOS windows must receive the store ID on the actual
             // builder, after all command state and the instance guard are ready.
             test_profile::build_isolated_windows(app,&isolated_windows)?;
+            if let Ok(manager) = app.state::<roundtable::RoundtableState>().manager() {
+                bots::telegram::start(config_dir.join("bots.db"), manager.clone(), app.state::<SessionManager>().inner().clone());
+                bots::discord::start(config_dir.join("bots.db"), manager.clone(), app.state::<SessionManager>().inner().clone());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -3711,6 +3715,16 @@ pub fn run() {
             bots::connectors::feishu::pairing::begin_feishu_im_pairing,
             bots::connectors::feishu::pairing::feishu_im_pairing_status,
             bots::connectors::feishu::pairing::cancel_feishu_im_pairing,
+            bots::telegram::telegram_im_status,
+            bots::telegram::telegram_im_destinations,
+            bots::telegram::telegram_im_configure,
+            bots::telegram::telegram_im_pair,
+            bots::telegram::telegram_im_remove,
+            bots::discord::discord_im_status,
+            bots::discord::discord_im_destinations,
+            bots::discord::discord_im_configure,
+            bots::discord::discord_im_pair,
+            bots::discord::discord_im_remove,
             bots::connectors::installation::start_bot_cli_installation,
             bots::connectors::installation::list_bot_cli_installations,
             bots::connectors::save_bot_cli_connector,

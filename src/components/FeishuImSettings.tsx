@@ -4,7 +4,7 @@ import { ArrowDownIcon } from "@phosphor-icons/react/dist/csr/ArrowDown";
 import { ArrowRightIcon } from "@phosphor-icons/react/dist/csr/ArrowRight";
 import { ArrowSquareOutIcon } from "@phosphor-icons/react/dist/csr/ArrowSquareOut";
 import { CheckIcon } from "@phosphor-icons/react/dist/csr/Check";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { BotScope } from "../botsClient";
 import { useTranslation } from "../useInterfaceLanguage";
 import feishuIcon from "../assets/feishu.ico";
@@ -26,7 +26,7 @@ type Authorization =
 const keyOf = ({ kind, id }: BotScope) => `${kind}:${id}`;
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-export function FeishuImSettings({ onOpenBots }: { onOpenBots: () => void }) {
+export function FeishuImSettings({ onOpenBots, children }: { onOpenBots: () => void; children?: ReactNode }) {
   const t = useTranslation();
   const [mode, setMode] = useState<"loading" | "home" | "accounts" | "setup" | "bound">("loading");
   const [busy, setBusy] = useState("");
@@ -536,5 +536,6 @@ export function FeishuImSettings({ onOpenBots }: { onOpenBots: () => void }) {
         </div>
       )}
     </div>
+    {children}
   </section>;
 }
