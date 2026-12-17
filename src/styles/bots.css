@@ -967,6 +967,31 @@
   color: var(--ob-bot-bubble-fg);
 }
 
+.bot-radar-reply {
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.62;
+}
+.bot-radar-reply > div:first-child { font-weight: 600; }
+.bot-radar-reply footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--ob-text-muted);
+}
+.bot-radar-link {
+  background: transparent;
+  color: var(--ob-accent);
+  font: inherit;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .bot-run-markdown {
   min-width: 0;
   font-size: 14px;

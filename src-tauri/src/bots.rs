@@ -29,6 +29,7 @@ pub(crate) mod memory;
 pub(crate) mod memory_review;
 pub(crate) mod memory_tools;
 pub(crate) mod reports;
+pub(crate) mod reset_radar;
 pub(crate) mod routines;
 mod routing;
 pub(crate) mod search;
@@ -59,6 +60,8 @@ pub(crate) struct BotProfile {
     mcp_servers: Vec<Uuid>,
     #[serde(default)]
     routing_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_radar: Option<reset_radar::Preferences>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -133,6 +136,8 @@ struct BotRun {
 struct BotMessage {
     id: Uuid,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    radar_reply: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -225,6 +230,8 @@ struct BotRunView {
 pub(crate) struct BotMessageView {
     id: Uuid,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    radar_reply: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -305,6 +312,8 @@ impl Default for BotSettings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BotTemplate {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_radar: Option<reset_radar::Preferences>,
     name: String,
     avatar: String,
     instructions: String,
@@ -319,6 +328,7 @@ impl From<BotProfile> for BotTemplate {
     fn from(profile: BotProfile) -> Self {
         Self {
             version: 1,
+            reset_radar: profile.reset_radar,
             name: profile.name,
             avatar: profile.avatar,
             instructions: profile.instructions,
@@ -354,6 +364,7 @@ impl BotTemplate {
             reasoning: self.reasoning,
             permission: None,
             skills: self.skills,
+            reset_radar: self.reset_radar,
             mcp_servers: Vec::new(),
             routing_keywords: Vec::new(),
         };
@@ -396,6 +407,7 @@ fn templates() -> Vec<BotProfile> {
         model: None,
         reasoning: None,
         permission: Some(ChatPermission::CodexAsk),
+        reset_radar: None,
         skills: vec![format!("crewvela:bot:{avatar}")],
         mcp_servers: Vec::new(),
         routing_keywords: match avatar {
@@ -408,6 +420,7 @@ fn templates() -> Vec<BotProfile> {
         .map(str::to_owned)
         .collect(),
     })
+    .chain([reset_radar::template()])
     .collect()
 }
 
@@ -468,6 +481,7 @@ impl BotStore {
         connection.execute_batch(connectors::SCHEMA)?;
         connection.execute_batch(conversation_actions::SCHEMA)?;
         connection.execute_batch(reports::SCHEMA)?;
+        connection.execute_batch(reset_radar::SCHEMA)?;
         connection.execute_batch(task_templates::SCHEMA)?;
         connection.execute_batch(tasks::SCHEMA)?;
         routines::ensure_schema(&connection)?;
@@ -516,7 +530,9 @@ impl BotStore {
                 Ok((
                     scope,
                     BotPreview {
-                        text: if message.text.is_empty() {
+                        text: if let Some(reply) = message.radar_reply {
+                            reply.chars().take(140).collect()
+                        } else if message.text.is_empty() {
                             format!("{} 个附件", message.attachments.len())
                         } else {
                             message.text.chars().take(140).collect()
@@ -583,6 +599,7 @@ impl BotStore {
              ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
             params![id.to_string(), serde_json::to_string(&profile)?],
         )?;
+        reset_radar::configure(&transaction, id, profile.reset_radar.as_ref())?;
         transaction.commit()?;
         Ok(profile)
     }
@@ -684,7 +701,9 @@ impl BotStore {
         );
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::insert_message(&transaction, input, false)?;
+        if !reset_radar::answer(&transaction, &input)? {
+            Self::insert_message(&transaction, input, false)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -842,6 +861,7 @@ impl BotStore {
         let message = BotMessage {
             id: input.id,
             text: input.text,
+            radar_reply: None,
             attachments: input.attachments,
             parallel: input.parallel,
             created_at: chrono::Utc::now().timestamp_millis(),
@@ -1044,6 +1064,7 @@ impl BotStore {
                 Ok(runs) => Some(Ok(BotMessageView {
                     id: message.id,
                     text: message.text,
+                    radar_reply: message.radar_reply,
                     attachments: message.attachments,
                     parallel: message.parallel,
                     created_at: message.created_at,
@@ -1624,6 +1645,7 @@ pub(crate) async fn generate_bot_draft(
             let draft: Draft = serde_json::from_str(json).context("模型未返回可用的 Bot 草稿")?;
             BotTemplate {
                 version: 1, name: draft.name, avatar: "bot".into(), instructions: draft.instructions,
+                reset_radar: None,
                 agent, model: None, reasoning: None, skills: Vec::new(),
             }.into_draft()
         })().map_err(crate::to_err)

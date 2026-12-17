@@ -36,6 +36,13 @@ const botWorkspace: BotWorkspaceData = {
   settings: { defaultAgent: "codex", defaultPermission: "codex_ask", autoAssignNewGroups: false },
 };
 const botConversations = new Map<string, BotMessage[]>();
+if (params.has("reset-radar")) {
+  botWorkspace.templates.push({
+    ...botTemplate, directory: null, name: "重置雷达小助理", avatar: "compass-navigator", skills: [],
+    instructions: "免费跟踪 Claude Code、Codex 和 Google Antigravity 的额度重置公告，按北京时间提醒。",
+    resetRadar: { products: ["claude", "codex", "antigravity"], desktop: true },
+  });
+}
 if (params.has("bot-workflows")) {
   botWorkspace.profiles = [
     { ...botTemplate, id: "lead", name: "发布负责人" },
@@ -366,6 +373,7 @@ const invoke = async (command: string, payload: Record<string, unknown>, options
     case "list_bot_reports": return { reports: [], unreadCount: 0, hasMore: false };
     case "list_bot_group_tasks": return [];
     case "list_bot_workspace": return botWorkspace;
+    case "check_bot_reset_radar": return { changed: false, notices: [] };
     case "list_bot_suggestions": {
       const entries = botConversations.get((payload.scope as BotScope).id) ?? [];
       const examples = entries.filter(entry => entry.text === "核对这次发布的测试结果");
@@ -407,6 +415,13 @@ const invoke = async (command: string, payload: Record<string, unknown>, options
     case "send_bot_message": {
       const input = payload.input as { id: string; scope: { id: string; kind: string }; text: string; attachments?: string[]; recipients: string[]; parallel?: boolean; replyTo?: string; reportBack?: boolean };
       const group = botWorkspace.groups.find(group => group.id === input.scope.id);
+      if (botWorkspace.profiles.find(bot => bot.id === input.scope.id)?.resetRadar) {
+        botConversations.set(input.scope.id, [{
+          id: input.id, text: input.text, createdAt: stamp, runs: [],
+          radarReply: "Codex · 重置预告 · 预计 2026-12-02 08:00 左右（北京时间）\n2026-12-01 14:13 · @thsottiaux · 全局\nhttps://x.com/thsottiaux/status/2127647342405054646",
+        }]);
+        return;
+      }
       const members = input.recipients.length ? input.recipients : [group?.lead ?? input.scope.id];
       const reply = fixture.nextBotReply;
       fixture.nextBotReply = undefined;

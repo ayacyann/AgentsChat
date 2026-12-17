@@ -30,6 +30,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useClipboardCopy } from "../hooks/useClipboardCopy";
 import {
   BOT_AGENT_NAMES,
@@ -494,6 +495,13 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
 
   useEffect(() => {
     if (!active) return;
+    const refresh = () => { void refreshWorkspace().catch(fail); };
+    window.addEventListener("crewvela:radar-updated", refresh);
+    return () => window.removeEventListener("crewvela:radar-updated", refresh);
+  }, [active]);
+
+  useEffect(() => {
+    if (!active) return;
     let live = true;
     void botsClient.workspace().then(next => { if (live) setData({ ...next }); })
       .catch(reason => { if (live) fail(reason); });
@@ -623,6 +631,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   const matches = (name: string) => name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
 
   const canAttach = Boolean(directory && !group?.archived && !composerBusy);
+  const canChat = canAttach || Boolean(profile?.resetRadar && !composerBusy);
   const hasMessage = Boolean(text.trim() || attachments.length);
   const selectedMembers = members.filter(member => member.id && recipients.includes(member.id));
   const invalidRecipients = recipients.filter(id => !selectedMembers.some(member => member.id === id));
@@ -654,7 +663,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   const voice = useChatVoiceInput(voiceEnabled, onOpenVoiceSettings);
   const voiceLabel = t(voice.phase === "starting" ? "正在启动语音输入…"
     : voice.phase === "recording" ? "停止录音" : voice.phase === "stopping" ? "正在转写…" : "语音输入");
-  const canSend = canAttach && hasMessage && !parallelBlocked && !draftIssue && !attachmentInput.pending && !voice.phase;
+  const canSend = canChat && hasMessage && !parallelBlocked && !draftIssue && !attachmentInput.pending && !voice.phase;
   const textRef = useRef(text);
   textRef.current = text;
 
@@ -839,7 +848,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   };
 
   const submitEditedMessage = async (nextText: string, original: BotMessage) => {
-    if (!scope || !nextText.trim() || composerBusy || group?.archived || !directory || voice.phase) return;
+    if (!scope || !nextText.trim() || !canChat || voice.phase) return;
     await submit({
       id: crypto.randomUUID(),
       scope,
@@ -1087,7 +1096,9 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                     <p>
                       {group
                         ? `${group.members.length} 位 Bot · ${members.find(item => item.id === group.lead)?.name ?? ""} 负责${group.archived ? " · 已归档" : ""}`
-                        : `${BOT_AGENT_NAMES[profile!.agent]}${profile?.model ? ` · ${profile.model}` : ""}`}
+                        : profile?.resetRadar
+                          ? profile.resetRadar.products.length ? `正在关注 ${profile.resetRadar.products.length} 个产品 · 本地查询` : "监控已暂停"
+                          : `${BOT_AGENT_NAMES[profile!.agent]}${profile?.model ? ` · ${profile.model}` : ""}`}
                     </p>
                   </div>
                 </div>
@@ -1157,6 +1168,9 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                   <BotAvatar name={profile?.avatar} group={!!group} members={members} size={56} />
                   <h3>{group ? "开始群聊" : `和${targetName}聊聊`}</h3>
                   <p>{group ? "指定成员，或让负责人接手。任务和回执会留在同一条时间线上。" : profile?.instructions}</p>
+                  {profile?.resetRadar && <p>{profile.resetRadar.products.length
+                    ? "可以问「最近有什么公告」「Codex 上次重置」或「同步状态」。"
+                    : "已暂停监控，可在 Bot 设置中选择产品。"}</p>}
                 </div>
               )}
 
@@ -1176,11 +1190,11 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                       </time>
                     )}
 
-                    {editingMessageId === message.id ? (
+                    {message.radarReply && !message.text ? null : editingMessageId === message.id ? (
                       <InlineMessageEditor
                         initialText={message.text}
                         ariaLabel="编辑"
-                        disabled={!directory || !!group?.archived || composerBusy || !!voice.phase}
+                        disabled={!canChat || !!voice.phase}
                         onCancel={() => setEditingMessageId(undefined)}
                         onSubmit={nextText => submitEditedMessage(nextText, message)}
                       />
@@ -1225,6 +1239,23 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                       </div>
                     )}
 
+                    {message.radarReply && (
+                      <article className="bot-run">
+                        <div className="bot-bubble bot-radar-reply">
+                          {message.radarReply.split("\n").map((line, i) =>
+                            /^https:\/\/x\.com\/\w+\/status\/\d+$/.test(line)
+                              ? <button className="bot-radar-link" key={i} onClick={() => void openUrl(line).catch(fail)}>查看 X 原帖 ↗</button>
+                              : <div key={i}>{line || <br />}</div>
+                          )}
+                          <footer>
+                            数据来源
+                            <button className="bot-radar-link" onClick={() => void openUrl("https://didreset.com/").catch(fail)}>DidReset</button>
+                            <button className="bot-radar-link" onClick={() => void openUrl("https://www.geminireset.net/").catch(fail)}>GeminiReset</button>
+                            <BotCopyButton text={message.radarReply} size={14} />
+                          </footer>
+                        </div>
+                      </article>
+                    )}
                     {message.runs.length > 0 && (
                       <div className="bot-runs-stack">
                         {message.runs.map(run => (
@@ -1353,8 +1384,8 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                     ref={composerInputRef}
                     rows={1}
                     aria-label="Bot 消息"
-                    placeholder={group?.archived ? "恢复群聊后可以发送" : directory ? (group ? "发消息给群成员…" : `发消息给${targetName}…`) : "请在会话详情选择工作目录"}
-                    disabled={!directory || group?.archived}
+                    placeholder={profile?.resetRadar ? "查重置公告、历史记录或同步状态…" : group?.archived ? "恢复群聊后可以发送" : directory ? (group ? "发消息给群成员…" : `发消息给${targetName}…`) : "请在会话详情选择工作目录"}
+                    disabled={(!directory && !profile?.resetRadar) || group?.archived}
                     maxLength={12000}
                     value={text}
                     onChange={event => setText(event.target.value)}
@@ -1387,7 +1418,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                       }
                       if (event.key === "Enter" && !event.shiftKey) {
                         event.preventDefault();
-                        if (!canAttach || !hasMessage || parallelBlocked || attachmentInput.pending) return;
+                        if (!canSend) return;
                         event.currentTarget.form?.requestSubmit();
                       }
                     }}

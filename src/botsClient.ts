@@ -37,6 +37,7 @@ export interface BotProfile {
   skills: string[];
   mcpServers: string[];
   routingKeywords?: string[];
+  resetRadar?: { products: ("claude" | "codex" | "antigravity")[]; desktop: boolean };
 }
 
 export interface BotGroup {
@@ -104,6 +105,7 @@ export interface BotRun {
 export interface BotMessage {
   id: string;
   text: string;
+  radarReply?: string;
   attachments?: string[];
   parallel?: boolean;
   createdAt: number;
@@ -140,7 +142,11 @@ export interface BotSuggestion {
 export const botsClient = {
   workspace: () => invoke<BotWorkspaceData>("list_bot_workspace"),
   saveSettings: (settings: BotSettings) => invoke<BotSettings>("save_bot_settings", { settings }),
-  saveProfile: (profile: BotProfile) => invoke<BotProfile>("save_bot_profile", { profile }),
+  saveProfile: async (profile: BotProfile) => {
+    const saved = await invoke<BotProfile>("save_bot_profile", { profile });
+    if (saved.resetRadar) window.dispatchEvent(new Event("crewvela:radar-configured"));
+    return saved;
+  },
   copy: (id: string) => invoke<BotProfile>("copy_bot_draft", { id }),
   exportTemplate: (id: string) => invoke<string>("export_bot_template", { id }),
   importTemplate: (source: string) => invoke<BotProfile>("import_bot_template", { source }),

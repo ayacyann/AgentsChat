@@ -322,8 +322,8 @@ fn matches_filters(candidate: &Candidate, search: &BotSearch, runs: &[&BotRun]) 
 }
 
 fn match_local(message: &BotMessage, needle: &str) -> Option<Match> {
-    if !message.text.is_empty() {
-        if let Some(found) = snippet(&message.text, needle) {
+    for text in [Some(&message.text), message.radar_reply.as_ref()].into_iter().flatten().filter(|s| !s.is_empty()) {
+        if let Some(found) = snippet(text, needle) {
             return Some(Match {
                 kind: HitKind::Message,
                 snippet: found,
@@ -636,6 +636,7 @@ mod tests {
         BotMessage {
             id: Uuid::new_v4(),
             text: text.into(),
+            radar_reply: None,
             attachments: Vec::new(),
             parallel: false,
             created_at: at,
