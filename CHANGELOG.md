@@ -2,6 +2,13 @@
 
 各平台最新公开安装包与校验文件见[下载与安装](docs/downloads.md)。
 
+## v0.1.24 Beta · 2026-12-19
+
+[Windows x64 Beta 发布说明](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.24-beta.20261219)。
+
+- **定时任务** 所有 Bot 都通过普通定时任务执行巡检。使用支持 Bot 工具的 Agent 时，可以在会话里查询任务，在卡片上确认创建、修改、暂停或恢复。卡片会显示任务编号、当前状态和下次执行时间。
+- **工作目录** 在未设置工作目录的 Bot 私聊中，点击输入框的加号即可选择目录，设置后可以继续添加附件。
+
 ## v0.1.23 Beta · 2026-12-13
 
 [Windows x64 Beta 发布说明](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.23-beta.20261213)。

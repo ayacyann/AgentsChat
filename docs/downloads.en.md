@@ -2,20 +2,20 @@
 
 [简体中文](downloads.md)
 
-[Windows x64 v0.1.23 Beta](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.23-beta.20261213) · [macOS Apple Silicon v0.1.10 Beta](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.10-beta.20261201)
+[Windows x64 v0.1.24 Beta](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.24-beta.20261219) · [macOS Apple Silicon v0.1.10 Beta](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.10-beta.20261201)
 
-In v0.1.23, connect Telegram or Discord in **Settings → Integrations → Instant Messaging** to get streaming replies in paired private chats, groups, or channels. [Release notes](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.23-beta.20261213)
+In v0.1.24, you can ask a Bot to list, edit, pause, or resume scheduled tasks. Confirmation cards show the task status and next run. [Release notes](https://github.com/token-hunter/CrewVela/releases/tag/v0.1.24-beta.20261219)
 
 ## Windows x64
 
-The Windows installer was built from the [v0.1.23-beta.20261213 tag](https://github.com/token-hunter/CrewVela/tree/v0.1.23-beta.20261213).
+The Windows installer was built from the [v0.1.24-beta.20261219 tag](https://github.com/token-hunter/CrewVela/tree/v0.1.24-beta.20261219).
 
-1. Download the [Windows installer](https://github.com/token-hunter/CrewVela/releases/download/v0.1.23-beta.20261213/CrewVela-0.1.23-beta.20261213-windows-x64-setup.exe) and [SHA256SUMS.txt](https://github.com/token-hunter/CrewVela/releases/download/v0.1.23-beta.20261213/SHA256SUMS.txt).
+1. Download the [Windows installer](https://github.com/token-hunter/CrewVela/releases/download/v0.1.24-beta.20261219/CrewVela-0.1.24-beta.20261219-windows-x64-setup.exe) and [SHA256SUMS.txt](https://github.com/token-hunter/CrewVela/releases/download/v0.1.24-beta.20261219/SHA256SUMS.txt).
 2. In PowerShell, run the command below from your downloads folder. Compare the `Hash` value with the entry in `SHA256SUMS.txt`.
 3. Run the installer. It installs for the current Windows user and offers English and Simplified Chinese. The package has a Tauri updater signature. Windows Authenticode signing is pending. In the app, choose your interface language in **Settings → General**.
 
 ```powershell
-Get-FileHash .\CrewVela-0.1.23-beta.20261213-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\CrewVela-0.1.24-beta.20261219-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 Windows WebView2 is required. The installer can download its bootstrapper if WebView2 is missing. Install and sign in to the agents you plan to use. Some native-chat integrations require Node.js and an ACP adapter. Rust and MSVC are only needed to build CrewVela from source.
