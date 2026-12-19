@@ -3736,7 +3736,6 @@ pub fn run() {
             bots::connectors::jobs::list_bot_cli_jobs,
             bots::connectors::jobs::open_bot_cli_artifact,
             bots::routines::bots_tick,
-            bots::reset_radar::check_bot_reset_radar,
             bots::inbox::list_bot_inbox,
             bots::inbox::list_bot_management,
             bots::github::bot_github_watch,

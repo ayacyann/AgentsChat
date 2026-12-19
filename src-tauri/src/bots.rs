@@ -29,7 +29,6 @@ pub(crate) mod memory;
 pub(crate) mod memory_review;
 pub(crate) mod memory_tools;
 pub(crate) mod reports;
-pub(crate) mod reset_radar;
 pub(crate) mod routines;
 mod routing;
 pub(crate) mod search;
@@ -60,8 +59,9 @@ pub(crate) struct BotProfile {
     mcp_servers: Vec<Uuid>,
     #[serde(default)]
     routing_keywords: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reset_radar: Option<reset_radar::Preferences>,
+    // Accept obsolete profiles/templates without reviving or exporting their scheduler.
+    #[serde(default, rename = "resetRadar", skip_serializing)]
+    _retired_monitor: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -312,8 +312,9 @@ impl Default for BotSettings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BotTemplate {
     version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reset_radar: Option<reset_radar::Preferences>,
+    // Accept obsolete profiles/templates without reviving or exporting their scheduler.
+    #[serde(default, rename = "resetRadar", skip_serializing)]
+    _retired_monitor: Option<serde::de::IgnoredAny>,
     name: String,
     avatar: String,
     instructions: String,
@@ -328,7 +329,7 @@ impl From<BotProfile> for BotTemplate {
     fn from(profile: BotProfile) -> Self {
         Self {
             version: 1,
-            reset_radar: profile.reset_radar,
+            _retired_monitor: None,
             name: profile.name,
             avatar: profile.avatar,
             instructions: profile.instructions,
@@ -364,7 +365,7 @@ impl BotTemplate {
             reasoning: self.reasoning,
             permission: None,
             skills: self.skills,
-            reset_radar: self.reset_radar,
+            _retired_monitor: None,
             mcp_servers: Vec::new(),
             routing_keywords: Vec::new(),
         };
@@ -407,7 +408,7 @@ fn templates() -> Vec<BotProfile> {
         model: None,
         reasoning: None,
         permission: Some(ChatPermission::CodexAsk),
-        reset_radar: None,
+        _retired_monitor: None,
         skills: vec![format!("crewvela:bot:{avatar}")],
         mcp_servers: Vec::new(),
         routing_keywords: match avatar {
@@ -420,7 +421,6 @@ fn templates() -> Vec<BotProfile> {
         .map(str::to_owned)
         .collect(),
     })
-    .chain([reset_radar::template()])
     .collect()
 }
 
@@ -481,7 +481,6 @@ impl BotStore {
         connection.execute_batch(connectors::SCHEMA)?;
         connection.execute_batch(conversation_actions::SCHEMA)?;
         connection.execute_batch(reports::SCHEMA)?;
-        connection.execute_batch(reset_radar::SCHEMA)?;
         connection.execute_batch(task_templates::SCHEMA)?;
         connection.execute_batch(tasks::SCHEMA)?;
         routines::ensure_schema(&connection)?;
@@ -491,7 +490,7 @@ impl BotStore {
     fn workspace(&self) -> Result<BotWorkspace> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
-        let profiles = list_json(
+        let profiles: Vec<BotProfile> = list_json(
             &transaction,
             "SELECT payload FROM bot_profiles ORDER BY rowid",
             [],
@@ -501,16 +500,7 @@ impl BotStore {
             "SELECT payload FROM bot_groups ORDER BY rowid",
             [],
         )?;
-        let payload: Option<String> = transaction
-            .query_row("SELECT payload FROM bot_settings WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        let settings: BotSettings = payload
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
-            .unwrap_or_default();
+        let settings = Self::settings_in(&transaction)?;
         let mut templates = templates();
         for template in &mut templates {
             template.agent = settings.default_agent;
@@ -554,6 +544,13 @@ impl BotStore {
         })
     }
 
+    fn settings_in(db: &Connection) -> Result<BotSettings> {
+        let payload: Option<String> = db
+            .query_row("SELECT payload FROM bot_settings WHERE id = 1", [], |row| row.get(0))
+            .optional()?;
+        Ok(payload.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
+    }
+
     fn save_settings(&self, settings: BotSettings) -> Result<BotSettings> {
         if let Some(permission) = settings.default_permission {
             permission.validate(settings.default_agent.kind())?;
@@ -587,8 +584,14 @@ impl BotStore {
         profile.validate()?;
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let saved = Self::save_profile_in(&transaction, profile)?;
+        transaction.commit()?;
+        Ok(saved)
+    }
+
+    fn save_profile_in(transaction: &Connection, mut profile: BotProfile) -> Result<BotProfile> {
         let id = if let Some(id) = profile.id {
-            find_profile(&transaction, id)?.context("要更新的 Bot 不存在")?;
+            find_profile(transaction, id)?.context("要更新的 Bot 不存在")?;
             id
         } else {
             Uuid::new_v4()
@@ -599,8 +602,6 @@ impl BotStore {
              ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
             params![id.to_string(), serde_json::to_string(&profile)?],
         )?;
-        reset_radar::configure(&transaction, id, profile.reset_radar.as_ref())?;
-        transaction.commit()?;
         Ok(profile)
     }
 
@@ -701,9 +702,7 @@ impl BotStore {
         );
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !reset_radar::answer(&transaction, &input)? {
-            Self::insert_message(&transaction, input, false)?;
-        }
+        Self::insert_message(&transaction, input, false)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1128,6 +1127,9 @@ impl BotStore {
             "你的 Bot 名称：{}\n你的职责：{}\n",
             profile.name, profile.instructions
         );
+        if !run.read_only && message.external_session().is_none() && !message.quiet {
+            context.push_str(&conversation_actions::schedules::context(connection, scope, run.bot_id, text)?);
+        }
         if message.parallel {
             context.insert_str(0, "本轮为并行问答。请独立查阅资料并回答，使用只读操作。\n");
         }
@@ -1645,7 +1647,7 @@ pub(crate) async fn generate_bot_draft(
             let draft: Draft = serde_json::from_str(json).context("模型未返回可用的 Bot 草稿")?;
             BotTemplate {
                 version: 1, name: draft.name, avatar: "bot".into(), instructions: draft.instructions,
-                reset_radar: None,
+                _retired_monitor: None,
                 agent, model: None, reasoning: None, skills: Vec::new(),
             }.into_draft()
         })().map_err(crate::to_err)

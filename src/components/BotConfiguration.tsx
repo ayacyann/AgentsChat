@@ -25,7 +25,7 @@ export function newBotProfileDraft(settings?: BotSettings, directory?: string, t
     mcpServers: [],
     ...template,
     id: null,
-    directory: template?.directory || (template?.resetRadar ? null : directory),
+    directory: template?.directory || directory,
   };
 }
 
@@ -173,7 +173,6 @@ export function BotProfileForm({ initial, projects, builtInSkills = [], onSave, 
   const [saving, setSaving] = useState(false);
   const update = (patch: Partial<BotProfile>) => setForm(old => ({ ...old, ...patch }));
   const { agent, directory, model } = form;
-  const radar = form.resetRadar;
   const isZcodeBot = agent === "zcode_cli";
   const enabledBuiltIns = form.skills.filter(id => builtInSkills.some(skill => skill.id === id));
 
@@ -313,37 +312,6 @@ export function BotProfileForm({ initial, projects, builtInSkills = [], onSave, 
         </div>
       </section>
 
-      {radar && (
-        <section className="bot-studio-card" aria-label="重置雷达订阅">
-          <div className="bot-studio-card-head">
-            <h4 className="bot-studio-card-title">重置雷达</h4>
-            <span className="bot-studio-card-sub">{radar.products.length ? "约每 5 分钟同步" : "已暂停"}</span>
-          </div>
-          <div className="bot-chip-grid">
-            {([["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Google Antigravity"]] as const).map(([key, name]) => (
-              <label key={key} className="bot-toggle-chip">
-                <input type="checkbox" checked={radar.products.includes(key)} onChange={event => update({
-                  resetRadar: { ...radar, products: event.target.checked
-                    ? [...radar.products, key] : radar.products.filter(item => item !== key) },
-                })} />
-                {name}
-              </label>
-            ))}
-          </div>
-          <label className="bot-check">
-            <input type="checkbox" checked={radar.desktop} onChange={event => update({
-              resetRadar: { ...radar, desktop: event.target.checked },
-            })} />
-            新公告同时发送桌面通知
-          </label>
-          <small className="bot-studio-card-sub">
-            保存后在 CrewVela 运行期间同步公开公告。取消全部产品即可暂停。私聊查询无需工作目录或模型。
-          </small>
-          {!form.id && radar.products.length > 0 && (
-            <button className="btn primary" type="submit" disabled={saving}>保存并启动雷达</button>
-          )}
-        </section>
-      )}
       {/* 2. 职责与作用域 */}
       <section className="bot-studio-card">
         <div className="bot-studio-card-head">

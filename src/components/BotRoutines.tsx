@@ -34,7 +34,9 @@ function fresh(scope: BotScope): Routine {
 const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
 export function formatTrigger(trigger: Trigger) {
-  if (trigger.kind === "interval") return `每 ${trigger.minutes} 分钟`;
+  if (trigger.kind === "interval") {
+    return trigger.minutes % 60 === 0 ? `每 ${trigger.minutes / 60} 小时` : `每 ${trigger.minutes} 分钟`;
+  }
   if (trigger.kind === "once") return `只运行一次 · ${formatTime(trigger.at)}`;
   const days = trigger.kind === "daily" ? "每天" : trigger.weekdays.map(day => WEEKDAYS[day - 1]).join("、");
   return `${days} ${String(trigger.hour).padStart(2, "0")}:${String(trigger.minute).padStart(2, "0")}`;

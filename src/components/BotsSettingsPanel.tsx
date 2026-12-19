@@ -228,7 +228,8 @@ export function BotsSettingsPanel({ projects, initialDirectory, initialTarget, o
       {rowsError ? <div role="alert"><p>{rowsError}</p><button type="button" className="btn secondary" onClick={() => setLoadAttempt(value => value + 1)}>重新读取列表</button></div>
         : !rows ? <p role="status">正在读取 Bot 与群聊…</p>
           : rows.length === 0 ? <p className="bot-settings-empty">暂无 Bot 或群聊。</p>
-            : <div className="bot-management-list" ref={list}>{rows.map(row => {
+            : <div className="bot-management-list" ref={list}>
+              {rows.map(row => {
               const rowProfile = row.scope.kind === "bot" ? data.profiles.find(entry => entry.id === row.scope.id) : undefined;
               const rowGroup = row.scope.kind === "group" ? data.groups.find(entry => entry.id === row.scope.id) : undefined;
               const rowMembers = rowGroup

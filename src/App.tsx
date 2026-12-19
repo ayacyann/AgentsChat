@@ -102,7 +102,6 @@ import {
 } from "./petSettings";
 import { useSessionData } from "./hooks/useSessionData";
 import { notifySessionTransitions } from "./sessionNotifications";
-import { startResetRadar } from "./resetRadar";
 import {
   initializeNotificationActions,
 } from "./notificationCenter";
@@ -601,11 +600,6 @@ export default function App() {
     }, 5000);
     return () => window.clearInterval(timer);
   }, [showError, testProfile]);
-
-
-  useEffect(() => {
-    if (!UI_PREVIEW && !testProfile) return startResetRadar();
-  }, [testProfile]);
 
   useEffect(() => {
     try { saveNotificationSettings(notificationSettings); }

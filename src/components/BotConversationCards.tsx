@@ -34,6 +34,7 @@ interface Props {
   directory?: string;
   onOpenFile?: RoundtableOpenFile;
   onDecide: (decision: BotConversationDecision) => Promise<void>;
+  onManageSchedule?: () => void;
   onConfigure: (connector: BotConnectorKind) => void;
   onOpenBrowser?: () => void;
   onEvidence?: () => void;
@@ -47,12 +48,10 @@ function ArtifactText({ text, directory, onOpenFile }: { text: string; directory
   return <div className="bot-run-markdown"><ReplyMarkdown text={text} t={t} bodyRef={body} directory={directory} onOpenFile={onOpenFile} /></div>;
 }
 
-export function BotConversationCard({ card, run, destination, directory, onOpenFile, onDecide, onConfigure, onOpenBrowser, onEvidence, onRevise, previousArtifacts }: Props) {
+function useCardDecision(onDecide: Props["onDecide"], onOpenBrowser?: Props["onOpenBrowser"]) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const busy = useRef(false);
-  const waiting = card.phase === "pending";
-  const finished = !run.round || !["running", "queued"].includes(run.round.status);
 
   async function decide(decision: BotConversationDecision) {
     if (busy.current) return;
@@ -70,6 +69,57 @@ export function BotConversationCard({ card, run, destination, directory, onOpenF
     }
   }
 
+  return { decide, pending, error };
+}
+
+const confirmedLabels = { create: "创建成功", update: "修改成功", pause: "暂停成功", resume: "恢复成功" };
+const confirmLabels = { create: "创建定时任务", update: "确认修改", pause: "确认暂停", resume: "确认恢复" };
+type ScheduleCard = Extract<BotConversationAction, { kind: "routine" }>;
+
+function BotScheduleCard({ card, executor, destination, onDecide, onManageSchedule }: {
+  card: ScheduleCard; executor: string;
+} & Pick<Props, "destination" | "onDecide" | "onManageSchedule">) {
+  const { decide, pending, error } = useCardDecision(onDecide);
+  const { receipt, current, phase } = card;
+  const waiting = phase === "pending";
+  const operation = card.operation ?? "create";
+  const title = card.draft.name;
+  const status = waiting ? "待确认" : phase === "dismissed" ? "已取消"
+    : receipt ? confirmedLabels[receipt.operation] : "已确认 · 历史卡片";
+  const next = current ? current.nextRunAt : receipt?.nextRunAt;
+  const enabled = current?.enabled ?? receipt?.enabled;
+  const timing = formatTrigger(current?.trigger ?? card.draft.trigger);
+  return <section className="bot-conversation-card bot-schedule-card" aria-label={title}>
+    <header><strong>{title}</strong><span role="status" data-confirmed={Boolean(receipt) || undefined}>{status}</span></header>
+    <p className="bot-prewrap">{card.draft.prompt}</p>
+    <dl>
+      <dt>{waiting ? "检查计划" : "执行计划"}</dt><dd>{timing}{waiting && card.draft.enabled === false && operation === "update" ? " · 保持暂停" : ""}</dd>
+      <dt>执行者</dt><dd>{executor}</dd>
+      <dt>模式</dt><dd>{card.draft.notifyOnly ? "只提醒（只读）" : "执行"}{card.draft.quiet ? " · 有变化才反馈" : ""}{card.draft.github ? " · 附 GitHub PR/CI" : ""}</dd>
+      <dt>结果发到</dt><dd>{destination}</dd>
+      {receipt && <>
+        <dt>当前状态</dt><dd>{current?.exists === false ? "任务已移除" : enabled ? "已启用" : "已暂停"}</dd>
+        {enabled && <><dt>下次执行</dt><dd>{next ? new Date(next).toLocaleString() : "等待首次检查"}</dd></>}
+        <dt>任务编号</dt><dd title={receipt.taskId}>{receipt.taskId}</dd>
+      </>}
+    </dl>
+    {waiting ? <div className="bot-conversation-card-actions">
+      <button type="button" className="btn primary" disabled={pending} onClick={() => void decide("confirm")}>{confirmLabels[operation]}</button>
+      <button type="button" className="btn ghost" disabled={pending} onClick={() => void decide("dismiss")}>取消</button>
+    </div> : phase === "completed" && onManageSchedule && <div className="bot-conversation-card-actions">
+      <button type="button" className="btn secondary" onClick={onManageSchedule}>查看定时任务</button>
+    </div>}
+    {error && <p className="bot-alert-inline" role="alert">{error}</p>}
+  </section>;
+}
+
+export function BotConversationCard({ card, run, destination, directory, onOpenFile, onDecide, onConfigure, onOpenBrowser, onEvidence, onRevise, previousArtifacts, onManageSchedule }: Props) {
+  const { decide, pending, error } = useCardDecision(onDecide, onOpenBrowser);
+  const waiting = card.phase === "pending";
+  const finished = !run.round || !["running", "queued"].includes(run.round.status);
+  if (card.kind === "routine") {
+    return <BotScheduleCard card={card} executor={run.botName} destination={destination} onDecide={onDecide} onManageSchedule={onManageSchedule} />;
+  }
   if (card.kind === "artifact") {
     const files = run.round?.steps[0]?.artifacts ?? [];
     return <section className="bot-conversation-card" aria-label="Bot 产物">
@@ -89,8 +139,7 @@ export function BotConversationCard({ card, run, destination, directory, onOpenF
     </section>;
   }
 
-  const title = card.kind === "connector" ? BOT_CONNECTOR_NAMES[card.connector]
-    : card.kind === "routine" ? card.draft.name : "请求接管浏览器";
+  const title = card.kind === "connector" ? BOT_CONNECTOR_NAMES[card.connector] : "请求接管浏览器";
   return <section className="bot-conversation-card" aria-label={title}>
     <header><strong>{title}</strong><span>{card.phase === "completed" ? "已处理" : card.phase === "dismissed" ? "已取消" : card.phase === "taken" ? "用户接管中" : "待确认"}</span></header>
     {card.kind === "connector" && waiting && <>
@@ -100,14 +149,6 @@ export function BotConversationCard({ card, run, destination, directory, onOpenF
         <button type="button" className="btn primary" disabled={pending || !finished} onClick={() => void decide("continue")}>检测并继续原任务</button>
         <button type="button" className="btn ghost" disabled={pending} onClick={() => void decide("dismiss")}>取消</button>
       </div>
-    </>}
-    {card.kind === "routine" && <>
-      <p className="bot-prewrap">{card.draft.prompt}</p>
-      <dl><dt>执行者</dt><dd>{run.botName}</dd><dt>时间</dt><dd>{formatTrigger(card.draft.trigger)}</dd><dt>模式</dt><dd>{card.draft.notifyOnly ? "只提醒（只读）" : "执行"}{card.draft.quiet ? " · 有变化才反馈" : ""}{card.draft.github ? " · 附 GitHub PR/CI" : ""}</dd><dt>结果发到</dt><dd>{destination}</dd></dl>
-      {waiting && <div className="bot-conversation-card-actions">
-        <button type="button" className="btn primary" disabled={pending} onClick={() => void decide("confirm")}>创建定时任务</button>
-        <button type="button" className="btn ghost" disabled={pending} onClick={() => void decide("dismiss")}>取消</button>
-      </div>}
     </>}
     {card.kind === "browser" && <>
       <p>{card.reason}</p>

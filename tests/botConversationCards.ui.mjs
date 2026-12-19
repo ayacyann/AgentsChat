@@ -37,7 +37,13 @@ try {
   await task.getByText("只提醒（只读） · 有变化才反馈", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.roundtableFixture.calls.filter(call => call.command === "decide_bot_conversation_action").length), 1);
   await task.getByRole("button", { name: "创建定时任务" }).click();
-  await task.getByText("已处理", { exact: true }).waitFor();
+  await task.getByText("创建成功", { exact: true }).waitFor();
+  await task.getByText("已启用", { exact: true }).waitFor();
+  assert.equal(await task.locator("dt").filter({hasText:"下次执行"}).locator("xpath=following-sibling::dd[1]").textContent(),
+    await page.evaluate(() => new Date("2026-12-02T09:00:00+08:00").toLocaleString()));
+  assert.ok((await task.locator("dt").filter({hasText:"任务编号"}).locator("xpath=following-sibling::dd[1]").textContent()).match(/^[a-f0-9-]{36}$/));
+  assert.equal(await task.getByRole("button", { name: "创建定时任务" }).count(), 0);
+  if (process.env.RADAR_SHOT) await task.screenshot({ path: process.env.RADAR_SHOT + "-created.png" });
 
   const handoff = bots.getByRole("region", { name: "请求接管浏览器" });
   await handoff.getByRole("button", { name: "接管浏览器" }).click();

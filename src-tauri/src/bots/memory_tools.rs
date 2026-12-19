@@ -214,7 +214,7 @@ fn handle(
         "call_connector" => super::connectors::call(super::connectors::TurnAccess {
             binding, source, approval, cancelled, closed, desktop,
         }, call.arguments),
-        "request_connector_setup" | "propose_routine" | "publish_artifact" | "request_browser_handoff" =>
+        "request_connector_setup" | "propose_routine" | "list_routines" | "propose_routine_change" | "publish_artifact" | "request_browser_handoff" =>
             super::conversation_actions::propose(binding, source, &call.name, call.arguments),
         name if super::tasks::mcp_tools::is_group_tool(name) => {
             let active = || !cancelled.load(Ordering::Acquire) && !closed.load(Ordering::Acquire);
@@ -340,6 +340,22 @@ pub fn run_stdio() -> Result<()> {
         {"name":"publish_artifact","description":"Attach a final code review, project briefing or release check (or a requested revision) to the current conversation. Use Markdown text with linked evidence. Do not include credentials or claim unverified results. One artifact per run.","inputSchema":{"type":"object","properties":{"title":{"type":"string","maxLength":100},"body":{"type":"string","maxLength":8000}},"required":["title","body"],"additionalProperties":false}},
         {"name":"request_browser_handoff","description":"Ask the user to take over the current CrewVela browser panel when login, CAPTCHA or authorization needs a human. Explain briefly, then end the turn. Do not ask for passwords or codes in chat.","inputSchema":{"type":"object","properties":{"reason":{"type":"string","maxLength":240}},"required":["reason"],"additionalProperties":false}}
     ]});
+    let catalog = tools["tools"].as_array_mut().context("Bot 工具清单不可用")?;
+    let trigger = catalog.iter().find(|tool| tool["name"] == "propose_routine")
+        .context("缺少定时任务工具")?["inputSchema"]["properties"]["trigger"].clone();
+    catalog.push(json!({
+        "name":"list_routines",
+        "description":"Read current Bot schedules, IDs, enabled state, next local run and latest user confirmation. Check here before creating or modifying tasks and when asked if setup succeeded.",
+        "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+    }));
+    catalog.push(json!({
+        "name":"propose_routine_change",
+        "description":"Offer an inline confirmation card to update, pause or resume a task from list_routines. Use the existing task ID returned by list_routines. Only update accepts changed fields. Do not claim success before user confirmation.",
+        "inputSchema":{"type":"object","properties":{
+            "taskId":{"type":"string"},"operation":{"type":"string","enum":["update","pause","resume"]},
+            "trigger":trigger,"name":{"type":"string"},"prompt":{"type":"string"}
+        },"required":["taskId","operation"],"additionalProperties":false}
+    }));
     if std::env::var(GROUP_TASKS).as_deref() == Ok("1") {
         tools["tools"].as_array_mut().context("群任务工具清单不可用")?
             .extend(super::tasks::mcp_tools::specs());

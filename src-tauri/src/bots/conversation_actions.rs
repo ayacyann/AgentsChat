@@ -2,6 +2,8 @@ use super::{connectors, memory_tools::Binding, routines, *};
 use crate::roundtable::MessageLocation;
 use serde_json::{json, Value};
 
+pub(super) mod schedules;
+
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS bot_conversation_actions (
     scope TEXT NOT NULL, id TEXT NOT NULL, run TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(scope,id), UNIQUE(scope,run,key)
@@ -14,6 +16,10 @@ pub(super) struct Action {
     run: Uuid,
     source: MessageLocation,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<schedules::Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current: Option<schedules::Current>,
     #[serde(flatten)]
     data: Data,
 }
@@ -43,7 +49,14 @@ enum Data {
     },
     Routine {
         draft: routines::Routine,
+        #[serde(default)]
+        operation: schedules::Operation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<String>,
     },
+    // Older histories can contain local-only cards. Never execute or offer them.
+    #[serde(rename = "radar")]
+    RetiredMonitor {},
     Artifact {
         title: String,
         body: String,
@@ -69,7 +82,20 @@ pub(super) fn by_scope(db: &Connection, scope: MemoryScope) -> Result<HashMap<Uu
         [scope.key()],
     )?;
     let mut by_run = HashMap::<Uuid, Vec<Action>>::new();
-    for action in actions {
+    let mut states = HashMap::new();
+    for mut action in actions {
+        if matches!(action.data, Data::RetiredMonitor {}) {
+            continue;
+        }
+        if let Some(receipt) = &action.receipt {
+            if !states.contains_key(&receipt.task_id) {
+                states.insert(
+                    receipt.task_id.clone(),
+                    schedules::current(db, scope, receipt)?,
+                );
+            }
+            action.current = states.get(&receipt.task_id).cloned();
+        }
         by_run.entry(action.run).or_default().push(action);
     }
     Ok(by_run)
@@ -101,6 +127,8 @@ fn insert(
         run,
         source: source.clone(),
         phase: Phase::Pending,
+        receipt: None,
+        current: None,
         data,
     };
     let created = db.execute("INSERT OR IGNORE INTO bot_conversation_actions(scope,id,run,key,payload) VALUES(?1,?2,?3,?4,?5)",
@@ -109,6 +137,11 @@ fn insert(
         return Ok(
             json!({"status":"waiting_for_user","note":"本轮已有一项需要用户处理的操作。请等待原卡片处理后再继续。"}),
         );
+    }
+    if key == "routine" {
+        let saved: String = db.query_row("SELECT payload FROM bot_conversation_actions WHERE scope=?1 AND run=?2 AND key='routine'",
+            params![binding.scope.key(),run.to_string()],|row| row.get(0))?;
+        return schedules::proposal_result(db, binding.scope, &serde_json::from_str(&saved)?);
     }
     Ok(
         json!({"status":"shown_to_user","note":"操作已作为卡片显示。等待用户处理，不能声称配置或执行已经完成。"}),
@@ -159,6 +192,9 @@ pub(super) fn propose(
             let input: Input = serde_json::from_value(args)?;
             connectors::request_setup(&store, &db, binding, source, input.connector)
         }
+        "list_routines" | "propose_routine_change" => {
+            schedules::tool(&db, binding, source, name, args)
+        }
         "propose_routine" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -183,7 +219,7 @@ pub(super) fn propose(
                 input.notify_only,
                 input.quiet,
             );
-            insert(&db, binding, source, "routine", Data::Routine { draft })
+            schedules::propose_create(&db, binding, source, draft)
         }
         "publish_artifact" => {
             #[derive(Deserialize)]
@@ -261,7 +297,7 @@ pub(crate) async fn decide_bot_conversation_action(
     .await
 }
 
-fn decide(
+pub(super) fn decide(
     store: &BotStore,
     scope: MemoryScope,
     id: Uuid,
@@ -286,6 +322,10 @@ fn decide(
     ensure!(
         matches!(card.phase, Phase::Pending | Phase::Taken),
         "这张卡片已处理"
+    );
+    ensure!(
+        !matches!(card.data, Data::RetiredMonitor {}),
+        "旧版卡片已停用，请在当前 Bot 的定时任务中管理"
     );
     let mut message = BotStore::messages(&transaction, scope)?
         .into_iter()
@@ -313,8 +353,13 @@ fn decide(
     }
     let previous = card.phase;
     let phase = match (&card.data, decision, card.phase) {
-        (Data::Routine { draft }, Decision::Confirm, Phase::Pending) => {
-            routines::update_in(&transaction, draft.clone())?;
+        (Data::Routine { .. }, Decision::Confirm, Phase::Pending) => {
+            card.receipt = Some(schedules::confirm(
+                &transaction,
+                scope,
+                run.bot_id,
+                &card.data,
+            )?);
             Phase::Completed
         }
         (Data::Connector { connector, .. }, Decision::Continue, Phase::Pending) => {
@@ -359,10 +404,7 @@ fn decide(
         _ => anyhow::bail!("会话操作与卡片状态不符"),
     };
     card.phase = phase;
-    transaction.execute(
-        "UPDATE bot_conversation_actions SET payload=?1 WHERE scope=?2 AND id=?3",
-        params![serde_json::to_string(&card)?, scope.key(), id.to_string()],
-    )?;
+    persist_card(&transaction, scope, &card)?;
     if phase == Phase::Taken {
         crate::browser_control::take_bot_browser(id)?;
     } else if previous == Phase::Taken {
@@ -374,6 +416,21 @@ fn decide(
         }
         return Err(error.into());
     }
+    Ok(())
+}
+
+fn persist_card(db: &Connection, scope: MemoryScope, card: &Action) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE bot_conversation_actions SET payload=?1 WHERE scope=?2 AND id=?3",
+            params![
+                serde_json::to_string(card)?,
+                scope.key(),
+                card.id.to_string()
+            ],
+        )? == 1,
+        "找不到会话卡片"
+    );
     Ok(())
 }
 
@@ -509,6 +566,10 @@ mod tests {
         assert_eq!(saved["recipient"], bot.to_string());
         assert_eq!(saved["notifyOnly"], true);
         assert_eq!(saved["quiet"], true);
+        let completed = serde_json::to_value(load(&db, scope, id).unwrap()).unwrap();
+        assert_eq!(completed["receipt"]["taskId"], saved["id"]);
+        assert_eq!(completed["receipt"]["nextRunAt"], saved["nextRunAt"]);
+        assert_eq!(completed["receipt"]["operation"], "create");
         assert!(decide(&store, scope, id, Decision::Confirm, &manager).is_err());
     }
 

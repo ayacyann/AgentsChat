@@ -8,6 +8,7 @@ import {
   CircleNotch,
   ClipboardText,
   DotsThree,
+  FolderOpen,
   Toolbox,
   GitFork,
   Copy,
@@ -34,6 +35,8 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { useClipboardCopy } from "../hooks/useClipboardCopy";
 import {
   BOT_AGENT_NAMES,
+  type BotConversationAction,
+  type BotConversationDecision,
   botsClient,
   type BotGroup,
   type BotConnectorKind,
@@ -417,10 +420,50 @@ const emptyComposerDraft: ComposerDraft = {
   text: "", attachments: [], recipients: [], parallel: false, reportBack: false, skill: "",
 };
 
+function BotDirectoryPrompt({ botId, defaultPath, onSaved }: {
+  botId: string; defaultPath?: string; onSaved: (saved: BotProfile) => void;
+}) {
+  const t = useRoundtableText();
+  const hintId = useId();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const pick = async (button: HTMLButtonElement) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const directory = await nativeRoundtableClient.pickDirectory(defaultPath);
+      if (!directory || !button.isConnected) return;
+      // Settings may have changed in another window while the native picker was open.
+      const current = (await botsClient.workspace()).profiles.find(item => item.id === botId);
+      if (!button.isConnected) return;
+      if (!current) throw new Error(t("找不到此 Bot"));
+      onSaved(current.directory ? current : await botsClient.saveProfile({ ...current, directory }));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <>
+    <p id={hintId} className="bots-composer-note" role={error ? "alert" : "status"}>
+      {error ? `${t("设置工作目录失败")} · ${error}` : t("添加文件前，请先设置工作目录。")}
+    </p>
+    <button type="button" role="menuitem" className="bots-popup-option bots-add-option"
+      aria-describedby={hintId} aria-busy={busy || undefined} disabled={busy}
+      onClick={event => void pick(event.currentTarget)}>
+      {busy ? <CircleNotch size={16} className="bots-voice-spinner" aria-hidden="true" />
+        : <FolderOpen size={16} aria-hidden="true" />}
+      <span>{t("选择目录")}</span>
+    </button>
+  </>;
+}
+
 export function BotsWorkspace({ active = true, projects, initialDirectory, onBack, onSettings, onOpenVoiceSettings, onOpenFile, onOpenBrowser, initialTarget, startOnCreate = false }: Props) {
   const t = useRoundtableText();
   const translate = useTranslation();
   const [data, setData] = useState<BotWorkspaceData>();
+  const templates = data?.templates ?? [];
   const [scope, setScope] = useState<BotScope | undefined>(initialTarget?.scope);
   const connectorJobs = useBotConnectorJobs(scope);
   const [drawer, setDrawer] = useState<Drawer | undefined>(() => targetDrawer(initialTarget));
@@ -492,13 +535,6 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   const fail = (reason: unknown) => setError(String(reason));
   const refreshConversation = () => setRefreshToken(value => value + 1);
   const closeDrawer = () => setDrawer(undefined);
-
-  useEffect(() => {
-    if (!active) return;
-    const refresh = () => { void refreshWorkspace().catch(fail); };
-    window.addEventListener("crewvela:radar-updated", refresh);
-    return () => window.removeEventListener("crewvela:radar-updated", refresh);
-  }, [active]);
 
   useEffect(() => {
     if (!active) return;
@@ -623,6 +659,12 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   }, [text, scope?.kind, scope?.id]);
 
   const profile = scope?.kind === "bot" ? data?.profiles.find(item => item.id === scope.id) : undefined;
+  const decideCard = async (card: BotConversationAction, decision: BotConversationDecision) => {
+    if (!scope) return;
+    const revision = conversationRevision.current;
+    await botsClient.decideConversationAction(scope, card.id, decision);
+    if (revision === conversationRevision.current) refreshConversation();
+  };
   const group = scope?.kind === "group" ? data?.groups.find(item => item.id === scope.id) : undefined;
   const directory = profile?.directory || group?.directory || undefined;
   const members = group ? data?.profiles.filter(item => item.id && group.members.includes(item.id)) ?? [] : profile ? [profile] : [];
@@ -631,7 +673,6 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   const matches = (name: string) => name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
 
   const canAttach = Boolean(directory && !group?.archived && !composerBusy);
-  const canChat = canAttach || Boolean(profile?.resetRadar && !composerBusy);
   const hasMessage = Boolean(text.trim() || attachments.length);
   const selectedMembers = members.filter(member => member.id && recipients.includes(member.id));
   const invalidRecipients = recipients.filter(id => !selectedMembers.some(member => member.id === id));
@@ -661,11 +702,19 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
     active && canAttach && !staleAttachments, addAttachments);
   const voiceEnabled = Boolean(active && targetName && canAttach && !drawer && !skillSource && !attachmentDialogOpen);
   const voice = useChatVoiceInput(voiceEnabled, onOpenVoiceSettings);
+  const canOpenAddMenu = !voice.phase && (canAttach || Boolean(profile?.id && !directory && !composerBusy));
   const voiceLabel = t(voice.phase === "starting" ? "正在启动语音输入…"
     : voice.phase === "recording" ? "停止录音" : voice.phase === "stopping" ? "正在转写…" : "语音输入");
-  const canSend = canChat && hasMessage && !parallelBlocked && !draftIssue && !attachmentInput.pending && !voice.phase;
+  const canSend = canAttach && hasMessage && !parallelBlocked && !draftIssue && !attachmentInput.pending && !voice.phase;
   const textRef = useRef(text);
   textRef.current = text;
+
+  const onDirectorySaved = (saved: BotProfile) => {
+    setData(current => current && {
+      ...current,
+      profiles: current.profiles.map(item => item.id === saved.id ? saved : item),
+    });
+  };
 
   const openAttachmentDialog = () => {
     setShowAddMenu(false);
@@ -765,10 +814,12 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
     });
   };
 
-  const newProfile = (template?: BotProfile) => setDrawer({
-    kind: "profile",
-    draft: newBotProfileDraft(data?.settings, initialDirectory || projects[0]?.path, template),
-  });
+  const newProfile = (template?: BotProfile) => {
+    setDrawer({
+      kind: "profile",
+      draft: newBotProfileDraft(data?.settings, initialDirectory || projects[0]?.path, template),
+    });
+  };
 
   const newGroup = () => setDrawer({
     kind: "group",
@@ -848,7 +899,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
   };
 
   const submitEditedMessage = async (nextText: string, original: BotMessage) => {
-    if (!scope || !nextText.trim() || !canChat || voice.phase) return;
+    if (!scope || !nextText.trim() || !canAttach || voice.phase) return;
     await submit({
       id: crypto.randomUUID(),
       scope,
@@ -1096,9 +1147,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                     <p>
                       {group
                         ? `${group.members.length} 位 Bot · ${members.find(item => item.id === group.lead)?.name ?? ""} 负责${group.archived ? " · 已归档" : ""}`
-                        : profile?.resetRadar
-                          ? profile.resetRadar.products.length ? `正在关注 ${profile.resetRadar.products.length} 个产品 · 本地查询` : "监控已暂停"
-                          : `${BOT_AGENT_NAMES[profile!.agent]}${profile?.model ? ` · ${profile.model}` : ""}`}
+                        : `${BOT_AGENT_NAMES[profile!.agent]}${profile?.model ? ` · ${profile.model}` : ""}`}
                     </p>
                   </div>
                 </div>
@@ -1168,9 +1217,6 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                   <BotAvatar name={profile?.avatar} group={!!group} members={members} size={56} />
                   <h3>{group ? "开始群聊" : `和${targetName}聊聊`}</h3>
                   <p>{group ? "指定成员，或让负责人接手。任务和回执会留在同一条时间线上。" : profile?.instructions}</p>
-                  {profile?.resetRadar && <p>{profile.resetRadar.products.length
-                    ? "可以问「最近有什么公告」「Codex 上次重置」或「同步状态」。"
-                    : "已暂停监控，可在 Bot 设置中选择产品。"}</p>}
                 </div>
               )}
 
@@ -1194,7 +1240,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                       <InlineMessageEditor
                         initialText={message.text}
                         ariaLabel="编辑"
-                        disabled={!canChat || !!voice.phase}
+                        disabled={!canAttach || !!voice.phase}
                         onCancel={() => setEditingMessageId(undefined)}
                         onSubmit={nextText => submitEditedMessage(nextText, message)}
                       />
@@ -1241,16 +1287,13 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
 
                     {message.radarReply && (
                       <article className="bot-run">
-                        <div className="bot-bubble bot-radar-reply">
+                        <div className="bot-bubble bot-history-reply">
                           {message.radarReply.split("\n").map((line, i) =>
                             /^https:\/\/x\.com\/\w+\/status\/\d+$/.test(line)
-                              ? <button className="bot-radar-link" key={i} onClick={() => void openUrl(line).catch(fail)}>查看 X 原帖 ↗</button>
+                              ? <button className="bot-history-link" key={i} onClick={() => void openUrl(line).catch(fail)}>查看 X 原帖 ↗</button>
                               : <div key={i}>{line || <br />}</div>
                           )}
-                          <footer>
-                            数据来源
-                            <button className="bot-radar-link" onClick={() => void openUrl("https://didreset.com/").catch(fail)}>DidReset</button>
-                            <button className="bot-radar-link" onClick={() => void openUrl("https://www.geminireset.net/").catch(fail)}>GeminiReset</button>
+                          <footer>历史消息
                             <BotCopyButton text={message.radarReply} size={14} />
                           </footer>
                         </div>
@@ -1298,10 +1341,8 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                             destination={targetName ?? "当前对话"} directory={directory} onOpenFile={onOpenFile}
                             onConfigure={connector => setDrawer({ kind: "connector", connector })}
                             onOpenBrowser={onOpenBrowser}
-                            onDecide={async decision => {
-                              await botsClient.decideConversationAction(scope, card.id, decision);
-                              refreshConversation();
-                            }}
+                            onDecide={decision => decideCard(card, decision)}
+                            onManageSchedule={() => onSettings({ scope, tab: "routines" })}
                             onEvidence={run.round && card.source.stepId ? () => setDrawer({ kind: "evidence",
                               source: { threadId: card.source.threadId, roundId: card.source.roundId, stepId: card.source.stepId! },
                             }) : undefined}
@@ -1384,8 +1425,10 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                     ref={composerInputRef}
                     rows={1}
                     aria-label="Bot 消息"
-                    placeholder={profile?.resetRadar ? "查重置公告、历史记录或同步状态…" : group?.archived ? "恢复群聊后可以发送" : directory ? (group ? "发消息给群成员…" : `发消息给${targetName}…`) : "请在会话详情选择工作目录"}
-                    disabled={(!directory && !profile?.resetRadar) || group?.archived}
+                    placeholder={group?.archived ? "恢复群聊后可以发送"
+                      : directory ? (group ? "发消息给群成员…" : `发消息给${targetName}…`)
+                      : t("点击「+」设置工作目录")}
+                    disabled={!directory || group?.archived}
                     maxLength={12000}
                     value={text}
                     onChange={event => setText(event.target.value)}
@@ -1427,14 +1470,21 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
 
                 <div className="bots-composer-toolbar">
                   <div className="bots-composer-left" ref={composerMenusRef}>
-                    <div className="bots-composer-anchor">
+                    <div className="bots-composer-anchor" onKeyDown={event => {
+                      if (event.key !== "Escape" || !showAddMenu) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setShowAddMenu(false);
+                      event.currentTarget.querySelector("button")?.focus();
+                    }}>
                       <button
                         type="button"
                         className="bots-composer-trigger bots-add-trigger"
                         aria-label={t("添加内容")}
                         title={t("添加内容")}
-                        aria-expanded={showAddMenu}
-                        disabled={!canAttach || !!voice.phase}
+                        aria-haspopup="menu"
+                        aria-expanded={showAddMenu && canOpenAddMenu}
+                        disabled={!canOpenAddMenu}
                         onClick={() => {
                           setShowMembers(false);
                           setShowSkillsMenu(false);
@@ -1443,12 +1493,21 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
                       >
                         <Plus size={18} aria-hidden="true" />
                       </button>
-                      {showAddMenu && (
+                      {active && showAddMenu && canOpenAddMenu && (
                         <div className="bots-composer-popup bots-skill-popup" role="menu" aria-label={t("添加内容")}>
-                          <button type="button" role="menuitem" className="bots-popup-option bots-add-option" onClick={openAttachmentDialog}>
-                            <Paperclip size={16} aria-hidden="true" />
-                            <span>{t("上传或添加文件")}</span>
-                          </button>
+                          {!directory && profile?.id ? (
+                            <BotDirectoryPrompt
+                              key={profile.id}
+                              botId={profile.id}
+                              defaultPath={initialDirectory || projects[0]?.path}
+                              onSaved={onDirectorySaved}
+                            />
+                          ) : (
+                            <button type="button" role="menuitem" className="bots-popup-option bots-add-option" onClick={openAttachmentDialog}>
+                              <Paperclip size={16} aria-hidden="true" />
+                              <span>{t("上传或添加文件")}</span>
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1638,9 +1697,9 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
               </button>
             </div>
 
-            {!!data?.templates.length && (
+            {!!templates.length && (
               <div className="bots-welcome-grid">
-                {data.templates.map(item => (
+                {templates.map(item => (
                   <button type="button" className="bots-welcome-tpl" key={item.name} onClick={() => newProfile(item)}>
                     <BotAvatar name={item.avatar} size={40} />
                     <span>
@@ -1691,7 +1750,7 @@ export function BotsWorkspace({ active = true, projects, initialDirectory, onBac
               </div>
               <h4 className="bot-drawer-subtitle">内置模板</h4>
               <div className="bot-tpl-list">
-                {data?.templates.map(item => (
+                {templates.map(item => (
                   <button type="button" className="bot-list-row bot-tpl-row" key={item.name} onClick={() => newProfile(item)}>
                     <BotAvatar name={item.avatar} size={36} />
                     <span className="bot-row-body">

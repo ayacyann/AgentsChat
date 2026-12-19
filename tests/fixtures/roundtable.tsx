@@ -36,13 +36,6 @@ const botWorkspace: BotWorkspaceData = {
   settings: { defaultAgent: "codex", defaultPermission: "codex_ask", autoAssignNewGroups: false },
 };
 const botConversations = new Map<string, BotMessage[]>();
-if (params.has("reset-radar")) {
-  botWorkspace.templates.push({
-    ...botTemplate, directory: null, name: "重置雷达小助理", avatar: "compass-navigator", skills: [],
-    instructions: "免费跟踪 Claude Code、Codex 和 Google Antigravity 的额度重置公告，按北京时间提醒。",
-    resetRadar: { products: ["claude", "codex", "antigravity"], desktop: true },
-  });
-}
 if (params.has("bot-workflows")) {
   botWorkspace.profiles = [
     { ...botTemplate, id: "lead", name: "发布负责人" },
@@ -54,6 +47,23 @@ const botNotes = new Map<string, BotMemory[]>();
 const botReview = new Map<string, BotMemoryReview>();
 const botMemoryProposals = new Map<string, BotMemoryProposal[]>();
 const botRoutines = new Map<string, Array<{ id: string; [key: string]: unknown }>>();
+if (params.has("existing-monitor")) {
+  const id = "saved-bot";
+  const name = "重置雷达小助理";
+  botWorkspace.profiles.push({
+    ...botTemplate, id, name, avatar: "compass-navigator", agent: "opencode", permission: null, skills: [],
+    instructions: "日常正常聊天，按定时任务要求检查公开公告。"
+  });
+  botConversations.set(id, [{ id: "legacy", text: "", createdAt: stamp, runs: [],
+    radarReply: "旧版公告记录（北京时间）\nhttps://x.com/thsottiaux/status/2127647342405054646" }]);
+  botRoutines.set(id, [{
+    id: "saved-task", scope: { kind: "bot", id }, recipient: id, name: "重置雷达监控（每 6 小时）",
+    prompt: "检查 Claude Code、Codex、Google Antigravity 的公开重置公告。只汇报新增的公告，附北京时间和来源链接。",
+    enabled: true, github: false, notifyOnly: true, quiet: true, trigger: { kind: "interval", minutes: 360 },
+    nextRunAt: Date.parse("2026-12-18T17:31:02+08:00"), lastRunAt: Date.parse("2026-12-18T14:41:34+08:00"),
+    recent: [{ at: Date.parse("2026-12-18T14:41:34+08:00"), manual: true, messageId: "first-test" }],
+  }]);
+}
 const botHub = params.has("bot-hub") ? createBotCollaborationFixture(botWorkspace, botConversations, botRoutines) : undefined;
 const botRepositories = new Map<string, string>();
 const botCliSettings = new Map<string, { settings: unknown; hasKey: boolean }>();
@@ -373,7 +383,6 @@ const invoke = async (command: string, payload: Record<string, unknown>, options
     case "list_bot_reports": return { reports: [], unreadCount: 0, hasMore: false };
     case "list_bot_group_tasks": return [];
     case "list_bot_workspace": return botWorkspace;
-    case "check_bot_reset_radar": return { changed: false, notices: [] };
     case "list_bot_suggestions": {
       const entries = botConversations.get((payload.scope as BotScope).id) ?? [];
       const examples = entries.filter(entry => entry.text === "核对这次发布的测试结果");
@@ -413,15 +422,8 @@ const invoke = async (command: string, payload: Record<string, unknown>, options
     }
     case "load_bot_conversation": return botConversations.get((payload.scope as { id: string }).id) ?? [];
     case "send_bot_message": {
-      const input = payload.input as { id: string; scope: { id: string; kind: string }; text: string; attachments?: string[]; recipients: string[]; parallel?: boolean; replyTo?: string; reportBack?: boolean };
+      const input = payload.input as { id: string; scope: { id: string; kind: string }; text: string; attachments?: string[]; skill?: string; recipients: string[]; parallel?: boolean; replyTo?: string; reportBack?: boolean };
       const group = botWorkspace.groups.find(group => group.id === input.scope.id);
-      if (botWorkspace.profiles.find(bot => bot.id === input.scope.id)?.resetRadar) {
-        botConversations.set(input.scope.id, [{
-          id: input.id, text: input.text, createdAt: stamp, runs: [],
-          radarReply: "Codex · 重置预告 · 预计 2026-12-02 08:00 左右（北京时间）\n2026-12-01 14:13 · @thsottiaux · 全局\nhttps://x.com/thsottiaux/status/2127647342405054646",
-        }]);
-        return;
-      }
       const members = input.recipients.length ? input.recipients : [group?.lead ?? input.scope.id];
       const reply = fixture.nextBotReply;
       fixture.nextBotReply = undefined;
@@ -455,7 +457,11 @@ const invoke = async (command: string, payload: Record<string, unknown>, options
       if (!card) throw new Error("找不到会话卡片");
       if (payload.decision === "confirm" && card.kind === "routine" && card.phase === "pending") {
         const scope = payload.scope as BotScope;
-        botRoutines.set(scope.id, [...botRoutines.get(scope.id) ?? [], { id: crypto.randomUUID(), scope, enabled: true, ...card.draft }]);
+        const id = crypto.randomUUID();
+        const nextRunAt = Date.parse("2026-12-02T09:00:00+08:00");
+        botRoutines.set(scope.id, [...botRoutines.get(scope.id) ?? [], { ...card.draft, id, scope, enabled: true, nextRunAt }]);
+        card.receipt = { taskId: id, operation: "create", enabled: true, confirmedAt: stamp, nextRunAt };
+        card.current = { exists: true, enabled: true, nextRunAt, trigger: card.draft.trigger };
       }
       card.phase = payload.decision === "take" ? "taken" : payload.decision === "dismiss" ? "dismissed" : "completed";
       return;
@@ -651,7 +657,19 @@ const invoke = async (command: string, payload: Record<string, unknown>, options
       botRoutines.set(draft.scope.id, [...(botRoutines.get(draft.scope.id) ?? []).filter(item => item.id !== routine.id), routine]);
       return routine;
     }
-    case "run_bot_routine": return;
+    case "run_bot_routine": {
+      const { scope, id } = payload as {scope: BotScope; id: string};
+      const tasks = botRoutines.get(scope.id) ?? [];
+      botRoutines.set(scope.id, tasks.map(r => r.id !== id ? r : { ...r, lastRunAt: Date.now(), recent: [
+        { at: Date.now(), manual: true, messageId: "new-test" }, ...(r.recent as unknown[] ?? []),
+      ] }));
+      return;
+    }
+    case "delete_bot_routine": {
+      const { scope, id } = payload as {scope: BotScope; id: string};
+      botRoutines.set(scope.id, (botRoutines.get(scope.id) ?? []).filter(r => r.id !== id));
+      return;
+    }
     case "get_bot_github": return botRepositories.get((payload.scope as { id: string }).id) ?? null;
     case "bind_bot_github": {
       const id = (payload.scope as { id: string }).id;

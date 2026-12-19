@@ -967,13 +967,13 @@
   color: var(--ob-bot-bubble-fg);
 }
 
-.bot-radar-reply {
+.bot-history-reply {
   overflow-wrap: anywhere;
   font-size: 14px;
   line-height: 1.62;
 }
-.bot-radar-reply > div:first-child { font-weight: 600; }
-.bot-radar-reply footer {
+.bot-history-reply > div:first-child { font-weight: 600; }
+.bot-history-reply footer {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -982,7 +982,7 @@
   font-size: 12px;
   color: var(--ob-text-muted);
 }
-.bot-radar-link {
+.bot-history-link {
   background: transparent;
   color: var(--ob-accent);
   font: inherit;
@@ -1060,6 +1060,10 @@
 .bot-conversation-card dl,
 .bot-conversation-card dd { margin: 0; }
 .bot-conversation-card dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; }
+.bot-schedule-card { width: min(100%, 540px); justify-self: start; box-sizing: border-box; }
+.bot-schedule-card header span[data-confirmed] { color: var(--ob-success); }
+.bot-schedule-card dl { font-size: 13px; line-height: 1.55; }
+.bot-schedule-card dd { min-width: 0; overflow-wrap: anywhere; }
 
 .bot-approval-wrap {
   width: min(480px, 100%);
@@ -1460,6 +1464,13 @@
 .bots-add-option > svg {
   color: var(--ob-text-muted);
 }
+.bots-composer-popup .bots-composer-note {
+  padding: 5px 9px 2px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+}
+.bots-composer-popup .bots-composer-note[role="alert"] { color: var(--ob-danger-text); }
 
 .bots-composer-popup {
   position: absolute;

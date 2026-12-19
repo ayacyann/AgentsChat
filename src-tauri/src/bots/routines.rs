@@ -9,32 +9,32 @@ pub(super) use recovery::ensure_schema;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Routine {
-    id: Option<Uuid>,
-    scope: MemoryScope,
-    name: String,
-    prompt: String,
-    trigger: AutomationTrigger,
-    enabled: bool,
-    quiet: bool,
-    github: bool,
+    pub(super) id: Option<Uuid>,
+    pub(super) scope: MemoryScope,
+    pub(super) name: String,
+    pub(super) prompt: String,
+    pub(super) trigger: AutomationTrigger,
+    pub(super) enabled: bool,
+    pub(super) quiet: bool,
+    pub(super) github: bool,
     #[serde(default)]
-    notify_only: bool,
+    pub(super) notify_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    recipient: Option<Uuid>,
+    pub(super) recipient: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    feishu_binding: Option<Uuid>,
+    pub(super) feishu_binding: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feishu_notice: Option<Uuid>,
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     feishu_delivery: Option<String>,
     #[serde(default)]
-    next_run_at: Option<u64>,
+    pub(super) next_run_at: Option<u64>,
     #[serde(default)]
-    last_run_at: Option<u64>,
+    pub(super) last_run_at: Option<u64>,
     #[serde(default)]
     last_message_id: Option<Uuid>,
     #[serde(default)]
-    last_error: Option<String>,
+    pub(super) last_error: Option<String>,
     #[serde(default)]
     recent: Vec<RoutineReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,7 +134,23 @@ pub(super) fn config(path: &Path, scope: MemoryScope) -> Result<Vec<Routine>> {
     Ok(routines)
 }
 
-fn read(connection: &Connection, scope: MemoryScope, id: Uuid) -> Result<Routine> {
+impl Routine {
+    pub(super) fn proposal_snapshot(mut self) -> Self {
+        self.next_run_at = None;
+        self.last_run_at = None;
+        self.last_message_id = None;
+        self.last_error = None;
+        self.recent.clear();
+        self.last_github_state = None;
+        self
+    }
+}
+
+pub(super) fn revision(routine: &Routine) -> Result<String> {
+    Ok(format!("{}:{}", recovery::definition(routine)?, routine.enabled))
+}
+
+pub(super) fn read(connection: &Connection, scope: MemoryScope, id: Uuid) -> Result<Routine> {
     let payload: String = connection
         .query_row(
             "SELECT payload FROM bot_routines WHERE scope = ?1 AND id = ?2",
@@ -832,6 +848,54 @@ pub(crate) async fn check_bot_github(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regular_interval_restores_an_existing_task_and_dispatches_once_per_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BotStore::new(root.path().join("bots.db"));
+        let mut profile = templates().remove(0);
+        profile.directory = Some(root.path().to_owned());
+        profile.agent = Agent::OpenCode;
+        profile.permission = None;
+        let bot = store.save_profile(profile).unwrap().id.unwrap();
+        let scope = MemoryScope::Bot { id: bot };
+        let db = store.connect().unwrap();
+        db.execute("UPDATE bot_profiles SET payload=json_set(payload,'$.resetRadar',json(?1)) WHERE id=?2",
+            params![r#"{"products":["codex"],"desktop":true}"#, bot.to_string()]).unwrap();
+        let mut job = proposed(scope, bot, "重置雷达监控（每 6 小时）".into(),
+            "检查公开重置公告".into(), AutomationTrigger::Interval { minutes: 360 }, false, true, true);
+        job.enabled = false;
+        let paused = update(&store, job).unwrap();
+        let id = paused.id.unwrap();
+        run(&store,scope,id,true,now_millis()).unwrap();
+        let mut current = read(&db,scope,id).unwrap();
+        let trial = current.last_message_id.unwrap();
+        assert_eq!(current.recent.len(),1);
+        current.enabled = true;
+        let saved = update(&store,current).unwrap();
+        assert_eq!(saved.id,Some(id));
+        assert_eq!(saved.last_message_id,Some(trial));
+        let deadline = saved.next_run_at.unwrap();
+        run(&store,scope,id,false,deadline-1).unwrap();
+        assert_eq!(BotStore::messages(&db,scope).unwrap().len(),1);
+        run(&store,scope,id,false,deadline).unwrap();
+        run(&store,scope,id,false,deadline).unwrap();
+        let reloaded = BotStore::new(store.path.clone());
+        let rows = config(&reloaded.path,scope).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].id,Some(id));
+        assert_eq!(rows[0].recent.len(),2);
+        assert_eq!(rows[0].recent[1].message_id,Some(trial));
+        assert_eq!(rows[0].recent[0].scheduled_at,Some(deadline));
+        assert_eq!(rows[0].next_run_at,Some(deadline+360*60_000));
+        let messages = BotStore::messages(&db,scope).unwrap();
+        assert_eq!(messages.len(),2);
+        assert!(messages[1].quiet && messages[1].runs[0].read_only);
+        assert_eq!(messages[1].runs[0].bot_id,bot);
+        assert_eq!(messages[1].runs.len(),1);
+        assert!(messages[1].text.contains("检查公开重置公告"));
+        assert!(messages[1].radar_reply.is_none());
+    }
 
     #[test]
     fn restoring_a_group_never_dispatches_reminders_due_while_archived() {

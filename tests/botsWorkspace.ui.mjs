@@ -710,6 +710,27 @@ try {
   const persisted = await populatedPage.evaluate(() => window.roundtableFixture.calls.some(call => call.command === "save_bot_profile"));
   assert.equal(persisted, false, "opening the creation page must not create a bot automatically");
   process.stdout.write("PASS: New → Bot opens creation with existing conversations and still permits opening a group\n");
+
+  await populatedBots.getByRole("button", { name: "空白 Bot", exact: true }).click();
+  await populatedBots.getByLabel("名称", { exact: true }).fill("未选目录的 Bot");
+  await populatedBots.getByLabel("职责", { exact: true }).fill("核对附件");
+  await populatedBots.getByLabel("工作目录", { exact: true }).clear();
+  await populatedBots.getByRole("button", { name: "保存 Bot", exact: true }).click();
+  await populatedBots.getByRole("heading", { name: "未选目录的 Bot", exact: true }).waitFor();
+  const input = populatedBots.getByRole("textbox", { name: "Bot 消息" });
+  assert.ok(await input.isDisabled());
+  const add = populatedBots.getByRole("button", { name: "添加内容", exact: true });
+  await add.click();
+  const pick = populatedBots.getByRole("menuitem", { name: "选择目录", exact: true });
+  await pick.press("Escape");
+  assert.equal(await pick.count(), 0);
+  await add.click();
+  await pick.click();
+  await populatedBots.getByRole("menuitem", { name: "上传或添加文件", exact: true }).waitFor();
+  assert.ok(await input.isEnabled());
+  assert.equal(await populatedPage.evaluate(() => window.roundtableFixture.calls
+    .filter(call => call.command === "save_bot_profile").at(-1).payload.profile.directory), "F:/fixture/销售报表");
+  process.stdout.write("PASS: regular Bot without a directory can dismiss setup or choose a folder and attach files\n");
 } finally {
   await browser.close();
 }

@@ -7,13 +7,20 @@ export type BotRoutineTrigger = { kind: "interval"; minutes: number } | { kind: 
   | { kind: "daily"; hour: number; minute: number } | { kind: "weekly"; weekdays: number[]; hour: number; minute: number };
 export type BotConversationDecision = "confirm" | "dismiss" | "continue" | "take" | "return";
 
+type ScheduleOperation = "create" | "update" | "pause" | "resume";
+export type ScheduleReceipt = {
+  taskId: string; operation: ScheduleOperation; confirmedAt: number; enabled: boolean; nextRunAt?: number | null;
+};
+
 export type BotConversationAction = {
   id: string;
   source: RoundtableMessageLocation;
   phase: "pending" | "taken" | "completed" | "dismissed";
+  receipt?: ScheduleReceipt;
+  current?: { exists: boolean; enabled: boolean; nextRunAt?: number | null; trigger?: BotRoutineTrigger | null };
 } & (
   | { kind: "connector"; connector: BotConnectorKind; reason: "install" | "configure" | "authorize" }
-  | { kind: "routine"; draft: { name: string; prompt: string; trigger: BotRoutineTrigger; github: boolean; quiet: boolean; notifyOnly: boolean } }
+  | { kind: "routine"; operation?: ScheduleOperation; draft: { id?: string | null; name: string; prompt: string; trigger: BotRoutineTrigger; github: boolean; quiet: boolean; notifyOnly: boolean; enabled?: boolean } }
   | { kind: "artifact"; title: string; body: string }
   | { kind: "browser"; reason: string }
 );
@@ -37,7 +44,6 @@ export interface BotProfile {
   skills: string[];
   mcpServers: string[];
   routingKeywords?: string[];
-  resetRadar?: { products: ("claude" | "codex" | "antigravity")[]; desktop: boolean };
 }
 
 export interface BotGroup {
@@ -105,6 +111,7 @@ export interface BotRun {
 export interface BotMessage {
   id: string;
   text: string;
+  // Older history can still contain locally rendered announcements.
   radarReply?: string;
   attachments?: string[];
   parallel?: boolean;
@@ -142,11 +149,7 @@ export interface BotSuggestion {
 export const botsClient = {
   workspace: () => invoke<BotWorkspaceData>("list_bot_workspace"),
   saveSettings: (settings: BotSettings) => invoke<BotSettings>("save_bot_settings", { settings }),
-  saveProfile: async (profile: BotProfile) => {
-    const saved = await invoke<BotProfile>("save_bot_profile", { profile });
-    if (saved.resetRadar) window.dispatchEvent(new Event("crewvela:radar-configured"));
-    return saved;
-  },
+  saveProfile: (profile: BotProfile) => invoke<BotProfile>("save_bot_profile", { profile }),
   copy: (id: string) => invoke<BotProfile>("copy_bot_draft", { id }),
   exportTemplate: (id: string) => invoke<string>("export_bot_template", { id }),
   importTemplate: (source: string) => invoke<BotProfile>("import_bot_template", { source }),
