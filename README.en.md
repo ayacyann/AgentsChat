@@ -227,7 +227,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md). Sanitize public reports and follow [SEC
 
 ### Join the Agent WeChat group
 
-Scan with WeChat to join the Chinese-language discussion on agents and CrewVela. This QR code expires on December 14, 2026.
+Scan with WeChat to join the Chinese-language discussion on agents and CrewVela. This QR code expires on December 31, 2026.
 
 <img src="docs/media/wechat-agent-group.jpg" alt="QR code to join the Agent WeChat group" width="360" />
 
