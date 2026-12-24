@@ -1,0 +1,1 @@
+交付 src/scale.mjs。唯一一行代码为 export function twice(x){return x*2;} 使用命名导出，不需要导入、注释、示例或其他代码。

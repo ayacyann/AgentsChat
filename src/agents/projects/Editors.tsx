@@ -1,0 +1,797 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowUp,
+  ArrowDown,
+  Plus,
+  Trash,
+  Crown,
+  ShieldCheck,
+  Flask,
+  Warning,
+  Check,
+  ArrowsClockwise,
+  Copy,
+  UsersThree,
+} from "@phosphor-icons/react";
+import { Portrait } from "../Portrait";
+import { describeRoute, type Route, labels } from "../engines";
+import { Sheet, mark } from "./Theme";
+import { ModelPicker } from "../ModelPicker";
+import { OrderGrip } from "./OrderGrip";
+import {
+  type Config,
+  type Flow,
+  type Access,
+  type Stage,
+  type Kind,
+  type Rule,
+  member,
+  checks,
+  commands,
+  levels,
+  kinds,
+  stage,
+  owner,
+  checkSettings,
+  orderModes,
+  reorderMembers,
+  withoutMember,
+} from "./schema";
+export function Level({
+  label,
+  value,
+  change,
+  deny = false,
+  disabled = false,
+}: {
+  label: string;
+  value: Rule["access"];
+  change: (v: any) => void;
+  deny?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <select
+      disabled={disabled}
+      aria-label={label}
+      value={value}
+      onChange={(e) => change(e.target.value)}
+    >
+      {deny && <option value="deny">禁止访问</option>}
+      {Object.entries(levels).map(([k, v]) => (
+        <option value={k} key={k}>
+          {v}
+        </option>
+      ))}
+    </select>
+  );
+}
+export function FlowEditor({
+  flow,
+  custom,
+  save,
+  remove,
+  close,
+}: {
+  flow: Flow;
+  custom: boolean;
+  save: (next: Flow) => void;
+  remove: () => void;
+  close: () => void;
+}) {
+  const [draft, set] = useState<Flow>(() =>
+    custom
+      ? structuredClone(flow)
+      : {
+          ...structuredClone(flow),
+          id: crypto.randomUUID(),
+          title: flow.title + " · 自定义",
+        },
+  );
+  const stages = draft.stages;
+  const change = (i: number, v: Partial<Stage>) =>
+    set({
+      ...draft,
+      stages: stages.map((s, n) => (i === n ? { ...s, ...v } : s)),
+    });
+  const move = (index: number, by: number) => {
+    const copy = [...stages];
+    [copy[index + by], copy[index]] = [copy[index], copy[index + by]];
+    set({ ...draft, stages: copy });
+  };
+  const valid =
+    !!draft.title.trim() &&
+    stages.length > 0 &&
+    stages.every((s) => s.title.trim());
+  return (
+    <Sheet
+      title={custom ? "编辑工作流" : "新建自定义工作流"}
+      hint="主控先规划，再按下列阶段执行。每个阶段可单独设置说明、权限和并行方式。"
+      wide
+      onClose={close}
+      footer={
+        <>
+          {custom && (
+            <button
+              className="danger"
+              onClick={() => {
+                if (confirm("删除这个自定义工作流？已完成的会话记录会保留。"))
+                  remove();
+              }}
+            >
+              <Trash />
+              删除
+            </button>
+          )}
+          <button onClick={close}>取消</button>
+          {custom && (
+            <button
+              disabled={!valid}
+              onClick={() =>
+                save({
+                  ...draft,
+                  id: crypto.randomUUID(),
+                  title: (draft.title + " 副本").slice(0, 42),
+                })
+              }
+            >
+              <Copy />
+              另存为
+            </button>
+          )}
+          <button
+            className="strong"
+            disabled={!valid}
+            onClick={() => save({ ...draft, title: draft.title.trim() })}
+          >
+            保存工作流
+          </button>
+        </>
+      }
+    >
+      <div className="form-row flow-title">
+        <label>
+          工作流名称
+          <input
+            value={draft.title}
+            maxLength={42}
+            onChange={(e) => set({ ...draft, title: e.target.value })}
+          />
+        </label>
+        <label>
+          用途说明
+          <input
+            value={draft.description}
+            maxLength={140}
+            onChange={(e) => set({ ...draft, description: e.target.value })}
+          />
+        </label>
+      </div>
+      <div className="inline spaced">
+        <h3>阶段顺序 · {stages.length} / 10</h3>
+        <button
+          className="soft"
+          onClick={() =>
+            set({ ...draft, stages: [stage("analysis", "新阶段")] })
+          }
+        >
+          从空白开始
+        </button>
+      </div>
+      {stages.map((s, i) => {
+        const editable = s.kind === "build" || s.kind === "test";
+        return (
+          <div className="edit-stage" key={i}>
+            <div className="stage-head">
+              <span className="stage-n">{i + 1}</span>
+              <input
+                aria-label={"阶段名称 " + (i + 1)}
+                value={s.title}
+                maxLength={48}
+                onChange={(e) => change(i, { title: e.target.value })}
+              />
+              <select
+                aria-label={"阶段类型 " + (i + 1)}
+                value={s.kind}
+                onChange={(e) => {
+                  const k = e.target.value as Kind;
+                  change(
+                    i,
+                    stage(
+                      k,
+                      Object.values(kinds).includes(s.title) ||
+                        s.title === "新阶段"
+                        ? kinds[k]
+                        : s.title,
+                      s.instruction,
+                    ),
+                  );
+                }}
+              >
+                {Object.entries(kinds).map(([k, v]) => (
+                  <option value={k} key={k}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+              <button title="上移" disabled={!i} onClick={() => move(i, -1)}>
+                <ArrowUp />
+              </button>
+              <button
+                title="下移"
+                disabled={i === stages.length - 1}
+                onClick={() => move(i, 1)}
+              >
+                <ArrowDown />
+              </button>
+              <button
+                title="移除阶段"
+                disabled={stages.length <= 1}
+                onClick={() =>
+                  set({ ...draft, stages: stages.filter((_, n) => n !== i) })
+                }
+              >
+                <Trash />
+              </button>
+            </div>
+            <textarea
+              aria-label={"阶段说明 " + (i + 1)}
+              value={s.instruction}
+              maxLength={700}
+              rows={2}
+              onChange={(e) => change(i, { instruction: e.target.value })}
+              placeholder="填写此阶段的任务与验收要求"
+            />
+            <div className="inline spaced">
+              <label className="check-field">
+                <input
+                  type="checkbox"
+                  disabled={["summary", "slides", "test"].includes(s.kind)}
+                  checked={s.parallel}
+                  onChange={(e) => change(i, { parallel: e.target.checked })}
+                />
+                允许独立任务并行
+              </label>
+              <div className="inline">
+                <small>阶段上限</small>
+                <Level
+                  value={s.access}
+                  label={"阶段权限 " + (i + 1)}
+                  disabled={!editable}
+                  change={(v: Access) => change(i, { access: v })}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })}
+      <button
+        className="dash-button"
+        disabled={stages.length >= 10}
+        onClick={() =>
+          set({ ...draft, stages: [...stages, stage("analysis", "新阶段")] })
+        }
+      >
+        <Plus />
+        添加阶段
+      </button>
+      <p className="caption">
+        阶段类型决定允许的操作。只有开发和 PPT
+        阶段能提交文件，审查与汇总始终只读。测试阶段选择「完全权限」后，仍需批准实际命令。
+      </p>
+    </Sheet>
+  );
+}
+
+type Tab = "members" | "access" | "routing";
+export function Settings({
+  config,
+  flow,
+  tab,
+  options,
+  issue,
+  close,
+  save,
+  refresh,
+  checking,
+}: {
+  config: Config;
+  flow: Flow;
+  tab: Tab | "add";
+  options: Route[];
+  issue: (r: Route) => string;
+  close: () => void;
+  save: (next: Config) => void;
+  refresh: () => void;
+  checking: boolean;
+}) {
+  const [draft, edit] = useState<Config>(() => structuredClone(config));
+  const [panel, go] = useState<Tab>(tab === "add" ? "members" : tab);
+  const jump = useRef<HTMLHeadingElement>(null);
+  function goToPicker() {
+    jump.current?.scrollIntoView({ block: "start" });
+  }
+  useEffect(() => {
+    if (tab !== "add") return;
+    const frame = requestAnimationFrame(goToPicker);
+    return () => cancelAnimationFrame(frame);
+  }, [tab]);
+
+  const patch = (props: Partial<Config>) => edit({ ...draft, ...props });
+  const members = draft.members;
+  const move = (from: number, to: number) =>
+    edit(reorderMembers(draft, from, to));
+  const orderMode = draft.orderMode ?? "specialty";
+  const updateMember = (
+    idx: number,
+    props: Partial<(typeof members)[number]>,
+  ) =>
+    patch({
+      members: members.map((m, i) => (i === idx ? { ...m, ...props } : m)),
+    });
+  const remaining = options.filter(
+    (r) => !members.some((m) => m.route.id === r.id),
+  );
+  const warning = checkSettings(draft, flow, issue);
+  const modifyRule = (idx: number, r: Partial<Rule>) =>
+    patch({
+      rules: draft.rules.map((rule, i) =>
+        idx === i ? { ...rule, ...r } : rule,
+      ),
+    });
+  const remove = (idx: number) =>
+    edit(withoutMember(draft, members[idx].route.id));
+  return (
+    <Sheet
+      title="项目设置"
+      hint="设置只影响这个文件夹里的新任务。执行时会固定本轮配置。"
+      wide
+      onClose={close}
+      footer={
+        <>
+          {warning && <small className="problem">{warning}</small>}
+          <button onClick={close}>取消</button>
+          <button
+            className="strong"
+            disabled={
+              !members.length || draft.rules.some((r) => !r.path.trim())
+            }
+            onClick={() =>
+              save({
+                ...draft,
+                rules: draft.rules.map((r) => ({ ...r, path: r.path.trim() })),
+              })
+            }
+          >
+            保存设置
+          </button>
+        </>
+      }
+    >
+      <div className="segments sticky-tabs">
+        {(
+          [
+            ["members", "模型池与主控", UsersThree],
+            ["access", "权限与测试", ShieldCheck],
+            ["routing", "阶段与调度", ArrowsClockwise],
+          ] as const
+        ).map(([key, label, Icon]) => (
+          <button
+            key={key}
+            aria-pressed={key === panel}
+            onClick={(e) => {
+              go(key);
+              e.currentTarget.closest(".sheet-content")?.scrollTo({ top: 0 });
+            }}
+          >
+            <Icon />
+            {label}
+          </button>
+        ))}
+      </div>
+      {panel === "members" && (
+        <>
+          <div className="inline spaced">
+            <h3>获准成员 · {members.length} / 12</h3>
+            <button className="text-action jump-add" onClick={goToPicker}>
+              <Plus />
+              添加模型
+            </button>
+            <button className="soft" onClick={refresh} disabled={checking}>
+              <ArrowsClockwise className={checking ? "turn" : ""} />
+              重新检测
+            </button>
+          </div>
+          <p className="caption">
+            拖动左侧手柄调整顺序。专长与优先级相当时优先选靠前的成员，优先级 5
+            最高。
+            {orderMode === "specialty"
+              ? "同一顺序组按位置依次执行。组名留空时，专长相同的成员自动成组。"
+              : "当前采用「" +
+                orderModes[orderMode] +
+                "」，可在「阶段与调度」更改。"}
+          </p>
+          <div data-order-list className="member-stack">
+            {members.map((m, i) => (
+              <div
+                className="participant"
+                data-order-item={m.route.id}
+                key={m.route.id}
+                style={mark(m.route)}
+              >
+                <div className="inline">
+                  <OrderGrip
+                    index={i}
+                    total={members.length}
+                    label={m.label}
+                    move={move}
+                  />
+                  <Portrait route={m.route} size={38} />
+                  <div className="flex-text">
+                    <strong>{m.label}</strong>
+                    <small>
+                      {describeRoute(m.route)} · {m.route.model}
+                    </small>
+                    {issue(m.route) && (
+                      <small className="problem">{issue(m.route)}</small>
+                    )}
+                  </div>
+                  <div className="nudge">
+                    <button
+                      aria-label={"上移 " + m.label}
+                      title="上移"
+                      disabled={i === 0}
+                      onClick={() => move(i, i - 1)}
+                    >
+                      <ArrowUp />
+                    </button>
+                    <button
+                      aria-label={"下移 " + m.label}
+                      title="下移"
+                      disabled={i === members.length - 1}
+                      onClick={() => move(i, i + 1)}
+                    >
+                      <ArrowDown />
+                    </button>
+                  </div>
+                  <button
+                    className="pick-lead"
+                    aria-label={"设为主控 " + m.label}
+                    aria-pressed={draft.main === i + 1}
+                    onClick={() => patch({ main: i + 1 })}
+                  >
+                    <Crown weight={draft.main === i + 1 ? "fill" : "regular"} />
+                    {draft.main === i + 1 ? "主控" : "设为主控"}
+                  </button>
+                  <button title={"移除 " + m.label} onClick={() => remove(i)}>
+                    <Trash />
+                  </button>
+                </div>
+                <div className="member-details">
+                  <label>
+                    专长
+                    <input
+                      aria-label={"专长 " + m.label}
+                      maxLength={240}
+                      value={m.skill}
+                      onChange={(e) =>
+                        updateMember(i, { skill: e.target.value })
+                      }
+                    />
+                  </label>
+                  {orderMode === "specialty" && (
+                    <label>
+                      顺序组
+                      <input
+                        aria-label={"顺序组 " + m.label}
+                        placeholder="自动按专长"
+                        maxLength={32}
+                        list="order-groups"
+                        value={m.group || ""}
+                        onChange={(e) =>
+                          updateMember(i, { group: e.target.value })
+                        }
+                      />
+                    </label>
+                  )}
+                  <label>
+                    优先级
+                    <select
+                      value={m.priority}
+                      onChange={(e) =>
+                        updateMember(i, { priority: Number(e.target.value) })
+                      }
+                    >
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <option key={n}>{n}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    权限上限
+                    <Level
+                      value={m.access}
+                      label={"成员权限 " + m.label}
+                      change={(v: Access) => updateMember(i, { access: v })}
+                    />
+                  </label>
+                </div>
+              </div>
+            ))}
+          </div>
+          <datalist id="order-groups">
+            {Array.from(
+              new Set(members.map((m) => m.group?.trim()).filter(Boolean)),
+            ).map((s) => (
+              <option key={s} value={s} />
+            ))}
+          </datalist>
+          <h3 ref={jump} id="add-project-model">
+            添加模型 · 已选 {members.length} / 12
+          </h3>
+          <ModelPicker
+            routes={remaining}
+            context="project"
+            issue={issue}
+            full={members.length >= 12}
+            select={(r) => patch({ members: [...members, member(r)] })}
+          />
+        </>
+      )}
+      {panel === "access" && (
+        <>
+          <div className="inline spaced">
+            <h3>项目权限上限</h3>
+            <button
+              className="soft"
+              onClick={() =>
+                patch({
+                  members: members.map((m) => ({
+                    ...m,
+                    access: draft.permission,
+                  })),
+                  rules: draft.rules.map((r) => ({
+                    ...r,
+                    access: r.access === "deny" ? "deny" : draft.permission,
+                  })),
+                })
+              }
+            >
+              同步给所有成员和可见模块
+            </button>
+          </div>
+          <div className="access-choices">
+            {(["read", "write", "full"] as Access[]).map((a, i) => (
+              <button
+                key={a}
+                aria-pressed={draft.permission === a}
+                onClick={() =>
+                  patch({
+                    permission: a,
+                    ...(a === "full" ? {} : { test: "static" as const }),
+                  })
+                }
+              >
+                <strong>{levels[a]}</strong>
+                <small>
+                  {
+                    [
+                      "只能分析、规划与审查",
+                      "可提交差异，验收后落盘",
+                      "读写并可申请运行测试",
+                    ][i]
+                  }
+                </small>
+                {a === draft.permission && <Check weight="bold" />}
+              </button>
+            ))}
+          </div>
+          <p className="caption">
+            以项目、成员、模块和阶段中更严格的权限为准。完全权限限于项目工具，保留测试授权和最终写入确认。
+          </p>
+          <h3>成员权限</h3>
+          {members.map((m, i) => (
+            <div className="permission-row" key={m.route.id}>
+              <Portrait route={m.route} size={27} />
+              <span className="flex-text">
+                {m.label}
+                <small>{describeRoute(m.route)}</small>
+              </span>
+              <Level
+                value={m.access}
+                label={"权限上限 " + m.label}
+                change={(access: Access) => updateMember(i, { access })}
+              />
+            </div>
+          ))}
+          <h3>文件与模块</h3>
+          <p className="caption">
+            填写相对路径，例如 src/core 或
+            README.md，目录规则包含全部子项。禁止访问的目录不列入模型清单。密钥、隐藏目录及链接默认排除。
+          </p>
+          {draft.rules.map((r, i) => (
+            <div className="inline path-rule" key={i}>
+              <input
+                aria-label={"模块路径 " + (i + 1)}
+                value={r.path}
+                placeholder="docs/private"
+                maxLength={440}
+                onChange={(e) => modifyRule(i, { path: e.target.value })}
+              />
+              <Level
+                value={r.access}
+                label={"模块权限 " + (i + 1)}
+                deny
+                change={(access: Rule["access"]) => modifyRule(i, { access })}
+              />
+              <button
+                aria-label="删除模块规则"
+                onClick={() =>
+                  patch({ rules: draft.rules.filter((_, n) => n !== i) })
+                }
+              >
+                <Trash />
+              </button>
+            </div>
+          ))}
+          <button
+            className="dash-button"
+            disabled={draft.rules.length >= 48}
+            onClick={() =>
+              patch({ rules: [...draft.rules, { path: "", access: "read" }] })
+            }
+          >
+            <Plus />
+            添加模块规则
+          </button>
+          <h3>
+            <Flask /> 本机测试
+          </h3>
+          {flow.stages.some((s) => s.kind === "test") ? (
+            <>
+              <label>
+                测试方式
+                <select
+                  aria-label="测试方式"
+                  value={draft.test}
+                  onChange={(e) =>
+                    patch({ test: e.target.value as Config["test"] })
+                  }
+                >
+                  {Object.entries(checks).map(([k, v]) => (
+                    <option
+                      value={k}
+                      key={k}
+                      disabled={draft.permission !== "full" && k !== "static"}
+                    >
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <code className="cmd">{commands[draft.test]}</code>
+              <p className="caption">
+                选择「完全权限」可启用外部测试。测试在独立副本运行，不安装依赖，使用本机已有工具。核对命令及代码后才启动。副本不能阻止不可信代码访问系统，测试摘要会提供给后续成员。
+              </p>
+            </>
+          ) : (
+            <small>
+              当前工作流没有测试阶段。可在编辑器里加入「本机测试」。
+            </small>
+          )}
+        </>
+      )}
+      {panel === "routing" && (
+        <>
+          <h3>成员执行顺序</h3>
+          <select
+            aria-label="成员执行顺序"
+            value={orderMode}
+            onChange={(e) =>
+              patch({ orderMode: e.target.value as keyof typeof orderModes })
+            }
+          >
+            {Object.entries(orderModes).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+          <p className="caption">
+            {orderMode === "specialty"
+              ? "同一阶段内，组名相同的成员按列表顺序依次执行。未填组名时按完整专长分组。不同组可以并行。"
+              : orderMode === "serial"
+                ? "同一阶段按成员顺序一次执行一个任务，适合需要逐个处理的工作。"
+                : "按成员顺序派发已就绪的任务，有空位就并行，不等待同组成员完成。"}{" "}
+            阶段约束、任务依赖和文件锁始终优先。排序不会更换主控或指定的执行者。
+          </p>
+          <h3>并发与修订</h3>
+          <div className="form-row">
+            <label>
+              项目并发上限
+              <select
+                value={draft.parallel}
+                onChange={(e) => patch({ parallel: Number(e.target.value) })}
+              >
+                {[1, 2, 3, 4].map((n) => (
+                  <option value={n} key={n}>
+                    {n} 个任务
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              同一账号并发
+              <select
+                value={draft.accountLimit}
+                onChange={(e) =>
+                  patch({ accountLimit: Number(e.target.value) })
+                }
+              >
+                <option value="1">一次一个模型</option>
+                <option value="2">允许两个独立模型</option>
+              </select>
+            </label>
+          </div>
+          <p className="caption">
+            同一模型或同一 CLI 保持串行。Magpie
+            按模型所属供应商分组，直连接口按地址分组。本轮有{" "}
+            {new Set(members.map((m) => owner(m.route))).size}{" "}
+            个账号组。只有文件范围和依赖互不冲突时才并行。
+          </p>
+          <label className="check-field">
+            <input
+              type="checkbox"
+              checked={draft.repair}
+              onChange={(e) => patch({ repair: e.target.checked })}
+            />
+            测试或审查未通过时，允许原成员修订一次并复验
+          </label>
+          <h3>阶段绑定 · {flow.title}</h3>
+          {flow.stages.map((s, i) => {
+            const k = flow.id + "." + i;
+            const summary = s.kind === "summary";
+            return (
+              <div className="permission-row" key={i}>
+                <span className="stage-n">{i + 1}</span>
+                <span className="flex-text">
+                  {s.title}
+                  <small>
+                    {levels[s.access]}上限 ·{" "}
+                    {s.parallel ? "可拆分并行" : "单任务"}
+                  </small>
+                </span>
+                <select
+                  aria-label={"固定模型 " + s.title}
+                  disabled={summary}
+                  value={
+                    summary
+                      ? members[draft.main - 1]?.route.id
+                      : draft.bindings[k] || ""
+                  }
+                  onChange={(e) =>
+                    patch({
+                      bindings: { ...draft.bindings, [k]: e.target.value },
+                    })
+                  }
+                >
+                  <option value="">主控自动挑选</option>
+                  {members.map((m) => (
+                    <option key={m.route.id} value={m.route.id}>
+                      {m.label} · {labels[m.route.engine]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            );
+          })}
+          <div className="callout">
+            <Warning />
+            每轮最多 16 个子任务、64
+            次模型请求。代理失效或拒绝授权时停止，保留错误原因，不自动切换供应商。
+          </div>
+        </>
+      )}
+    </Sheet>
+  );
+}

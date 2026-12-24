@@ -1,0 +1,194 @@
+// Deterministic local transport. Nothing is forwarded to a provider.
+import { createServer } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
+import { models } from "../src/agents/workbuddy.ts";
+export async function projectHost() {
+  const catalog = [...models, "mocktext/model-alpha", "mockdev/model-beta"];
+  const state = {
+    mode: "code",
+    round: 0,
+    active: 0,
+    peak: 0,
+    requests: [],
+    missingDecisions: 0,
+    offline: 0,
+    leaked: false,
+  };
+  const server = createServer(async (req, res) => {
+    function reply(status, body) {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    }
+    if (req.url === "/v1/models" && state.offline > 0) {
+      state.offline--;
+      req.socket.destroy();
+      return;
+    }
+    if (req.url === "/v1/models")
+      return reply(200, {
+        data: catalog.map((id) => ({ id, owned_by: id.split("/")[0] })),
+      });
+    if (req.url !== "/v1/chat/completions" || req.method !== "POST")
+      return reply(404, {});
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const { model, messages } = JSON.parse(raw),
+      prompt = messages.at(-1).content;
+    if (!catalog.includes(model)) return reply(400, {});
+    if (/NEVER_SHARE_THIS|personal-notes\.txt/.test(prompt))
+      state.leaked = true;
+    if (prompt === "确认单聊路由") {
+      state.requests.push(["solo", model]);
+      return reply(200, {
+        model,
+        choices: [
+          { message: { role: "assistant", content: "单聊通道 " + model } },
+        ],
+      });
+    }
+    state.active++;
+    state.peak = Math.max(state.active, state.peak);
+    try {
+      const planner = prompt.includes("本次计划输入如下");
+      const entry = (
+        stage,
+        model,
+        title,
+        reads = [],
+        writes = [],
+        after = [],
+      ) => ({
+        stage,
+        model,
+        title,
+        reads,
+        writes,
+        after,
+        goal: "执行 " + title,
+        why: "独立文件与对应能力",
+        accept: "按项目约定通过检查",
+      });
+      let out;
+      if (planner) {
+        state.requests.push(["plan", model]);
+        const workflow = JSON.parse(
+          prompt
+            .split("\n")
+            .find((s) => s.startsWith("{") && s.includes('"workflow"')),
+        ).workflow;
+        const tasks = workflow.flatMap((s, index) => {
+          const n = index + 1;
+          if (s.kind === "build" && state.mode === "paper")
+            return [
+              entry(
+                n,
+                n === 2 ? 1 : 2,
+                s.title,
+                [],
+                [n === 2 ? "experiment.py" : "paper.md"],
+              ),
+            ];
+          if (s.kind === "build" && state.mode === "game")
+            return [
+              entry(n, 1, "渲染", [], ["view.mjs"]),
+              entry(n, 2, "逻辑", [], ["logic.mjs"]),
+            ];
+          if (s.kind === "build" && state.mode === "quad")
+            return [1, 2, 3, 4].map((k) =>
+              entry(n, k, "交付 " + k, [], ["note" + k + ".md"]),
+            );
+          if (s.kind === "build" && state.mode === "ordered")
+            return [
+              entry(n, 2, "后位", [], ["second.md"]),
+              entry(n, 1, "前位", [], ["first.md"]),
+            ];
+          if (s.kind === "build" && state.mode === "code")
+            return [
+              entry(n, 1, "实现加法", ["addition.md"], ["src/add.mjs"]),
+              entry(n, 2, "实现倍增", ["scaling.md"], ["src/scale.mjs"]),
+            ];
+          if (s.kind === "build" && state.mode === "shared")
+            return [
+              entry(n, 1, "首轮变更", ["draft.md"], ["draft.md"]),
+              entry(n, 2, "接续变更", ["draft.md"], ["DRAFT.md"]),
+            ];
+          if (s.kind === "build" && state.mode === "deny")
+            return [entry(n, 1, "越权写入", [], ["private/secret.txt"])];
+          if (s.kind === "slides")
+            return [entry(n, 2, "导出演示", [], ["preview.pptx"])];
+          return [
+            entry(n, s.pinned || (s.kind === "summary" ? 1 : 2), s.title),
+          ];
+        });
+        out = { tasks };
+      } else {
+        const row = prompt.split("\n").find((s) => s.startsWith("本次任务 "));
+        const task = JSON.parse(row.slice("本次任务 ".length));
+        state.requests.push([task.title, model]);
+        const samples = {
+          "experiment.py": "print(21 * 2)",
+          "paper.md": "# 小型实验\\n数据待核对。",
+          "view.mjs": "export const size=20;",
+          "logic.mjs": "export const step=x=>x+1;",
+        };
+        const files = task.writes.map((path) => ({
+          path,
+          content:
+            samples[path] ??
+            (path === "src/add.mjs"
+              ? "export function add(a,b){return a+b;}\n"
+              : path === "src/scale.mjs"
+                ? "export function twice(x){return x*2;}\n"
+                : prompt.includes("V1-EDIT")
+                  ? "V2-FINAL"
+                  : "V1-EDIT"),
+        }));
+        if (
+          state.mode === "paper" &&
+          task.stage > 4 &&
+          !prompt.includes("旧证据不能证明")
+        )
+          state.stale = true;
+        out = { summary: "已核对 " + task.title };
+        if (prompt.includes("你负责制作真实的 PowerPoint"))
+          out.slides = ["协作概览", "并发调度", "验收依据"].map((title) => ({
+            title,
+            points: ["界定模块与验收条件", "记录输入与产物"],
+          }));
+        else if (prompt.includes("只读审查本轮成果")) {
+          out.approved = !(state.mode === "shared" && state.round++ === 0);
+          if (!out.approved) out.summary = "请修订记录并重新验收。";
+          if (state.mode === "paper" && state.missingDecisions < 2) {
+            state.missingDecisions++;
+            out = { summary: "文字表示通过，但缺少正式决定" };
+          }
+          if (state.mode === "undecided") out = { summary: "没有提供布尔值" };
+        } else if (files.length) out.files = files;
+      }
+      await sleep(planner ? 180 : out.files ? 1050 : 280);
+      return reply(200, {
+        model,
+        choices: [
+          {
+            message: { role: "assistant", content: JSON.stringify(out) },
+            finish_reason: "stop",
+          },
+        ],
+      });
+    } catch (e) {
+      console.error(e);
+      reply(400, {});
+    } finally {
+      state.active--;
+    }
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return {
+    state,
+    url: "http://127.0.0.1:" + server.address().port,
+    close: () => {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+}

@@ -10,10 +10,20 @@ import {
   disabledReason,
   quickRoutes,
   canProxy,
-  linkedId,
+  isMagpie,
   magpieBase,
   launchCommand,
 } from "../src/agents/engines.ts";
+
+import {
+  fresh,
+  restoreThread,
+  retainSavedMagpie,
+  webOptions,
+} from "../src/agents/sessions.ts";
+import { projectRoutes } from "../src/agents/projects/schema.ts";
+import { models } from "../src/agents/workbuddy.ts";
+import { direct } from "./sample-pool.mjs";
 
 const m = "gemini-2/gemini-4-hydrogen",
   n = "gemini-2/gemini-4-neon";
@@ -97,32 +107,66 @@ test("proxy status distinguishes missing, broken, stale and unavailable connecti
   );
   assert(!canProxy("antigravity", { ...gateway, models: [] }));
 });
-test("only explicit valid bindings enter the pool, once, with an identity tied to the target", () => {
-  const list = quickRoutes(reports, gateway);
-  const id = linkedId("antigravity", m, gateway.base);
-  const routes = list.filter((r) => r.id === id);
-  assert.equal(routes.length, 1);
-  assert.equal(routes[0].model, m);
-  const changed = {
-    ...gateway,
-    bindings: {
-      antigravity: {
-        ...gateway.bindings.antigravity,
-        selected: n,
-        resolved: n,
-      },
-    },
-  };
-  assert(!quickRoutes(reports, changed).some((r) => r.id === id));
-  assert(!quickRoutes(reports, gateway, [proxy]).some((r) => r.id === id));
-  assert(
-    !quickRoutes(reports, { ...gateway, models: [n] }).some((r) => r.id === id),
+test("discovery never subscribes a new profile to gateway models or bindings", () => {
+  assert.deepEqual(fresh().slots, {});
+  const candidates = quickRoutes(reports);
+  assert.deepEqual(
+    candidates.map((r) => r.id),
+    ["native-codex", "native-antigravity", "native-qoder"],
   );
-  assert.notEqual(linkedId("antigravity", m, "http://127.0.0.1:3426/v1"), id);
-  assert(
-    !quickRoutes(reports, { ...gateway, status: "offline" }).some(
-      (r) => r.id === id,
+  assert.equal(candidates.filter(isMagpie).length, 0);
+  assert.equal(projectRoutes(candidates, reports).filter(isMagpie).length, 0);
+  assert.deepEqual(
+    projectRoutes([...candidates, proxy], reports).filter(isMagpie),
+    [proxy],
+  );
+  assert.deepEqual(webOptions(gateway), []);
+  assert.deepEqual(
+    webOptions({ ...gateway, models: [models[1]] }).map((r) => r.model),
+    [models[1]],
+  );
+  assert.deepEqual(webOptions({ ...gateway, status: "offline", models }), []);
+  const bound = { ...proxy, id: "linked-legacy" };
+  assert.equal(disabledReason(bound, reports, gateway), "");
+  assert.match(
+    disabledReason(bound, reports, { ...gateway, bindings: {} }),
+    /绑定已变化/,
+  );
+  assert.equal(
+    disabledReason(proxy, reports, { ...gateway, bindings: {} }),
+    "",
+  );
+});
+test("upgrade removes unused examples, preserves old replies and never guesses a route", () => {
+  const old = {
+    id: "old",
+    mode: "team",
+    lead: models[1],
+    slots: { [models[0]]: direct[0], [models[1]]: direct[1] },
+    rows: [],
+  };
+  assert.deepEqual(restoreThread(old).slots, {});
+  const t = restoreThread({
+    ...old,
+    rows: [{ text: "task" }, { text: "reply", model: models[1] }],
+  });
+  assert.equal(t.lead, "secondary");
+  assert.equal(t.slots[t.rows[1].model].model, models[1]);
+  assert.deepEqual(restoreThread(t), t);
+  assert.deepEqual(restoreThread({ ...old, mode: models[0] }).slots, {
+    primary: direct[0],
+  });
+  assert.deepEqual(
+    retainSavedMagpie([], [], () => false),
+    [],
+  );
+  assert.deepEqual(
+    retainSavedMagpie(
+      [proxy],
+      [...direct, ...direct],
+      (r) => r.id === "magpie-1",
     ),
+    [proxy, direct[0]],
   );
 });
 test("custom credentials are checked by route without forcing native sign-in", () => {

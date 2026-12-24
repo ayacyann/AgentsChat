@@ -3,7 +3,6 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 pub const MODELS: [&str; 2] = ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.3-flash"];
-pub static SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn client(seconds: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -51,8 +50,8 @@ async fn workbuddy_models_at(base: &str) -> Result<Vec<String>, String> {
 
 #[derive(Deserialize, Serialize)]
 pub struct Message {
-    role: String,
-    content: String,
+    pub role: String,
+    pub content: String,
 }
 
 pub fn check(messages: &[Message]) -> Result<(), String> {
@@ -71,7 +70,7 @@ pub fn check(messages: &[Message]) -> Result<(), String> {
 
 #[tauri::command]
 async fn workbuddy_chat(model: String, messages: Vec<Message>) -> Result<Value, String> {
-    let _guard = SLOT.try_lock().map_err(|_| "WorkBuddy 正忙")?;
+    let _guard = crate::collaboration::limits::chat("magpie:workbuddy", &model)?;
     check(&messages)?;
     let base = crate::agents::proxy::endpoint();
     if base != crate::routes::MAGPIE {
@@ -102,10 +101,19 @@ async fn workbuddy_chat(model: String, messages: Vec<Message>) -> Result<Value, 
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            crate::collaboration::choose_project,
+            crate::collaboration::project_info,
+            crate::collaboration::flow_plan,
+            crate::collaboration::flow_status,
+            crate::collaboration::flow_action,
+            crate::collaboration::flow_diff,
             workbuddy_models,
             workbuddy_chat,
             crate::routes::route_secret,
             crate::agents::available_agents,
+            crate::agents::install::agent_install_docs,
+            crate::agents::install::install_agent,
+            crate::agents::install::cancel_agent_install,
             crate::agents::inspect_agent,
             crate::agents::proxy::inspect_magpie,
             crate::routes::credential_status,

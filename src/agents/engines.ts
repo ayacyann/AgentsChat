@@ -1,5 +1,4 @@
-import { models, type Model } from "./workbuddy.ts";
-import { defaultName, familyFor, type Family } from "./catalog.ts";
+import { defaultName, familyFor, familyIds, type Family } from "./catalog.ts";
 
 export const engines = {
   codex: "Codex",
@@ -58,6 +57,7 @@ export const defaultFamily: Partial<Record<Client, Family>> = {
   codex: "gpt",
   antigravity: "gemini",
   zcode: "glm",
+  workbuddy: "hunyuan",
   dsh: "deepseek",
   claude: "claude",
   kimi: "kimi",
@@ -122,7 +122,6 @@ export type Route = {
   base: string;
   auth: "none" | "bearer" | "key" | "client" | "gemini";
 };
-export type Slots = Record<Model, Route>;
 export type Status =
   | "missing"
   | "scanning"
@@ -193,28 +192,6 @@ export const magpieBase = (e: Engine, base = magpie) =>
 export const isMagpie = (r: Route) =>
   r.viaMagpie || (r.auth === "none" && r.base === magpieBase(r.engine));
 export const nativeOnlyDefault = (e: Engine) => e === "dsh" || e === "zcode";
-export const preset: Route[] = models.map((model, i) => ({
-  id: "magpie-" + i,
-  provider: "WorkBuddy",
-  engine: "direct",
-  base: magpie,
-  auth: "none",
-  model,
-}));
-export const dsh: Route = { ...preset[0], engine: "dsh", id: "dsh-flash" };
-export const defaults: Slots = {
-  [models[0]]: preset[0],
-  [models[1]]: preset[1],
-};
-export const builtin = (route: Route) =>
-  preset.some(
-    (r) =>
-      r.id === route.id &&
-      r.model === route.model &&
-      r.engine === route.engine &&
-      route.base === r.base &&
-      route.auth === r.auth,
-  );
 export const installed = (reports: Reports, engine: Engine) => {
   if (engine === "direct") return true;
   const status = reports[engine]?.status;
@@ -239,6 +216,23 @@ export function fromMagpie(
     auth: "none",
     viaMagpie: true,
   };
+}
+// Older project snapshots, pinned routes and catalog previews may lack family.
+// Keep the fallback purely visual: never change the requested model or engine.
+type PortraitRoute = Pick<Route, "model"> &
+  Partial<Pick<Route, "family" | "provider" | "engine" | "id" | "displayName">>;
+export function portraitFamily(r?: PortraitRoute): Family | undefined {
+  if (!r) return;
+  const identified =
+    r.family && familyIds.includes(r.family) ? r.family : familyFor(r.model);
+  if (identified) return identified;
+  if (
+    r.engine === "workbuddy" ||
+    r.id === "native-workbuddy" ||
+    /^(?:work|code)buddy(?:[/:]|$)/i.test(r.model.trim()) ||
+    /(?:^|\/)\s*(?:work|code)buddy\s*$/i.test(r.provider || "")
+  )
+    return "hunyuan";
 }
 export function fromClient(engine: Client, model: string, id: string): Route {
   return {
@@ -305,6 +299,12 @@ export function disabledReason(
       return "Magpie " + gatewayLabels[proxy.status];
     if (r.base !== magpieBase(r.engine, proxy.base))
       return "网关地址已变化，请重选通道";
+    if (
+      r.id.startsWith("linked-") &&
+      r.engine !== "direct" &&
+      proxy.bindings[r.engine]?.resolved !== r.model
+    )
+      return "代理绑定已变化，请重新选取";
     if (!proxy.models.includes(r.model)) return "Magpie 未提供此模型";
   }
   if (credentials[r.id] === false) return "系统凭据缺失，请重新配置";
@@ -317,53 +317,12 @@ export function canProxy(engine: Engine, proxy: Gateway) {
     proxy.models.length > 0
   );
 }
-// Use a short, deterministic UI key so a changed binding doesn't inherit
-// the old portrait, label or test result. Identity still checks every field.
-export function linkedId(engine: Client, model: string, base: string) {
-  let n = 0;
-  for (const c of base + "|" + model)
-    n = (Math.imul(n, 31) + c.charCodeAt(0)) >>> 0;
-  return "linked-" + engine + "-" + n.toString(36);
-}
-export function quickRoutes(
-  reports: Reports,
-  proxy = emptyGateway,
-  custom: Route[] = [],
-): Route[] {
-  const list: Route[] = [...preset, dsh].map((r) =>
-    fromMagpie(r.engine, r.model, r.id, proxy.base),
-  );
-  for (const e of ["workbuddy", "zcode"] as const) {
-    if (installed(reports, e))
-      for (const id of models) {
-        if (e === "zcode" && id === models[0]) continue;
-        list.push(
-          fromMagpie(
-            e,
-            id,
-            "quick-" + e + "-" + (id === models[1] ? "glm" : "deepseek"),
-            proxy.base,
-          ),
-        );
-      }
-  }
-  for (const engine of clientIds) {
-    const report = reports[engine];
-    if (!installed(reports, engine) || !report) continue;
-    const id = proxy.bindings[engine]?.resolved;
-    if (id && canProxy(engine, proxy) && proxy.models.includes(id)) {
-      const bound = fromMagpie(
-        engine,
-        id,
-        linkedId(engine, id, proxy.base),
-        proxy.base,
-      );
-      if (![...list, ...custom].some((r) => sameConnection(r, bound)))
-        list.push(bound);
-    }
-    list.push(fromClient(engine, "@default", "native-" + engine));
-  }
-  return list;
+// Magpie's catalog and its live bindings are discovery information only.
+// A proxy channel is selectable after the user saves it in the provider panel.
+export function quickRoutes(reports: Reports): Route[] {
+  return clientIds
+    .filter((engine) => installed(reports, engine))
+    .map((engine) => fromClient(engine, "@default", "native-" + engine));
 }
 export function launchCommand(engine: Client, report?: Report) {
   const quote = (name: string) => "'" + name.replace(/'/g, "''") + "'";

@@ -1,5 +1,18 @@
 # 头像与标识来源
 
+## 0.5.1 应用图标
+
+2026 年 12 月 24 日使用 OpenAI ImageGen 依据用户提供的角色四视图绘制。保留浅绿色长发、双侧白花和浅紫飘带，表情与向右歪头的姿势参考用户提供的 Claude、Gemini 头像。应用图标独立于模型头像与厂商标识。用户的四视图未作为发布文件分发。
+
+[透明 PNG 原图](src-tauri/agentschat-icons/character-source.png) · [Windows 多尺寸 ICO](src-tauri/agentschat-icons/icon.ico)
+
+- PNG SHA-256 `281118D48E1D5FCA2395E1C992D6854BC95DEFDAC581D2F5927B0C3620938C31`
+- ICO SHA-256 `E16722973B1A68ADA0D83AA8B7D1A9FE76FC74A3E9C184620CC08FD782879DE7`
+
+## 客户端和模型
+
+0.5.2 起，WorkBuddy 的客户端列表、标题、配色选择和默认通道共用 `hunyuan.png`，模型卡片采用混元角标。已识别的具体型号保留各自的头像。未匹配到形象或图片加载失败时，头像使用应用的 `128x128.png`，有明确执行客户端时保留对应角标。上述头像不指定上游模型。旧版截图中的 [WorkBuddy 图标](https://lobehub.com/zh/icons/workbuddy)来自 Lobe Icons。
+
 0.4 版在执行通道列表增加 21 个客户端标识。映射位于 `src/agents/clientIcons.ts`，所用 SVG 与模型角标来自同一套 [Lobe Icons](https://github.com/lobehub/lobe-icons)，见 [MIT 许可原文](THIRD_PARTY_NOTICES/lobe-icons-LICENSE)。客户端图标标识执行工具，模型头像标识推理目标，两者在混合通道中可能不同。图标和产品名称的商标权归相应权利人所有。
 
 Claude 和 Gemini 沿用用户上传的两张参考图。其余 14 张以用户提供的画风与姿势为参考，用 OpenAI ImageGen 生成或修订。GPT 参考 Gemini 和 Claude 的探身姿势，保留白发、双角和白金裙装。DeepSeek 和 GLM 依据用户反馈重新绘制了发型或头肩结构。人物发卡绘在图中，独立导出时也会保留。项目未将网上查到的他人绘画文件打包。

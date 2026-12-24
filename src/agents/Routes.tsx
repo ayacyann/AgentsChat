@@ -9,6 +9,7 @@ import {
 } from "@phosphor-icons/react";
 import { families, familyIds, defaultName, type Family } from "./catalog";
 import { Portrait } from "./Portrait";
+import { AgentInstall } from "./AgentInstall";
 import { RouteAppearance } from "./RouteAppearance";
 import { clientIcons } from "./clientIcons";
 import { type Inventory } from "./inventory";
@@ -54,11 +55,14 @@ function initial(engine: Engine) {
 }
 export function ClientIcon({ engine }: { engine: Engine }) {
   return (
-    <span className="cli-icon">
+    <span
+      className="cli-icon"
+      data-family={engine === "workbuddy" ? "hunyuan" : undefined}
+    >
       {engine === "direct" ? (
         <PlugsConnected size={18} />
       ) : (
-        <img src={clientIcons[engine]} alt="" />
+        <img src={clientIcons[engine]} decoding="sync" alt="" />
       )}
     </span>
   );
@@ -68,6 +72,9 @@ export function Routes({
   savePrefs,
   custom,
   update,
+  onDelete,
+  removed,
+  discovered,
   close,
   inventory,
   options,
@@ -80,7 +87,10 @@ export function Routes({
   prefs: Preferences;
   savePrefs: (p: Preferences) => void;
   custom: Route[];
-  update: (routes: Route[]) => void;
+  update: (routes: Route[], added: Route[]) => void;
+  onDelete: (route: Route, label: string) => Promise<boolean>;
+  removed: Route[];
+  discovered: Route[];
   close: () => void;
   inventory: Inventory;
   options: Route[];
@@ -112,6 +122,25 @@ export function Routes({
   const [draft, edit] = useState(prefs);
   const [copied, copy] = useState(false);
   const [filter, search] = useState("");
+  const [missingOnly, showMissing] = useState(false);
+  const missingClients = clientIds.filter(
+    (id) => reports[id]?.status === "missing",
+  );
+  const railItems = engineIds.filter((e) => {
+    if (missingOnly && (e === "direct" || !missingClients.includes(e)))
+      return false;
+    const aliases: Partial<Record<Engine, string>> = {
+      antigravity: "反重力 agy",
+      zcode: "智谱 glm",
+      workbuddy: "codebuddy 腾讯 混元",
+      qwen: "千问",
+      dsh: "deepseek",
+    };
+    return [labels[e], e, aliases[e]]
+      .join(" ")
+      .toLowerCase()
+      .includes(filter.toLowerCase().trim());
+  });
   const { engine } = form;
   const client = engine !== "direct" ? engine : undefined;
   const report = client ? reports[client] : undefined;
@@ -120,14 +149,11 @@ export function Routes({
   const linked = binding?.resolved;
   const supportsProxy = canProxy(engine, proxy);
   const badgeInfo = client ? badge(client) : undefined;
+  const hasBinding = !!linked && online.includes(linked);
+  const configuredProxy = hasBinding || inventory.savedProxy(engine);
   const preferProxy =
     engine === "direct" ||
-    (supportsProxy &&
-      (!!linked ||
-        binding?.state === "catalog" ||
-        status === "login" ||
-        report?.setup === false ||
-        inventory.savedProxy(engine)));
+    (supportsProxy && (configuredProxy || binding?.state === "catalog"));
   const source: Source = chosenSource ?? (preferProxy ? "magpie" : "client");
   const choices: Choice[] =
     source === "magpie"
@@ -147,6 +173,8 @@ export function Routes({
   const current = options
     .filter((r) => r.engine === engine)
     .sort((a, b) => Number(b.model === linked) - Number(a.model === linked));
+  const hidden = removed.filter((r) => r.engine === engine);
+  const extra = discovered.filter((r) => r.engine === engine);
   const linkedRoute = current.find(
     (r) =>
       r.model === linked &&
@@ -189,6 +217,7 @@ export function Routes({
   }
   function reset(next: Engine, mode: Source | null, family?: Family) {
     if (dirty && !confirm("切换会清空正在编辑的新通道，继续吗？")) return;
+    if (next === "direct" || !missingClients.includes(next)) showMissing(false);
     set({ ...initial(next), family });
     setSource(mode);
     select([]);
@@ -203,19 +232,39 @@ export function Routes({
       chosenSource === "magpie" && !!clientProtocol[next] ? "magpie" : null;
     reset(next, mode, family);
   }
+  const display = (r: Route) =>
+    draft[r.id]?.displayName?.trim() ||
+    r.displayName?.trim() ||
+    defaultTitle(r);
   async function remove(r: Route) {
+    if (busy) return;
     lock(true);
     try {
-      await invoke("route_secret", { route: r, secret: null });
-      update(custom.filter((p) => p.id !== r.id));
+      const title = display(r);
+      if (!(await onDelete(r, title))) return;
       const next = { ...draft };
       delete next[r.id];
       edit(next);
-      note("已删除该通道及凭据。");
+      note(
+        "已删除「" +
+          title +
+          "」。" +
+          (!["client", "none"].includes(r.auth)
+            ? "已清除该通道的本机密钥。"
+            : ""),
+      );
     } catch (e) {
       fail(String(e));
     } finally {
       lock(false);
+    }
+  }
+  function restore(r: Route) {
+    try {
+      update(custom, [r]);
+      note("已恢复「" + display(r) + "」，可再次选择。");
+    } catch (e) {
+      fail(String(e));
     }
   }
   function make(id: string): Route {
@@ -258,9 +307,9 @@ export function Routes({
     )
       return fail("请填写供应商名称、基址和所需密钥。");
     if (
-      source !== "api" &&
-      choices.length &&
-      ids.some((id) => !choices.some((c) => c.id === id))
+      !manual &&
+      (ids.some((id) => !choices.some((c) => c.id === id)) ||
+        (source === "magpie" && proxy.status !== "online"))
     )
       return fail("模型目录已更新，请重新选择。");
     const pending = ids
@@ -280,7 +329,7 @@ export function Routes({
         });
         created.push(route);
       }
-      update([...custom, ...pending]);
+      update([...custom, ...pending], pending);
       setKey("");
       set(initial(engine));
       select([]);
@@ -345,12 +394,14 @@ export function Routes({
           <strong>供应商与 Agent</strong>
           <div className="tabs">
             <button
+              disabled={busy}
               aria-pressed={tab === "channels"}
               onClick={() => switchTab("channels")}
             >
               执行通道
             </button>
             <button
+              disabled={busy}
               aria-pressed={tab === "appearance"}
               onClick={() => switchTab("appearance")}
             >
@@ -364,7 +415,6 @@ export function Routes({
         {tab === "appearance" ? (
           <RouteAppearance
             routes={options}
-            custom={custom}
             busy={busy}
             draft={draft}
             edit={edit}
@@ -387,52 +437,65 @@ export function Routes({
                 value={filter}
                 onChange={(e) => search(e.target.value)}
               />
+              <div className="rail-filters" aria-label="按安装状态筛选">
+                <button
+                  aria-pressed={!missingOnly}
+                  disabled={busy}
+                  onClick={() => showMissing(false)}
+                >
+                  全部
+                </button>
+                <button
+                  aria-pressed={missingOnly}
+                  disabled={busy}
+                  onClick={() => {
+                    // Don't discard a channel draft when narrowing the rail.
+                    if (!dirty && !none) {
+                      const first = railItems.find(
+                        (id) => id !== "direct" && missingClients.includes(id),
+                      );
+                      if (first) choose(first);
+                    }
+                    showMissing(true);
+                  }}
+                >
+                  未安装 · {missingClients.length}
+                </button>
+              </div>
               <div className="rail-list">
-                {engineIds
-                  .filter((e) =>
-                    (
-                      labels[e] +
-                      " " +
-                      e +
-                      (e === "antigravity"
-                        ? " 反重力 agy"
-                        : e === "zcode"
-                          ? " 智谱 glm"
-                          : e === "workbuddy"
-                            ? " codebuddy 腾讯"
-                            : e === "qwen"
-                              ? " 千问"
-                              : e === "dsh"
-                                ? " deepseek"
-                                : "")
-                    )
-                      .toLowerCase()
-                      .includes(filter.toLowerCase().trim()),
-                  )
-                  .map((e) => {
-                    const info = e === "direct" ? null : badge(e);
-                    return (
-                      <button
-                        key={e}
-                        className="cli-item"
-                        aria-label={labels[e]}
-                        data-client={e}
-                        disabled={busy}
-                        aria-pressed={engine === e}
-                        onClick={() => {
-                          if (engine !== e) choose(e);
-                        }}
-                      >
-                        <ClientIcon engine={e} />
-                        <span>{labels[e]}</span>
-                        {info ? (
-                          <small data-status={info.state}>{info.text}</small>
-                        ) : (
-                          <small>内置</small>
-                        )}
-                      </button>
-                    );
-                  })}
+                {!railItems.length && (
+                  <small className="rail-empty">
+                    {filter
+                      ? "未找到匹配的 Agent"
+                      : checking
+                        ? "正在检测…"
+                        : "没有标记为未安装的客户端"}
+                  </small>
+                )}
+                {railItems.map((e) => {
+                  const info = e === "direct" ? null : badge(e);
+                  return (
+                    <button
+                      key={e}
+                      className="cli-item"
+                      aria-label={labels[e]}
+                      data-client={e}
+                      disabled={busy}
+                      aria-pressed={engine === e}
+                      onClick={() => {
+                        if (engine !== e) choose(e);
+                      }}
+                    >
+                      <ClientIcon engine={e} />
+                      <span>{labels[e]}</span>
+                      {info ? (
+                        <small data-status={info.state}>{info.text}</small>
+                      ) : (
+                        <small>内置</small>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
               <button
                 className="recheck"
@@ -470,6 +533,20 @@ export function Routes({
                 </div>
               </div>
               {client && (
+                <AgentInstall
+                  key={client}
+                  client={client}
+                  missing={none}
+                  inventory={inventory}
+                  busy={busy}
+                  lock={lock}
+                  done={(text, result) => {
+                    if (result === "ok") showMissing(false);
+                    say({ text, error: result === "error" });
+                  }}
+                />
+              )}
+              {client && (
                 <div className="connection-audit" aria-label="登录与代理">
                   <div className="audit-actions">
                     <span>
@@ -502,7 +579,11 @@ export function Routes({
                                 : proxyChecked
                                   ? "Magpie 测试通过"
                                   : supportsProxy
-                                    ? "Magpie 免登录"
+                                    ? configuredProxy
+                                      ? "Magpie 免登录"
+                                      : binding?.state === "catalog"
+                                        ? "已发现目录"
+                                        : "未配置"
                                     : gatewayLabels[proxy.status]}
                       </b>
                     </span>
@@ -541,10 +622,10 @@ export function Routes({
                         ) : binding.state === "changed" ? (
                           "本机设置与代理记录不一致，请核对 Magpie 的 Agent 配置。"
                         ) : binding.state === "catalog" ? (
-                          "Magpie 已接入 WorkBuddy 的模型目录。每个任务可以单独选择模型。"
+                          "检测到 WorkBuddy 模型目录。请勾选要使用的模型并加入模型池。"
                         ) : proxy.status === "online" ? (
                           linked ? (
-                            "代理已选 " + linked + "，请检查客户端状态。"
+                            "检测到代理模型 " + linked + "。选择并加入后可用。"
                           ) : (
                             "Magpie 当前未提供已绑定的模型 " + binding.selected
                           )
@@ -552,6 +633,30 @@ export function Routes({
                           "网关尚未就绪，无法确认代理绑定。"
                         )}
                       </span>
+                      {hasBinding &&
+                        !linkedRoute &&
+                        source === "magpie" &&
+                        linked &&
+                        !alreadyInPool(linked) &&
+                        !selected.includes(linked) && (
+                          <button
+                            className="use-linked"
+                            disabled={busy || checking}
+                            onClick={() => {
+                              setSource("magpie");
+                              if (selected.length)
+                                set({
+                                  ...form,
+                                  displayName: "",
+                                  family: undefined,
+                                });
+                              select([...selected, linked]);
+                              note();
+                            }}
+                          >
+                            选中代理模型
+                          </button>
+                        )}
                       {linkedRoute && (
                         <button
                           className="use-linked"
@@ -604,12 +709,6 @@ export function Routes({
               </div>
 
               {scanError && <p role="alert">{scanError}</p>}
-              {client && none && (
-                <p className="notice">
-                  未找到 {labels[client]}
-                  。安装后点击「重新检测」。可预先配置供应商。
-                </p>
-              )}
               {client && report?.status === "error" && (
                 <p className="notice">
                   {report.hint || "客户端版本检查失败，请重新检测。"}
@@ -669,7 +768,11 @@ export function Routes({
               {source === "magpie" && (
                 <>
                   <div className="gateway-meta">
-                    <b>{proxy.base.slice(7, -3)}</b>
+                    <b>
+                      {proxy.status === "online"
+                        ? proxy.base.slice(7, -3)
+                        : "Magpie"}
+                    </b>
                     <span>
                       {proxy.status === "online"
                         ? online.length + " 个指定模型"
@@ -683,9 +786,13 @@ export function Routes({
                         ? "网关需要认证，请检查本地访问设置，或在「自定义 API」中配置网关密钥。"
                         : proxy.status === "error"
                           ? "无法读取 Magpie 目录，请检查网关地址。"
-                          : "使用 " +
-                            compatible +
-                            " 协议。由 Magpie 处理供应商认证。选择后固定到具体模型，调用权限以测试为准。"}
+                          : proxy.status === "loading"
+                            ? "正在检查本机 Magpie…"
+                            : !online.length
+                              ? "当前目录为空。请在 Magpie 配置供应商后重新检测，或使用自定义 API。"
+                              : "目录来自本机 Magpie。只会加入你勾选的模型，使用 " +
+                                compatible +
+                                " 协议。"}
                   </small>
                 </>
               )}
@@ -791,7 +898,7 @@ export function Routes({
                           data-inpool={used}
                         >
                           <Portrait
-                            route={{ model: m.id, family: form.family }}
+                            route={{ engine, model: m.id, family: form.family }}
                             size={32}
                           />
                           <span>
@@ -862,7 +969,12 @@ export function Routes({
                 <button
                   className="new"
                   onClick={add}
-                  disabled={busy || (!manual && !selected.length)}
+                  disabled={
+                    busy ||
+                    (!manual &&
+                      (!selected.length ||
+                        (source === "magpie" && proxy.status !== "online")))
+                  }
                 >
                   <Plus size={16} />
                   {source === "api"
@@ -883,7 +995,7 @@ export function Routes({
                     const view = { ...r, ...draft[r.id] };
                     const result = trials[r.id];
                     return (
-                      <div className="configured" key={r.id}>
+                      <div className="configured" key={r.id} data-route={r.id}>
                         <Portrait route={view} size={32} />
                         <div>
                           <b>{view.displayName || defaultTitle(r)}</b>
@@ -922,10 +1034,78 @@ export function Routes({
                         >
                           单聊
                         </button>
+                        <button
+                          className="delete-route"
+                          aria-label={
+                            "删除 " + display(r) + " · " + describeRoute(r)
+                          }
+                          title={"从模型池删除 " + display(r)}
+                          disabled={busy}
+                          onClick={() => void remove(r)}
+                        >
+                          删除
+                        </button>
                       </div>
                     );
                   })}
                 </>
+              )}
+              {current.length === 0 && !pending && (
+                <small className="pool-empty">此执行方式尚未加入模型池。</small>
+              )}
+              {[
+                { list: hidden, title: "已删除 · 可恢复", undo: true },
+                { list: extra, title: "目录中可直接选择", undo: false },
+              ].map(
+                ({ list, title, undo }) =>
+                  list.length > 0 && (
+                    <details
+                      className="pool-fold"
+                      key={engine + title}
+                      data-restore={undo}
+                    >
+                      <summary>
+                        {title} · {list.length}
+                      </summary>
+                      <small>
+                        {undo
+                          ? "恢复后可重新选择。原有项目成员和常用项需自行添加。"
+                          : "这些通道由本机目录自动发现，会出现在单聊和添加成员列表。可删除不常用的通道。"}
+                      </small>
+                      {list.map((r) => (
+                        <div
+                          key={r.id}
+                          className="configured"
+                          data-route={r.id}
+                        >
+                          <Portrait
+                            route={{ ...r, ...draft[r.id] }}
+                            size={30}
+                          />
+                          <div>
+                            <b>{display(r)}</b>
+                            <small>
+                              {describeRoute(r)} ·{" "}
+                              {r.model === "@default" ? "默认模型" : r.model}
+                            </small>
+                          </div>
+                          <button
+                            className={undo ? "restore-route" : "delete-route"}
+                            aria-label={
+                              (undo ? "恢复 " : "删除 ") +
+                              display(r) +
+                              " · " +
+                              describeRoute(r)
+                            }
+                            disabled={busy}
+                            onClick={() => (undo ? restore(r) : void remove(r))}
+                          >
+                            {undo ? "恢复" : "删除"}
+                          </button>
+                        </div>
+                      ))}
+                    </details>
+                  ),
               )}
               <small className="agent-footnote">
                 {inventory.checkedAt &&

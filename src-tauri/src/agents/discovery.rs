@@ -47,6 +47,7 @@ fn executables(engine: &str) -> (&'static [&'static str], &'static [&'static str
         "dsh" => (
             &["dsh.exe"],
             &[
+                "@deepseek-ai/dsh/lib/bin.js",
                 "@deepseek-ai/dsh/dist/cli.js",
                 "@deepseek-ai/dsh/lib/cli.js",
             ],
@@ -155,8 +156,41 @@ fn bin_dirs() -> Vec<PathBuf> {
     result
 }
 
-fn private_dir() -> Option<PathBuf> {
+pub(super) fn private_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|p| p.join("AgentsChat/runtimes"))
+}
+
+pub(super) const MANAGED_NODE: &str = "node-24.24.0/node.exe";
+pub(super) fn managed_program(engine: &str, folder: &Path, runtime: &Path) -> Option<Program> {
+    if !ENGINES.contains(&engine) {
+        return None;
+    }
+    let (exes, modules) = executables(engine);
+    let mut candidates: Vec<_> = exes.iter().map(|p| folder.join(p)).collect();
+    candidates.extend(modules.iter().map(|p| folder.join("node_modules").join(p)));
+    match engine {
+        "vibe" => candidates.push(folder.join("Scripts/vibe.exe")),
+        "zcode" => candidates.push(folder.join("zcode.cjs")),
+        "cursor" => candidates.push(folder.join("dist-package/index.js")),
+        _ => (),
+    }
+    let entry = candidates
+        .into_iter()
+        .find(|p| p.is_absolute() && p.is_file())?;
+    let host = if entry
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        None
+    } else if engine == "cursor" {
+        Some(entry.with_file_name("node.exe"))
+    } else {
+        Some(runtime.join(MANAGED_NODE))
+    };
+    if host.as_ref().is_some_and(|p| !p.is_file()) {
+        return None;
+    }
+    Some(Program { entry, host })
 }
 
 pub fn resolve(engine: &str) -> Option<Program> {
@@ -249,9 +283,13 @@ pub fn resolve(engine: &str) -> Option<Program> {
             _ => (),
         }
     }
-    let entry = candidates
+    let Some(entry) = candidates
         .into_iter()
-        .find(|p| p.is_absolute() && p.is_file())?;
+        .find(|p| p.is_absolute() && p.is_file())
+    else {
+        let runtime = private_dir()?.join("managed");
+        return managed_program(engine, &runtime.join(engine), &runtime);
+    };
     let host = if entry
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
@@ -267,6 +305,11 @@ pub fn resolve(engine: &str) -> Option<Program> {
                 dirs.iter()
                     .map(|d| d.join("node.exe"))
                     .find(|p| p.is_file())
+            })
+            .or_else(|| {
+                private_dir()
+                    .map(|r| r.join("managed").join(MANAGED_NODE))
+                    .filter(|p| p.is_file())
             })?;
         Some(node)
     };

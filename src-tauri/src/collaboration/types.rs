@@ -1,0 +1,293 @@
+use crate::routes::Route;
+use serde::{Deserialize, Serialize};
+
+pub type Res<T> = Result<T, String>;
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Deny,
+    #[default]
+    Read,
+    Write,
+    Full,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Analysis,
+    Build,
+    Slides,
+    Test,
+    Review,
+    Summary,
+}
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Rule {
+    pub path: String,
+    pub access: Access,
+}
+#[derive(Clone, Deserialize)]
+pub struct Member {
+    pub route: Route,
+    pub label: String,
+    pub skill: String,
+    #[serde(default)]
+    pub group: String,
+    pub access: Access,
+    #[serde(default)]
+    pub priority: u8,
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OrderMode {
+    #[default]
+    Specialty,
+    Serial,
+    Parallel,
+}
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Stage {
+    pub title: String,
+    pub kind: Kind,
+    #[serde(default)]
+    pub instruction: String,
+    pub access: Access,
+    #[serde(default)]
+    pub pinned: usize,
+    #[serde(default)]
+    pub parallel: bool,
+}
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spec {
+    pub goal: String,
+    pub root: String,
+    pub title: String,
+    pub members: Vec<Member>,
+    pub main: usize,
+    pub stages: Vec<Stage>,
+    pub rules: Vec<Rule>,
+    pub permission: Access,
+    pub parallel: usize,
+    #[serde(default)]
+    pub order_mode: OrderMode,
+    pub account_limit: usize,
+    pub test: String,
+    #[serde(default)]
+    pub repair: bool,
+}
+impl Spec {
+    pub fn member(&self, id: usize) -> Res<&Member> {
+        self.members
+            .get(id.wrapping_sub(1))
+            .ok_or_else(|| "模型序号不在已授权池中".into())
+    }
+    pub fn stage(&self, id: usize) -> Res<&Stage> {
+        self.stages
+            .get(id.wrapping_sub(1))
+            .ok_or_else(|| "阶段序号不在工作流中".into())
+    }
+    pub fn permitted(&self, t: &Task) -> Res<Access> {
+        Ok(self
+            .permission
+            .min(self.member(t.model)?.access)
+            .min(self.stage(t.stage)?.access))
+    }
+    pub fn validate(&mut self) -> Res<()> {
+        if self.goal.trim().is_empty()
+            || self.goal.chars().count() > 4000
+            || self.title.trim().is_empty()
+            || self.title.chars().count() > 60
+        {
+            return Err("请填写工作流名称和不超过 4000 字的任务目标".into());
+        }
+        if !(1..=12).contains(&self.members.len())
+            || !(1..=10).contains(&self.stages.len())
+            || !(1..=4).contains(&self.parallel)
+            || !(1..=2).contains(&self.account_limit)
+            || self.rules.len() > 48
+            || self.permission == Access::Deny
+        {
+            return Err("请检查模型池、阶段数、权限和并发上限".into());
+        }
+        self.member(self.main)?;
+        let mut members = std::collections::HashSet::new();
+        for m in &self.members {
+            m.route.verify()?;
+            if m.label.trim().is_empty()
+                || m.label.chars().count() > 100
+                || m.skill.chars().count() > 240
+                || m.group.chars().count() > 32
+                || m.priority > 5
+                || m.access == Access::Deny
+                || !members.insert(&m.route.id)
+            {
+                return Err("模型池包含无效或重复通道".into());
+            }
+        }
+        for r in &mut self.rules {
+            r.path = super::workspace::relative(r.path.trim_end_matches(['/', '\\']))?;
+        }
+        for stage in &self.stages {
+            if stage.title.trim().is_empty()
+                || stage.title.chars().count() > 48
+                || stage.instruction.chars().count() > 700
+                || stage.access == Access::Deny
+            {
+                return Err("请检查阶段名称、说明和权限".into());
+            }
+            if stage.pinned > 0 {
+                self.member(stage.pinned)?;
+            }
+            if stage.kind == Kind::Summary && stage.pinned != 0 && stage.pinned != self.main {
+                return Err("汇总阶段应由当前主控负责".into());
+            }
+            if stage.kind == Kind::Slides
+                && (self.permission.min(stage.access) < Access::Write
+                    || !self.members.iter().enumerate().any(|(i, m)| {
+                        m.access >= Access::Write && (stage.pinned == 0 || stage.pinned == i + 1)
+                    }))
+            {
+                return Err("PPT 导出需要项目、阶段和制作成员均允许写入".into());
+            }
+            if stage.kind == Kind::Test
+                && self.test != "static"
+                && (self.permission.min(stage.access) != Access::Full
+                    || !self.members.iter().enumerate().any(|(n, m)| {
+                        m.access == Access::Full && (stage.pinned == 0 || stage.pinned == n + 1)
+                    }))
+            {
+                return Err(
+                    "运行项目测试需要项目、测试阶段及测试成员均为完全权限，也可改用静态检查。"
+                        .into(),
+                );
+            }
+        }
+        if super::checks::command_label(&self.test).is_none() {
+            return Err("不支持此测试类型".into());
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct Task {
+    pub stage: usize,
+    pub model: usize,
+    pub title: String,
+    pub goal: String,
+    pub why: String,
+    pub accept: String,
+    #[serde(default)]
+    pub reads: Vec<String>,
+    #[serde(default)]
+    pub writes: Vec<String>,
+    #[serde(default)]
+    pub after: Vec<usize>,
+}
+#[derive(Deserialize)]
+pub struct Plan {
+    pub tasks: Vec<Task>,
+}
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Cell {
+    #[serde(flatten)]
+    pub task: Task,
+    pub state: String,
+    pub note: String,
+    pub started: u64,
+    pub ended: u64,
+    pub attempt: usize,
+    pub actual: String,
+    pub output: String,
+}
+impl From<Task> for Cell {
+    fn from(task: Task) -> Self {
+        Self {
+            task,
+            state: "pending".into(),
+            ..Default::default()
+        }
+    }
+}
+#[derive(Clone, Serialize)]
+pub struct Change {
+    pub path: String,
+    pub nature: &'static str,
+    pub bytes: usize,
+    pub author: usize,
+    pub binary: bool,
+}
+#[derive(Clone, Serialize)]
+pub struct Proof {
+    pub stage: usize,
+    pub attempt: usize,
+    pub command: String,
+    pub ok: bool,
+    pub text: String,
+    pub elapsed: u64,
+}
+#[derive(Clone, Serialize)]
+pub struct Entry {
+    pub time: u64,
+    pub text: String,
+}
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub id: String,
+    pub status: String,
+    pub message: String,
+    pub cells: Vec<Cell>,
+    pub events: Vec<Entry>,
+    pub changes: Vec<Change>,
+    pub tests: Vec<Proof>,
+    pub after_test: Vec<String>,
+    pub started: u64,
+    pub ended: u64,
+    pub stage: usize,
+    pub peak: usize,
+    pub calls: usize,
+    pub version: u32,
+    pub round: usize,
+    pub file_count: usize,
+    pub summary: String,
+}
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+pub fn clip(text: &str, limit: usize) -> String {
+    let mut c = text.chars();
+    let mut result: String = c.by_ref().take(limit).collect();
+    if c.next().is_some() {
+        result.push_str("…（已截断）")
+    }
+    result
+}
+impl View {
+    pub fn event(&mut self, text: impl Into<String>) {
+        if self.events.len() >= 150 {
+            self.events.remove(0);
+        }
+        self.events.push(Entry {
+            time: now(),
+            text: text.into(),
+        })
+    }
+    pub fn set(&mut self, status: &str, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.status = status.into();
+        self.message = msg.clone();
+        self.version += 1;
+        self.event(msg);
+        if self.terminal() {
+            self.ended = now();
+        }
+    }
+    pub fn terminal(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "cancelled" | "done")
+    }
+}

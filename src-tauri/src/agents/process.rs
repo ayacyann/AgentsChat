@@ -144,6 +144,25 @@ pub fn run(
     input: Option<&str>,
     secs: u64,
 ) -> Result<Output, String> {
+    run_cancellable(
+        cmd,
+        dir,
+        input,
+        secs,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub fn run_cancellable(
+    cmd: &mut Command,
+    dir: &Path,
+    input: Option<&str>,
+    secs: u64,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Output, String> {
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("已取消".into());
+    }
     let out = dir.join("stdout.log");
     let err = dir.join("stderr.log");
     cmd.stdout(File::create(&out).map_err(|_| "无法准备客户端输出")?)
@@ -164,6 +183,9 @@ pub fn run(
     }
     let start = Instant::now();
     let success = loop {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("已取消".into());
+        }
         if [&out, &err]
             .iter()
             .any(|f| fs::metadata(f).is_ok_and(|m| m.len() > 16 * 1024 * 1024))

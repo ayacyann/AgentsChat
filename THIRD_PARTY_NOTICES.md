@@ -1,10 +1,23 @@
 # 第三方声明
 
-## AgentsChat 0.4.0 桌面入口
+## AgentsChat 0.5.2 桌面入口
 
 本地发布包保留 CrewVela 的许可与上游声明。以下旧版功能说明同时用于标识上游来源，具体启用范围见 [版本声明](NOTICE.md)。本入口使用独立的命令行适配器，未随包分发 Magpie、各厂商 CLI 或 Claude Agent SDK。客户端标识与头像角标使用 [Lobe Icons](THIRD_PARTY_NOTICES/lobe-icons-LICENSE)。
 
+0.5.2 的按需安装功能从发布方或软件包仓库另行下载工具。选中安装后，Node.js、npm、pnpm、uv、Python、所选 CLI 和依赖各自适用其上游许可与服务条款。ZCode 由固定版本源码在本机构建，随安装保存上游 LICENSE、NOTICE.md 和 THIRD-PARTY-NOTICES.md。来源和版本见[安装与维护](AGENT_GUIDE.md)。这些运行时及其账号信息没有打进 AgentsChat 发布包。
+
 Grok Build 的本机请求检查直接使用 [hyper 1.10.1](THIRD_PARTY_NOTICES/hyper-1.10.1-LICENSE.txt)、[hyper-util 0.1.20](THIRD_PARTY_NOTICES/hyper-util-0.1.20-LICENSE.txt) 和 [http-body-util 0.1.3](THIRD_PARTY_NOTICES/http-body-util-0.1.3-LICENSE.txt)。httpdate 1.0.4 随附 [MIT](THIRD_PARTY_NOTICES/httpdate-1.0.4-LICENSE-MIT.txt) 和 [Apache 2.0](THIRD_PARTY_NOTICES/httpdate-1.0.4-LICENSE-APACHE.txt) 原文。
+
+### 项目协作组件
+
+| 用途 | 组件与随附许可 |
+| --- | --- |
+| Windows 目录选择 | [rfd 0.16.0 · MIT](THIRD_PARTY_NOTICES/rfd-0.16.0-LICENSE.txt) |
+| PPTX 容器 | [zip 2.4.2 · MIT](THIRD_PARTY_NOTICES/zip-2.4.2-LICENSE.txt) |
+| 测试副本与候选文件 | tempfile 3.27.0，[MIT](THIRD_PARTY_NOTICES/tempfile-3.27.0-LICENSE-MIT.txt) 或 [Apache 2.0](THIRD_PARTY_NOTICES/tempfile-3.27.0-LICENSE-APACHE.txt) |
+| 目录锁标识 | sha2 0.10.9，[MIT](THIRD_PARTY_NOTICES/sha2-0.10.9-LICENSE-MIT.txt) 或 [Apache 2.0](THIRD_PARTY_NOTICES/sha2-0.10.9-LICENSE-APACHE.txt) |
+
+Python、Node.js、npm 和 Cargo 测试器由本机提供。验证脚本使用的 python-pptx 不随桌面程序分发。
 
 ## 代码文件图标
 

@@ -10,7 +10,6 @@ import {
 
 export function RouteAppearance({
   routes,
-  custom,
   busy,
   draft,
   edit,
@@ -18,7 +17,6 @@ export function RouteAppearance({
   choose,
 }: {
   routes: Route[];
-  custom: Route[];
   busy: boolean;
   draft: Preferences;
   edit: (prefs: Preferences) => void;
@@ -72,20 +70,19 @@ export function RouteAppearance({
               {describeRoute(r)} ·{" "}
               {r.model === "@default" ? "客户端默认" : r.model}
             </span>
-            {custom.some((c) => c.id === r.id) && (
-              <button
-                disabled={busy}
-                onClick={async () => {
-                  if (
-                    !confirm("删除此配置和凭据？使用它的历史会话将只可查看。")
-                  )
-                    return;
-                  await remove(r);
-                }}
-              >
-                删除
-              </button>
-            )}
+            <button
+              className="delete-route"
+              aria-label={
+                "删除 " +
+                (draft[r.id]?.displayName || r.displayName || defaultTitle(r)) +
+                " · " +
+                describeRoute(r)
+              }
+              disabled={busy}
+              onClick={() => void remove(r)}
+            >
+              删除
+            </button>
           </div>
           <div className="fields">
             <input

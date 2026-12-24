@@ -24,6 +24,7 @@ const badgeNames = {
   perplexity: "Perplexity",
 };
 
+import { seedProfile } from "./sample-pool.mjs";
 const server = await preview({
   configFile: false,
   preview: { host: "127.0.0.1", port: 0 },
@@ -51,6 +52,7 @@ try {
               bindings: {},
             };
           if (method === "credential_status") return {};
+          if (method === "route_chat") return "测试回复";
           if (method === "workbuddy_chat")
             return {
               model: args.model,
@@ -60,6 +62,8 @@ try {
         },
       };
     }, models);
+    await seedProfile(page);
+    page.on("dialog", (d) => d.accept());
     await page.goto(origin);
     const sizes = new Set();
     async function check(selector) {
@@ -109,7 +113,7 @@ try {
     if (width < 1080) await page.getByLabel("切换模型池").click();
     await check(".card");
     if (width < 1080) await page.locator("aside .close").click();
-    await page.locator("nav > button:has(.portrait)").first().click();
+    await page.locator("nav .solo-start:has(.portrait)").first().click();
     await check("nav");
     await page.locator("textarea").fill("test");
     await page.getByLabel("发送", { exact: true }).click();

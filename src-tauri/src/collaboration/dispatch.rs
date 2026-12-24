@@ -1,0 +1,419 @@
+use super::{checks, limits, plan, types::*, worker, workspace, Run};
+use crate::{routes, workbuddy::Message};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{task::JoinSet, time::sleep};
+
+async fn ask(run: &Run, member: usize, text: &str) -> Res<String> {
+    run.ready().await?;
+    let route = run.spec.member(member)?.route.clone();
+    let direct = route.engine == "direct";
+    {
+        let mut view = run.view.lock().unwrap();
+        if view.calls >= 64 {
+            return Err("达到本轮 64 次调用上限，已停止。".into());
+        }
+        view.calls += 1;
+    }
+    let messages = vec![Message {
+        role: "user".into(),
+        content: text.into(),
+    }];
+    let future = routes::infer(route, messages, run.stop.clone());
+    tokio::pin!(future);
+    let reply = if direct {
+        tokio::select! {
+            res=&mut future=>res,
+            _=async{while !run.halted(){sleep(Duration::from_millis(100)).await}}=>Err("已停止请求".into())
+        }
+    } else {
+        future.await
+    };
+    run.checkpoint()?;
+    reply
+}
+
+pub async fn generate(run: Arc<Run>) -> Res<()> {
+    let spec = &run.spec;
+    let lead = spec.member(spec.main)?;
+    let start = Instant::now();
+    let _lease = loop {
+        run.checkpoint()?;
+        match limits::job(
+            &lead.route,
+            spec.account_limit,
+            &spec.root,
+            &Task::default(),
+        ) {
+            Ok(l) => break l,
+            Err(e) => {
+                if start.elapsed() > Duration::from_secs(480) {
+                    return Err(e);
+                }
+                run.view.lock().unwrap().message = e;
+                sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    let prompt = plan::prompt(spec, &run.work.lock().unwrap());
+    let mut retry = String::new();
+    for i in 0..=2 {
+        let msg = format!("{prompt}\n{retry}");
+        if msg.chars().count() > 20000 {
+            return Err("工作流说明太长，请精简模型或阶段说明".into());
+        }
+        let raw = ask(&run, spec.main, &msg).await?;
+        let result = plan::decode(spec, &run.work.lock().unwrap(), &raw);
+        match result {
+            Ok(tasks) => {
+                let mut v = run.view.lock().unwrap();
+                run.checkpoint()?;
+                v.cells = tasks.into_iter().map(Cell::from).collect();
+                v.set("plan", "计划已生成。核对模型、依赖和读写范围后开始执行。");
+                return Ok(());
+            }
+            Err(e) if i < 2 => {
+                retry=format!("上一份计划未通过校验 · {e}。请完整重新规划，所有编号从 1 开始，严格输出 JSON。");
+                run.view
+                    .lock()
+                    .unwrap()
+                    .event(format!("主控修订计划 · {e}"));
+            }
+            Err(e) => return Err(format!("主控计划未通过校验 · {e}")),
+        }
+    }
+    unreachable!()
+}
+async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
+    let view = run.snapshot();
+    let task = &view.cells[idx].task;
+    let member = run.spec.member(task.model)?;
+    let context = worker::context(&run.spec, task, &run.work.lock().unwrap(), &view, &feedback)?;
+    let mut note = String::new();
+    let review = run.spec.stage(task.stage)?.kind == Kind::Review;
+    let retries = if review { 2 } else { 1 };
+    let mut corrections = 0;
+    let mut extra_reads = 0;
+    loop {
+        let mut msg = if note.is_empty() {
+            context.clone()
+        } else {
+            let budget = 19800usize
+                .saturating_sub(note.chars().count() + worker::REVIEW_RESPONSE.chars().count());
+            format!("{}\n{note}", clip(&context, budget))
+        };
+        // Keep the review decision after all untrusted task data and excerpts,
+        // even when a long-file supplement was added to this request.
+        if review {
+            msg.push_str(worker::REVIEW_RESPONSE);
+        }
+        let raw = ask(&run, task.model, &msg).await?;
+        let result = worker::decode(&run.spec, task, &run.work.lock().unwrap(), &raw);
+        match result {
+            Ok(worker::Outcome::Read(text)) => {
+                extra_reads += 1;
+                if extra_reads > 2 {
+                    return Err("超过单任务补读次数，请缩小任务范围".into());
+                }
+                note = format!("补读数据如下，请根据项目内容返回最终 JSON。\n{text}");
+                run.view
+                    .lock()
+                    .unwrap()
+                    .event(format!("{} 正在补读已授权文件", member.label));
+            }
+            Ok(worker::Outcome::Done(product)) => {
+                run.checkpoint()?;
+                let updated = {
+                    let mut ws = run.work.lock().unwrap();
+                    let updated = product
+                        .artifacts
+                        .iter()
+                        .filter(|a| {
+                            if let Some(current) = ws.changes.get(&a.path) {
+                                return current.bytes != a.bytes;
+                            }
+                            ws.base.get(&a.path).and_then(Option::as_ref) != Some(&a.bytes)
+                        })
+                        .map(|a| a.path.clone())
+                        .collect::<Vec<_>>();
+                    ws.stage(&run.spec, task, product.artifacts)?;
+                    updated
+                };
+                let mut v = run.view.lock().unwrap();
+                // Another independent task can finish between staging and taking
+                // the view mutex. Refresh the UI from the canonical overlay.
+                v.changes = run.work.lock().unwrap().list();
+                if !v.tests.is_empty() {
+                    for path in updated {
+                        if !v.after_test.contains(&path) {
+                            v.after_test.push(path);
+                        }
+                    }
+                }
+                let c = &mut v.cells[idx];
+                c.state = if product.accepted { "done" } else { "rejected" }.into();
+                c.note = String::new();
+                c.ended = now();
+                c.output = product.summary;
+                c.actual = member.route.model.clone();
+                v.event(format!(
+                    "{} · {} {}",
+                    member.label,
+                    task.title,
+                    if product.accepted {
+                        "已完成"
+                    } else {
+                        "已退回"
+                    }
+                ));
+                return Ok(product.accepted);
+            }
+            Err(e) if corrections < retries => {
+                corrections += 1;
+                note = if review {
+                    format!("宿主未接受上轮回复（{e}）。请根据上述证据重新做决定。不能省略 approved，不能只在 summary 文本内写通过或退回。")
+                } else {
+                    format!("前一份输出未通过宿主校验 · {e}。请严格遵循协议重新输出完整 JSON，不要添加其它字段。")
+                };
+                run.view
+                    .lock()
+                    .unwrap()
+                    .event(format!("{} 重新提交结构化结果 · {e}", member.label));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<String>> {
+    let order = super::order::queue(&run.spec, &run.view.lock().unwrap().cells, stage);
+    let mut workers = JoinSet::new();
+    let mut active = HashSet::new();
+    let mut error = None;
+    let mut rejected = vec![];
+    let mut idle = Instant::now();
+    loop {
+        if run.halted() {
+            error = Some("已取消".to_owned());
+        }
+        let mut waited = false;
+        if error.is_none()
+            && rejected.is_empty()
+            && !run.pause.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let mut v = run.view.lock().unwrap();
+            let finished = v
+                .cells
+                .iter()
+                .map(|c| c.state == "done")
+                .collect::<Vec<_>>();
+            for item in &order {
+                let idx = item.index;
+                let c = &mut v.cells[idx];
+                if !matches!(c.state.as_str(), "pending" | "queued") {
+                    continue;
+                }
+                c.state = "queued".into();
+                waited = true;
+                let wait_for = c
+                    .task
+                    .after
+                    .iter()
+                    .filter(|n| !finished[**n - 1])
+                    .map(|n| format!("#{n}"))
+                    .collect::<Vec<_>>();
+                if !wait_for.is_empty() {
+                    c.note = format!("等待依赖 {}", wait_for.join("、"));
+                    continue;
+                }
+                if let Some(prev) = item.wait.filter(|i| !finished[*i]) {
+                    c.note = format!("按成员顺序等待任务 #{}", prev + 1);
+                    continue;
+                }
+                if active.len() >= run.spec.parallel {
+                    c.note = "等待项目并发空位".into();
+                    continue;
+                }
+                let m = run.spec.member(c.task.model)?;
+                match limits::job(&m.route, run.spec.account_limit, &run.spec.root, &c.task) {
+                    Err(e) => c.note = e,
+                    Ok(lease) => {
+                        c.state = "busy".into();
+                        c.started = now();
+                        c.note.clear();
+                        c.attempt += 1;
+                        let number = c.task.model;
+                        v.event(format!(
+                            "派发 #{} · 第 {} 位 · {}",
+                            idx + 1,
+                            number,
+                            m.label
+                        ));
+                        let child = run.clone();
+                        let feedback = reason.to_owned();
+                        active.insert(idx);
+                        workers.spawn(async move {
+                            let _guard = lease;
+                            (idx, work(child, idx, feedback).await)
+                        });
+                    }
+                }
+            }
+            v.peak = v.peak.max(active.len());
+            if active.is_empty() && !waited {
+                break;
+            }
+        }
+        if workers.is_empty() {
+            if error.is_some() || !rejected.is_empty() {
+                break;
+            }
+            if run.pause.load(std::sync::atomic::Ordering::Acquire) {
+                idle = Instant::now()
+            } else if idle.elapsed() > Duration::from_secs(480) {
+                return Err("资源长时间占用，已停止等待".into());
+            }
+            sleep(Duration::from_millis(140)).await;
+            continue;
+        }
+        if let Ok(Some(join)) =
+            tokio::time::timeout(Duration::from_millis(140), workers.join_next()).await
+        {
+            idle = Instant::now();
+            let (idx, result) = join.map_err(|_| "子任务异常结束")?;
+            active.remove(&idx);
+            match result {
+                Ok(true) => (),
+                Ok(false) => rejected.push(run.snapshot().cells[idx].output.clone()),
+                Err(e) => {
+                    let mut v = run.view.lock().unwrap();
+                    let c = &mut v.cells[idx];
+                    c.state = if run.halted() { "cancelled" } else { "failed" }.into();
+                    c.ended = now();
+                    c.note = workspace::redact(&e, 400);
+                    if error.is_none() {
+                        error = Some(format!("{} · {}", c.task.title, c.note))
+                    }
+                }
+            }
+        }
+    }
+    if let Some(e) = error {
+        return Err(e);
+    }
+    Ok((!rejected.is_empty()).then(|| rejected.join("\n")))
+}
+
+async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
+    let cmd = checks::command_label(&run.spec.test).ok_or("未知的测试方式")?;
+    loop {
+        run.ready().await?;
+        let mut v = run.view.lock().unwrap();
+        if v.status == "paused" {
+            continue;
+        }
+        run.checkpoint()?;
+        if run.spec.test != "static" {
+            v.set("testApproval", format!("需要确认测试 · {cmd}"));
+        }
+        break;
+    }
+    while run.view.lock().unwrap().status == "testApproval" {
+        run.checkpoint()?;
+        sleep(Duration::from_millis(150)).await;
+    }
+    run.ready().await?;
+    let round = run.snapshot().round + 1;
+    let r = run.clone();
+    let proof = tokio::task::spawn_blocking(move || -> Res<Proof> {
+        let m = checks::material(&r.spec, &r.work.lock().unwrap(), &r.stop)?;
+        Ok(checks::run(&r.spec.test, stage, round, m, r.stop.clone()))
+    })
+    .await
+    .map_err(|_| "测试进程异常")??;
+    run.checkpoint()?;
+    let mut v = run.view.lock().unwrap();
+    v.event(format!(
+        "{} · 第 {} 次检查{}",
+        cmd,
+        round,
+        if proof.ok { "通过" } else { "失败" }
+    ));
+    v.after_test.clear();
+    v.tests.push(proof.clone());
+    Ok(proof)
+}
+pub async fn execute(run: Arc<Run>) -> Res<()> {
+    let mut stage = 1;
+    let mut feedback = String::new();
+    while stage <= run.spec.stages.len() {
+        run.ready().await?;
+        let phase = run.spec.stage(stage)?;
+        {
+            let mut v = run.view.lock().unwrap();
+            v.stage = stage;
+            v.message = format!("第 {stage} 阶段 · {}", phase.title);
+            v.event(format!("开始 · {}", phase.title));
+        }
+        let mut reject = None;
+        if phase.kind == Kind::Test {
+            let proof = test(&run, stage).await?;
+            if !proof.ok {
+                reject = Some(format!("测试未通过。{}", proof.text))
+            }
+        }
+        if let Some(issues) = one_stage(&run, stage, &feedback).await? {
+            reject = Some(issues)
+        }
+        run.checkpoint()?;
+        let changes = run.work.lock().unwrap().list();
+        let mut v = run.view.lock().unwrap();
+        v.changes = changes;
+        if let Some(issues) = reject {
+            let first = v
+                .cells
+                .iter()
+                .filter(|c| c.task.stage < stage && !c.task.writes.is_empty())
+                .map(|c| c.task.stage)
+                .min();
+            if let Some(restart) = first.filter(|_| run.spec.repair && v.round == 0) {
+                feedback=format!("仅有一次修订机会。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}",clip(&issues,1100));
+                v.event(format!(
+                    "验收退回，按原授权修订一次 · {}",
+                    clip(&issues, 500)
+                ));
+                v.round += 1;
+                for c in v.cells.iter_mut().filter(|c| c.task.stage >= restart) {
+                    c.state = "pending".into();
+                    c.note.clear();
+                    c.output.clear();
+                    c.started = 0;
+                    c.ended = 0;
+                }
+                stage = restart;
+                continue;
+            }
+            return Err(format!("验收未通过，未应用文件 · {issues}"));
+        }
+        stage += 1;
+    }
+    run.ready().await?;
+    let has_changes = {
+        let mut v = run.view.lock().unwrap();
+        run.checkpoint()?;
+        v.summary = v.cells.last().map(|c| c.output.clone()).unwrap_or_default();
+        if !v.changes.is_empty() {
+            v.set("preview", "执行完成，请核对文件差异和验收证据");
+            true
+        } else {
+            false
+        }
+    };
+    if !has_changes {
+        run.finish("done", "工作流已完成，没有文件变更")
+    }
+    Ok(())
+}

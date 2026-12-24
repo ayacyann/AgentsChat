@@ -1,6 +1,6 @@
 use crate::{
     agents,
-    workbuddy::{check, client, Message, SLOT},
+    workbuddy::{check, client, Message},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -189,11 +189,33 @@ async fn models_at(address: &str) -> Result<Vec<String>, String> {
 }
 #[tauri::command]
 pub async fn route_chat(route: Route, messages: Vec<Message>) -> Result<String, String> {
+    let _guard = crate::collaboration::limits::chat(
+        &crate::collaboration::limits::account(&route),
+        &route.model,
+    )?;
+    infer(route, messages, Default::default()).await
+}
+
+// Every project inference already holds a scheduler lease. Interactive chat
+// acquires the same owner lock above. Neither path can change the route.
+pub(crate) async fn infer(
+    route: Route,
+    messages: Vec<Message>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
     check(&messages)?;
     route.verify()?;
-    let _guard = SLOT.try_lock().map_err(|_| "执行通道正忙")?;
     if route.magpie() {
-        let current = agents::proxy::inspect_magpie().await?;
+        let mut current = agents::proxy::inspect_magpie().await?;
+        // A catalog GET may time out under load. Retry only discovery and
+        // validate the effective endpoint again. Never replay an inference POST.
+        if current.status == "offline" && route.matches_gateway(&current.base) {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("已停止请求".into());
+            }
+            current = agents::proxy::inspect_magpie().await?;
+        }
         if !route.matches_gateway(&current.base) {
             return Err("Magpie 地址已更改。请重新检测后选择新通道。".into());
         }
@@ -204,7 +226,9 @@ pub async fn route_chat(route: Route, messages: Vec<Message>) -> Result<String, 
                     "Magpie 需要网关认证。请使用带密钥的自定义 API 或核对本机网关设置。".into(),
                 )
             }
-            "offline" => return Err("Magpie 已断开。请启动服务并重新检测。".into()),
+            "offline" => {
+                return Err("两次查询 Magpie 模型目录均无响应。请检查本机服务并重新检测。".into())
+            }
             _ => return Err("无法读取 Magpie 目录，请重新检测。".into()),
         }
         if route.id.starts_with("linked-")
@@ -219,6 +243,9 @@ pub async fn route_chat(route: Route, messages: Vec<Message>) -> Result<String, 
         if !current.models.contains(&route.model) {
             return Err("Magpie 目录中没有此供应商的指定模型。请重新检测".into());
         }
+    }
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("已停止请求".into());
     }
     let key = if matches!(route.auth.as_str(), "none" | "client") {
         String::new()
@@ -259,7 +286,7 @@ pub async fn route_chat(route: Route, messages: Vec<Message>) -> Result<String, 
             .map(str::to_owned)
             .ok_or("直连未返回文本".into());
     }
-    tauri::async_runtime::spawn_blocking(move || agents::launch(route, messages, key))
+    tauri::async_runtime::spawn_blocking(move || agents::launch(route, messages, key, stop))
         .await
         .map_err(|_| "执行 Agent 异常退出")?
 }

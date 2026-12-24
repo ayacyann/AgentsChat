@@ -3,12 +3,17 @@
     14px/1.65 "Segoe UI",
     "Microsoft YaHei UI",
     sans-serif;
-  color: #eaeaf2;
-  background: #17181d;
-  color-scheme: dark;
+  color: #242939;
+  background: #fbf9f7;
+  color-scheme: light;
   --line: #ffffff12;
   --hint: #a1a5b7;
   --accent: #c4baff;
+}
+:root:has(.shell[data-mode="dark"]) {
+  color: #eaeaf2;
+  background: #17181d;
+  color-scheme: dark;
 }
 * {
   box-sizing: border-box;
@@ -782,6 +787,12 @@ nav .new {
   height: 44px;
   border-radius: 13px;
   padding: 7px;
+}
+.shell .cli-icon[data-family="hunyuan"],
+.shell .paint-item[data-swatch="client:workbuddy"] > img {
+  padding: 0;
+  border-radius: 50%;
+  overflow: hidden;
 }
 .channel-title h2 {
   display: flex;

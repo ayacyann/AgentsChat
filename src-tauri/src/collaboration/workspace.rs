@@ -1,0 +1,729 @@
+//! Treat every model path as untrusted. Snapshot authorized files at approval,
+//! edit an overlay, and compare the complete read set again before applying it.
+use super::types::*;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+const MAX_FILE: usize = 512 * 1024;
+const MAX_CHANGE: usize = 6 * 1024 * 1024;
+const MAX_ITEMS: usize = 10000;
+
+pub fn contains(base: &str, other: &str) -> bool {
+    other == base
+        || other
+            .strip_prefix(base)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+fn forbidden(part: &str) -> bool {
+    let name = part.to_lowercase();
+    let first = name.split('.').next().unwrap_or("").trim_end();
+    name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with([' ', '.'])
+        || name.contains([':', '*', '?', '"', '<', '>', '|', '~'])
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        || matches!(
+            first,
+            "nul" | "aux" | "prn" | "con" | "conin$" | "conout$" | "clock$"
+        )
+        || ((first.starts_with("com") || first.starts_with("lpt"))
+            && first[3..].chars().count() == 1
+            && first[3..].chars().all(|c| c.is_numeric()))
+        || matches!(
+            name.as_str(),
+            "node_modules"
+                | "target"
+                | "dist"
+                | "vendor"
+                | "bin"
+                | "obj"
+                | "build"
+                | "out"
+                | "release"
+                | "coverage"
+                | "__pycache__"
+                | "venv"
+                | "secrets"
+                | "credentials"
+                | "ssh"
+                | "appdata"
+                | "ntuser.dat"
+                | "desktop.ini"
+                | "autorun.inf"
+                | "id_rsa"
+                | "id_ed25519"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "auth.json"
+                | "cookies.json"
+                | "credentials.json"
+                | "tokens.json"
+                | "token.json"
+                | "web.config"
+                | "thumbs.db"
+        )
+        || [
+            "credentials.",
+            "client_secret",
+            "secrets.",
+            "service-account",
+            "serviceaccount.",
+            "private-key",
+            "private_key",
+            "passwords.",
+            "kubeconfig",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+        || matches!(
+            name.rsplit('.').next(),
+            Some(
+                "env"
+                    | "pem"
+                    | "key"
+                    | "p12"
+                    | "pfx"
+                    | "jks"
+                    | "keystore"
+                    | "kdbx"
+                    | "sqlite"
+                    | "db"
+                    | "sqlite3"
+                    | "log"
+                    | "dll"
+                    | "exe"
+                    | "msi"
+                    | "com"
+                    | "scr"
+                    | "sys"
+                    | "lnk"
+                    | "url"
+                    | "reg"
+                    | "vbs"
+                    | "hta"
+                    | "jar"
+                    | "zip"
+                    | "gz"
+                    | "7z"
+                    | "rar"
+                    | "bin"
+                    | "pdf"
+                    | "docx"
+                    | "xlsx"
+                    | "psd"
+                    | "ico"
+                    | "png"
+                    | "webp"
+                    | "jpg"
+                    | "jpeg"
+                    | "bmp"
+                    | "woff"
+                    | "woff2"
+                    | "mp4"
+                    | "mp3"
+                    | "wav"
+                    | "gif"
+            )
+        )
+}
+pub fn relative(raw: &str) -> Res<String> {
+    let path = raw.replace('\\', "/");
+    if path.len() > 460 || path.split('/').count() > 30 || path.split('/').any(forbidden) {
+        return Err(format!("路径受保护或不合法 · {}", clip(raw, 120)));
+    }
+    Ok(path)
+}
+pub fn access(rules: &[Rule], file: &str) -> Access {
+    let path = file.to_lowercase();
+    rules
+        .iter()
+        .filter(|rule| contains(&rule.path.to_lowercase(), &path))
+        .map(|rule| rule.access)
+        .min()
+        .unwrap_or(Access::Full)
+}
+fn linked(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        m.file_type().is_symlink()
+    }
+}
+fn hardlink(f: &File) -> Res<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+            return Err("无法确认文件身份".into());
+        }
+        Ok(info.nNumberOfLinks != 1)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(f.metadata().map_err(|_| "无法读取文件属性")?.nlink() != 1)
+    }
+}
+fn chain(path: &Path) -> Res<()> {
+    for part in path.ancestors() {
+        match fs::symlink_metadata(part) {
+            Ok(m) if linked(&m) => return Err("项目路径不允许链接、联接或重解析点".into()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err("无法检查路径，请检查目录权限".into())
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+pub fn root(path: &str) -> Res<PathBuf> {
+    let p = Path::new(path);
+    if !p.is_absolute()
+        || path.starts_with('\\')
+        || path.starts_with("//")
+        || path
+            .split(['\\', '/'])
+            .any(|part| matches!(part, "." | ".."))
+    {
+        return Err("请选择本机项目的绝对路径".into());
+    }
+    chain(p)?;
+    let real = fs::canonicalize(p).map_err(|_| "项目路径不存在或不可读")?;
+    if !real.is_dir()
+        || real.parent().is_none()
+        || dirs::home_dir()
+            .and_then(|h| fs::canonicalize(h).ok())
+            .as_ref()
+            == Some(&real)
+    {
+        return Err("请选择具体的项目文件夹，不能使用磁盘根目录或用户主目录".into());
+    }
+    #[cfg(windows)]
+    {
+        if !real.to_string_lossy().starts_with(r"\\?\")
+            || real.to_string_lossy().starts_with(r"\\?\UNC\")
+        {
+            return Err("仅支持本地磁盘项目".into());
+        }
+        for var in ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+            if let Some(v) = std::env::var_os(var).and_then(|p| fs::canonicalize(p).ok()) {
+                if real
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .starts_with(&v.to_string_lossy().to_lowercase())
+                {
+                    return Err("请选择系统目录外的项目文件夹".into());
+                }
+            }
+        }
+        for comp in real.components().filter_map(|c| {
+            if let std::path::Component::Normal(s) = c {
+                Some(s.to_string_lossy().to_lowercase())
+            } else {
+                None
+            }
+        }) {
+            if matches!(
+                comp.as_str(),
+                ".ssh"
+                    | ".git"
+                    | ".gnupg"
+                    | ".aws"
+                    | ".azure"
+                    | ".kube"
+                    | ".codex"
+                    | "startup"
+                    | "credentials"
+                    | "secrets"
+            ) {
+                return Err("此目录不能作为项目使用".into());
+            }
+        }
+    }
+    Ok(real)
+}
+pub fn display_root(p: &Path) -> String {
+    p.to_string_lossy().trim_start_matches(r"\\?\").to_owned()
+}
+
+// The OS releases these locks if the process crashes. Shared locks on parents
+// permit siblings, and block accidental use of an enclosing or nested project.
+pub fn lock_root(p: &Path) -> Res<Vec<File>> {
+    let base = std::env::temp_dir().join("AgentsChat-project-locks");
+    fs::create_dir_all(&base).map_err(|_| "无法准备项目锁")?;
+    let mut locks = vec![];
+    for (i, dir) in p.ancestors().enumerate() {
+        let key = Sha256::digest(dir.to_string_lossy().to_lowercase().as_bytes());
+        let f = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(base.join(format!("{key:x}.lock")))
+            .map_err(|_| "项目锁打开失败")?;
+        let locked = if i == 0 {
+            f.try_lock()
+        } else {
+            f.try_lock_shared()
+        };
+        locked.map_err(|_| "项目或它的父子目录已有任务。请先验收或取消该任务。")?;
+        locks.push(f);
+    }
+    Ok(locks)
+}
+pub fn sensitive(body: &str) -> bool {
+    body.contains('\0')
+        || body.lines().any(|s| {
+            let low = s.to_lowercase();
+            if low.contains("-----begin ") && low.contains("private key-----") {
+                return true;
+            }
+            if [
+                "sk-",
+                "github_pat_",
+                "ghp_",
+                "gho_",
+                "akia",
+                "xoxb-",
+                "bearer ",
+            ]
+            .iter()
+            .any(|p| {
+                low.match_indices(p).any(|(start, prefix)| {
+                    // An ordinary identifier like task-runner-... isn't a token.
+                    if low[..start].ends_with(|ch: char| ch.is_ascii_alphanumeric()) {
+                        return false;
+                    }
+                    let v = &low[start + prefix.len()..];
+                    v.chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || "-._".contains(*c))
+                        .count()
+                        >= 18
+                })
+            }) {
+                return true;
+            }
+            [
+                "api_key",
+                "api-key",
+                "apikey",
+                "password",
+                "private_key",
+                "access_token",
+                "secret_key",
+                "client_secret",
+                "token",
+            ]
+            .iter()
+            .any(|k| {
+                low.match_indices(k).any(|(start, key)| {
+                    let v = &low[start + key.len()..];
+                    let v = v.trim_start_matches([' ', '\'', '"']);
+                    if !v.starts_with([':', '=']) {
+                        return false;
+                    }
+                    let v = v[1..].trim_start_matches([' ', '\'', '"']);
+                    !["process.env", "std::env", "self."]
+                        .iter()
+                        .any(|prefix| v.starts_with(prefix))
+                        && v.chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || "-._+/=".contains(*c))
+                            .count()
+                            >= 12
+                })
+            })
+        })
+}
+pub fn redact(s: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for line in s.lines() {
+        if out.len() > limit * 4 {
+            break;
+        }
+        if sensitive(line) {
+            out.push_str("[已隐藏可能的凭据]")
+        } else {
+            out.push_str(line)
+        }
+        out.push('\n')
+    }
+    clip(out.trim(), limit)
+}
+
+#[derive(Default)]
+pub struct Index {
+    pub files: BTreeMap<String, String>,
+    pub limited: bool,
+}
+pub fn scan(root: &Path, rules: &[Rule]) -> Res<Index> {
+    let mut index = Index::default();
+    let mut stack = vec![(root.to_owned(), String::new())];
+    let mut seen = 0;
+    while let Some((dir, prefix)) = stack.pop() {
+        if seen >= MAX_ITEMS * 4 || index.files.len() >= MAX_ITEMS {
+            index.limited = true;
+            break;
+        }
+        chain(&dir)?;
+        let ls = match fs::read_dir(&dir) {
+            Ok(ls) => ls,
+            Err(_) if dir != root => continue,
+            Err(_) => return Err("无法读取项目目录".into()),
+        };
+        for item in ls.flatten() {
+            seen += 1;
+            if seen >= MAX_ITEMS * 4 || index.files.len() >= MAX_ITEMS {
+                index.limited = true;
+                break;
+            }
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            let Ok(path) = relative(&format!("{prefix}{name}")) else {
+                continue;
+            };
+            if access(rules, &path) == Access::Deny || sensitive(&name) {
+                continue;
+            }
+            let Ok(m) = fs::symlink_metadata(item.path()) else {
+                continue;
+            };
+            if linked(&m) {
+                continue;
+            }
+            if m.is_dir() {
+                stack.push((item.path(), format!("{path}/")))
+            } else if m.is_file()
+                && m.len() <= MAX_FILE as u64
+                && !path.to_lowercase().ends_with(".pptx")
+            {
+                index.files.insert(path.to_lowercase(), path);
+            }
+        }
+    }
+    Ok(index)
+}
+impl Index {
+    pub fn shortlist(&self, goal: &str) -> String {
+        let goal = goal.to_lowercase();
+        let mut paths = self.files.values().collect::<Vec<_>>();
+        paths.sort_by_cached_key(|p| {
+            let lower = p.to_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or("");
+            let score = if goal.contains(name) || goal.contains(&lower) {
+                0
+            } else if matches!(
+                name,
+                "package.json"
+                    | "readme.md"
+                    | "cargo.toml"
+                    | "makefile"
+                    | "index.html"
+                    | "requirements.txt"
+                    | "pyproject.toml"
+                    | "agents.md"
+                    | "main.rs"
+                    | "main.tsx"
+                    | "main.py"
+                    | "index.ts"
+            ) {
+                1
+            } else if lower.starts_with("src/") || lower.starts_with("tests/") {
+                2
+            } else {
+                3
+            };
+            (score, p.len())
+        });
+        let mut out = String::new();
+        for p in paths.into_iter().take(320) {
+            if out.len() + p.len() > 7700 {
+                break;
+            }
+            out.push_str(p);
+            out.push('\n')
+        }
+        out
+    }
+}
+pub fn check_path(root: &Path, rel: &str) -> Res<PathBuf> {
+    let joined = root.join(relative(rel)?);
+    chain(&joined)?;
+    // Canonicalize existing ancestors too. This rejects short-name aliases,
+    // a file as a parent, and paths that resolve outside this project.
+    for a in joined.ancestors() {
+        if a == root {
+            break;
+        }
+        match fs::symlink_metadata(a) {
+            Ok(m) => {
+                if (a != joined && !m.is_dir()) || (a == joined && !m.is_file()) {
+                    return Err(format!("文件与目录冲突 · {rel}"));
+                }
+                let real = fs::canonicalize(a).map_err(|_| format!("路径无法访问 · {rel}"))?;
+                if real.to_string_lossy().to_lowercase() != a.to_string_lossy().to_lowercase() {
+                    return Err(format!("检测到路径别名 · {rel}"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(format!("路径不可读 · {rel}")),
+        }
+    }
+    Ok(joined)
+}
+pub(crate) fn original(root: &Path, rel: &str) -> Res<Option<Vec<u8>>> {
+    let path = check_path(root, rel)?;
+    let f = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(format!("无法读取 · {rel}")),
+    };
+    if hardlink(&f)? {
+        return Err(format!("跳过硬链接 · {rel}"));
+    }
+    if rel.to_lowercase().ends_with(".pptx") {
+        return Err("对于现有 PPT 请指定新的输出文件名".into());
+    }
+    let mut bytes = Vec::new();
+    f.take((MAX_FILE + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "读取失败")?;
+    if bytes.len() > MAX_FILE {
+        return Err(format!("单文件超过 512 KiB · {rel}"));
+    }
+    let body = std::str::from_utf8(&bytes).map_err(|_| format!("仅支持 UTF-8 文本 · {rel}"))?;
+    if sensitive(body) {
+        return Err(format!("内容可能含有密钥或二进制数据，未发送 · {rel}"));
+    }
+    Ok(Some(bytes))
+}
+pub struct Artifact {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub description: Option<String>,
+    pub author: usize,
+}
+impl Artifact {
+    pub fn text(&self) -> &str {
+        self.description
+            .as_deref()
+            .unwrap_or_else(|| std::str::from_utf8(&self.bytes).unwrap_or(""))
+    }
+}
+pub struct Workspace {
+    pub root: PathBuf,
+    pub index: Index,
+    pub base: HashMap<String, Option<Vec<u8>>>,
+    pub changes: BTreeMap<String, Artifact>,
+}
+#[derive(Serialize)]
+pub struct Diff {
+    pub path: String,
+    pub before: String,
+    pub after: String,
+    pub binary: bool,
+}
+impl Workspace {
+    pub fn new(root: PathBuf, index: Index) -> Self {
+        Self {
+            root,
+            index,
+            base: Default::default(),
+            changes: Default::default(),
+        }
+    }
+    pub fn freeze(&mut self, tasks: &[Task]) -> Res<()> {
+        let mut base = HashMap::new();
+        let mut size = 0;
+        for task in tasks {
+            for path in task.reads.iter().chain(&task.writes) {
+                if base.contains_key(path) {
+                    continue;
+                }
+                let src = original(&self.root, path)?;
+                if src.is_some() != self.index.files.contains_key(&path.to_lowercase()) {
+                    return Err(format!("目录已变化或文件不在允许范围，请重新规划 · {path}"));
+                }
+                size += src.as_ref().map_or(0, Vec::len);
+                if size > 16 * 1024 * 1024 {
+                    return Err("本轮读取范围过大，请拆分为更小的任务".into());
+                }
+                base.insert(path.clone(), src);
+            }
+        }
+        self.base = base;
+        Ok(())
+    }
+    pub fn text(&self, path: &str) -> Option<&str> {
+        self.changes.get(path).map(Artifact::text).or_else(|| {
+            self.base
+                .get(path)?
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+        })
+    }
+    pub fn diff(&self, path: &str) -> Res<Diff> {
+        let a = self.changes.get(path).ok_or("此文件不在差异列表")?;
+        Ok(Diff {
+            path: path.into(),
+            before: self.base[path]
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .unwrap_or_default(),
+            after: a.text().into(),
+            binary: a.description.is_some(),
+        })
+    }
+    pub fn list(&self) -> Vec<Change> {
+        self.changes
+            .values()
+            .map(|a| Change {
+                path: a.path.clone(),
+                nature: if self.base[&a.path].is_none() {
+                    "add"
+                } else {
+                    "modify"
+                },
+                bytes: a.bytes.len(),
+                author: a.author,
+                binary: a.description.is_some(),
+            })
+            .collect()
+    }
+    pub fn stage(&mut self, spec: &Spec, t: &Task, items: Vec<Artifact>) -> Res<()> {
+        let cap = spec.permitted(t)?;
+        let mut size = self.changes.values().map(|a| a.bytes.len()).sum::<usize>();
+        let mut seen = std::collections::HashSet::new();
+        for a in &items {
+            if cap.min(access(&spec.rules, &a.path)) < Access::Write
+                || !t.writes.contains(&a.path)
+                || !self.base.contains_key(&a.path)
+                || !seen.insert(&a.path)
+                || t.model != a.author
+                || !matches!(spec.stage(t.stage)?.kind, Kind::Build | Kind::Slides)
+            {
+                return Err(format!("未授权写入 · {}", a.path));
+            }
+            if a.bytes.is_empty() || a.bytes.len() > MAX_FILE || sensitive(a.text()) {
+                return Err(format!("内容为空、过大或疑似含有凭据 · {}", a.path));
+            }
+            size = size.saturating_sub(self.changes.get(&a.path).map_or(0, |a| a.bytes.len()))
+                + a.bytes.len();
+        }
+        if size > MAX_CHANGE {
+            return Err("本轮改动超出 6 MiB，请拆分任务".into());
+        }
+        for a in items {
+            if self.base[&a.path].as_ref() == Some(&a.bytes) {
+                self.changes.remove(&a.path);
+            } else {
+                self.changes.insert(a.path.clone(), a);
+            }
+        }
+        Ok(())
+    }
+
+    fn unchanged(&self, rel: &str) -> Res<()> {
+        if original(&self.root, rel)? != self.base[rel] {
+            return Err(format!(
+                "文件已有外部改动，已阻止覆盖。请保留新内容并重新规划 · {rel}"
+            ));
+        }
+        Ok(())
+    }
+    pub fn apply(&self, spec: &Spec, tasks: &[Task]) -> Res<()> {
+        if root(&spec.root)? != self.root {
+            return Err("项目位置已改变，请重新选择。".into());
+        }
+        for p in self.base.keys() {
+            self.unchanged(p)?;
+        }
+        let mut prepared = Vec::new();
+        for (name, a) in &self.changes {
+            if !tasks.iter().any(|t| {
+                t.model == a.author
+                    && t.writes.contains(name)
+                    && spec
+                        .permitted(t)
+                        .is_ok_and(|p| p.min(access(&spec.rules, name)) >= Access::Write)
+            }) {
+                return Err(format!("授权已失效 · {name}"));
+            }
+            let path = check_path(&self.root, name)?;
+            let parent = path.parent().ok_or("目录不存在")?;
+            fs::create_dir_all(parent).map_err(|_| format!("无法创建父目录 · {name}"))?;
+            check_path(&self.root, name)?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)
+                .map_err(|_| format!("目录不可写 · {name}"))?;
+            temp.write_all(&a.bytes)
+                .and_then(|_| temp.as_file().sync_all())
+                .map_err(|_| format!("无法暂存文件 · {name}"))?;
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.permissions().readonly() {
+                    return Err(format!("磁盘文件为只读 · {name}"));
+                }
+                temp.as_file()
+                    .set_permissions(meta.permissions())
+                    .map_err(|_| "无法保留文件属性")?;
+            }
+            prepared.push((name, path, temp))
+        }
+        let mut applied: Vec<String> = Vec::new();
+        for (name, path, temp) in prepared {
+            let result = self.unchanged(name).and_then(|_| {
+                let result = if self.base[name].is_some() {
+                    temp.persist(&path)
+                } else {
+                    temp.persist_noclobber(&path)
+                };
+                result.map(|_| ()).map_err(|_| format!("写入失败 · {name}"))
+            });
+            if let Err(err) = result {
+                let mut conflicts = vec![];
+                for p in applied.iter().rev() {
+                    if self.undo_one(p).is_err() {
+                        conflicts.push(p.as_str())
+                    }
+                }
+                return Err(if conflicts.is_empty() {
+                    err
+                } else {
+                    format!("{err}。下列文件需手动复核 · {}", conflicts.join("、"))
+                });
+            }
+            applied.push(name.clone())
+        }
+        Ok(())
+    }
+    fn undo_one(&self, name: &str) -> Res<()> {
+        let path = check_path(&self.root, name)?;
+        if fs::read(&path).ok().as_ref() != Some(&self.changes[name].bytes) {
+            return Err("文件已被外部修改".into());
+        }
+        match &self.base[name] {
+            None => fs::remove_file(path).map_err(|_| "回退本轮新增文件失败".to_owned()),
+            Some(old) => {
+                let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or("无父目录")?)
+                    .map_err(|_| "备份失败")?;
+                f.write_all(old).map_err(|_| "回退失败")?;
+                f.persist(path).map_err(|_| "还原失败")?;
+                Ok(())
+            }
+        }
+    }
+}

@@ -1,12 +1,24 @@
 # Agent 接入与代理检查
 
-适用版本为 AgentsChat 0.4.0 Windows x64。下面列出的版本和结果来自 2026 年 12 月 24 日的本机联调。模型目录和账号权限会变化，重新检查即可获得本机当前状态。
+适用版本为 AgentsChat 0.5.2 Windows x64。下面列出的版本和结果来自 2026 年 12 月 24 日的本机联调。模型目录和账号权限会变化，重新检查即可获得本机当前状态。
+
+「单独对话 → 选择」和「项目模型池 → 添加成员」共用通道选择器。本机默认沿用客户端的当前配置，本机指定会附带明确的模型 ID。API 直连由应用访问模型接口，CLI 代理由客户端调用指定的 Magpie 或自定义供应商。两种方式即使显示相同模型名，也会保留各自的执行路径。[WorkBuddy 客户端](docs/agentschat/screenshots/agent-workbuddy.png)和默认项使用混元人物头像。头像按手动设置、识别到的型号、WorkBuddy 的混元默认形象依次选择。没有对应形象或头像加载失败时，显示 [AgentsChat 的应用图标](docs/agentschat/screenshots/agent-avatars.png)。指定 DeepSeek 或 GLM 等型号后，仍能看到对应的头像。
+
+## 在目录中协作
+
+从侧栏「打开项目」进入「项目设置 → 模型池与主控」。同一 Agent 可添加多个明确的模型 ID。只把愿意接收本次项目内容的通道放入项目模型池。切换上游后如果原通道被标记为不可用，请重新检查并在新任务中指定替代通道。项目工作流、并发与测试详见[项目指南](PROJECT_GUIDE.md)。
+
+## 首次选择模型
+
+[新配置](docs/agentschat/screenshots/agent-empty.png)的 Magpie 模型池为空，普通协作显示 **0/2**，单聊常用列表为空。启动和复检只展示目录与绑定。没有安装 Magpie，或只接入了部分客户端时，可以使用本机配置、自定义 API 或实际可见的代理模型。
+
+升级时保留已保存、已固定或已用于项目的选择和历史记录。旧版空白协作里的示例席位会清空。以前选过但现在用不到的通道可[单独删除](#清理默认项与不用的模型)。
 
 ## 先看哪一项
 
 1. 打开 **配置供应商 → 执行通道**，搜索 Agent 名称。可以输入“反重力”“智谱”“千问”“DeepSeek”或“CodeBuddy”。
 2. 看 **本机账号** 和 **代理**。本机账号只对应此 CLI 的原生模式。如果出现 **Magpie 免登录**，当前应用能把由网关授权的模型传给该 CLI，使用此方式无需另登该 CLI 的官方账号。上游订阅或 API 仍需在 Magpie 中可用。已加载模型目录无法证明调用额度或协议可用。
-3. 看到 **当前代理模型** 时，可以直接点 **用代理单聊**。看到 **可选代理** 时，在 Magpie 页勾选模型并加入模型池。实际推理请求只在发送消息或确认测试后发出。
+3. 选择支持代理的 Agent 或 **API 直连**，切到 **Magpie** 页，勾选本机可用的具体模型。已有绑定时可用 **选中代理模型** 快速勾选。点击 **加入模型池** 后才会保存。若已加入的模型匹配当前绑定，可点 **用代理单聊**。单聊和经典协作在发送消息或确认测试时发起推理。项目协作在「授权并规划」后发起规划请求，批准计划后继续执行。
 4. 试用新通道时，点该模型旁的 **测试**。程序只给选定通道发送随机短码，检查是否原样返回，记录本轮耗时。不会把测试消息写入聊天历史。CLI 会按自身实现添加必要的系统提示，测试可能消耗供应商额度。
 5. 在 Magpie 中切换账号、供应商或模型后，无需重启 AgentsChat。点 **检查登录与代理** 即可重查所选 CLI、共用网关和已保存凭据。要检查刚安装或更新的所有 CLI，点左侧或右侧模型池的 **重新检测**。结果会更新，同一轮复检期间按钮不可重复提交。
 
@@ -17,13 +29,15 @@
 | 未见配置 | 在默认目录未发现常用配置文件 | 可以先测试，其他目录或系统凭据仍可能有效 |
 | 配置待验证 | 存在本机配置或客户端报告使用服务凭据 | 不推断凭据有效期，使用测试验证 |
 | 状态待确认 | 客户端没有可靠的只读检查结果 | 登录后复检或手动测试 |
-| 已接代理 | 检测到与目录匹配的明确绑定 | 确认模型 ID，可以直接单聊 |
-| 目录已接入 | Magpie 向 WorkBuddy 导入模型菜单，未指定全局模型 | 在当前任务选择具体模型 |
-| 代理已配 / 可选代理 | 已保存可用的 Magpie 通道，或网关提供模型且本客户端支持此协议 | 核对供应商和模型再测试 |
+| 已接代理 | 检测到与目录匹配的明确绑定 | 核对后选中并加入模型池，已加入的可直接单聊 |
+| 目录已接入 | Magpie 向 WorkBuddy 导入模型菜单，未指定全局模型 | 勾选具体模型并加入模型池 |
+| 代理已配 | 已手动加入可以使用的 Magpie 通道 | 核对供应商和模型再测试 |
+| 代理栏显示未配置 | 当前客户端没有可确认的绑定或已加入的代理 | 按需选择目录中的模型，也可留空 |
 | 代理待查 | 绑定记录和配置不一致、网关不可用或目录没有该模型 | 核对 Magpie 的 Agent 页面并复检 |
 | 需要网关认证 | 本机模型目录返回 HTTP 401 或 403 | 核对网关设置，或在自定义 API 中提供该网关的有效密钥 |
 | 系统凭据缺失 | 原来保存的通道没有可用密钥 | 重新保存一条有效通道，再删除旧通道 |
-| 未找到 / 检测异常 | 没有找到 CLI，或找到了程序但未通过版本检查 | 检查安装路径和依赖，点重新检测 |
+| 未找到 | 未发现可启动的客户端 | 在未安装列表中复制指令或点自动安装 |
+| 检测异常 | 找到了入口但版本检查失败，或读取客户端失败 | 检查依赖和路径后重新检测。安装器不会覆盖已有目录 |
 
 **检查与测试的区别**　应用启动、全局复检和单客户端复检都不会提交推理任务。部分 CLI 的版本、自检、账号或目录查询可能访问其服务端。测试需要确认，复检会清除过期的测试结果。检测不自动登录、不修改 Magpie 代理、不复制原厂账号令牌。
 
@@ -78,10 +92,10 @@
 参考 [Magpie 快速上手](https://usemagpie.ai/docs/zh/start)、[配置变更说明](https://usemagpie.ai/docs/zh/agent-drift)、[WorkBuddy 接入说明](https://usemagpie.ai/docs/zh/workbuddy) 和 [CodeBuddy 接入说明](https://usemagpie.ai/docs/zh/codebuddy)。
 
 1. 在 Magpie 中配置供应商并保持本机服务运行。AgentsChat 读取 `MAGPIE_ADDR` 或本机状态快照中的网关地址，缺省使用 `http://127.0.0.1:3425/v1`。自动检查只接受 `127.0.0.1` 或 `localhost` 加有效端口。不会扫描局域网或尝试未知端口。
-2. 启动时查询 `GET /v1/models`，校验供应商前缀和 `owned_by`。只有明确的 `供应商/模型` 会进入可选列表。`auto/模型` 只有在归属唯一且目录也提供对应的明确 ID 时才会解析。对话请求固定到具体 ID。
+2. 启动时查询 `GET /v1/models`，校验供应商前缀和 `owned_by`。只有明确的 `供应商/模型` 会进入可选目录。目录中的模型不会自动添加到普通协作、单聊或项目的模型池。`auto/模型` 只有在归属唯一且目录也提供对应的明确 ID 时才会解析。对话请求固定到具体 ID。
 3. 读取 `~/.config/magpie/applied.json` 和 `~/.cache/magpie/agents-state.json` 中的已应用模型、网关地址、接入标记。针对常用客户端核对其本地配置。典型位置包括 `.codex/config.toml`、`.gemini/antigravity-cli/magpie-settings.json`、`.claude/settings.json`、`.dsh/profiles/*/cordis.patch.yml`、`.grok/config.toml` 及 WorkBuddy、CodeBuddy 的 `models.json`。数据格式以本机版本为准。配置位置或格式不同可能无法确认绑定，此时仍可手动选择目录中的明确模型。
 4. 自动识别不改写这些文件。用户选择 Magpie 后，每次 CLI 请求会建立独立的临时配置。代理通道不导入 CLI 原有的账号凭据。网关仍需要用户拥有相应的上游授权。代理只是连接方式，本机账号登录状态独立显示。
-5. 发送前再核对网关地址和目录。自动生成的绑定通道还会重查当前绑定。已显式添加、手工固定的模型不会追随自动路由变化。若模型下架或地址更换，则暂停该通道，保留历史。请重新检测并在新会话里选择可用通道。
+5. 发送前再核对网关地址和目录。旧版保留的绑定通道还会重查当前绑定。已显式添加、手工固定的模型不会追随自动路由变化。若模型下架或地址更换，则暂停该通道，保留历史。请重新检测并在新会话里选择可用通道。
 6. 本机网关需要认证时，可以通过“自定义 API”显式添加带密钥的服务。应用不会从 Magpie 或其他 Agent 的账号文件自动提取密钥。选择第三方网关前请确认协议与服务条款。
 
 ### 自定义 API
@@ -101,9 +115,59 @@
 - **DeepSeek 与 GLM**　在 WorkBuddy 的 Magpie 页选择 `workbuddy/deepseek-v4.1-flash`，ZCode 选择 `workbuddy/glm-5.3-flash`。新建协作后，让 WorkBuddy 起草、ZCode 审查、WorkBuddy 定稿。若偏好 DeepSeek 原生 Agent，可把起草席换成 DSH，保留同一个完整模型 ID。
 - **Codex 与反重力**　在 Codex 的本机配置页批量选择可用的 Astra 和 Sol，在 Antigravity 页选择已绑定的 Gemini 通道。将 Codex 的 Sol 放在起草席，将 Gemini 放在审查席。实测目录提供 Hydrogen。Neon、Helium 的可用性取决于当前授权，程序不会把 Hydrogen 重命名成其他模型。
 
+## 清理默认项与不用的模型
+
+在「执行通道」选择一个客户端，或选择「API 直连」。在[已在模型池](docs/agentschat/screenshots/agent-remove.png)点 **删除**，或在「单独对话 → 选择」点相应通道的垃圾桶。可先查看确认框里的通道、影响项目数和凭据处理方式。只想从左侧快捷列表取消固定时，点图钉即可。
+
+- 删除本机默认项或自动发现的本机型号后，程序会记住这个选择。重新检测、重启、Magpie 更换端口均不会让它再次出现。未加入常用池的本机型号也能在「目录中可直接选择」删除。供应商原始目录仍可用于手动添加。
+- 删除按客户端、接入方式和具体型号区分。同一模型经其他客户端或接口接入时单独保留。删除自定义通道会移除配置和对应的系统密钥。凭据库拒绝操作则回滚本次变更。不会注销账号、删除上游模型或卸载 CLI。
+- 这会同时清掉常用项、项目成员及指向它的阶段绑定。主控被删除时由第一位剩余成员接任。若没有成员，请先添加。项目正在使用该通道时需先停止或完成任务。旧对话和已结束任务仍可查看。
+- **重新启用**时，点原客户端或「API 直连」下方的「已删除 · 可恢复」。仅当前能发现的通道会显示在这里。手动添加的通道可再次选择模型或重新填写接口。恢复后请自行设置图钉、显示名和项目分工。
+
 ## 安装与维护
 
-本机已有 Codex、Antigravity、DeepSeek Harness、Claude Code 和 WorkBuddy。为联调新增的 16 个客户端及其依赖安装在 `%LOCALAPPDATA%\AgentsChat\runtimes` 下，独立于项目发布包。没有把这些命令加入系统 PATH。应用可以自动找到上述目录，在终端中直接输入短命令则不一定可用。
+### 在应用内安装
+
+1. 打开 **配置供应商 → 执行通道 → 未安装**，选中目标 Agent。每张[安装卡片](docs/agentschat/screenshots/agent-install.png)列出发布来源、版本、PowerShell 命令及安装说明。已检测到的客户端保持原样。
+2. 点 **自动安装**，核对来源和目的目录后确认。应用按需准备依赖，显示下载、解压、安装和验证进度。一次安装一个工具，安装阶段可取消。Windows 上部分文件需要等系统释放后才能移动。
+3. 安装成功后自动复查版本、登录状态和 Magpie 代理。看到「需登录」时可复制本机登录命令，也可核对代理。复检不发送模型对话。若要验证供应商能否真正答复，请点模型旁的「测试」并确认。
+4. 也可点 **复制命令**，读过厂商说明后自行在 PowerShell 运行，再点「重新检测」。npm 手动命令使用全局安装，建议 Node.js 24.24.0。部分厂商的命令直接运行在线脚本，使用前请核对发布域名。厂商脚本安装的最新版本可能与表中的固定版本不同。
+
+自动安装适用于 Windows x64。安装器只接收客户端 ID，由桌面后端读取随程序编译的安装清单。它不会执行输入框、聊天消息或模型返回的命令。安装会联网，第三方软件包可能执行安装脚本。独立下载的压缩包和可执行文件会匹配固定校验值，npm、pnpm 与 Python 依赖由各自的包管理器处理。网络或校验失败时，可重试或按上游指引安装。
+
+安装位置为当前用户的 `%LOCALAPPDATA%\AgentsChat\runtimes\managed\<客户端 ID>`，不修改系统 PATH。安装器先在临时目录运行 `--version`，通过后才移到目标目录。已存在的目录不会被覆盖。按需下载的 [Node.js 24.24.0](https://nodejs.org/dist/v24.24.0/) 和 Python 环境可复用，取消某个客户端安装后，共享运行时可能保留。安装完成后在「本机配置」可复制完整启动路径。不要把该目录中的程序或个人凭据打进发布包。
+
+### 0.5.2 自动安装清单
+
+| 工具与来源 | 固定版本或提交 | 安装方式 |
+|---|---|---|
+| [Codex](https://github.com/openai/codex) | `0.180.0` | npm 包 `@openai/codex` |
+| [Antigravity](https://antigravity.google/docs/getting-started/?platform=windows) | `1.6.4` | Windows x64 可执行文件，校验 SHA-512 |
+| [ZCode](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/01-quickstart.md) | `82a618d4` | GitHub 源码包，固定提交，pnpm 10.33.2 编译 |
+| [WorkBuddy](https://www.codebuddy.cn/docs/cli/installation) | `2.191.6` | npm 包 `@tencent-ai/codebuddy-code` |
+| [DSH](https://github.com/deepseek-ai/deepseek-harness) | `0.3.0-rc.4` | npm 包 `@deepseek-ai/dsh` |
+| [Claude Code](https://code.claude.com/docs/en/setup) | `2.1.358` | npm 包 `@anthropic-ai/claude-code` |
+| [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started) | `2.11.0` | npm 包 `@moonshot-ai/kimi-code` |
+| [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) | `0.9.2` | npm 包 `@minimax-ai/code` |
+| [Qwen Code](https://github.com/QwenLM/qwen-code) | `0.31.1` | npm 包 `@qwen-code/qwen-code` |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `0.74.1` | npm 包 `@google/gemini-cli` |
+| [Grok Build](https://github.com/xai-org/grok-build/blob/main/README.md) | `1.0.116` | npm 包 `@xai-official/grok` |
+| [TRAE CLI](https://docs.trae.cn/cli_get-started-with-trae-cli) | `0.226.0` | Windows x64 压缩包，保留运行资源 |
+| [Mistral Vibe](https://github.com/mistralai/mistral-vibe) | `3.2.9` | uv 0.14.0、Python 3.14 和 PyPI 的 `mistral-vibe` |
+| [OpenCode](https://github.com/anomalyco/opencode) | `1.19.6` | npm 包 `opencode-ai` |
+| [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/README.md) | `1.11.0` | npm 包 `@earendil-works/pi-coding-agent` |
+| [GitHub Copilot](https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli) | `1.0.129` | npm 包 `@github/copilot` |
+| [Qoder CLI](https://docs.qoder.com/cli/installation) | `1.2.5` | npm 包 `@qoder-ai/qodercli` |
+| [百度 Zulu](https://developer.baidu.com/article/detail.html?id=3554280) | `1.8.4` | npm 包 `@comate/zulu` |
+| [Cursor Agent](https://cursor.com/docs/cli/installation) | `2026.12.23-045d656` | 官方 Windows x64 压缩包及其自带的 Node.js |
+| [Kiro CLI](https://kiro.dev/docs/cli/installation/) | `3.14.0` | 从 Windows MSI 提取 CLI，需 Windows Installer |
+| [Perplexity](https://github.com/perplexityai/perplexity) | `2026.12.23` | 官方 Windows x64 发行包及其随附工具 |
+
+ZCode 编译需要联网获取依赖，建议预留充足的临时空间并安装 Git。自动安装保留仓库根目录的 `LICENSE`、`NOTICE.md` 和构建产物的 `THIRD-PARTY-NOTICES.md`。WorkBuddy 入口优先使用已发现的客户端，可按需安装独立 CodeBuddy Code。OpenCode 使用当前适配器支持的 1.x 版本。
+
+### 已有安装与迁移
+
+早期联调环境已安装 Codex、Antigravity、DeepSeek Harness、Claude Code 和 WorkBuddy。为联调新增的 16 个客户端及其依赖安装在 `%LOCALAPPDATA%\AgentsChat\runtimes` 下，独立于项目发布包。没有把这些命令加入系统 PATH。应用可以自动找到上述目录，在终端中直接输入短命令则不一定可用。
 
 | 目录 | 内容 |
 |---|---|

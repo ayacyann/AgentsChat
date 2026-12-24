@@ -1,5 +1,6 @@
 import { chromium } from "playwright";
-import { engineIds, linkedId } from "../src/agents/engines.ts";
+import { engineIds } from "../src/agents/engines.ts";
+import { models } from "../src/agents/workbuddy.ts";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -72,6 +73,20 @@ try {
   console.log("viewport", view.width, view.height);
   await open.click();
   await expectReady();
+  assert.equal(await p.locator(".solo-row").count(), 0);
+  assert.deepEqual(
+    await p.evaluate(() =>
+      JSON.parse(localStorage.getItem("agentschat.routes") || "[]"),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    await p.evaluate(
+      () => JSON.parse(localStorage.getItem("agentschat.rooms.2"))[0].slots,
+    ),
+    {},
+  );
+  console.log("PASS no preselected gateway, chat seats or pins");
   async function expectReady() {
     await panel.locator("button.recheck:enabled").waitFor({ timeout: 60000 });
     console.log(
@@ -143,10 +158,14 @@ try {
   if (bound) {
     assert.equal(
       await panel
-        .locator(".model-choice[data-linked=true][data-inpool=true]")
+        .locator(".model-choice[data-linked=true][data-inpool=false]")
         .count(),
       1,
     );
+    assert.equal(await byName("用代理单聊").count(), 0);
+    await byName("选中代理模型").click();
+    await panel.locator("button.new").click();
+    await byName("用代理单聊").waitFor();
     assert(await byName("用代理单聊").isEnabled());
     await panel.locator(".channel-detail").evaluate((n) => (n.scrollTop = 0));
     await panel.screenshot({ path: root + "agent-google.png" });
@@ -166,7 +185,7 @@ try {
       await panel.screenshot({ path: root + "agent-verified.png" });
       console.log("Verified proxy test in configuration panel");
     }
-    console.log("Proxy model automatically linked", bound);
+    console.log("Detected binding manually added", bound);
   } else if (gemini) {
     await panel.getByLabel("选择 " + gemini, { exact: true }).check();
     await panel.screenshot({ path: root + "agent-google.png" });
@@ -174,9 +193,29 @@ try {
     await panel.getByText("已加入 1 个模型", { exact: false }).waitFor();
     console.log("Added Antigravity", gemini);
   } else if (google) throw Error("Magpie has no Gemini model");
-  await byName("WorkBuddy").click();
-  await panel.locator(".channel-detail").evaluate((n) => (n.scrollTop = 0));
-  await panel.screenshot({ path: root + "agent-workbuddy.png" });
+  if (!google) {
+    for (const [client, model] of [
+      ["WorkBuddy", models[0]],
+      ["ZCode", models[1]],
+    ]) {
+      await byName(client).click();
+      await byName("Magpie").click();
+      assert.equal(
+        await panel.locator(".model-choice[data-inpool=true]").count(),
+        0,
+      );
+      await panel.getByLabel("选择 " + model, { exact: true }).check();
+      await panel.locator("button.new").click();
+      await panel.locator(".model-choice[data-inpool=true]").waitFor();
+      if (client === "WorkBuddy") {
+        await panel.locator(".channel-detail").evaluate((n) => {
+          n.scrollTop = 0;
+        });
+        await panel.screenshot({ path: root + "agent-workbuddy.png" });
+      }
+    }
+    console.log("Added WorkBuddy/DeepSeek and ZCode/GLM manually");
+  }
   await byName("保存并关闭").click();
   if (view.width < 1080) await p.getByLabel("切换模型池").click();
   const seats = p.locator("aside .card select");
@@ -185,12 +224,12 @@ try {
   );
   const leader = google
     ? saved.find((m) => m.model === s)?.id
-    : "quick-workbuddy-deepseek";
+    : saved.find((m) => m.engine === "workbuddy" && m.model === models[0])?.id;
   const critic = google
-    ? bound
-      ? linkedId("antigravity", bound, snapshot.base)
-      : saved.find((m) => m.engine === "antigravity")?.id
-    : "quick-zcode-glm";
+    ? saved.find(
+        (m) => m.engine === "antigravity" && m.model === (bound || gemini),
+      )?.id
+    : saved.find((m) => m.engine === "zcode" && m.model === models[1])?.id;
   assert.ok(leader && critic);
   await seats.first().selectOption(leader);
   await seats.nth(1).selectOption(critic);

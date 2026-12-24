@@ -1,0 +1,239 @@
+//! No model-selected commands. External tests run only after the user has
+//! inspected the current proposal and approved the selected test recipe.
+use super::{
+    types::*,
+    workspace::{self, Workspace},
+};
+use crate::agents::process;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
+
+pub fn command_label(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "static" => "静态检查 · 文本、JSON、冲突标记与 PPTX 结构",
+        "node" => "node --permission --allow-fs-read=<副本> --test --test-isolation=none",
+        "python" => "python -I -B -m unittest discover -v",
+        "npm" => "npm --offline --ignore-scripts test",
+        "cargo" => "cargo test --offline",
+        _ => return None,
+    })
+}
+pub struct Material {
+    snapshot: Option<tempfile::TempDir>,
+    pub static_result: Res<String>,
+    total: usize,
+}
+fn validate(w: &Workspace) -> Res<String> {
+    for a in w.changes.values() {
+        let text = a.text();
+        if text
+            .lines()
+            .any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> "))
+        {
+            return Err(format!("{} 存在未解决的合并冲突", a.path));
+        }
+        if a.path.to_lowercase().ends_with(".json") {
+            serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+                .map_err(|e| {
+                    format!(
+                        "{} JSON 解析失败 · 第 {} 行第 {} 列",
+                        a.path,
+                        e.line(),
+                        e.column()
+                    )
+                })?;
+        }
+        if a.description.is_some() {
+            super::slides::verify(&a.bytes)?
+        }
+    }
+    Ok(format!(
+        "已检查 {} 个候选文件。仅检查静态结构，未执行项目代码。",
+        w.changes.len()
+    ))
+}
+pub fn material(spec: &Spec, w: &Workspace, stop: &AtomicBool) -> Res<Material> {
+    let mut result = Material {
+        snapshot: None,
+        static_result: validate(w),
+        total: 0,
+    };
+    if spec.test == "static" || result.static_result.is_err() {
+        return Ok(result);
+    }
+    if spec.permission != Access::Full {
+        return Err("缺少项目测试授权".into());
+    }
+    if w.index.limited {
+        return Err("文件数量过多，无法完整制作测试副本，请选择更小的项目目录。".into());
+    }
+    let dir = process::workspace()?;
+    let root = dir.path().join("task");
+    let mut size = 0;
+    let mut copy = |p: &str, data: &[u8]| -> Res<()> {
+        if stop.load(Ordering::Acquire) {
+            return Err("测试已取消".into());
+        }
+        size += data.len();
+        if size > 64 * 1024 * 1024 {
+            return Err("允许测试的源文件超出 64 MiB，请选择子目录。".into());
+        }
+        let file = root.join(workspace::relative(p)?);
+        fs::create_dir_all(file.parent().ok_or("无效测试路径")?).map_err(|_| "创建测试目录失败")?;
+        fs::write(&file, data).map_err(|_| format!("测试副本写入失败 · {p}"))?;
+        result.total += 1;
+        Ok(())
+    };
+    for path in w.index.files.values() {
+        if w.changes.contains_key(path) {
+            continue;
+        }
+        if let Some(bytes) = w.base.get(path).and_then(Option::as_deref) {
+            copy(path, bytes)?;
+        } else if let Ok(Some(data)) = workspace::original(&w.root, path) {
+            copy(path, &data)?
+        }
+    }
+    for a in w.changes.values() {
+        copy(&a.path, &a.bytes)?
+    }
+    result.snapshot = Some(dir);
+    Ok(result)
+}
+fn program(name: &str) -> Res<PathBuf> {
+    let path = which::which(name).map_err(|_| format!("未在系统 PATH 找到 {name}"))?;
+    let path = fs::canonicalize(path).map_err(|_| "测试工具不可用")?;
+    #[cfg(windows)]
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Err("测试工具必须是可执行文件".into());
+    }
+    Ok(path)
+}
+fn execute(case: &str, proof: Material, stop: &AtomicBool) -> Res<String> {
+    let preflight = proof.static_result?;
+    let Some(dir) = proof.snapshot else {
+        return Ok(preflight);
+    };
+    let root = dir.path().join("task");
+    let exe = program(match case {
+        "node" | "npm" => "node",
+        "python" => "python",
+        "cargo" => "cargo",
+        _ => return Err("未知测试方式".into()),
+    })?;
+    let prg = process::Program {
+        entry: exe,
+        host: None,
+    };
+    let mut cmd = prg.command(&root);
+    cmd.env_clear();
+    for k in [
+        "SystemRoot",
+        "WINDIR",
+        "SystemDrive",
+        "PATH",
+        "PATHEXT",
+        "ComSpec",
+        "LANG",
+        "ProgramFiles",
+        "PROCESSOR_ARCHITECTURE",
+    ] {
+        if let Some(value) = std::env::var_os(k) {
+            cmd.env(k, value);
+        }
+    }
+    process::isolated(&mut cmd, dir.path())?;
+    cmd.env("NO_COLOR", "1")
+        .env("CI", "true")
+        .env("PYTHONUTF8", "1")
+        .env("CARGO_NET_OFFLINE", "true");
+    match case {
+        "node" => {
+            cmd.arg("--permission")
+                .arg(format!("--allow-fs-read={}", root.display()))
+                .args(["--test", "--test-isolation=none"]);
+        }
+        "python" => {
+            cmd.args(["-I", "-B", "-m", "unittest", "discover", "-v"]);
+        }
+        "cargo" => {
+            let profile = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+            for (key, folder) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+                let home = std::env::var_os(key)
+                    .map(PathBuf::from)
+                    .or_else(|| profile.as_ref().map(|p| PathBuf::from(p).join(folder)));
+                if let Some(v) = home.filter(|p| p.is_dir()) {
+                    cmd.env(key, v);
+                }
+            }
+            cmd.args(["test", "--offline"]);
+        }
+        "npm" => {
+            let npm = prg
+                .entry
+                .parent()
+                .ok_or("未找到 npm")?
+                .join("node_modules/npm/bin/npm-cli.js");
+            if !npm.is_file() {
+                return Err("Node 旁未找到 npm-cli.js".into());
+            }
+            // Node cannot reliably resolve its JS entry through a verbatim
+            // Windows path (\\?\D:\...). Only strip this prefix after validating the file.
+            cmd.arg(workspace::display_root(&npm))
+                .args(["--offline", "--ignore-scripts", "test"]);
+        }
+        _ => return Err("未知检查方式".into()),
+    }
+    let out = process::run_cancellable(&mut cmd, dir.path(), None, 120, stop)?;
+    let output = format!("{}\n{}", out.out, out.err)
+        .replace(dir.path().to_string_lossy().as_ref(), "<临时目录>");
+    let no_tests = (case == "node"
+        && output
+            .lines()
+            .any(|s| s.ends_with("tests 0") || s.ends_with("pass 0")))
+        || (case == "python" && output.contains("Ran 0 tests"))
+        || (case == "cargo"
+            && output.contains("running 0 tests")
+            && !output
+                .lines()
+                .any(|s| s.starts_with("test result: ok.") && !s.contains(" 0 passed;")));
+    let text = format!(
+        "测试副本含 {} 份文件。{}\n{}",
+        proof.total,
+        if no_tests {
+            "没有实际通过的测试"
+        } else if out.success {
+            "进程退出码为 0"
+        } else {
+            "测试进程失败"
+        },
+        workspace::redact(&output, 3600)
+    );
+    if out.success && !no_tests {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<AtomicBool>) -> Proof {
+    let start = Instant::now();
+    let res = execute(case, m, &stop);
+    Proof {
+        stage,
+        attempt,
+        command: command_label(case).unwrap_or("未知检查").into(),
+        ok: res.is_ok(),
+        text: res.unwrap_or_else(|e| e),
+        elapsed: start.elapsed().as_millis() as u64,
+    }
+}

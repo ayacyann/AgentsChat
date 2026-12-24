@@ -7,6 +7,14 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
+  build: {
+    rollupOptions: {
+      output: {
+        // Keep the markdown parser stable across changes to the project UI.
+        manualChunks: { markdown: ["react-markdown", "remark-gfm"] },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

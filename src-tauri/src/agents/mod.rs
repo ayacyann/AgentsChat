@@ -1,7 +1,8 @@
 mod config;
 pub mod discovery;
 mod grok;
-mod process;
+pub mod install;
+pub(crate) mod process;
 pub mod proxy;
 mod response;
 
@@ -60,7 +61,12 @@ fn model_arg(cmd: &mut Command, model: &str) {
 const TEXT:&str="请按顺序阅读以下文本对话，只回答最后一轮的请求。不得使用工具、访问文件、运行命令、联网或委派。";
 const Z_DENY:&str="Read Write Edit MultiEdit NotebookEdit Bash PowerShell Glob Grep WebSearch WebFetch Task Agent ExitPlanMode EnterPlanMode AskUserQuestion Skill TaskStop TodoRead TodoWrite ListSessions ReadSession CreateSession ForkSession SendToSession WaitSessions InterruptSession RenameSession ListModels";
 
-pub fn launch(route: Route, messages: Vec<Message>, secret: String) -> Result<String, String> {
+pub fn launch(
+    route: Route,
+    messages: Vec<Message>,
+    secret: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
     let engine = route.engine.as_str();
     let prog = discovery::resolve(engine).ok_or("未检测到对应客户端，请安装后重新检测。")?;
     let workspace = process::workspace()?;
@@ -389,7 +395,7 @@ pub fn launch(route: Route, messages: Vec<Message>, secret: String) -> Result<St
         }
         _ => return Err("未知客户端".into()),
     }
-    let result = process::run(&mut cmd, root, input, 170)?;
+    let result = process::run_cancellable(&mut cmd, root, input, 170, &stop)?;
     if let Some(bridge) = guard.as_ref() {
         bridge.finish()?
     }

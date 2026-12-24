@@ -8,12 +8,26 @@ try {
   $hash=(Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash
   if ((Get-Content -Raw -LiteralPath release/SHA256.txt).Trim() -ne "$hash  AgentsChat.exe"){throw 'Build artifact changed after hashing'}
   & (Join-Path $PSScriptRoot 'copy-agentschat-docs.ps1')
-  $files=@('AgentsChat.exe','LICENSE','THIRD_PARTY_NOTICES.md','NOTICE.md','VALIDATION.md','ASSET_LICENSES.md','README.md','README.upstream.md','UPSTREAM.md','AGENT_GUIDE.md','SHA256.txt')
-  foreach($name in 'agent-catalog','agent-google','agent-verified','agent-workbuddy','agent-pair-google','agent-pair','gpt-reference','families','preview','portraits-large','portraits-art'){
+  $files=@('AgentsChat.exe','AgentsChat.ico','AgentsChat.png','LICENSE','THIRD_PARTY_NOTICES.md','NOTICE.md','VALIDATION.md','ASSET_LICENSES.md','README.md','README.upstream.md','UPSTREAM.md','AGENT_GUIDE.md','PROJECT_GUIDE.md','skills/agentschat-planner/SKILL.md','SHA256.txt')
+  # Confirm the Windows build contains every supplied ICO payload, even on incremental builds.
+  $ico=[IO.File]::ReadAllBytes((Join-Path $release 'AgentsChat.ico'))
+  $count=[BitConverter]::ToUInt16($ico,4)
+  if([BitConverter]::ToUInt32($ico,0) -ne 65536 -or $count -lt 1){throw 'Invalid application icon'}
+  $encoding=[Text.Encoding]::GetEncoding(28591)
+  $image=$encoding.GetString([IO.File]::ReadAllBytes($app.FullName))
+  foreach($i in 0..($count-1)){
+    $entry=6+16*$i
+    $length=[BitConverter]::ToUInt32($ico,($entry+8))
+    $offset=[BitConverter]::ToUInt32($ico,($entry+12))
+    if(!$length -or !$image.Contains($encoding.GetString($ico,$offset,$length))){throw "EXE missing icon entry $i. Rebuild the desktop application."}
+  }
+  $image=$null
+  foreach($item in 'addition.md','scaling.md','arithmetic.test.mjs'){$files+='examples/parallel-math/'+$item}
+  foreach($name in 'project-overview','project-permissions','project-board','project-theme','project-light','project-editor','project-solo','project-native','project-members','project-channels','project-sorted','project-ordered','agent-install','agent-remove','agent-avatars','agent-empty','agent-catalog','agent-google','agent-verified','agent-workbuddy','agent-pair-google','agent-pair','gpt-reference','families','preview','portraits-large','portraits-art'){
     if(Test-Path -LiteralPath "release/$name.png"){$files+="$name.png"}
   }
   $files+=Get-ChildItem -LiteralPath release/THIRD_PARTY_NOTICES -File | Where-Object {$_.Name -match 'LICENSE|^provider-quota\.md$'} | ForEach-Object {'THIRD_PARTY_NOTICES/'+$_.Name}
-  foreach($name in 'README.md','AGENT_GUIDE.md','NOTICE.md','VALIDATION.md','ASSET_LICENSES.md','THIRD_PARTY_NOTICES.md'){
+  foreach($name in 'README.md','AGENT_GUIDE.md','PROJECT_GUIDE.md','NOTICE.md','VALIDATION.md','ASSET_LICENSES.md','THIRD_PARTY_NOTICES.md'){
     $body=Get-Content -LiteralPath (Join-Path $release $name) -Raw
     foreach($link in [regex]::Matches($body,'\]\(((?!https?://|#)[^)]+)\)')){
       if($link.Groups[1].Value -notin $files){throw "Missing file in $name - $($link.Groups[1].Value)"}

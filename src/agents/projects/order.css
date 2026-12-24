@@ -1,0 +1,166 @@
+/* Shared pointer/keyboard order control. CSS custom properties are local
+   to the row so that the preview never mutates the persisted member list. */
+.shell .order-grip {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  width: 28px;
+  height: 42px;
+  gap: 1px;
+  padding: 0;
+  color: var(--hint);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  border-radius: 8px;
+  font:
+    600 11px/1.2 "Segoe UI",
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.order-grip::after {
+  content: attr(data-position);
+}
+.shell .order-grip:disabled {
+  cursor: default;
+}
+.shell .order-grip:not(:disabled):is(:hover, :focus-visible),
+.shell .dragged .order-grip {
+  background: var(--tint);
+  color: var(--accent);
+}
+.order-grip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+[data-order-list] {
+  isolation: isolate;
+  min-width: 0;
+}
+[data-order-list].sorting {
+  user-select: none;
+  overflow-anchor: none;
+}
+.sorting [data-order-item] {
+  transform: translateY(var(--order-shift, 0));
+  position: relative;
+  transition: transform 135ms ease;
+}
+.shell .sorting [data-order-item].dragged {
+  z-index: 2;
+  background: var(--raised);
+  box-shadow:
+    0 8px 23px #1410102b,
+    0 0 0 2px var(--accent);
+  transition: none;
+  cursor: grabbing;
+}
+.shell .dragged .order-grip {
+  cursor: grabbing;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sorting [data-order-item] {
+    transition: none;
+  }
+}
+.sheet-content:has(.member-stack) {
+  scroll-padding-top: 82px;
+}
+.member-stack,
+.seat-stack {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.shell .member-stack .participant {
+  margin: 0;
+}
+.member-stack .nudge {
+  display: flex;
+  gap: 1px;
+}
+.shell .nudge button {
+  width: 26px;
+  height: 28px;
+  padding: 3px;
+  color: var(--hint);
+  border-radius: 7px;
+}
+.shell .nudge button:not(:disabled):hover {
+  color: var(--accent);
+}
+.member-stack .participant .member-details:has(input[list]) {
+  grid-template-columns: minmax(0, 1fr) minmax(110px, 0.48fr) 74px 110px;
+}
+.member-stack .participant .member-details > * {
+  min-width: 0;
+}
+.project-aside .project-seat:has(.order-grip) {
+  padding: 12px;
+}
+.project-aside .project-seat:has(.order-grip) > .inline:first-child {
+  gap: 8px;
+}
+.project-aside .project-seat .portrait + .flex-text {
+  margin-left: 4px;
+}
+.project-aside .order-grip {
+  width: 20px;
+  margin-left: -4px;
+  margin-right: -2px;
+}
+.project-aside .project-seat .seat-note {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.project-aside .project-seat .seat-note:has(.group-tag) {
+  display: block;
+}
+.project-aside .seat-access {
+  flex: none;
+  min-width: 0;
+  align-self: center;
+  text-align: right;
+}
+.project-aside .seat-access select {
+  width: 85px;
+  margin: 0;
+  padding: 4px 5px;
+  border: 1px solid var(--line2);
+  font-size: 12px;
+  color: var(--text);
+  background-color: var(--control);
+  cursor: pointer;
+  border-radius: 8px;
+  line-height: 1.5;
+}
+.project-aside .seat-access select:hover {
+  border-color: var(--accent);
+}
+.project-aside .seat-access small {
+  font-size: 10.5px;
+  color: var(--hint);
+  margin: 3px 3px 0;
+}
+.project-aside .group-tag {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+  color: var(--accent);
+  background: var(--tint);
+  padding: 1px 5px;
+  border-radius: 5px;
+  margin-right: 5px;
+}
+@media (max-width: 920px) {
+  .member-stack .participant .member-details:has(input[list]) {
+    grid-template-columns: minmax(0, 1fr) 126px 68px 98px;
+    gap: 7px;
+  }
+}

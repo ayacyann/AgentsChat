@@ -5,7 +5,6 @@ import {
   ArrowUp,
   ArrowsClockwise,
   Plus,
-  ChatsCircle,
   UsersThree,
   Trash,
   CheckCircle,
@@ -16,25 +15,14 @@ import {
   SidebarSimple,
 } from "@phosphor-icons/react";
 import { MarkdownBody } from "../components/MarkdownBody";
-import {
-  models,
-  parseReply,
-  validate,
-  type Model,
-  type Transport,
-  type Reply,
-  type Message,
-} from "./workbuddy.ts";
+import { validate, type Model, type Message } from "./workbuddy.ts";
 import { Routes, through } from "./Routes";
 import {
   type Preferences,
   type Route,
-  type Slots,
   type Engine,
   clientIds,
-  defaults,
-  preset,
-  builtin,
+  isMagpie,
   labels,
   quickRoutes,
   defaultTitle,
@@ -44,10 +32,66 @@ import {
 import { useInventory } from "./inventory";
 import { runTeam, lenses } from "./team";
 import "./room.css";
+import {
+  FolderPlus,
+  Palette,
+  Sparkle,
+  FolderOpen,
+} from "@phosphor-icons/react";
+import { FolderList, FolderPicker } from "./projects/Folders";
+import { Workspace, FlowIcon } from "./projects/Workspace";
+import {
+  ThemePicker,
+  ModeSwitch,
+  loadTheme,
+  usePalette,
+  mark,
+} from "./projects/Theme";
+import {
+  type Project,
+  type Job,
+  type Flow,
+  type View,
+  initialConfig,
+  projectRoutes,
+  withoutMember,
+  readStorage,
+  presets,
+  ended,
+} from "./projects/schema";
+import "./projects/project.css";
+import "./projects/order.css";
 
-const [deep, glm] = models;
+import {
+  seats,
+  fresh,
+  restoreThread,
+  retainSavedMagpie,
+  webOptions,
+  type Seat,
+  type Row,
+  type Thread,
+  type Slots,
+} from "./sessions";
+const [firstSeat, secondSeat] = seats;
 
 import { Portrait } from "./Portrait";
+import { SoloShortcuts } from "./SoloShortcuts";
+import appIcon from "../../src-tauri/agentschat-icons/128x128.png";
+import "./picker.css";
+import {
+  discoveryKey,
+  exclusions,
+  exclusionStorage,
+  includeInDiscovery,
+  removeFromDiscovery,
+  matchesRemoval,
+  writeProfile,
+  nameStorage,
+  pinStorage,
+  routeStorage,
+} from "./pool";
+import "./provider.css";
 
 const native = isTauri();
 async function api(path: string, input?: unknown) {
@@ -67,44 +111,11 @@ async function api(path: string, input?: unknown) {
   if (!r.ok) throw Error(data.error || "网关错误");
   return data;
 }
-const send: Transport = async (body) => {
-  validate(body);
-  if (!native) return api("chat", body);
-  const start = Date.now();
-  return parseReply(
-    await invoke("workbuddy_chat", { ...body }),
-    body.model,
-    Date.now() - start,
-  );
-};
-type Row = {
-  text: string;
-  extra?: Route;
-  model?: Model;
-  stage?: string;
-  elapsed?: number;
-  usage?: number;
-};
-type Thread = {
-  extra?: Route[];
-  id: string;
-  mode: Model | "team";
-  slots: Slots;
-  rows: Row[];
-  lead: Model;
-};
-const fresh = (mode: Thread["mode"] = "team", lead: Model = deep): Thread => ({
-  id: crypto.randomUUID(),
-  mode,
-  lead,
-  slots: { ...defaults },
-  rows: [],
-});
 const storage = "agentschat.rooms.2";
 function initial(): Thread[] {
   try {
     const data = JSON.parse(localStorage.getItem(storage) || "[]");
-    if (Array.isArray(data) && data.length) return data;
+    if (Array.isArray(data) && data.length) return data.map(restoreThread);
   } catch {}
   return [fresh()];
 }
@@ -120,44 +131,76 @@ function App() {
   const title = (r: Route) =>
     withPref(r).displayName?.trim() || defaultTitle(r);
 
-  const [custom, setCustom] = useState<Route[]>(() =>
-    JSON.parse(localStorage.getItem("agentschat.routes") || "[]"),
+  const [projects, setProjects] = useState<Project[]>(() =>
+    readStorage("agentschat.projects.1", []),
   );
+  const [excluded, setExcluded] = useState(exclusions);
+  const [custom, setCustom] = useState<Route[]>(() => {
+    const stored = readStorage<Route[]>(routeStorage, []);
+    if (!native) return [];
+    const pins = readStorage<Route[]>(pinStorage, []);
+    return retainSavedMagpie(
+      stored,
+      [
+        ...(Array.isArray(pins) ? pins : []),
+        ...projects.flatMap((p) => p.config.members.map((m) => m.route)),
+        ...threads
+          .filter((t) => !t.job && !t.rows.length && !t.projectId)
+          .flatMap((t) => [...Object.values(t.slots), ...(t.extra || [])]),
+      ],
+      (r) => excluded.includes(discoveryKey(r)),
+    );
+  });
+  const [pinRevision, reloadPins] = useState(0);
   const inventory = useInventory(native, () => api("models"), custom);
   const { reports, checking, detected, proxy, refresh, routeIssue, markLogin } =
     inventory;
   const [dialog, show] = useState<Engine | null>(null);
-  const options = native
-    ? [...quickRoutes(reports, proxy, custom), ...custom]
-    : preset;
-  function resolveSeat(r: Route) {
-    if (
-      !rows.length &&
-      native &&
-      [
-        "magpie-0",
-        "magpie-1",
-        "dsh-flash",
-        "quick-workbuddy-glm",
-        "quick-workbuddy-deepseek",
-        "quick-zcode-glm",
-      ].includes(r.id)
-    ) {
-      return withPref(
-        options.find((item) => item.id === r.id && item.model === r.model) ?? r,
-      );
-    }
-    return withPref(r);
+  const hidden = new Set(excluded);
+  const visible = (r: Route) => !hidden.has(discoveryKey(r));
+  const knownRoutes = native
+    ? [
+        ...quickRoutes(reports).filter(
+          (r) => !custom.some((c) => sameConnection(c, r)),
+        ),
+        ...custom,
+      ]
+    : webOptions(proxy);
+  const options = knownRoutes.filter(visible);
+  const catalog = native ? projectRoutes(knownRoutes, reports) : knownRoutes;
+  const projectOptions = catalog.filter(visible).map(withPref);
+  const slots: Slots = {};
+  for (const seat of seats) {
+    const entry = thread.slots[seat];
+    if (entry) slots[seat] = withPref(entry);
   }
-  const slots: Slots = {
-    [deep]: resolveSeat(thread.slots[deep]),
-    [glm]: resolveSeat(thread.slots[glm]),
-  } as Slots;
-  const name = (m: Model) => title(slots[m]);
-  const describe = (m: Model) => describeRoute(slots[m]);
-  const inPool = (r: Route) =>
-    options.some((o) => o.id === r.id && sameConnection(o, r));
+  const inPool = (r?: Route) =>
+    !!r && projectOptions.some((o) => o.id === r.id && sameConnection(o, r));
+  const emptySeat = (seat: Seat) => {
+    const route = slots[seat];
+    return (
+      !route ||
+      (!rows.length && !inPool(route) && (!checking || !visible(route)))
+    );
+  };
+  const name = (seat: Seat) =>
+    emptySeat(seat) ? "选择模型" : title(slots[seat]!);
+  const describe = (seat: Seat) =>
+    emptySeat(seat) ? "请选择可用通道" : describeRoute(slots[seat]!);
   function reason(r: Route) {
+    if (!visible(r)) return "已从模型池删除";
+    // A completed conversation keeps its original target, even if it was
+    // selected from an older catalog. Never add it to a new user's choices.
+    if (
+      native &&
+      rows.length &&
+      isMagpie(r) &&
+      r.auth === "none" &&
+      [...Object.values(thread.slots), ...extra].some(
+        (old) => old.id === r.id && sameConnection(old, r),
+      )
+    )
+      return routeIssue(r);
     if (!inPool(r))
       return (
         routeIssue(r) ||
@@ -168,9 +211,13 @@ function App() {
     return routeIssue(r);
   }
   const routeReady = (r: Route) => !reason(r);
-  const isReady = (m: Model) => routeReady(slots[m]);
   const deliver = (r: Route, messages: Message[], signal?: AbortSignal) => {
-    if (builtin(r)) return send({ messages, model: r.model as Model }, signal);
+    if (!native) {
+      const request = { messages, model: r.model as Model };
+      validate(request);
+      return api("chat", request);
+    }
+    if (signal?.aborted) throw new Error("已取消本轮对话");
     return through(r, messages).catch((err) => {
       if (r.auth === "client" && /要求登录|请重新登录/.test(String(err)))
         markLogin(r.engine);
@@ -178,7 +225,7 @@ function App() {
     });
   };
   const team = mode === "team";
-  const reviewer = lead === deep ? glm : deep;
+  const reviewer = lead === firstSeat ? secondSeat : firstSeat;
 
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("");
@@ -195,15 +242,143 @@ function App() {
   const [unsaved, setUnsaved] = useState(false);
   const abort = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
-  const busy = !!status || !!testing;
-  const participating = team
-    ? [slots[lead], slots[reviewer], ...extra]
-    : [slots[mode]];
+  const emptySelect = useRef<HTMLSelectElement>(null);
+  const [templates, setTemplates] = useState<Flow[]>(() =>
+    readStorage("agentschat.workflows.1", []),
+  );
+  const [theme, setTheme] = useState(loadTheme);
+  useEffect(() => {
+    if (!native) return;
+    // Keep the native title bar in sync. Passing null restores OS control.
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().setTheme(
+          theme.mode === "system" ? null : theme.mode,
+        ),
+      )
+      .catch(() => {
+        /* The in-app palette also works in a web preview. */
+      });
+  }, [theme.mode]);
+  const [colors, paint] = useState(false);
+  const [picker, pick] = useState<string | null>(null);
+  const [starting, lock] = useState(false);
+  const project = projects.find((p) => p.id === thread.projectId);
+  const projectMembers = thread.job?.spec ?? project?.config;
+  const focusRoute = projectMembers
+    ? projectMembers.members[projectMembers.main - 1]?.route
+    : slots[team ? lead : mode];
+  const appearance = usePalette(theme, focusRoute);
+  const busy = !!status || !!testing || starting;
+  const required = team ? [lead, reviewer] : [mode];
+  const total = required.length + (team ? extra.length : 0);
+  const participating = [
+    ...required.map((seat) => slots[seat]),
+    ...(team ? extra : []),
+  ].filter((r): r is Route => !!r);
+  const incomplete = required.some(emptySeat);
   const identical =
     new Set(participating.map((r) => r.id)).size !== participating.length;
-  const ready = team
-    ? !identical && participating.every(routeReady)
-    : isReady(mode);
+  const ready = !incomplete && !identical && participating.every(routeReady);
+  function updatePool(routes: Route[], added: Route[]) {
+    const keys = includeInDiscovery(excluded, added);
+    writeProfile({ [routeStorage]: routes, [exclusionStorage]: keys });
+    setCustom(routes);
+    setExcluded(keys);
+  }
+  async function deleteRoute(r: Route, label: string) {
+    const matches = (o: Route) => matchesRemoval(o, r);
+    if (
+      threads.some(
+        (t) =>
+          t.job &&
+          !ended(t.job.view) &&
+          t.job.spec.members.some((m) => matches(m.route)),
+      )
+    ) {
+      throw Error("该模型还有进行中的项目任务，请在任务结束或停止后删除。");
+    }
+    const hasKey =
+      custom.some((c) => c.id === r.id) && !["client", "none"].includes(r.auth);
+    const affected = projects.filter((p) =>
+      p.config.members.some((m) => matches(m.route)),
+    );
+    const confirmed = confirm(
+      [
+        "从模型池删除「" + label + "」？",
+        describeRoute(r) +
+          " · " +
+          (r.model === "@default" ? "默认模型" : r.model),
+        "将从常用列表和后续选择中移除。历史对话与已完成任务保留。",
+        affected.length
+          ? "同时移除 " +
+            affected.length +
+            " 个项目中的该成员及其阶段绑定。若为主控，由首位剩余成员接任。"
+          : "",
+        hasKey
+          ? "同时删除此通道保存在 Windows 凭据库的密钥。再次使用需要重新配置。"
+          : discoveryKey(r)
+            ? "不会卸载客户端或修改供应商。默认项可恢复，其他模型可重新添加。"
+            : "不会修改外部供应商配置。",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+    if (!confirmed) return false;
+    const keys = removeFromDiscovery(excluded, r);
+    const routes = custom.filter((c) => !matches(c));
+    const pins = readStorage<Route[] | null>(pinStorage, null);
+    const cleaned = { ...prefs };
+    const removed = new Set([
+      r.id,
+      ...catalog.filter(matches).map((c) => c.id),
+    ]);
+    for (const id of removed) delete cleaned[id];
+    const nextProjects = projects.map((p) => {
+      if (!affected.includes(p)) return p;
+      const config = p.config.members
+        .filter((m) => matches(m.route))
+        .reduce((cfg, m) => withoutMember(cfg, m.route.id), p.config);
+      return { ...p, config };
+    });
+    const rollback = writeProfile({
+      [routeStorage]: routes,
+      [exclusionStorage]: keys,
+      [nameStorage]: cleaned,
+      ...(Array.isArray(pins)
+        ? { [pinStorage]: pins.filter((p) => !matches(p)) }
+        : {}),
+      ...(affected.length ? { "agentschat.projects.1": nextProjects } : {}),
+    });
+    try {
+      if (hasKey) await invoke("route_secret", { route: r, secret: null });
+    } catch (e) {
+      rollback();
+      throw e;
+    }
+    setCustom(routes);
+    setExcluded(keys);
+    save(cleaned);
+    if (affected.length) setProjects(nextProjects);
+    setThreads((prev) =>
+      prev.map((t) => {
+        if (t.rows.length || t.job) return t;
+        const slots = { ...t.slots };
+        for (const seat of seats) {
+          const entry = slots[seat];
+          if (entry && matches(entry)) delete slots[seat];
+        }
+        return { ...t, slots, extra: t.extra?.filter((o) => !matches(o)) };
+      }),
+    );
+    reloadPins((n) => n + 1);
+    record((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).filter(([id]) => !removed.has(id)),
+      ),
+    );
+    return true;
+  }
   function rescan() {
     record({});
     setError("");
@@ -263,11 +438,7 @@ function App() {
           {why || (testing === r.id ? "等待回复…" : result?.message) || (
             <>
               <CheckCircle weight="fill" />
-              {builtin(r)
-                ? "已发现"
-                : r.auth === "client"
-                  ? "本机配置"
-                  : "已配置"}
+              {r.auth === "client" ? "本机配置" : "已配置"}
             </>
           )}
         </small>
@@ -283,14 +454,174 @@ function App() {
     );
   }
 
+  function visit(id: string) {
+    select(id);
+    setInput("");
+    setError("");
+  }
+  function updateProject(p: Project) {
+    setProjects((list) => list.map((q) => (p.id === q.id ? p : q)));
+  }
+  function projectTask(p: Project, seed = "") {
+    const next = { ...fresh(), projectId: p.id, seed };
+    setProjects((prev) => [
+      { ...p, folded: false },
+      ...prev.filter((it) => it.id !== p.id),
+    ]);
+    setThreads((prev) => [
+      next,
+      ...prev.filter((t) => t.job || t.seed?.trim() || t.projectId !== p.id),
+    ]);
+    visit(next.id);
+    pick(null);
+  }
+  function openFolder(path: string, name: string) {
+    const old = projects.find(
+      (p) => p.path.toLowerCase() === path.toLowerCase(),
+    );
+    const selected = participating
+      .filter((r) => inPool(r) && routeReady(r))
+      .map(withPref);
+    const candidates = selected.length
+      ? selected
+      : custom
+          .filter((r) => inPool(r) && routeReady(r))
+          .slice(0, 2)
+          .map(withPref);
+    const project = old || {
+      id: crypto.randomUUID(),
+      name,
+      path,
+      config: initialConfig(candidates, picker || "develop"),
+    };
+    projectTask(
+      picker
+        ? { ...project, config: { ...project.config, flowId: picker } }
+        : project,
+    );
+  }
+  function removeRooms(remove: (t: Thread) => boolean) {
+    const keep = threads.filter((t) => !remove(t));
+    if (!keep.length) keep.push(fresh());
+    setThreads(keep);
+    if (remove(thread)) visit(keep[0].id);
+  }
+  function forget(p: Project) {
+    if (
+      threads.some((t) => t.projectId === p.id && t.job && !ended(t.job.view))
+    )
+      return;
+    if (
+      !confirm(
+        "移除「" + p.name + "」和它的本机会话记录？不会删除磁盘上的项目文件。",
+      )
+    )
+      return;
+    setProjects((prev) => prev.filter((q) => q.id !== p.id));
+    removeRooms((t) => t.projectId === p.id);
+  }
+  function setProjectTemplates(next: Flow[]) {
+    // A stage binding belongs to one exact revision of a shared template.
+    const changed = templates.filter((f) => !next.includes(f)).map((f) => f.id);
+    setProjects((prev) =>
+      prev.map((p) => {
+        const { flowId, bindings } = p.config;
+        const current =
+          changed.includes(flowId) && !next.some((f) => f.id === flowId)
+            ? presets[0].id
+            : flowId;
+        const clean = Object.fromEntries(
+          Object.entries(bindings).filter(
+            ([k]) => !changed.some((id) => k.startsWith(id + ".")),
+          ),
+        );
+        return {
+          ...p,
+          config: { ...p.config, flowId: current, bindings: clean },
+        };
+      }),
+    );
+    setTemplates(next);
+  }
+  const background = threads
+    .filter((t) => native && t.id !== active && t.job && !ended(t.job.view))
+    .map((t) => t.job!.view.id)
+    .join(",");
+  useEffect(() => {
+    if (!background) return;
+    let stop = false,
+      timer = 0;
+    const tick = async () => {
+      await Promise.all(
+        background.split(",").map(async (id) => {
+          let result: View | undefined;
+          try {
+            result = await invoke<View>("flow_status", { id });
+          } catch (e) {
+            if (!String(e).includes("离线")) return;
+          }
+          if (stop) return;
+          setThreads((prev) => {
+            const current = prev.find((t) => t.job?.view.id === id);
+            if (!current?.job || ended(current.job.view)) return prev;
+            const old = current.job.view;
+            const updated: View = result ?? {
+              ...old,
+              status: "interrupted",
+              message: "应用已退出，未验收的改动未写入。",
+              ended: Date.now(),
+            };
+            if (
+              updated.version < old.version ||
+              JSON.stringify(updated) === JSON.stringify(old)
+            )
+              return prev;
+            return prev.map((t) =>
+              t === current
+                ? { ...t, job: { ...current.job!, view: updated } }
+                : t,
+            );
+          });
+        }),
+      );
+      if (!stop) timer = window.setTimeout(tick, 2200);
+    };
+    void tick();
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+    };
+  }, [background]);
+  function saveJob(job: Job) {
+    change((t) => ({ ...t, seed: undefined, job }));
+  }
   useEffect(() => {
     try {
-      localStorage.setItem(storage, JSON.stringify(threads));
+      localStorage.setItem("agentschat.projects.1", JSON.stringify(projects));
+      localStorage.setItem("agentschat.workflows.1", JSON.stringify(templates));
+      const reduced = threads.map((t) => {
+        if (!t.job) return t;
+        const { view } = t.job;
+        // History keeps progress, evidence status and the final report. The
+        // run service alone owns file contents, raw responses and test output.
+        return {
+          ...t,
+          job: {
+            ...t.job,
+            view: {
+              ...view,
+              cells: view.cells.map((c) => ({ ...c, output: "" })),
+              tests: view.tests.map((p) => ({ ...p, text: "" })),
+            },
+          },
+        };
+      });
+      localStorage.setItem(storage, JSON.stringify(reduced));
       setUnsaved(false);
     } catch {
       setUnsaved(true);
     }
-  }, [threads]);
+  }, [threads, projects, templates]);
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end" });
     setCopied(-1);
@@ -298,10 +629,15 @@ function App() {
   function create(next: Thread["mode"], selected?: Route) {
     if (busy) return;
     const t = fresh(next, lead);
-    if (models.every((m) => inPool(slots[m]))) t.slots = { ...slots };
+    if (next === "team" && team && !project)
+      for (const seat of seats)
+        if (inPool(slots[seat])) t.slots[seat] = slots[seat];
     if (selected && next !== "team") t.slots[next] = selected;
-    if (next === "team") t.extra = extra.filter(inPool);
-    setThreads((prev) => [t, ...prev.filter((p) => p.rows.length)]);
+    if (next === "team" && team && !project) t.extra = extra.filter(inPool);
+    setThreads((prev) => [
+      t,
+      ...prev.filter((p) => p.rows.length || p.projectId),
+    ]);
     select(t.id);
     setInput("");
     setError("");
@@ -314,7 +650,7 @@ function App() {
     if (!task || !ready || busy || abort.current) return;
     if (
       !rows.length &&
-      participating.some((r) => !builtin(r)) &&
+      native &&
       !confirm(
         "本会话将把消息" +
           (team ? "及成员回复" : "") +
@@ -354,11 +690,11 @@ function App() {
           .slice(-4000);
         await runTeam(
           past ? "本会话最近记录：\n" + past + "\n本轮请求：" + task : task,
-          slots[lead],
-          [slots[reviewer], ...extra],
+          slots[lead]!,
+          [slots[reviewer]!, ...extra],
           deliver,
           (stage, r, reply) => {
-            const slot = models.find((m) => slots[m].id === r.id);
+            const slot = seats.find((m) => slots[m]?.id === r.id);
             if (reply)
               append({
                 ...reply,
@@ -377,7 +713,7 @@ function App() {
           content: r.text,
         }));
         const reply = await deliver(
-          slots[mode],
+          slots[mode]!,
           [...history, { role: "user", content: task }],
           control.signal,
         );
@@ -393,401 +729,622 @@ function App() {
     }
   }
   return (
-    <div className={"shell" + (pool ? " open" : "")}>
+    <div
+      {...appearance}
+      className={
+        "shell" + (pool ? " open" : "") + (project ? " project-mode" : "")
+      }
+    >
       <nav>
         <div className="logo">
-          <ChatsCircle size={26} weight="fill" />
+          <img
+            className="app-mark"
+            src={appIcon}
+            alt=""
+            width={36}
+            height={36}
+            draggable={false}
+          />
           AgentsChat
         </div>
         <button className="new" disabled={busy} onClick={() => create("team")}>
           <Plus size={17} />
           新建协作
         </button>
-        <small>单独对话</small>
-        {models.map((m) => (
-          <button disabled={busy} key={m} onClick={() => create(m)}>
-            <Portrait route={slots[m]} size={28} />
-            <span>{name(m)}</span>
-          </button>
-        ))}
+        <SoloShortcuts
+          revision={pinRevision}
+          onDelete={native ? deleteRoute : undefined}
+          routes={projectOptions}
+          current={team ? undefined : slots[mode]}
+          start={(r) => create(firstSeat, r)}
+          reason={reason}
+          disabled={busy}
+          configure={native ? () => show("codex") : undefined}
+          refresh={rescan}
+          checking={checking}
+        />
         <button disabled={!native || busy} onClick={() => show("codex")}>
           <Plus size={18} />
           配置供应商
         </button>
-        <small>最近会话</small>
+        {native && (
+          <button
+            className="open-folder"
+            disabled={busy}
+            onClick={() => pick("")}
+          >
+            <FolderPlus size={18} />
+            打开项目
+          </button>
+        )}
+        <small className="recent-label">最近会话</small>
         <section>
-          {threads.map((t) => (
-            <button
-              key={t.id}
-              className={thread.id === t.id ? "chosen" : ""}
+          {native && (
+            <FolderList
+              projects={projects}
+              rooms={threads}
+              active={thread.id}
+              onVisit={visit}
+              onNew={(p) => projectTask(p)}
+              onForget={forget}
+              onFold={(p) => updateProject({ ...p, folded: !p.folded })}
               disabled={busy}
-              onClick={() => {
-                select(t.id);
-                setInput("");
-                setError("");
-              }}
-            >
-              {t.mode === "team" ? (
-                <UsersThree size={18} />
-              ) : (
-                <Portrait route={withPref(t.slots[t.mode])} size={20} />
-              )}
-              <span>{t.rows[0]?.text || "新会话"}</span>
-            </button>
-          ))}
+            />
+          )}
+          {threads
+            .filter((t) => !t.projectId)
+            .map((t) => (
+              <button
+                key={t.id}
+                className={thread.id === t.id ? "chosen" : ""}
+                disabled={busy}
+                onClick={() => {
+                  select(t.id);
+                  setInput("");
+                  setError("");
+                }}
+              >
+                {t.mode === "team" || !t.slots[t.mode] ? (
+                  <UsersThree size={18} />
+                ) : (
+                  <Portrait route={withPref(t.slots[t.mode]!)} size={20} />
+                )}
+                <span>{t.rows[0]?.text || "新会话"}</span>
+              </button>
+            ))}
         </section>
+        <div className="appearance-row">
+          <button className="palette-link" onClick={() => paint(true)}>
+            <Palette size={18} />
+            外观与配色 <i />
+          </button>
+          <ModeSwitch
+            current={theme}
+            light={appearance["data-mode"] === "light"}
+            update={setTheme}
+          />
+        </div>
         <footer>
           本机保存 · {native ? "桌面版" : "Web 版"}
           <br />
           基于 CrewVela · MIT
         </footer>
       </nav>
-      <main>
-        <header>
-          <strong>
-            {team
-              ? extra.length
-                ? participating.length + " 人协作"
-                : "双模型协作"
-              : name(mode)}
-          </strong>
-          <button
-            aria-label="删除会话"
-            disabled={busy}
-            onClick={() => {
-              if (!confirm("从本机删除本会话？")) return;
-              const left = threads.filter((t) => t.id !== thread.id);
-              if (!left.length) left.push(fresh());
-              setThreads(left);
-              select(left[0].id);
-              setError("");
-              setInput("");
-            }}
-          >
-            <Trash size={18} />
-          </button>
-          <button aria-label="切换模型池" onClick={() => setPool(!pool)}>
-            <SidebarSimple size={21} />
-          </button>
-        </header>
-        <section className="feed">
-          {!rows.length && (
-            <div className="intro">
-              <div>
-                {participating.map((r, i) => (
-                  <Portrait key={i} route={withPref(r)} size={76} />
-                ))}
-              </div>
-              <h1>
+      {native && project ? (
+        <Workspace
+          key={thread.id}
+          project={project}
+          job={thread.job}
+          seed={thread.seed}
+          setGoal={(seed) => change((t) => (t.job ? t : { ...t, seed }))}
+          options={projectOptions}
+          custom={templates}
+          change={updateProject}
+          onJob={saveJob}
+          onCustom={setProjectTemplates}
+          again={(s) => projectTask(project, s)}
+          remove={() => {
+            if (confirm("删除本轮会话记录？项目文件会保留。"))
+              removeRooms((t) => t.id === thread.id);
+          }}
+          issue={routeIssue}
+          refresh={rescan}
+          checking={checking}
+          pool={pool}
+          toggle={() => setPool(!pool)}
+          onProvider={() => show("codex")}
+          lock={lock}
+          unsaved={unsaved}
+        />
+      ) : (
+        <>
+          <main>
+            <header>
+              <strong>
                 {team
                   ? extra.length
-                    ? "多人审查，汇总定稿"
-                    : "两位成员，一份定稿"
-                  : "和" + name(mode) + "聊聊"}
-              </h1>
-              <p>
-                {team
-                  ? name(lead) +
-                    "起草，" +
-                    name(reviewer) +
-                    (extra.length
-                      ? "等 " + (extra.length + 1) + " 位成员"
-                      : "") +
-                    "独立审查，再由" +
-                    name(lead) +
-                    "修订。"
-                  : "当前对话只发送给 " + name(mode)}
-              </p>
+                    ? total + " 人协作"
+                    : "双模型协作"
+                  : name(mode)}
+              </strong>
               <button
-                onClick={() =>
-                  setInput(
-                    team
-                      ? "为一个待办清单应用设计三个验收用例，包含边界情况。"
-                      : "请用一句话介绍你可以帮我做什么。",
-                  )
-                }
-              >
-                <Flask />
-                试试示例任务
-              </button>
-            </div>
-          )}
-          {rows.map((r, i) =>
-            r.model ? (
-              <article key={i}>
-                <Portrait
-                  route={withPref(r.extra ?? slots[r.model])}
-                  size={46}
-                />
-                <div>
-                  <b>{title(r.extra ?? slots[r.model])}</b>{" "}
-                  {r.stage && <em>{r.stage}</em>}{" "}
-                  <small>
-                    {describeRoute(r.extra ?? slots[r.model])} ·{" "}
-                    {((r.elapsed || 0) / 1000).toFixed(1)} s{" "}
-                    {r.usage ? " · " + r.usage + " tokens" : ""}
-                  </small>
-                  <MarkdownBody
-                    components={{
-                      img: () => null,
-                      a: ({ children }) => <span>{children}</span>,
-                    }}
-                  >
-                    {r.text}
-                  </MarkdownBody>
-                  <button
-                    className="copy"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(r.text);
-                        setCopied(i);
-                      } catch {
-                        setError("请选中文本手动复制");
-                      }
-                    }}
-                  >
-                    <Copy />
-                    {copied === i ? "已复制" : "复制"}
-                  </button>
-                </div>
-              </article>
-            ) : (
-              <div className="mine" key={i}>
-                {r.text}
-              </div>
-            ),
-          )}
-          {status && <p className="wait">{status}…</p>}
-          {(error || unsaved) && (
-            <p role="alert">
-              {error} {unsaved && "本地存储已满，当前内容尚未保存。"}
-            </p>
-          )}
-          <div ref={bottom} />
-        </section>
-        <div className="input">
-          <textarea
-            aria-label="输入消息"
-            placeholder="输入消息，Enter 发送，Shift + Enter 换行"
-            maxLength={8000}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !e.nativeEvent.isComposing
-              ) {
-                e.preventDefault();
-                void run();
-              }
-            }}
-          />
-          <div>
-            <small>
-              {checking && !ready
-                ? "正在检查模型"
-                : identical
-                  ? "请为每名成员选择不同通道"
-                  : !ready
-                    ? "请检查所需模型和客户端"
-                    : team
-                      ? "本轮最多 " + (3 + extra.length) + " 次调用"
-                      : "本轮 1 次调用"}{" "}
-              · 仅文本
-            </small>
-            {status ? (
-              <button
+                aria-label="删除会话"
+                disabled={busy}
                 onClick={() => {
-                  abort.current?.abort();
-                  setStatus("等待当前调用结束");
+                  if (!confirm("从本机删除本会话？")) return;
+                  const left = threads.filter((t) => t.id !== thread.id);
+                  if (!left.length) left.push(fresh());
+                  setThreads(left);
+                  select(left[0].id);
+                  setError("");
+                  setInput("");
                 }}
               >
-                <Stop />
-                停止接力
+                <Trash size={18} />
               </button>
-            ) : (
-              <button
-                aria-label="发送"
-                className="send"
-                disabled={busy || !input.trim() || !ready}
-                onClick={run}
-              >
-                <ArrowUp weight="bold" size={21} />
+              <button aria-label="切换模型池" onClick={() => setPool(!pool)}>
+                <SidebarSimple size={21} />
               </button>
-            )}
-          </div>
-        </div>
-        <footer>
-          {team
-            ? describe(lead) +
-              " ↔ " +
-              describe(reviewer) +
-              (extra.length ? " 等" : "")
-            : describe(mode)}{" "}
-          · 可能消耗额度
-        </footer>
-      </main>
-      {pool && (
-        <aside>
-          <header>
-            <strong>
-              模型池 · {participating.filter(routeReady).length}/
-              {participating.length}
-            </strong>
-            <button
-              className="recheck"
-              disabled={checking || busy}
-              onClick={rescan}
-              title="重新检测客户端、代理、账号与凭据"
-              aria-label="重新检测"
-            >
-              <ArrowsClockwise size={16} className={checking ? "turn" : ""} />
-              {checking ? "检测中" : "重新检测"}
-            </button>
-            <button className="close" onClick={() => setPool(false)}>
-              关闭
-            </button>
-          </header>
-          {native && (
-            <button
-              className="pool-clients"
-              onClick={() => show("codex")}
-              disabled={busy}
-            >
-              <div>
-                <b>
-                  本机 Agent · {detected}/{clientIds.length}
-                </b>
-                <small>{inventory.gatewayText}</small>
-              </div>
-              <span>
-                <Plus size={14} /> 管理
-              </span>
-            </button>
-          )}
-          <div className="source">
-            <b>成员与执行通道</b>
-            <small>
-              {rows.length
-                ? "本会话已锁定，新建后可切换"
-                : "选择供应商、模型和执行方式"}
-            </small>
-          </div>
-          {models.map((m) => (
-            <div key={m} className="card">
-              <div>
-                <Portrait route={slots[m]} />
-                <b>{name(m)}</b>
-                <em>
-                  {team
-                    ? m === lead
-                      ? "起草 · 定稿"
-                      : "审查"
-                    : m === mode
-                      ? "当前对话"
-                      : "待命"}
-                </em>
-              </div>
-              <small>{describe(m)}</small>
-              <select
-                aria-label={"通道 " + m}
-                value={inPool(slots[m]) ? slots[m].id : ""}
-                disabled={busy || !!rows.length}
-                onChange={(e) => {
-                  const r = options.find((o) => o.id === e.target.value)!;
-                  change((t) => ({ ...t, slots: { ...t.slots, [m]: r } }));
-                }}
-              >
-                {!inPool(slots[m]) && (
-                  <option value="" disabled>
-                    {title(slots[m])} · 暂不可用
-                  </option>
-                )}
-                {options.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {labels[o.engine]} ·{" "}
-                    {o.model === "@default" ? "默认" : title(o)}
-                    {o.auth === "client" ? " · 本机" : " · " + o.provider}
-                    {routeReady(o) ? "" : "（" + reason(o) + "）"}
-                  </option>
-                ))}
-              </select>
-              {testButton(slots[m])}
-            </div>
-          ))}
-          {team &&
-            extra.map((r, i) => (
-              <div className="card" key={r.id}>
-                <div>
-                  <Portrait route={withPref(r)} />
-                  <b>{title(r)}</b>
-                  <em>审查 {i + 2}</em>
+            </header>
+            <section className="feed">
+              {!rows.length && (
+                <div className="intro">
+                  <div>
+                    {!participating.some(inPool) && (
+                      <img
+                        src={appIcon}
+                        className="empty-art"
+                        alt=""
+                        width={82}
+                        height={82}
+                      />
+                    )}
+                    {participating
+                      .filter((r) => inPool(r))
+                      .map((r, i) => (
+                        <Portrait key={i} route={withPref(r)} size={76} />
+                      ))}
+                  </div>
+                  <h1>
+                    {incomplete
+                      ? team
+                        ? "选择两位协作成员"
+                        : "选择单聊模型"
+                      : team
+                        ? extra.length
+                          ? "多人审查，汇总定稿"
+                          : "两位成员，一份定稿"
+                        : "和" + name(mode) + "聊聊"}
+                  </h1>
+                  <p>
+                    {incomplete
+                      ? native
+                        ? team
+                          ? "分别指定起草和审查通道，或从左侧开始单聊。"
+                          : "从模型池中选择一个通道。"
+                        : "从本机服务实际提供的模型中选择通道。"
+                      : team
+                        ? name(lead) +
+                          "起草，" +
+                          name(reviewer) +
+                          (extra.length
+                            ? "等 " + (extra.length + 1) + " 位成员"
+                            : "") +
+                          "独立审查，再由" +
+                          name(lead) +
+                          "修订。"
+                        : "当前对话只发送给 " + name(mode)}
+                  </p>
+                  {incomplete ? (
+                    <div className="setup-actions">
+                      {native && (
+                        <button
+                          onClick={() => show("direct")}
+                          className="strong"
+                        >
+                          <Plus size={16} />
+                          添加模型
+                        </button>
+                      )}
+                      {projectOptions.length > 0 && (
+                        <button
+                          onClick={() => {
+                            setPool(true);
+                            requestAnimationFrame(() => {
+                              const target = emptySelect.current;
+                              target?.focus();
+                              try {
+                                target?.showPicker?.();
+                              } catch {
+                                // Embedded views may allow focus only.
+                              }
+                            });
+                          }}
+                        >
+                          <UsersThree size={16} />
+                          选择通道
+                        </button>
+                      )}
+                      {!native && !projectOptions.length && (
+                        <button onClick={rescan} disabled={checking}>
+                          <ArrowsClockwise size={16} />
+                          重新检测模型
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <button
+                      onClick={() =>
+                        setInput(
+                          team
+                            ? "为一个待办清单应用设计三个验收用例，包含边界情况。"
+                            : "请用一句话介绍你可以帮我做什么。",
+                        )
+                      }
+                    >
+                      <Flask />
+                      试试示例任务
+                    </button>
+                  )}
+                  {native && team && (
+                    <div className="start-project">
+                      <span>
+                        <Sparkle weight="fill" /> 在项目目录中协作
+                      </span>
+                      <div>
+                        {presets.slice(0, 4).map((f) => (
+                          <button key={f.id} onClick={() => pick(f.id)}>
+                            <FlowIcon id={f.id} size={18} />
+                            {f.title}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <p>
-                  {labels[r.engine]} · {r.model}
+              )}
+              {rows.map((r, i) => {
+                const speaker = r.extra ?? (r.model && slots[r.model]);
+                return speaker ? (
+                  <article key={i} style={mark(withPref(speaker))}>
+                    <Portrait route={withPref(speaker)} size={46} />
+                    <div>
+                      <b>{title(speaker)}</b> {r.stage && <em>{r.stage}</em>}{" "}
+                      <small>
+                        {describeRoute(speaker)} ·{" "}
+                        {((r.elapsed || 0) / 1000).toFixed(1)} s{" "}
+                        {r.usage ? " · " + r.usage + " tokens" : ""}
+                      </small>
+                      <MarkdownBody
+                        components={{
+                          img: () => null,
+                          a: ({ children }) => <span>{children}</span>,
+                        }}
+                      >
+                        {r.text}
+                      </MarkdownBody>
+                      <button
+                        className="copy"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(r.text);
+                            setCopied(i);
+                          } catch {
+                            setError("请选中文本手动复制");
+                          }
+                        }}
+                      >
+                        <Copy />
+                        {copied === i ? "已复制" : "复制"}
+                      </button>
+                    </div>
+                  </article>
+                ) : (
+                  <div className="mine" key={i}>
+                    {r.text}
+                  </div>
+                );
+              })}
+              {status && <p className="wait">{status}…</p>}
+              {(error || unsaved) && (
+                <p role="alert">
+                  {error} {unsaved && "本地存储已满，当前内容尚未保存。"}
                 </p>
-                <small>{lenses[i + 1]}</small>
-                {testButton(r)}
-                {!rows.length && (
+              )}
+              <div ref={bottom} />
+            </section>
+            <div className="input">
+              <textarea
+                aria-label="输入消息"
+                placeholder="输入消息，Enter 发送，Shift + Enter 换行"
+                maxLength={8000}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.nativeEvent.isComposing
+                  ) {
+                    e.preventDefault();
+                    void run();
+                  }
+                }}
+              />
+              <div>
+                <small>
+                  {incomplete
+                    ? team
+                      ? "请先选择起草和审查模型"
+                      : "请先选择模型"
+                    : checking && !ready
+                      ? "正在检查模型"
+                      : identical
+                        ? "请为每名成员选择不同通道"
+                        : !ready
+                          ? "请检查所需模型和客户端"
+                          : team
+                            ? "本轮最多 " + (3 + extra.length) + " 次调用"
+                            : "本轮 1 次调用"}{" "}
+                  · 仅文本
+                </small>
+                {status ? (
                   <button
-                    disabled={busy}
-                    onClick={() =>
-                      change((t) => ({
-                        ...t,
-                        extra: extra.filter((e) => e.id !== r.id),
-                      }))
-                    }
+                    onClick={() => {
+                      abort.current?.abort();
+                      setStatus("等待当前调用结束");
+                    }}
                   >
-                    移除
+                    <Stop />
+                    停止接力
+                  </button>
+                ) : (
+                  <button
+                    aria-label="发送"
+                    className="send"
+                    disabled={busy || !input.trim() || !ready}
+                    onClick={run}
+                  >
+                    <ArrowUp weight="bold" size={21} />
                   </button>
                 )}
               </div>
-            ))}
-          {team && native && !rows.length && extra.length < 4 && (
-            <select
-              aria-label="增加审查成员"
-              value=""
-              disabled={busy}
-              onChange={(e) => {
-                const r = options.find((o) => o.id === e.target.value);
-                if (r) change((t) => ({ ...t, extra: [...extra, r] }));
-              }}
-            >
-              <option value="" disabled>
-                ＋ 增加审查成员
-              </option>
-              {options
-                .filter((o) => !participating.some((r) => r.id === o.id))
-                .map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {labels[o.engine]} ·{" "}
-                    {o.model === "@default" ? "默认" : title(o)}
-                    {o.auth === "client" ? " · 本机" : " · " + o.provider}
-                    {routeReady(o) ? "" : "（" + reason(o) + "）"}
-                  </option>
+            </div>
+            <footer>
+              {incomplete
+                ? "选择通道后可发送消息"
+                : team
+                  ? describe(lead) +
+                    " ↔ " +
+                    describe(reviewer) +
+                    (extra.length ? " 等" : "")
+                  : describe(mode)}{" "}
+              {!incomplete && "· 可能消耗额度"}
+            </footer>
+          </main>
+          {pool && (
+            <aside>
+              <header>
+                <strong>
+                  模型池 · {participating.filter(routeReady).length}/{total}
+                </strong>
+                <button
+                  className="recheck"
+                  disabled={checking || busy}
+                  onClick={rescan}
+                  title="重新检测客户端、代理、账号与凭据"
+                  aria-label="重新检测"
+                >
+                  <ArrowsClockwise
+                    size={16}
+                    className={checking ? "turn" : ""}
+                  />
+                  {checking ? "检测中" : "重新检测"}
+                </button>
+                <button className="close" onClick={() => setPool(false)}>
+                  关闭
+                </button>
+              </header>
+              {native && (
+                <button
+                  className="pool-clients"
+                  onClick={() => show("codex")}
+                  disabled={busy}
+                >
+                  <div>
+                    <b>
+                      本机 Agent · {detected}/{clientIds.length}
+                    </b>
+                    <small>{inventory.gatewayText}</small>
+                  </div>
+                  <span>
+                    <Plus size={14} /> 管理
+                  </span>
+                </button>
+              )}
+              <div className="source">
+                <b>成员与执行通道</b>
+                <small>
+                  {rows.length
+                    ? "本会话已锁定，新建后可切换"
+                    : "选择供应商、模型和执行方式"}
+                </small>
+              </div>
+              {(team ? seats : [mode]).map((m) => (
+                <div
+                  key={m}
+                  className="card"
+                  data-seat={m}
+                  style={emptySeat(m) ? {} : mark(slots[m])}
+                >
+                  <div>
+                    {emptySeat(m) ? (
+                      <img
+                        className="empty-art"
+                        src={appIcon}
+                        width={42}
+                        height={42}
+                        alt=""
+                      />
+                    ) : (
+                      <Portrait route={slots[m]!} />
+                    )}
+                    <b>{name(m)}</b>
+                    <em>
+                      {team
+                        ? m === lead
+                          ? "起草 · 定稿"
+                          : "审查"
+                        : m === mode
+                          ? "当前对话"
+                          : "待命"}
+                    </em>
+                  </div>
+                  <small>{describe(m)}</small>
+                  <select
+                    ref={
+                      m === required.find(emptySeat) ? emptySelect : undefined
+                    }
+                    aria-label={
+                      team ? (m === lead ? "起草通道" : "审查通道") : "单聊通道"
+                    }
+                    value={inPool(slots[m]) ? slots[m]!.id : ""}
+                    disabled={busy || !!rows.length}
+                    onChange={(e) => {
+                      if (e.target.value === "add-model") return show("direct");
+                      const r = projectOptions.find(
+                        (o) => o.id === e.target.value,
+                      );
+                      if (!r) return;
+                      change((t) => ({ ...t, slots: { ...t.slots, [m]: r } }));
+                    }}
+                  >
+                    {!inPool(slots[m]) && (
+                      <option value="" disabled>
+                        {emptySeat(m)
+                          ? "选择模型"
+                          : title(slots[m]!) +
+                            (routeReady(slots[m]!)
+                              ? " · 会话通道"
+                              : " · 暂不可用")}
+                      </option>
+                    )}
+                    {native && <option value="add-model">＋ 添加模型…</option>}
+                    {projectOptions.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {labels[o.engine]} ·{" "}
+                        {o.model === "@default" ? "默认" : title(o)}
+                        {o.auth === "client" ? " · 本机" : " · " + o.provider}
+                        {routeReady(o) ? "" : "（" + reason(o) + "）"}
+                      </option>
+                    ))}
+                  </select>
+                  {!emptySeat(m) && testButton(slots[m]!)}
+                </div>
+              ))}
+              {team &&
+                extra.map((r, i) => (
+                  <div className="card" style={mark(withPref(r))} key={r.id}>
+                    <div>
+                      <Portrait route={withPref(r)} />
+                      <b>{title(r)}</b>
+                      <em>审查 {i + 2}</em>
+                    </div>
+                    <p>
+                      {labels[r.engine]} · {r.model}
+                    </p>
+                    <small>{lenses[i + 1]}</small>
+                    {testButton(r)}
+                    {!rows.length && (
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          change((t) => ({
+                            ...t,
+                            extra: extra.filter((e) => e.id !== r.id),
+                          }))
+                        }
+                      >
+                        移除
+                      </button>
+                    )}
+                  </div>
                 ))}
-            </select>
+              {team &&
+                native &&
+                !incomplete &&
+                !rows.length &&
+                extra.length < 4 && (
+                  <select
+                    aria-label="增加审查成员"
+                    value=""
+                    disabled={busy}
+                    onChange={(e) => {
+                      const r = options.find((o) => o.id === e.target.value);
+                      if (r) change((t) => ({ ...t, extra: [...extra, r] }));
+                    }}
+                  >
+                    <option value="" disabled>
+                      ＋ 增加审查成员
+                    </option>
+                    {options
+                      .filter((o) => !participating.some((r) => r.id === o.id))
+                      .map((o) => (
+                        <option key={o.id} value={o.id}>
+                          {labels[o.engine]} ·{" "}
+                          {o.model === "@default" ? "默认" : title(o)}
+                          {o.auth === "client" ? " · 本机" : " · " + o.provider}
+                          {routeReady(o) ? "" : "（" + reason(o) + "）"}
+                        </option>
+                      ))}
+                  </select>
+                )}
+              {team && !incomplete && (
+                <button
+                  className="swap"
+                  disabled={busy}
+                  onClick={() => change((t) => ({ ...t, lead: reviewer }))}
+                >
+                  <ArrowsLeftRight />
+                  交换分工
+                </button>
+              )}
+              <hr />
+              {native && team && (
+                <button className="open-workflow" onClick={() => pick("")}>
+                  <FolderOpen size={18} />
+                  项目工作流与并行开发
+                </button>
+              )}
+              <p>{team ? "普通对话规则" : "单聊通道"}</p>
+              <small>
+                {team
+                  ? "起草 → 独立审查 → 定稿。串行执行，不自动更换来源。"
+                  : "只会发给当前模型。发送后通道锁定，可在左栏选择其他模型新建单聊。"}
+              </small>
+              {native && (
+                <small>
+                  已安装只表示客户端可以启动。请先测试所选模型的实际回复。
+                </small>
+              )}
+            </aside>
           )}
-          {team && (
-            <button
-              className="swap"
-              disabled={busy}
-              onClick={() => change((t) => ({ ...t, lead: reviewer }))}
-            >
-              <ArrowsLeftRight />
-              交换分工
-            </button>
-          )}
-          <hr />
-          <p>调度规则</p>
-          <small>起草 → 独立审查 → 定稿。串行执行，不自动更换来源。</small>
-          {native && (
-            <small>
-              已安装只表示客户端可以启动。请先测试所选模型的实际回复。
-            </small>
-          )}
-        </aside>
+        </>
+      )}
+      {colors && (
+        <ThemePicker
+          current={theme}
+          update={setTheme}
+          close={() => paint(false)}
+        />
+      )}
+      {picker !== null && (
+        <FolderPicker
+          projects={projects}
+          selected={presets.find((f) => f.id === picker)?.title}
+          choose={openFolder}
+          close={() => pick(null)}
+        />
       )}
       {dialog && (
         <Routes
@@ -795,7 +1352,7 @@ function App() {
           initialEngine={dialog}
           inventory={inventory}
           options={options}
-          onUse={(r) => create(deep, r)}
+          onUse={(r) => create(firstSeat, r)}
           onTest={testRoute}
           testing={testing}
           trials={trials}
@@ -805,10 +1362,12 @@ function App() {
             save(val);
           }}
           custom={custom}
-          update={(routes) => {
-            localStorage.setItem("agentschat.routes", JSON.stringify(routes));
-            setCustom(routes);
-          }}
+          update={updatePool}
+          onDelete={deleteRoute}
+          removed={catalog.filter((r) => !visible(r))}
+          discovered={catalog.filter(
+            (r) => visible(r) && !knownRoutes.includes(r),
+          )}
           close={() => show(null)}
         />
       )}

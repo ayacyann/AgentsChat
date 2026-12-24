@@ -1,0 +1,122 @@
+{
+  "codex": {
+    "package": "@openai/codex",
+    "version": "0.180.0",
+    "docs": "https://github.com/openai/codex"
+  },
+  "antigravity": {
+    "version": "1.6.4",
+    "docs": "https://antigravity.google/docs/getting-started/?platform=windows",
+    "manual": "irm https://antigravity.google/cli/install.ps1 | iex",
+    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/windows-x64/cli_windows_x64.exe",
+    "digest": "23a63ac81eac53b55b62f41638b684a38c80a961a875999e71a14279e6e338582264a270c1fa09871006522839c3af8dd1e22a980f14e6e6728c90fced14bb2c"
+  },
+  "zcode": {
+    "version": "82a618d4",
+    "docs": "https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/01-quickstart.md",
+    "note": "从官方源码构建 CLI，需要 Git 和较多磁盘空间。首次编译可能需要几分钟。",
+    "url": "https://codeload.github.com/zai-org/ZCode/zip/82a618d43999f50b22115cfba5d602ec2c6b9e8b",
+    "digest": "3d9ec840c2992f159d921c06e783d1c113a06c19a62b957e0f104aac38df4d8b"
+  },
+  "workbuddy": {
+    "package": "@tencent-ai/codebuddy-code",
+    "version": "2.191.6",
+    "docs": "https://www.codebuddy.cn/docs/cli/installation",
+    "note": "WorkBuddy 通道使用腾讯 CodeBuddy Code CLI，已有桌面版时优先检测内置入口。"
+  },
+  "dsh": {
+    "package": "@deepseek-ai/dsh",
+    "version": "0.3.0-rc.4",
+    "docs": "https://github.com/deepseek-ai/deepseek-harness"
+  },
+  "claude": {
+    "package": "@anthropic-ai/claude-code",
+    "version": "2.1.358",
+    "docs": "https://code.claude.com/docs/en/setup"
+  },
+  "kimi": {
+    "package": "@moonshot-ai/kimi-code",
+    "version": "2.11.0",
+    "docs": "https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started"
+  },
+  "minimax": {
+    "package": "@minimax-ai/code",
+    "version": "0.9.2",
+    "docs": "https://github.com/MiniMax-AI/minimax-code"
+  },
+  "qwen": {
+    "package": "@qwen-code/qwen-code",
+    "version": "0.31.1",
+    "docs": "https://github.com/QwenLM/qwen-code"
+  },
+  "gemini": {
+    "package": "@google/gemini-cli",
+    "version": "0.74.1",
+    "docs": "https://github.com/google-gemini/gemini-cli"
+  },
+  "grok": {
+    "package": "@xai-official/grok",
+    "version": "1.0.116",
+    "docs": "https://github.com/xai-org/grok-build/blob/main/README.md"
+  },
+  "trae": {
+    "version": "0.226.0",
+    "docs": "https://docs.trae.cn/cli_get-started-with-trae-cli",
+    "manual": "irm https://trae.cn/trae-cli/install.ps1 | iex",
+    "url": "https://lf-cdn.trae.com.cn/obj/trae-com-cn/trae-cli/v2/releases/0.226.0/traex-windows-x86_64.zip",
+    "digest": "44a57ff5190765d209f2575976f99e04f6899bc77735d8f6dec778d3bb1ce9ee"
+  },
+  "vibe": {
+    "version": "3.2.9",
+    "docs": "https://github.com/mistralai/mistral-vibe",
+    "manual": "uv tool install --python 3.14 mistral-vibe==3.2.9",
+    "note": "手动安装需要 uv，自动安装会准备 uv 及独立的 Python 环境。"
+  },
+  "opencode": {
+    "package": "opencode-ai",
+    "version": "1.19.6",
+    "docs": "https://github.com/anomalyco/opencode",
+    "note": "使用与当前通道兼容的 OpenCode 1.x 版本。"
+  },
+  "pi": {
+    "package": "@earendil-works/pi-coding-agent",
+    "version": "1.11.0",
+    "docs": "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/README.md"
+  },
+  "copilot": {
+    "package": "@github/copilot",
+    "version": "1.0.129",
+    "docs": "https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli"
+  },
+  "qoder": {
+    "package": "@qoder-ai/qodercli",
+    "version": "1.2.5",
+    "docs": "https://docs.qoder.com/cli/installation"
+  },
+  "zulu": {
+    "package": "@comate/zulu",
+    "version": "1.8.4",
+    "docs": "https://developer.baidu.com/article/detail.html?id=3554280"
+  },
+  "cursor": {
+    "version": "2026.12.23-045d656",
+    "docs": "https://cursor.com/docs/cli/installation",
+    "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/windows/x64/agent-cli-package.zip",
+    "digest": "1e30ad3277ace7bd53a0ea49ef1d6ed73e205612172381a14acfc8d784fc28a2"
+  },
+  "kiro": {
+    "version": "3.14.0",
+    "docs": "https://kiro.dev/docs/cli/installation/",
+    "manual": "irm https://cli.kiro.dev/install.ps1 | iex",
+    "url": "https://prod.download.cli.kiro.dev/stable/3.14.0/kiro-cli-x86_64-pc-windows-msvc.msi",
+    "digest": "19f15ce727b46d31112d7f47751b4b6de2f212659a45e451da7176284b29a2dc",
+    "note": "安装包约 433 MB，需要 Windows Installer 支持。"
+  },
+  "perplexity": {
+    "version": "2026.12.23",
+    "docs": "https://github.com/perplexityai/perplexity",
+    "manual": "irm https://releases.perplexity.ai/install.ps1 | iex",
+    "url": "https://releases.perplexity.ai/artifacts/pplx-maven/com/perplexity/devx/perplexity/2026.12.23.1797984783+5211dfa/perplexity-2026.12.23.1797984783+5211dfa-executable-windows-amd64.tar",
+    "digest": "dc91c06e6823b61fdeba841f4102966d52514cfdef28ccd0fcf165016cc2628f"
+  }
+}

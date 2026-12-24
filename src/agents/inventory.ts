@@ -61,6 +61,7 @@ export function useInventory(
         };
       }
       setReports((prev) => ({ ...prev, [engine]: report }));
+      return report;
     }
     async function discoverClients() {
       if (!native) return;
@@ -119,7 +120,12 @@ export function useInventory(
       }
     }
     try {
-      await Promise.all([discoverClients(), discoverModels(), checkKeys()]);
+      const [report] = await Promise.all([
+        discoverClients(),
+        discoverModels(),
+        checkKeys(),
+      ]);
+      return report;
     } finally {
       stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       setChecking(false);
@@ -161,7 +167,6 @@ export function useInventory(
     }
     if (customReady(e)) return { state: "configured", text: "自定义 API" };
     if (status === "authorized") return origin;
-    if (canProxy(e, proxy)) return { state: "proxy", text: "可选代理" };
     if (proxy.bindings[e] && proxy.status !== "loading")
       return { state: "login", text: "代理待查" };
     return origin;
@@ -169,7 +174,7 @@ export function useInventory(
   const gatewayText =
     "Magpie " +
     (proxy.status === "online"
-      ? proxy.models.length + " 个模型 · " + connected + " 个绑定"
+      ? "目录 " + proxy.models.length + " 个模型 · " + connected + " 个绑定"
       : gatewayLabels[proxy.status]);
   return {
     reports,

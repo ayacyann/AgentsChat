@@ -1,15 +1,41 @@
 # AgentsChat 开发设计与验收指南
 
-> **Windows 开发预览版 0.4.0** · 基于 CrewVela 的 React、Markdown 与 Tauri 工程。已接入 21 种本机 CLI 和 API 直连，其中 15 种支持由应用指定 Magpie 或自定义供应商。下方快速开始和[接入指南](AGENT_GUIDE.md)描述可用功能，第 1～10 章还包含后续设计目标。
+> **Windows 开发预览版 0.5.2** · 基于 CrewVela 的 React、Markdown 与 Tauri 工程。已接入 21 种本机 CLI 和 API 直连，其中 15 种支持由应用指定 Magpie 或自定义供应商。下方快速开始、[项目协作指南](PROJECT_GUIDE.md)和[接入指南](AGENT_GUIDE.md)描述可用功能，第 1～10 章还包含后续设计目标。
+
+新版本从左侧 **打开项目** 进入多 Agent 开发。下图是添加成员后的项目示例。主控按项目目标拆分工作，在获准模型池中选择执行者。你可以先核对分工，再看文件差异、测试结果和审查意见，最后确认写入。默认使用 **Claude 杏子橙 · 浅色**。侧栏下方的太阳或月亮按钮能切换当前配色的深浅模式。
+
+![Claude 浅色主题下的项目协作界面](docs/agentschat/screenshots/project-overview.png)
 
 ## Windows 快速开始
 
 1. 从 GitHub 获取的源码请先按[构建与复测](#构建与复测)生成 EXE。已有 Windows 发布包的用户解压后直接打开其中的 `AgentsChat.exe`。本机需要 WebView2。EXE 未签名，不附带模型、账号、CLI 或 Magpie。
 2. 打开「配置供应商 → 执行通道」。程序启动时自动发现本机 Agent、读取版本和可查询的账号状态，检查已保存的 API 凭据是否存在，并查询本机 Magpie 的模型目录和绑定。检查在后台进行，已就绪的通道可以先用。
 3. 切换 Magpie 代理、登录账号或更换服务后，点右侧「检查登录与代理」复检当前 Agent、网关及凭据。新装了多个客户端，可点左侧或模型池的「重新检测」。这两项检查都不发聊天消息。
-4. 看到「已接代理」时，核对「当前代理模型」或「自动路由当前指向」，点「用代理单聊」即可。看到「可选代理」时，从 Magpie 页勾选模型加入模型池。Magpie 管理上游认证，兼容的代理通道可以独立于本机账号工作。网关要求密钥时，改用「自定义 API」填写认证信息。
+4. [首次启动](docs/agentschat/screenshots/agent-empty.png)时，Magpie 模型池、普通协作的两个席位和左侧常用列表都为空。即使检测到代理，启动和复检也不会自动加入模型。点「添加模型」，选择「API 直连」或支持代理的客户端，在「Magpie」勾选要用的模型，再点「加入模型池」。已有明确绑定时，也可以点「选中代理模型」后加入。没有 Magpie 时，可选本机配置或自定义 API。
 5. 在「已在模型池」或右侧成员卡片点「测试」。确认后发送一次随机短码，可能消耗额度。测试不会写入聊天历史。若账号标为「状态待确认」「配置待验证」或「未见配置」，以测试结果为准。
 6. 选择「新建协作」，在模型池安排一位起草人和 1～5 位审查员。「交换分工」可交换主审和起草人。发送后依次执行起草、独立审查和定稿。会话开始后锁定已选通道，切换通道请新建会话。
+7. 需要读写文件时，点左侧「打开项目」，浏览或粘贴本机目录，选择程序开发、论文编写、游戏开发、PPT 制作、项目走查、通用协作或自定义工作流。目录和会话会出现在「最近会话」下。
+8. 新项目默认只读。到「项目设置 → 权限与测试」开放读写，或选完全权限并指定测试器。在「阶段与调度」配置并发。要让同一个 WorkBuddy 供应商的两个直连模型并行，将「同一账号并发」设为允许两个独立模型。
+9. 填写目标，点「生成计划」。授权后，主控依据[规划技能](skills/agentschat-planner/SKILL.md)生成任务表。核准模型与文件范围后执行。外部测试需要另行确认。核对「改动与测试」后点「验收并应用 → 确认写入」。[图文操作、权限与恢复](PROJECT_GUIDE.md)涵盖更多示例。
+
+第一次体验并行开发，可复制随包的 `examples/parallel-math` 文件夹，按[样例指南](PROJECT_GUIDE.md)让两个模型分别实现加法和倍增，再运行随附的三个测试。
+
+### 安装缺少的 Agent
+
+在「配置供应商 → 执行通道」点 **未安装**，选择一项即可查看 [PowerShell 命令和安装说明](docs/agentschat/screenshots/agent-install.png)。可复制命令自行安装，或点 **自动安装** 核对来源并确认。自动安装将 CLI 放进当前用户的 AgentsChat 目录，完成后复检版本、登录和 Magpie 代理。启动时只检测，不会自行安装。21 种工具的版本、下载来源和依赖见[接入指南](AGENT_GUIDE.md)。
+
+### 删除或恢复模型
+
+- 在「配置供应商 → 执行通道」选择客户端或 API 直连，在 [已在模型池](docs/agentschat/screenshots/agent-remove.png) 点 **删除**。本机默认项、指定型号、代理和自定义通道均可删除。自动发现的本机型号可在「目录中可直接选择」管理。
+- 在[单聊选择器](docs/agentschat/screenshots/project-native.png)，图钉只控制左侧常用列表。垃圾桶会从模型池删除通道，连同常用项、对应项目成员和阶段绑定一起清理。确认框会告知影响范围。历史记录保留，进行中的项目任务需要先结束。
+- 复检或重启后，已删除的默认项仍保持隐藏。展开 **已删除 · 可恢复** 可重新启用自动发现的通道。手动添加的通道可以从供应商重新加入。删除带密钥的自定义通道会同时清除该条系统凭据，再次添加时需要重新填写密钥。删除模型不会卸载软件或改动外部供应商。
+
+### 选模型、调顺序和权限
+
+- 左侧「单独对话 → 选择」可用任一已就绪通道新建单聊。图钉把模型放到左栏，常用列表可拖动、移除。点常用模型右边的小箭头可更换，选中已固定的另一项会交换位置。历史对话保留原通道。[查看单聊选择器](docs/agentschat/screenshots/project-solo.png)
+- 单聊和「添加成员」都支持 **本机默认、本机指定、API 直连、CLI 代理**。可叠加名称、模型 ID、来源与「仅看可用」筛选。可用状态来自当前检测，实际推理仍需测试。[查看筛选示例](docs/agentschat/screenshots/project-channels.png)
+- 项目右侧拖动成员左边的点阵即可排序，卡片内可改权限，两项均自动保存。也可在「项目设置 → 模型池与主控」统一编辑后保存。主控与固定阶段仍跟随原成员，已授权的任务保留原配置。[查看项目模型池](docs/agentschat/screenshots/project-sorted.png)
+- 「阶段与调度」默认同组依次执行。想让两个成员按顺序开发，给两者填写相同的「顺序组」。留空时按完整专长自动分组。不同组的独立任务可并行，依赖、文件冲突和并发限制优先。也可选「全部依次执行」或「独立任务并行」。[调度细节](PROJECT_GUIDE.md)
 
 ### 常用组合
 
@@ -17,7 +43,7 @@
 |---|---|
 | 同一 Agent 多模型 | 选 Codex → 本机配置，勾选账号实际可见的 Astra 和 Sol，一次加入两个模型，再分配到不同席位 |
 | 混合官方账号和代理 | 在 Codex 中选本机账号模型，在 Antigravity 中选 Magpie 的 Gemini 模型。未登录 Google 的本机通道不影响独立的代理通道 |
-| 用 WorkBuddy 做双模型协作 | 保持 Magpie 运行，选择 WorkBuddy CLI 的 DeepSeek V4.1 Flash 和 ZCode 的 GLM 5.3 Flash。默认两个直连席位也可单独使用 |
+| 用 WorkBuddy 做双模型协作 | 在本机 Magpie 中配置供应商。若目录中有相应型号，可为 WorkBuddy CLI 添加 DeepSeek V4.1 Flash，为 ZCode 添加 GLM 5.3 Flash。也可在 API 直连页手动添加两个模型 |
 | 用自选供应商运行模型 | 在 DSH 中配 OpenAI Chat Completions 格式的 DeepSeek，或在 Claude Code 中配 Anthropic Messages 格式的 Claude。每条通道单独填写来源、基址、认证和原始模型 ID |
 
 所有选择都依赖客户端版本、协议和供应商当前提供的模型。目录可见不保证推理成功。程序不会因认证失败、超时或额度不足主动换到其他供应商。Magpie 的自动别名只在能确定唯一上游归属时生成明确的通道。绑定变化时旧会话保留，重新选取后可用新通道开始对话。
@@ -26,17 +52,23 @@
 
 新增通道时可填写模型显示名称，例如 `DeepSeek Flash 1217`。在「配置供应商 → 形象与名称」逐条修改名称和头像，清空名称恢复默认。名称不改变实际模型 ID。点击「查看原画」可检查发卡和服装，返回圆形头像后独立品牌标识位于右上外沿。
 
+[头像示例](docs/agentschat/screenshots/agent-avatars.png)中，WorkBuddy 客户端、默认项和无法识别型号的 WorkBuddy 通道使用混元头像。指定 DeepSeek、GLM 等型号后显示各自的头像，手动设置优先。其他未知型号和加载失败的头像使用 AgentsChat 的绿发角色图标。头像只影响显示，实际调用取决于所选通道。
+
 形象库覆盖 DeepSeek、GPT、Claude、Gemini、千问、GLM、Kimi、MiniMax、Grok、豆包、文心、Mistral、混元、Llama、Gemma 和 Perplexity。点击形象可预选执行方式和头像。原画与标识的来源见[素材说明](ASSET_LICENSES.md)。
+
+### 每种主题都支持深浅切换
+
+「外观与配色」提供 16 个模型家族、21 个 Agent、跟随主控、薰衣草和自选颜色。深色、浅色和跟随系统独立于配色。选择新配色会立即预览，保存后重启继续使用。「恢复默认」回到 Claude 杏子橙浅色。旧版已经手动保存的偏好继续生效。「取消」撤销这次预览。
 
 ### 当前边界
 
 - 以「执行 Agent + 连接方式 + 供应商 + 模型 ID」确定通道。对第三方 API，应用只保存通道资料和凭据引用，密钥写入 Windows 系统凭据库。删除自定义通道会删除对应的凭据。会话保存在本机 WebView 存储中，未加密。
 - `src/agents/team.ts` 编排文本协作。每名审查员只接收原任务与初稿，分别关注事实、反例、可行性、实用性、验收要求。起草人汇总所有审查意见，最多 7 次串行调用。单聊重放最近 20 条消息，团队带入最近 6 条用户消息及定稿记录的末尾 4000 字符。停止按钮阻止后续调度，已提交的请求仍可能运行。
-- 本版未开放项目文件写入、自动任务规划、自由群聊或多成员并行。每轮从临时工作目录启动 CLI。临时目录和只读参数无法提供完整的系统沙箱。某些客户端会记录请求或通过进程参数接收文本，勿发送敏感数据。详见[执行方式、登录判断与测试范围](AGENT_GUIDE.md)。
+- 桌面版的项目协作由 Rust 宿主控制权限和执行顺序。主控只能在获准范围规划。项目工作流支持分工并行，不提供自由群聊。CLI 从临时工作目录启动。临时目录和只读参数无法提供完整的系统沙箱。某些客户端会记录请求或通过进程参数接收文本，勿发送敏感数据。详见[执行方式、登录判断与测试范围](AGENT_GUIDE.md)。
 
 ### 构建与复测
 
-Windows 环境需要 Git、Node 24、npm、Rust stable MSVC、VS Build Tools 和 WebView2。已有源码的用户可在项目根目录从 `npm ci` 开始。
+Windows 环境需要 Git、Node 24、npm、Rust stable MSVC 1.89 或更高版本、VS Build Tools 和 WebView2。已有源码的用户可在项目根目录从 `npm ci` 开始。
 
 ```powershell
 git clone https://github.com/ayacyann/AgentsChat.git
@@ -46,18 +78,28 @@ npm run build
 npm run test:workbuddy
 npm run test:agents
 npm run test:portraits
+npm run test:model-picker
+npm run test:provider-control
+npm run test:project-ui
 npm run tauri -- build --no-bundle
+$env:AGENTSCHAT_TEST_EXE = (Resolve-Path src-tauri/target/release/AgentsChat.exe).Path
+npm run test:desktop-controls
+npm run test:project-desktop
+npm run test:project-desktop -- --sequenced
+npm run test:project-deck
 ```
 
 默认生成 `src-tauri/target/release/AgentsChat.exe`。也可用 `./scripts/build-agentschat.ps1` 执行桌面构建并将 EXE、声明和 SHA-256 校验文件放入 `release`。脚本优先使用已有的项目本地 Rust 工具链，否则使用系统环境中的 Rust。`npm run test:desktop-agents` 检查 `release` 中的 EXE 和本机 CLI，`npm run test:proxy` 使用不转发到上游的本地测试服务。真实验证命令、版本和结果见[验证记录](VALIDATION.md)。
 
-仅需浏览器版时，可在 `npm run build` 后执行 `npm start`，访问 `http://127.0.0.1:14327`。浏览器版仅开放内置 WorkBuddy 直连。本机 CLI 与系统凭据操作需要桌面版。
+仅需浏览器版时，可在 `npm run build` 后执行 `npm start`，访问 `http://127.0.0.1:14327`。浏览器版仅开放内置 WorkBuddy 直连。本机 CLI、项目目录、文件工具与系统凭据操作需要桌面版。
 
 [上游版本](UPSTREAM.md) · [原项目说明](README.upstream.md) · [改动及许可](NOTICE.md) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
 ---
 
 ## 产品路线与后续设计
+
+0.5.2 的实际能力以本页快速开始、[项目协作指南](PROJECT_GUIDE.md)和[验证记录](VALIDATION.md)为准。以下保留架构目标与后续验收项，包括模型评分、时段、接力、跨进程恢复等尚未全部实现的能力。
 
 AgentsChat 面向在 Windows 上同时使用 Codex、Antigravity 和第三方 API 的开发者。用户可以从可用的本机账号、代理或 API 连接选择多个模型，组成全局模型池。项目群根据自己的授权范围选用其中一部分。用户既可以指定某个模型，也可以只描述目标，由系统拆分任务、选择模型、安排并发、组织审核并记录交付结果。
 
@@ -455,7 +497,7 @@ $catalog.data |
 | A12 | 快速连续点击保存，重启并检查配置 | 重复请求幂等，过期修改不覆盖最新版本 |
 | A13 | 200% 缩放并使用键盘配置六名成员 | 标签可读、顺序可调、展开项和保存按钮可达 |
 | A14 | 从干净环境安装并打开关于页 | 许可可离线查看，原版数据未覆盖，日志无明文凭据 |
-| A15 | 在 Magpie 目录中发现 WorkBuddy，另有同名 auto 路由 | 只加入两个显式白名单 ID，刷新不把自动路由混入 |
+| A15 | 在 Magpie 目录中发现 WorkBuddy，另有同名 auto 路由 | 初始为空，手动勾选两个明确的 ID 后仅加入这两项，刷新不把自动路由混入 |
 | A16 | 两个第三方供应商使用相同模型 ID，切换或删除连接 | 账号凭据、模型选择、群授权和记录不串用 |
 | A17 | API 根路径包含 /v1，编辑自定义头、请求参数并导出 | 路径只拼接一次，导出不含秘密，不能覆盖真实模型和工具权限 |
 | A18 | 更改供应商目标地址或接收跨域跳转 | 原密钥不转发，清除验证状态，重新授权后才能调度 |
@@ -464,4 +506,4 @@ $catalog.data |
 
 单元测试使用虚拟时钟和可控的模型适配器，覆盖评分、时段和重试。集成测试使用临时 Git 仓库验证冲突和恢复。真实联调单独记录客户端版本、可用模型 ID、实际返回模型、工具权限和测试消耗，报告中隐藏账号细节。
 
-**当前结论**　已验证 WorkBuddy 双模型直连、WorkBuddy CLI 与 ZCode 的交接，以及 Codex 本机通道与 Antigravity 的 Magpie 通道协作。四模型全自动规划和并发调度仍待实现。Astra、Sol、Neon 和 Helium 的组合需在相应目录中分别验证可用性。
+**当前结论**　已验证 WorkBuddy 双模型直连、WorkBuddy CLI 与 ZCode 的交接，以及 Codex 本机通道与 Antigravity 的 Magpie 通道协作。0.5.0 已实测主控拆分任务、两个 WorkBuddy 直连模型并行开发、本机测试、审查和确认写入。项目并发可设 1～4，实际并发受模型、账号、客户端和文件冲突约束。Astra、Sol、Neon 和 Helium 的组合需在相应目录中分别验证可用性。

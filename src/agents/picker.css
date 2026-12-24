@@ -1,0 +1,328 @@
+.app-mark {
+  flex: none;
+  object-fit: contain;
+  filter: drop-shadow(0 1px 2px #322b2019);
+}
+.solo-heading,
+.solo-row,
+.pin-row,
+.pin-caption,
+.picker-summary,
+.picker-tools,
+.picker-filters,
+.available-only,
+.model-option,
+.model-search {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.shell nav .solo-heading {
+  justify-content: space-between;
+  flex: none;
+  margin: 13px 2px 5px 10px;
+}
+.shell nav .solo-heading small {
+  margin: 0;
+}
+.shell nav .solo-heading button {
+  padding: 4px 6px;
+  gap: 3px;
+  font-size: 12px;
+}
+.solo-list {
+  min-height: 0;
+  flex: none;
+  max-height: clamp(88px, 24vh, 216px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1px 0 3px;
+}
+.solo-row {
+  border-radius: 10px;
+  gap: 0;
+  min-height: 44px;
+}
+.solo-row:hover {
+  background: var(--hover);
+}
+.shell .solo-row .solo-start {
+  flex: 1;
+  gap: 9px;
+  padding: 7px 2px 7px 10px;
+  min-height: 44px;
+}
+.shell .solo-row .solo-start:not(:disabled):hover {
+  background: transparent;
+}
+.shell .solo-row .solo-start b,
+.shell .solo-row .solo-start small {
+  display: block;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 450;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.shell .solo-row .solo-start small {
+  font-size: 11px;
+}
+.shell .solo-row .solo-start small.unavailable {
+  color: var(--warning);
+}
+.shell .solo-replace {
+  opacity: 0.75;
+  color: var(--hint);
+  justify-content: center;
+  padding: 8px 5px;
+  border-radius: 7px;
+  flex: none;
+}
+.shell .solo-replace:hover:not(:disabled),
+.shell .solo-replace:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--wash);
+}
+.solo-empty {
+  color: var(--accent);
+}
+.pin-caption,
+.picker-summary {
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 1px 8px;
+}
+.quick-pins {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  max-height: 148px;
+  margin: 0 -3px 14px;
+  padding: 3px;
+}
+.pin-row {
+  gap: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  min-height: 42px;
+  padding: 2px 8px;
+}
+.pin-row small,
+.pin-row strong {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pin-row strong {
+  font-size: 13px;
+}
+.pin-row small {
+  margin-right: auto;
+}
+.shell .pin-row button:not(.order-grip) {
+  padding: 6px 8px;
+  flex: none;
+  color: var(--hint);
+}
+.shell .pin-row button:not(.order-grip):hover {
+  color: var(--danger);
+}
+.quick-pins .order-grip {
+  height: 34px;
+  width: 22px;
+}
+.shell .jump-add {
+  margin-left: auto;
+}
+.shell .sheet-actions .go-configure {
+  margin-right: auto;
+}
+.model-picker {
+  min-width: 0;
+}
+#add-project-model {
+  scroll-margin-top: 6px;
+}
+.picker-filters {
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-bottom: 11px;
+}
+.shell .picker-filters button {
+  border: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 550;
+  gap: 6px;
+  padding: 6px 12px;
+  line-height: 1.5;
+  color: var(--hint);
+  border-radius: 20px;
+  background: var(--raised);
+  white-space: nowrap;
+}
+.shell .picker-filters button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.shell .picker-filters button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 57%, transparent);
+}
+.picker-filters span {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  opacity: 0.9;
+}
+.picker-tools {
+  gap: 10px;
+}
+.picker-tools select {
+  width: 179px;
+  max-width: 31%;
+}
+.model-search {
+  position: relative;
+  flex: 1;
+  color: var(--hint);
+}
+.model-search svg {
+  position: absolute;
+  left: 11px;
+}
+.model-picker .picker-tools input[type="search"] {
+  padding-left: 35px;
+  width: 100%;
+  min-width: 0;
+}
+.model-picker .available-only {
+  font-size: 12px;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.model-picker .available-only input {
+  cursor: pointer;
+}
+.model-picker .candidate-list {
+  padding: 2px 3px 2px 2px;
+  margin-inline: -2px;
+  align-content: start;
+  gap: 8px;
+  overflow: auto;
+  max-height: clamp(230px, 43vh, 420px);
+  scroll-padding: 3px;
+}
+.model-option {
+  gap: 1px;
+  background: var(--raised);
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.model-option:focus-within,
+.model-option:has(button:hover:not(:disabled)) {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.shell .model-picker .model-select {
+  flex: 1;
+  padding: 11px 10px;
+  border: none;
+  background: transparent;
+  align-self: stretch;
+  gap: 11px;
+}
+.shell .model-picker .model-select:hover:not(:disabled) {
+  background: var(--tint);
+}
+.model-option .flex-text {
+  min-width: 0;
+}
+.model-option .flex-text strong,
+.model-option .flex-text small {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.model-option .flex-text strong {
+  font-weight: 600;
+  line-height: 1.6;
+}
+.model-option .flex-text small {
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.model-option .flex-text small.route-issue {
+  color: var(--warning);
+}
+.shell .model-picker .pin-choice {
+  flex: none;
+  padding: 8px;
+  border: 1px solid var(--line);
+  margin-right: 8px;
+}
+.shell .model-picker .pin-choice[aria-pressed="true"] {
+  background: var(--tint);
+  border-color: var(--line2);
+}
+.picker-summary {
+  margin: 9px 0 0;
+}
+.picker-summary small {
+  font-size: 11.5px;
+  color: var(--hint);
+}
+.empty-choices {
+  padding: 18px 8px;
+  grid-column: 1/-1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+@media (max-height: 680px) {
+  .shell nav .solo-heading {
+    margin: 6px 0 1px 10px;
+  }
+  .solo-list {
+    max-height: 91px;
+  }
+  .shell .solo-row .solo-start {
+    min-height: 39px;
+    padding: 5px 0 5px 8px;
+  }
+  .solo-row {
+    min-height: 39px;
+  }
+  .quick-pins {
+    max-height: 98px;
+  }
+  .model-picker .candidate-list {
+    max-height: 228px;
+  }
+}
+
+.shell .model-picker .model-option:has(.remove-choice) .pin-choice {
+  margin-right: 1px;
+  padding: 7px;
+}
+.shell .model-picker .remove-choice {
+  flex: none;
+  padding: 7px;
+  margin-right: 6px;
+  color: var(--hint);
+  background: transparent;
+  border: 1px solid transparent;
+}
+.shell .model-picker .remove-choice:hover:not(:disabled),
+.shell .model-picker .remove-choice:focus-visible {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
