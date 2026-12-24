@@ -1,0 +1,117 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+pub const MODELS: [&str; 2] = ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.3-flash"];
+pub static SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub fn client(seconds: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(seconds))
+        .build()
+        .map_err(|_| "无法初始化本机连接".into())
+}
+
+pub async fn read(response: reqwest::Result<reqwest::Response>) -> Result<Value, String> {
+    let response = response.map_err(|e| {
+        if e.is_timeout() {
+            "请求超时"
+        } else {
+            "无法连接本机 Magpie"
+        }
+    })?;
+    if !response.status().is_success() {
+        return Err(format!("Magpie HTTP {}", response.status()));
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "Magpie 未返回有效 JSON".into())
+}
+
+#[tauri::command]
+pub async fn workbuddy_models() -> Result<Vec<String>, String> {
+    workbuddy_models_at(&crate::agents::proxy::endpoint()).await
+}
+async fn workbuddy_models_at(base: &str) -> Result<Vec<String>, String> {
+    let data = read(client(5)?.get(format!("{base}/models")).send().await).await?;
+    let items = data["data"].as_array().ok_or("无法识别模型列表")?;
+    Ok(MODELS
+        .iter()
+        .filter(|id| {
+            items
+                .iter()
+                .any(|m| m["owned_by"] == "workbuddy" && m["id"].as_str() == Some(**id))
+        })
+        .map(|id| id.to_string())
+        .collect())
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Message {
+    role: String,
+    content: String,
+}
+
+pub fn check(messages: &[Message]) -> Result<(), String> {
+    if messages.is_empty()
+        || messages.len() > 32
+        || messages.iter().any(|m| {
+            !matches!(m.role.as_str(), "system" | "user" | "assistant")
+                || m.content.trim().is_empty()
+                || m.content.chars().count() > 20000
+        })
+    {
+        return Err("消息无效或过长".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn workbuddy_chat(model: String, messages: Vec<Message>) -> Result<Value, String> {
+    let _guard = SLOT.try_lock().map_err(|_| "WorkBuddy 正忙")?;
+    check(&messages)?;
+    let base = crate::agents::proxy::endpoint();
+    if base != crate::routes::MAGPIE {
+        return Err("Magpie 地址已更改。请重新检测后选择新通道。".into());
+    }
+    if !workbuddy_models_at(&base).await?.contains(&model) {
+        return Err("模型不在 WorkBuddy 目录中".into());
+    }
+    let data = read(
+        client(120)?
+            .post(format!("{base}/chat/completions"))
+            .json(&json!({"model":model,"messages":messages,"stream":false}))
+            .send()
+            .await,
+    )
+    .await?;
+    let actual = data["model"].as_str().ok_or("未返回模型名")?;
+    if actual != model && Some(actual) != model.strip_prefix("workbuddy/") {
+        return Err("模型不匹配".into());
+    }
+    Ok(
+        json!({"model":actual,"usage":{"total_tokens":data["usage"]["total_tokens"]},
+      "choices":[{"message":{"content":data["choices"][0]["message"]["content"]},"finish_reason":data["choices"][0]["finish_reason"]}]}),
+    )
+}
+
+// Isolate this milestone from CrewVela's original profile, updater and agent tools.
+pub fn run() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            workbuddy_models,
+            workbuddy_chat,
+            crate::routes::route_secret,
+            crate::agents::available_agents,
+            crate::agents::inspect_agent,
+            crate::agents::proxy::inspect_magpie,
+            crate::routes::credential_status,
+            crate::routes::magpie_models,
+            crate::routes::route_chat
+        ])
+        .run(tauri::generate_context!())
+        .expect("AgentsChat 启动失败");
+}

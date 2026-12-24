@@ -1,3 +1,4 @@
+#![cfg(feature = "crewvela-legacy")]
 mod acp;
 mod agent_diagnostics;
 mod app_instance;

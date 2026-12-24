@@ -1,5 +1,11 @@
 # 第三方声明
 
+## AgentsChat 0.4.0 桌面入口
+
+本地发布包保留 CrewVela 的许可与上游声明。以下旧版功能说明同时用于标识上游来源，具体启用范围见 [版本声明](NOTICE.md)。本入口使用独立的命令行适配器，未随包分发 Magpie、各厂商 CLI 或 Claude Agent SDK。客户端标识与头像角标使用 [Lobe Icons](THIRD_PARTY_NOTICES/lobe-icons-LICENSE)。
+
+Grok Build 的本机请求检查直接使用 [hyper 1.10.1](THIRD_PARTY_NOTICES/hyper-1.10.1-LICENSE.txt)、[hyper-util 0.1.20](THIRD_PARTY_NOTICES/hyper-util-0.1.20-LICENSE.txt) 和 [http-body-util 0.1.3](THIRD_PARTY_NOTICES/http-body-util-0.1.3-LICENSE.txt)。httpdate 1.0.4 随附 [MIT](THIRD_PARTY_NOTICES/httpdate-1.0.4-LICENSE-MIT.txt) 和 [Apache 2.0](THIRD_PARTY_NOTICES/httpdate-1.0.4-LICENSE-APACHE.txt) 原文。
+
 ## 代码文件图标
 
 语言和开发格式图标来自 [Devicon v2.18.0](https://github.com/devicons/devicon/tree/v2.18.0) 及 Python、TypeScript 的官方品牌素材。来源、商标说明和 MIT 许可原文见 [devicon-LICENSE.txt](THIRD_PARTY_NOTICES/devicon-LICENSE.txt)。
@@ -52,7 +58,7 @@ THE SOFTWARE.
 
 - Markdown 显示使用 [react-markdown](https://github.com/remarkjs/react-markdown) 与 [remark-gfm](https://github.com/remarkjs/remark-gfm)，及其解析依赖；原始许可与声明见 [markdown-LICENSES.txt](THIRD_PARTY_NOTICES/markdown-LICENSES.txt)。
 
-- 模型 SVG 图标（智谱、DeepSeek、MiniMax）来自 [Lobe Icons](https://github.com/lobehub/lobe-icons)，Copyright (c) 2023 LobeHub，MIT 许可原文见 [lobe-icons-LICENSE](THIRD_PARTY_NOTICES/lobe-icons-LICENSE)。
+- 模型头像的独立 SVG 角标（含 Z.ai、OpenAI、DeepSeek、MiniMax 等 16 个家族）来自 [Lobe Icons](https://github.com/lobehub/lobe-icons)，Copyright (c) 2023 LobeHub，MIT 许可原文见 [lobe-icons-LICENSE](THIRD_PARTY_NOTICES/lobe-icons-LICENSE)。人物原画与画内发卡的来源另见[头像与标识说明](ASSET_LICENSES.md)。
 
 - 配额适配器：[来源说明](THIRD_PARTY_NOTICES/provider-quota.md)及 [CC Switch 许可证](THIRD_PARTY_NOTICES/cc-switch-LICENSE)。
 - portable-pty：[随源码保留的许可证](src-tauri/vendor/portable-pty/LICENSE.md)。

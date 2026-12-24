@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "CrewVela",
-  "mainBinaryName": "CrewVela",
-  "version": "0.1.24-beta.20261219",
-  "identifier": "com.crewvela.app",
+  "productName": "AgentsChat",
+  "mainBinaryName": "AgentsChat",
+  "version": "0.4.0",
+  "identifier": "local.agentschat.desktop",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
@@ -15,14 +15,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "CrewVela",
+        "title": "AgentsChat",
         "width": 1440,
         "height": 900,
         "maximized": true,
         "minWidth": 820,
         "minHeight": 540,
         "resizable": true,
-        "decorations": false,
+        "decorations": true,
         "dragDropEnabled": false
       }
     ],
@@ -50,15 +50,15 @@
       "vendor/portable-pty/LICENSE.md": "licenses/portable-pty-LICENSE.txt",
       "../THIRD_PARTY_NOTICES/lobe-icons-LICENSE": "licenses/lobe-icons-LICENSE.txt"
     },
-    "publisher": "CrewVela",
-    "active": true,
+    "publisher": "AgentsChat",
+    "active": false,
     "targets": "all",
     "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
+      "agentschat-icons/32x32.png",
+      "agentschat-icons/128x128.png",
+      "agentschat-icons/128x128@2x.png",
+      "agentschat-icons/icon.icns",
+      "agentschat-icons/icon.ico"
     ]
   }
 }

@@ -133,3 +133,9 @@ storageState*.json
 !/qa-general-settings.mjs
 !/qa-kimi-computer-use.mjs
 /$dest/
+
+/.dev/
+/npm-install.log
+/release/
+/AgentsChat-*.zip
+/AgentsChat-*.zip.sha256

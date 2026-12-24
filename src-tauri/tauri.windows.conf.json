@@ -20,12 +20,12 @@
         "silent": true
       },
       "nsis": {
-        "installerIcon": "icons/icon.ico",
-        "uninstallerIcon": "icons/icon.ico",
+        "installerIcon": "agentschat-icons/icon.ico",
+        "uninstallerIcon": "agentschat-icons/icon.ico",
         "installMode": "currentUser",
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": true,
-        "startMenuFolder": "CrewVela"
+        "startMenuFolder": "AgentsChat"
       }
     }
   }
