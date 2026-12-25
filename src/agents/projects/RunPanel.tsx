@@ -97,8 +97,8 @@ function LiveCollaboration({
   pendingUserMessages?: PendingUserMessage[];
 }) {
   const { spec, view: v } = job;
-  const lead = spec.members[spec.main - 1];
   const [expandedReplies, setExpandedReplies] = useState<Set<string>>(() => new Set());
+  const lead = spec.members[spec.main - 1];
   if (!lead) return null;
   const items: LiveChatItem[] = [];
   const addConversation = (turn: ConversationTurn) => {
@@ -231,8 +231,8 @@ function LiveCollaboration({
         <small>主控与用户在右侧，执行成员在左侧</small>
       </div>
       <div className="live-chat-feed">
-        {sorted.map((item, index) => {
-          const key = `${item.time}-${index}-${item.label}`;
+        {sorted.map((item) => {
+          const key = `${item.time}-${item.label}-${item.model || ""}-${item.text}`;
           const collapsible = !item.user && item.text.length > 240;
           const expanded = expandedReplies.has(key);
           const text = collapsible && !expanded ? shortAgentReply(item.text) : item.text;
