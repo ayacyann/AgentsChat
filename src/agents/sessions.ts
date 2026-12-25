@@ -39,6 +39,8 @@ export type Thread = {
   slots: Slots;
   rows: Row[];
   lead: Seat;
+  /** Optional user-facing title shown in the sidebar. */
+  title?: string;
 };
 export function fresh(
   mode: Thread["mode"] = "team",

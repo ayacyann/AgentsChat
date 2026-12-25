@@ -84,27 +84,7 @@ export type Project = {
   name: string;
   path: string;
   config: Config;
-  /** Optional SSH execution host. Remote projects do not require a local copy. */
-  remote?: RemoteProject;
   folded?: boolean;
-};
-export type RemoteProject = {
-  profile: string;
-  root: string;
-  cwd: string;
-  access: Access;
-  /** Which side is responsible for carrying out the task against the remote workspace. */
-  executionMode?: "local" | "remote";
-  /** Optional project-scoped OpenSSH config. Empty means the system default. */
-  configFile?: string;
-  /** Optional remote Agent CLI command. `{model}` is replaced per member run. */
-  cliCommand?: string;
-  /** Model identifier understood by the configured remote CLI. */
-  cliModel?: string;
-  /** Optional read-only command used to discover remote model IDs. */
-  modelListCommand?: string;
-  /** Models discovered from the configured remote CLI. */
-  remoteModels?: string[];
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
   root: string;

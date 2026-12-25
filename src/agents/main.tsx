@@ -38,7 +38,7 @@ import {
   Sparkle,
   FolderOpen,
 } from "@phosphor-icons/react";
-import { FolderList, FolderPicker, RemoteConfigSheet, RemoteSessionPanel } from "./projects/Folders";
+import { FolderList, FolderPicker, ProjectConfigSheet } from "./projects/Folders";
 import { SidebarResize } from "./SidebarResize";
 import { Workspace } from "./projects/Workspace";
 import {
@@ -58,7 +58,6 @@ import {
   type Job,
   type Flow,
   type Access,
-  type RemoteProject,
   type View,
   initialConfig,
   projectRoutes,
@@ -152,10 +151,13 @@ function initial(projects: Project[], templates: Flow[]): Thread[] {
   } catch {}
   return [fresh()];
 }
+function localProjects(): Project[] {
+  return readStorage<Project[]>("agentschat.projects.1", [])
+    .filter((project) => !project.path.startsWith("ssh://"))
+    .map(restoreProject);
+}
 function App() {
-  const [projects, setProjects] = useState<Project[]>(() =>
-    readStorage<Project[]>("agentschat.projects.1", []).map(restoreProject),
-  );
+  const [projects, setProjects] = useState<Project[]>(localProjects);
   const [templates, setTemplates] = useState<Flow[]>(() =>
     readStorage("agentschat.workflows.1", []),
   );
@@ -345,7 +347,8 @@ function App() {
     [templates, flowOrder],
   );
   const [picker, pick] = useState<string | null>(null);
-  const [remoteConfig, setRemoteConfig] = useState<Project | null>(null);
+  const [projectConfig, setProjectConfig] = useState<Project | null>(null);
+  const [roomMenu, setRoomMenu] = useState("");
   const [starting, lock] = useState(false);
   const project = projects.find((p) => p.id === thread.projectId);
   const workflow = project
@@ -582,12 +585,27 @@ function App() {
     select(id);
     setInput("");
     setError("");
+    setRoomMenu("");
+  }
+  function renameRoom(room: { id: string; title?: string }) {
+    const next = prompt("重命名会话", room.title || "");
+    if (next == null) return;
+    const title = next.trim();
+    if (!title) return;
+    setThreads((prev) => prev.map((item) => item.id === room.id ? { ...item, title } : item));
+  }
+  function deleteRoom(room: { id: string }) {
+    if (busy && room.id === thread.id) return;
+    if (!confirm("删除这个会话？历史答复和任务记录会一并从本机列表移除。")) return;
+    const next = threads.filter((item) => item.id !== room.id);
+    const kept = next.length ? next : [fresh()];
+    setThreads(kept);
+    if (room.id === thread.id) select(kept[0].id);
   }
   function updateProject(p: Project) {
     setProjects((list) => list.map((q) => (p.id === q.id ? p : q)));
   }
   async function openProjectDirectory(p: Project) {
-    if (p.remote) return;
     try {
       await invoke("open_local_project_directory", { path: p.path });
     } catch (e) {
@@ -682,8 +700,7 @@ function App() {
   function openFolder(
     path: string,
     name: string,
-    remoteAccess?: Access,
-    remote?: RemoteProject,
+    access?: Access,
   ) {
     const old = projects.find(
       (p) => p.path.toLowerCase() === path.toLowerCase(),
@@ -703,22 +720,14 @@ function App() {
       path,
       config: {
         ...initialConfig(candidates, picker || "develop"),
-        permission: remote?.access || remoteAccess || "read",
+        permission: access || "read",
       },
-      ...(remote ? { remote } : {}),
     };
-    const selectedProject =
-      remote && old
-        ? {
-            ...old,
-            remote,
-            config: { ...old.config, permission: remote.access },
-          }
-        : project;
+    if (!old) setProjects((prev) => [project, ...prev]);
     // Choosing a workflow when opening an existing folder applies only to
     // this new conversation. A separate sidebar action changes its default.
     projectTask(
-      selectedProject,
+      project,
       "",
       workflows.find((f) => f.id === picker),
     );
@@ -904,108 +913,6 @@ function App() {
       ...current,
       view: updated,
     });
-  }
-  async function remoteConversation(message: string, members: string[], remoteContext = "") {
-    if (!project?.remote) throw Error("当前会话不是 SSH 远端项目");
-    const leadMember = project.config.members[project.config.main - 1];
-    if (!leadMember) throw Error("远端项目没有可用的主控模型");
-    const lead = withPref(leadMember.route);
-    const selected = project.config.members
-      .filter((member) => members.includes(member.route.id))
-      .map((member) => member.label)
-      .join("、");
-    const selectedMembers = project.config.members.filter((member) =>
-      members.includes(member.route.id),
-    );
-    const history = thread.rows
-      .filter((row) => row.kind !== "runtime")
-      .slice(-10)
-      .map((row) => `${row.model ? "主控" : "用户"}：${row.text}`)
-      .join("\n");
-    const sharedRequest =
-      `远端主机：${project.remote.profile}\n远端项目根目录：${project.remote.root}\n当前目录：${project.remote.cwd}\n任务执行位置：${project.remote.executionMode === "remote" ? "远端 Agent 执行" : "本地 Agent 执行"}\n当前工作流：${workflow?.title || "通用协作"}\n工作流阶段：${workflow?.stages.map((stage) => stage.title).join(" → ") || "主控规划 → 执行 → 验收"}\n本轮可用成员：${selected || leadMember.label}\n${remoteContext}\n历史公开对话：\n${history}\n\n用户请求：\n${message.trim()}`;
-    const memberReplies = await Promise.all(
-      selectedMembers
-        .filter((member) => member.route.id !== leadMember.route.id)
-        .map(async (member) => {
-          const route = withPref(member.route);
-          try {
-            if (project.remote?.executionMode === "remote" && project.remote.cliCommand?.trim()) {
-              const command = project.remote.cliCommand
-                .trim()
-                .split("{model}")
-                .join(project.remote.cliModel?.trim() || member.route.model);
-              const result = await invoke<{
-                ok: boolean;
-                stdout: string;
-                stderr: string;
-                exitCode: number;
-              }>("ssh_agent_chat", {
-                profile: project.remote.profile,
-                root: project.remote.root,
-                cwd: project.remote.cwd,
-                command,
-                prompt: sharedRequest,
-                access: project.remote.access,
-                timeoutSeconds: 1800,
-              });
-              const output = result.stdout.trim() || result.stderr.trim();
-              return {
-                member,
-                text: result.ok
-                  ? output || "远端 Agent 已完成本轮处理，但没有返回公开摘要。"
-                  : `远端 Agent 执行失败（退出码 ${result.exitCode}）：${output || "没有返回错误信息"}`,
-              };
-            }
-            const report = await invoke<string>("route_chat", {
-              route,
-              requestId: crypto.randomUUID(),
-              messages: [
-                {
-                  role: "system",
-                  content:
-                    `你是远端项目协作成员。当前任务采用${project.remote?.executionMode === "remote" ? "远端 Agent 执行" : "本地 Agent 通过 SSH 访问远端"}。根据提供的 SSH 目录、文件摘要和命令结果，输出简洁的公开分析、风险和可执行建议，不输出隐藏思考。`,
-                },
-                { role: "user", content: sharedRequest },
-              ],
-            });
-            return { member, text: report };
-          } catch (error) {
-            return { member, text: `暂未完成本轮分析，${String(error)}` };
-          }
-        }),
-    );
-    const reports = memberReplies
-      .map(({ member, text }) => `${member.label}：${text}`)
-      .join("\n");
-    const response = await invoke<string>("route_chat", {
-      route: lead,
-      requestId: crypto.randomUUID(),
-      messages: [
-        {
-          role: "system",
-          content:
-            `你是 AgentsChat 的远端项目主控。当前任务采用${project.remote?.executionMode === "remote" ? "远端 Agent 执行" : "本地 Agent 通过 SSH 访问远端"}。你可以指导 Agent 读取和操作远端项目。整合成员公开报告，只输出公开分析、实施方案、需要执行的命令和验收标准，不输出隐藏思考。`,
-        },
-        {
-          role: "user",
-          content: `${sharedRequest}\n\n成员公开报告：\n${reports || "本轮没有额外成员报告，请由主控直接分析。"}`,
-        },
-      ],
-    });
-    change((current) => ({
-      ...current,
-      rows: [
-        ...current.rows,
-        { text: message.trim(), kind: "user" },
-        ...memberReplies.map(({ member, text }) => ({
-          text,
-          kind: "reply" as const,
-          extra: withPref(member.route),
-        })),
-        { text: response, kind: "reply", model: "primary", extra: lead },
-      ],
-    }));
   }
   useEffect(() => {
     try {
@@ -1235,31 +1142,30 @@ function App() {
               onNew={(p) => projectTask(p)}
               onForget={forget}
               onFold={(p) => updateProject({ ...p, folded: !p.folded })}
-              onConfigureProject={(p) => setRemoteConfig(p)}
+              onConfigureProject={(p) => setProjectConfig(p)}
               onOpenDirectory={openProjectDirectory}
+              onRenameRoom={(room) => renameRoom(room)}
+              onDeleteRoom={(room) => deleteRoom(room)}
               disabled={busy}
             />
           )}
           {threads
             .filter((t) => !t.projectId)
             .map((t) => (
-              <button
-                key={t.id}
-                className={thread.id === t.id ? "chosen" : ""}
-                disabled={busy}
-                onClick={() => {
-                  select(t.id);
-                  setInput("");
-                  setError("");
-                }}
-              >
-                {t.mode === "team" || !t.slots[t.mode] ? (
-                  <UsersThree size={18} />
-                ) : (
-                  <Portrait route={withPref(t.slots[t.mode]!)} size={20} />
-                )}
-                <span>{t.rows[0]?.text || "新会话"}</span>
-              </button>
+              <div className="standalone-entry" key={t.id} onContextMenu={(event) => { event.preventDefault(); setRoomMenu(t.id); }}>
+                <button
+                  className={thread.id === t.id ? "chosen" : ""}
+                  disabled={busy}
+                  onClick={() => visit(t.id)}
+                >
+                  {t.mode === "team" || !t.slots[t.mode] ? <UsersThree size={18} /> : <Portrait route={withPref(t.slots[t.mode]!)} size={20} />}
+                  <span>{t.title?.trim() || t.rows[0]?.text || "新会话"}</span>
+                </button>
+                {roomMenu === t.id && <div className="room-menu" role="menu" onMouseLeave={() => setRoomMenu("")}>
+                  <button onClick={() => { setRoomMenu(""); renameRoom(t); }}><span>✎</span>重命名会话</button>
+                  <button onClick={() => { setRoomMenu(""); deleteRoom(t); }}><Trash size={13} />删除会话</button>
+                </div>}
+              </div>
             ))}
         </section>
         {native && <MonitorButton />}
@@ -1288,28 +1194,7 @@ function App() {
         />
       </nav>
       {native && <MonitorSettings />}
-      {native && project?.remote ? (
-        <RemoteSessionPanel
-          project={project}
-          onChange={updateProject}
-          remove={() => forget(project)}
-          pool={pool}
-          poolWidth={poolWidth}
-          onResizePool={setPoolWidth}
-          togglePool={() => setPool(!pool)}
-          onChat={remoteConversation}
-          workflow={workflow}
-          workflows={workflows}
-          onWorkflow={(next) => switchWorkflow(thread.id, next)}
-          chatHistory={thread.rows
-            .filter((row) => row.kind !== "runtime")
-            .map((row) => ({
-              role: row.kind === "user" ? ("user" as const) : ("assistant" as const),
-              text: row.text,
-              model: row.extra?.model,
-            }))}
-        />
-      ) : native && project && workflow ? (
+      {native && project && workflow ? (
         <Workspace
           key={thread.id}
           project={project}
@@ -1884,13 +1769,14 @@ function App() {
           close={() => pick(null)}
         />
       )}
-      {remoteConfig && (
-        <RemoteConfigSheet
-          project={remoteConfig}
-          close={() => setRemoteConfig(null)}
+      {projectConfig && (
+        <ProjectConfigSheet
+          project={projectConfig}
+          workflows={workflows}
+          close={() => setProjectConfig(null)}
           save={(next) => {
             updateProject(next);
-            setRemoteConfig(null);
+            setProjectConfig(null);
           }}
         />
       )}

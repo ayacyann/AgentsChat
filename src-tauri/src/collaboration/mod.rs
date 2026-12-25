@@ -322,6 +322,19 @@ pub async fn project_info(path: String) -> Res<Value> {
     .await
     .map_err(|_| "项目检查失败")?
 }
+
+#[tauri::command]
+pub async fn open_local_project_directory(path: String) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = std::path::PathBuf::from(path.trim().trim_matches('"'));
+        if !path.is_dir() {
+            return Err("本地项目目录不存在或不是文件夹".into());
+        }
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| String::from("打开本地项目目录失败"))?
+}
 fn register(run: &Arc<Run>) -> Res<View> {
     let view = run.snapshot();
     {

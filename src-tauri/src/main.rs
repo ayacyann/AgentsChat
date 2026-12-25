@@ -7,7 +7,6 @@ mod collaboration;
 mod generation;
 mod live;
 mod routes;
-mod remote;
 mod workbuddy;
 
 fn main() {

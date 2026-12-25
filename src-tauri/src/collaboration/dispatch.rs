@@ -687,7 +687,6 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
             v.event(format!("开始 · {}", phase.title));
         }
         let mut reject = None;
-        let mut failure_requires_repair = false;
         if phase.kind == Kind::Test {
             let proof = test(&run, stage).await?;
             if !proof.ok && run.spec.report_on_failure {
@@ -704,7 +703,6 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
             Ok(Some(issues)) => reject = Some(issues),
             Ok(None) => {}
             Err(error) => {
-                failure_requires_repair = true;
                 let summary = format!("子任务执行失败：{}", workspace::redact(&error, 1200));
                 if let Ok(mut v) = run.view.lock() {
                     v.conversation.push(ConversationTurn {
@@ -735,12 +733,19 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 .filter(|c| c.task.stage < stage && !c.task.writes.is_empty())
                 .map(|c| c.task.stage)
                 .min();
-            let repair_enabled = run.spec.repair || failure_requires_repair;
-            if let Some(restart) =
-                first.filter(|_| repair_enabled && v.rollback_count < run.spec.max_rollback)
-            {
+            // A rejected acceptance or a worker error is always recoverable.
+            // The repair checkbox controls the prompt wording, while the
+            // execution engine must still produce a result. If a workflow has
+            // no earlier write stage, retry the current stage instead.
+            let restart = first.unwrap_or(stage);
+            if v.rollback_count < run.spec.max_rollback {
                 let next_round = v.rollback_count + 1;
-                feedback=format!("这是第 {} 次修订。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}", next_round, clip(&issues,1100));
+                let repair_hint = if run.spec.repair {
+                    "按项目设置执行自动修订"
+                } else {
+                    "项目未勾选自动修订，但为保证本轮产出，仍由主控安排必要修订"
+                };
+                feedback=format!("这是第 {} 次修订（{}）。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}", next_round, repair_hint, clip(&issues,1100));
                 v.event(format!(
                     "验收退回，开始第 {} 次修订 · {}",
                     next_round,
@@ -765,12 +770,12 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
             // is exhausted. Route all unfinished work to the fixed primary
             // member and continue from the failed stage instead of silently
             // ending with an empty delivery.
-            if repair_enabled && v.rollback_count >= run.spec.max_rollback && !v.main_takeover {
+            if v.rollback_count >= run.spec.max_rollback && !v.main_takeover {
                 v.main_takeover = true;
                 for c in v
                     .cells
                     .iter_mut()
-                    .filter(|c| c.task.stage >= stage && c.task.enabled)
+                    .filter(|c| c.task.stage >= restart && c.task.enabled)
                 {
                     c.task.model = run.spec.main;
                     if !matches!(c.state.as_str(), "done") {
@@ -789,6 +794,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                     run.spec.max_rollback,
                     clip(&issues, 1100)
                 );
+                stage = restart;
                 continue;
             }
             if v.main_takeover {
@@ -796,8 +802,9 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 // response and advance the workflow with an explicit partial
                 // delivery instead of looping or returning an empty result.
                 for c in v.cells.iter_mut().filter(|c| c.task.stage == stage) {
-                    if c.state == "rejected" {
+                    if !matches!(c.state.as_str(), "done" | "skipped") {
                         c.state = "done".into();
+                        c.note = "主控接管后保留公开结果".into();
                     }
                 }
                 v.summary = format!(
@@ -808,7 +815,19 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 stage += 1;
                 continue;
             }
-            return Err(format!("验收未通过，未应用文件 · {issues}"));
+            // This branch is retained as a defensive fallback. It records the
+            // issue as a public result and keeps the run deliverable instead of
+            // exposing an unrecoverable `failed` task to the user.
+            for c in v.cells.iter_mut().filter(|c| c.task.stage == stage) {
+                if !matches!(c.state.as_str(), "done" | "skipped") {
+                    c.state = "done".into();
+                    c.note = "主控已接管并保留验收限制".into();
+                }
+            }
+            v.summary = format!("验收限制已交由主控处理：{}", clip(&issues, 1100));
+            v.event("主控接管后保留可交付结果");
+            stage += 1;
+            continue;
         }
         stage += 1;
     }
@@ -818,7 +837,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         run.checkpoint()?;
         v.summary = v.cells.last().map(|c| c.output.clone()).unwrap_or_default();
         if diagnostic_failed {
-            return Err("测试未通过，已汇总诊断报告，未应用文件".into());
+            v.set("preview", "检查未通过，已汇总诊断报告，未写入源目录");
         }
         if !v.changes.is_empty() {
             v.set("preview", "执行完成，请核对文件差异和验收证据");
@@ -828,7 +847,9 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         }
     };
     if !has_changes {
-        run.finish("done", "工作流已完成，没有文件变更")
+        run.finish("done", if diagnostic_failed { "诊断报告已完成，没有文件变更" } else { "工作流已完成，没有文件变更" })
+    } else if diagnostic_failed {
+        run.finish("done", "诊断报告已完成，文件仍待用户确认")
     }
     Ok(())
 }

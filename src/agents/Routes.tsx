@@ -42,118 +42,6 @@ import {
 export type { Route } from "./engines";
 type Source = "client" | "magpie" | "api";
 const titles = { client: "本机配置", magpie: "Magpie", api: "自定义 API" };
-type RemoteProviderDraft = {
-  location: "local" | "remote";
-  profile: string;
-  root: string;
-  cwd: string;
-  command: string;
-  model: string;
-  listCommand: string;
-  configFile: string;
-  remoteModels?: string[];
-};
-type RemoteProfile = { alias: string; hostName: string; user: string };
-const remoteProviderKey = "agentschat.remote-agent-config.1";
-function loadRemoteProvider(): RemoteProviderDraft {
-  try {
-    const value = JSON.parse(localStorage.getItem(remoteProviderKey) || "null");
-    if (value && typeof value === "object")
-      return {
-        location: value.location === "remote" ? "remote" : "local",
-        profile: typeof value.profile === "string" ? value.profile : "",
-        root: typeof value.root === "string" ? value.root : "~",
-        cwd: typeof value.cwd === "string" ? value.cwd : "~",
-        command: typeof value.command === "string" ? value.command : "",
-        model: typeof value.model === "string" ? value.model : "",
-        listCommand: typeof value.listCommand === "string" ? value.listCommand : "",
-        configFile: typeof value.configFile === "string" ? value.configFile : "",
-        remoteModels: Array.isArray(value.remoteModels) ? value.remoteModels.filter((item: unknown): item is string => typeof item === "string") : [],
-      };
-  } catch {}
-  return { location: "local", profile: "", root: "~", cwd: "~", command: "", model: "", listCommand: "", configFile: "", remoteModels: [] };
-}
-function RemoteProviderConfig() {
-  const [draft, setDraft] = useState<RemoteProviderDraft>(loadRemoteProvider);
-  const [profiles, setProfiles] = useState<RemoteProfile[]>([]);
-  const [message, setMessage] = useState("");
-  const [remoteModels, setRemoteModels] = useState<string[]>(() => loadRemoteProvider().remoteModels || []);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    void invoke<RemoteProfile[]>("ssh_profiles", { configFile: draft.configFile.trim() || null })
-      .then((items) => {
-        setProfiles(items);
-        if (!draft.profile && items[0]) setDraft((current) => ({ ...current, profile: items[0].alias }));
-      })
-      .catch(() => setProfiles([]));
-  }, [draft.configFile]);
-  function patch(next: Partial<RemoteProviderDraft>) {
-    setDraft((current) => {
-      const value = { ...current, ...next };
-      localStorage.setItem(remoteProviderKey, JSON.stringify(value));
-      return value;
-    });
-  }
-  async function testSsh() {
-    if (!draft.profile || busy) return;
-    setBusy(true);
-    setMessage("");
-    try {
-      const result = await invoke<{ ready: boolean; elapsedMs: number }>("ssh_test", { profile: draft.profile });
-      setMessage(result.ready ? `SSH 连接通过 · ${result.elapsedMs} ms` : "SSH 连接未确认");
-    } catch (e) { setMessage(`SSH 连接失败 · ${String(e)}`); }
-    finally { setBusy(false); }
-  }
-  async function testCli() {
-    if (!draft.profile || !draft.root.trim() || !draft.cwd.trim() || busy) return;
-    setBusy(true);
-    setMessage("");
-    const command = draft.command.trim()
-      ? draft.command.trim().split("{model}").join(draft.model.trim() || "default")
-      : "echo AgentsChat-CLI-ready";
-    try {
-      const result = await invoke<{ ok: boolean; stdout: string; stderr: string; exitCode: number }>("ssh_exec", {
-        profile: draft.profile,
-        root: draft.root.trim(),
-        cwd: draft.cwd.trim(),
-        command,
-        access: "read",
-        timeoutSeconds: 30,
-      });
-      setMessage(result.ok ? `CLI 连接通过 · ${result.stdout.trim() || command}` : `CLI 测试失败 · ${result.stderr || `退出码 ${result.exitCode}`}`);
-    } catch (e) { setMessage(`CLI 测试失败 · ${String(e)}`); }
-    finally { setBusy(false); }
-  }
-  async function discoverModels() {
-    if (!draft.profile || !draft.root.trim() || !draft.cwd.trim() || !draft.listCommand.trim() || busy) return;
-    setBusy(true);
-    setMessage("");
-    try {
-      const result = await invoke<{ ok: boolean; stdout: string; stderr: string; exitCode: number }>("ssh_exec", { profile: draft.profile, root: draft.root.trim(), cwd: draft.cwd.trim(), command: draft.listCommand.trim(), access: "read", timeoutSeconds: 30 });
-      if (!result.ok) throw Error(result.stderr || `退出码 ${result.exitCode}`);
-      const values = result.stdout.split(/\r?\n|,|\s+/).map((value) => value.trim()).filter((value) => value && value.length < 160 && !/^(model|models|id|name|[-_=]+)$/i.test(value));
-      const discovered = [...new Set(values)].slice(0, 100);
-      setRemoteModels(discovered);
-      patch({ remoteModels: discovered });
-      setMessage(`已读取远端模型目录 · ${new Set(values).size} 项`);
-    } catch (e) { setMessage(`读取模型目录失败 · ${String(e)}`); }
-    finally { setBusy(false); }
-  }
-  return <section className="remote-provider-config" aria-label="SSH 远端 Agent 配置">
-    <div className="inline spaced"><b>执行位置</b><select aria-label="Agent 执行位置" value={draft.location} onChange={(e) => patch({ location: e.target.value as "local" | "remote" })}><option value="local">本机 Agent</option><option value="remote">SSH 远端 Agent</option></select></div>
-    {draft.location === "remote" && <>
-      <p className="caption">为远端窗口保存连接、工作目录、CLI 命令和模型。项目中仍可按工作流重新选择成员。</p>
-      <label>SSH Host<select aria-label="远端 Agent SSH Host" value={draft.profile} onChange={(e) => patch({ profile: e.target.value })}><option value="">选择 SSH Host</option>{profiles.map((item) => <option key={item.alias} value={item.alias}>{item.alias} · {item.user}@{item.hostName}</option>)}</select></label>
-      <label>SSH 配置文件<input aria-label="远端 Agent SSH 配置文件" value={draft.configFile} placeholder="默认 ~/.ssh/config" onChange={(e) => patch({ configFile: e.target.value })} /></label>
-      <div className="remote-provider-grid"><label>项目根目录<input aria-label="远端 Agent 项目根目录" value={draft.root} onChange={(e) => patch({ root: e.target.value })} /></label><label>当前目录<input aria-label="远端 Agent 当前目录" value={draft.cwd} onChange={(e) => patch({ cwd: e.target.value })} /></label></div>
-      <label>远端 CLI 命令<input aria-label="远端 Agent CLI 命令" value={draft.command} placeholder="例如 codex exec --model {model}" onChange={(e) => patch({ command: e.target.value })} /></label>
-      <label>远端模型 ID<input aria-label="远端 Agent 模型 ID" value={draft.model} placeholder="例如 gpt-6.3-astra" onChange={(e) => patch({ model: e.target.value })} /></label>
-      <label>远端模型目录命令<input aria-label="远端 Agent 模型目录命令" value={draft.listCommand} placeholder="可选，例如 codex models" onChange={(e) => patch({ listCommand: e.target.value })} /></label>
-      {!!remoteModels.length && <label>已发现的远端模型<select aria-label="已发现的远端模型" value={draft.model} onChange={(e) => patch({ model: e.target.value })}><option value="">选择远端模型</option>{remoteModels.map((model) => <option key={model} value={model}>{model}</option>)}</select></label>}
-      <div className="inline remote-ssh-actions"><button className="soft" disabled={!draft.profile || busy} onClick={() => void testSsh()}>测试 SSH</button><button className="soft" disabled={!draft.profile || !draft.root.trim() || !draft.cwd.trim() || busy} onClick={() => void testCli()}>测试 CLI</button><button className="soft" disabled={!draft.profile || !draft.root.trim() || !draft.cwd.trim() || !draft.listCommand.trim() || busy} onClick={() => void discoverModels()}>读取远端模型</button>{message && <small role="status">{message}</small>}</div>
-    </>}
-  </section>;
-}
 function initial(engine: Engine) {
   return {
     engine,
@@ -849,7 +737,6 @@ export function Routes({
                   ))}
                 </select>
               </div>
-              <RemoteProviderConfig />
               <div className="source-tabs">
                 {(["client", "magpie", "api"] as const)
                   .filter((k) => (k === "client" ? !!client : !!compatible))
