@@ -526,6 +526,7 @@ export function RemoteConfigSheet({
   const [cliCommand, setCliCommand] = useState(current?.cliCommand || "");
   const [cliModel, setCliModel] = useState(current?.cliModel || "");
   const [modelListCommand, setModelListCommand] = useState(current?.modelListCommand || "");
+  const [remoteModels, setRemoteModels] = useState<string[]>(current?.remoteModels || []);
   const [configText, setConfigText] = useState("");
   const [configBusy, setConfigBusy] = useState(false);
   const [testBusy, setTestBusy] = useState(false);
@@ -591,11 +592,15 @@ export function RemoteConfigSheet({
     setMessage("");
     try {
       const result = await invoke<RemoteExecResult>("ssh_exec", { profile, root: root.trim(), cwd: cwd.trim(), command: modelListCommand.trim(), access: "read", timeoutSeconds: 30 });
-      setMessage(result.ok ? `已读取远端模型目录 · ${result.stdout.trim().split(/\s+/).filter(Boolean).length} 项` : `读取模型目录失败 · ${result.stderr || `退出码 ${result.exitCode}`}`);
+      if (!result.ok) throw Error(result.stderr || `退出码 ${result.exitCode}`);
+      const values = result.stdout.split(/\r?\n|,|\s+/).map((value) => value.trim()).filter((value) => value && value.length < 160 && !/^(model|models|id|name|[-_=]+)$/i.test(value));
+      const unique = [...new Set(values)].slice(0, 100);
+      setRemoteModels(unique);
+      setMessage(`已读取远端模型目录 · ${unique.length} 项`);
     } catch (e) { setMessage(`读取模型目录失败 · ${String(e)}`); }
     finally { setTestBusy(false); }
   }
-  return <Sheet title={`配置远端项目 · ${project.name}`} hint="这里保存 SSH、目录、权限、工作流执行位置和远端 CLI 配置。远端文件仍保留在远端。" onClose={close} footer={<><button onClick={close}>取消</button><button className="strong" disabled={!profile || !root.trim() || !cwd.trim()} onClick={() => { save({ ...project, remote: { profile, root: root.trim(), cwd: cwd.trim(), access, executionMode, configFile: configFile.trim() || undefined, cliCommand: cliCommand.trim() || undefined, cliModel: cliModel.trim() || undefined, modelListCommand: modelListCommand.trim() || undefined }, config: { ...project.config, permission: access } }); close(); }}>保存配置</button></>}>
+  return <Sheet title={`配置远端项目 · ${project.name}`} hint="这里保存 SSH、目录、权限、工作流执行位置和远端 CLI 配置。远端文件仍保留在远端。" onClose={close} footer={<><button onClick={close}>取消</button><button className="strong" disabled={!profile || !root.trim() || !cwd.trim()} onClick={() => { save({ ...project, remote: { profile, root: root.trim(), cwd: cwd.trim(), access, executionMode, configFile: configFile.trim() || undefined, cliCommand: cliCommand.trim() || undefined, cliModel: cliModel.trim() || undefined, modelListCommand: modelListCommand.trim() || undefined, remoteModels: remoteModels.length ? remoteModels : undefined }, config: { ...project.config, permission: access } }); close(); }}>保存配置</button></>}>
     <div className="remote-config-sheet">
       <label>SSH Host 别名<select aria-label="SSH Host 别名" value={profile} onChange={(e) => setProfile(e.target.value)}>{!profiles.length && <option value="">未找到 ~/.ssh/config</option>}{profiles.map((item) => <option key={item.alias} value={item.alias}>{item.alias} · {item.user}@{item.hostName}</option>)}</select></label>
       <label>远端项目根目录<input aria-label="远端项目根目录" value={root} onChange={(e) => setRoot(e.target.value)} /></label>
@@ -606,6 +611,7 @@ export function RemoteConfigSheet({
         <div className="remote-console-heading"><b>远端 Agent / CLI</b><span className="caption">远端执行时使用，留空只测试 SSH Shell</span></div>
         <label>远端 CLI 命令<input aria-label="远端 CLI 命令" value={cliCommand} placeholder="例如 codex exec --model {model} 或 echo AgentsChat-CLI-ready" onChange={(e) => setCliCommand(e.target.value)} /></label>
         <label>远端模型 ID<input aria-label="远端模型 ID" value={cliModel} placeholder="例如 gpt-6.3-astra" onChange={(e) => setCliModel(e.target.value)} /></label>
+        {!!remoteModels.length && <label>已发现的远端模型<select aria-label="已发现的远端模型" value={cliModel} onChange={(e) => setCliModel(e.target.value)}><option value="">选择远端模型</option>{remoteModels.map((model) => <option key={model} value={model}>{model}</option>)}</select></label>}
         <label>远端模型目录命令<input aria-label="远端模型目录命令" value={modelListCommand} placeholder="可选，例如 codex models 或 codebuddy models" onChange={(e) => setModelListCommand(e.target.value)} /></label>
         <div className="inline remote-ssh-actions"><button className="soft" disabled={!profile || testBusy} onClick={() => void testSsh()}>测试 SSH</button><button className="soft" disabled={!profile || !root.trim() || !cwd.trim() || testBusy} onClick={() => void testCli()}>测试 CLI</button><button className="soft" disabled={!profile || !root.trim() || !cwd.trim() || !modelListCommand.trim() || testBusy} onClick={() => void discoverModels()}>读取远端模型</button></div>
       </section>
@@ -927,6 +933,7 @@ export function RemoteSessionPanel({
       <div className="remote-agent-summary">
         <b>{executionMode === "remote" ? "远端 Agent 配置" : "本地 Agent · SSH 上下文"}</b>
         <small>{remote.cliCommand ? `${remote.cliCommand}${remote.cliModel ? ` · ${remote.cliModel}` : ""}` : "未配置远端 CLI，当前使用项目模型池"}</small>
+        {!!remote.remoteModels?.length && <label>远端模型<select aria-label="当前远端模型" value={remote.cliModel || ""} onChange={(e) => persist({ cliModel: e.target.value || undefined })}><option value="">按本轮成员模型</option>{remote.remoteModels.map((model) => <option key={model} value={model}>{model}</option>)}</select></label>}
       </div>
       <div className="seat-stack">
         {members.map((member, index) => {

@@ -51,6 +51,7 @@ type RemoteProviderDraft = {
   model: string;
   listCommand: string;
   configFile: string;
+  remoteModels?: string[];
 };
 type RemoteProfile = { alias: string; hostName: string; user: string };
 const remoteProviderKey = "agentschat.remote-agent-config.1";
@@ -67,15 +68,16 @@ function loadRemoteProvider(): RemoteProviderDraft {
         model: typeof value.model === "string" ? value.model : "",
         listCommand: typeof value.listCommand === "string" ? value.listCommand : "",
         configFile: typeof value.configFile === "string" ? value.configFile : "",
+        remoteModels: Array.isArray(value.remoteModels) ? value.remoteModels.filter((item: unknown): item is string => typeof item === "string") : [],
       };
   } catch {}
-  return { location: "local", profile: "", root: "~", cwd: "~", command: "", model: "", listCommand: "", configFile: "" };
+  return { location: "local", profile: "", root: "~", cwd: "~", command: "", model: "", listCommand: "", configFile: "", remoteModels: [] };
 }
 function RemoteProviderConfig() {
   const [draft, setDraft] = useState<RemoteProviderDraft>(loadRemoteProvider);
   const [profiles, setProfiles] = useState<RemoteProfile[]>([]);
   const [message, setMessage] = useState("");
-  const [remoteModels, setRemoteModels] = useState<string[]>([]);
+  const [remoteModels, setRemoteModels] = useState<string[]>(() => loadRemoteProvider().remoteModels || []);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     void invoke<RemoteProfile[]>("ssh_profiles", { configFile: draft.configFile.trim() || null })
@@ -130,7 +132,9 @@ function RemoteProviderConfig() {
       const result = await invoke<{ ok: boolean; stdout: string; stderr: string; exitCode: number }>("ssh_exec", { profile: draft.profile, root: draft.root.trim(), cwd: draft.cwd.trim(), command: draft.listCommand.trim(), access: "read", timeoutSeconds: 30 });
       if (!result.ok) throw Error(result.stderr || `退出码 ${result.exitCode}`);
       const values = result.stdout.split(/\r?\n|,|\s+/).map((value) => value.trim()).filter((value) => value && value.length < 160 && !/^(model|models|id|name|[-_=]+)$/i.test(value));
-      setRemoteModels([...new Set(values)].slice(0, 100));
+      const discovered = [...new Set(values)].slice(0, 100);
+      setRemoteModels(discovered);
+      patch({ remoteModels: discovered });
       setMessage(`已读取远端模型目录 · ${new Set(values).size} 项`);
     } catch (e) { setMessage(`读取模型目录失败 · ${String(e)}`); }
     finally { setBusy(false); }

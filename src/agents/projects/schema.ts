@@ -103,6 +103,8 @@ export type RemoteProject = {
   cliModel?: string;
   /** Optional read-only command used to discover remote model IDs. */
   modelListCommand?: string;
+  /** Models discovered from the configured remote CLI. */
+  remoteModels?: string[];
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
   root: string;

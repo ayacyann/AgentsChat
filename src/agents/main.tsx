@@ -934,7 +934,7 @@ function App() {
               const command = project.remote.cliCommand
                 .trim()
                 .split("{model}")
-                .join(member.route.model);
+                .join(project.remote.cliModel?.trim() || member.route.model);
               const result = await invoke<{
                 ok: boolean;
                 stdout: string;
