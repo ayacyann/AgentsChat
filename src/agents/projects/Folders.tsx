@@ -18,6 +18,8 @@ import {
   Plug,
 } from "@phosphor-icons/react";
 import { Sheet } from "./Theme";
+import { Portrait } from "../Portrait";
+import { SidebarResize } from "../SidebarResize";
 import { recoveryMode } from "./recovery";
 import {
   ended,
@@ -27,6 +29,7 @@ import {
   type Flow,
   type Access,
   type RemoteProject,
+  levels,
   projectDefault,
   workflowForRoom,
 } from "./schema";
@@ -57,6 +60,7 @@ type RemoteExecResult = {
   elapsedMs: number;
   ok: boolean;
 };
+type RemoteChatTurn = { role: "user" | "assistant"; text: string; model?: string };
 
 function RemoteProjectPicker({
   choose,
@@ -395,30 +399,33 @@ function RemoteProjectPicker({
           )}
         </section>
         {access !== "read" && (
-          <section className="remote-write-box" aria-label="远端文件写入">
-            <b>写入远端文本文件</b>
-            <input
-              aria-label="远端写入路径"
-              value={writePath}
-              placeholder="相对于项目根，例如 src/config.example.json"
-              disabled={busy}
-              onChange={(e) => setWritePath(e.target.value)}
-            />
-            <textarea
-              aria-label="远端写入内容"
-              value={writeContent}
-              placeholder="文件内容，最大 512 KiB"
-              disabled={busy}
-              onChange={(e) => setWriteContent(e.target.value)}
-            />
-            <button
-              className="soft"
-              disabled={busy || !writePath.trim()}
-              onClick={() => void writeRemoteFile()}
-            >
-              写入远端文件
-            </button>
-          </section>
+          <details className="remote-advanced">
+            <summary>高级操作 · 写入远端文本文件</summary>
+            <section className="remote-write-box" aria-label="远端文件写入">
+              <p className="caption">通常只需读取和执行远端任务。展开后才会启用远端文件写入。</p>
+              <input
+                aria-label="远端写入路径"
+                value={writePath}
+                placeholder="相对于项目根，例如 src/config.example.json"
+                disabled={busy}
+                onChange={(e) => setWritePath(e.target.value)}
+              />
+              <textarea
+                aria-label="远端写入内容"
+                value={writeContent}
+                placeholder="文件内容，最大 512 KiB"
+                disabled={busy}
+                onChange={(e) => setWriteContent(e.target.value)}
+              />
+              <button
+                className="soft"
+                disabled={busy || !writePath.trim()}
+                onClick={() => void writeRemoteFile()}
+              >
+                写入远端文件
+              </button>
+            </section>
+          </details>
         )}
         <label>
           可选的本地下载目标目录
@@ -473,10 +480,22 @@ export function RemoteSessionPanel({
   project,
   onChange,
   remove,
+  pool = true,
+  poolWidth = 320,
+  onResizePool,
+  togglePool,
+  onChat,
+  chatHistory = [],
 }: {
   project: Project;
   onChange: (project: Project) => void;
   remove: () => void;
+  pool?: boolean;
+  poolWidth?: number;
+  onResizePool?: (width: number) => void;
+  togglePool?: () => void;
+  onChat?: (message: string, members: string[], remoteContext?: string) => Promise<void>;
+  chatHistory?: RemoteChatTurn[];
 }) {
   const remote = project.remote;
   const [remotePath, setRemotePath] = useState(remote?.cwd || remote?.root || "~");
@@ -492,6 +511,11 @@ export function RemoteSessionPanel({
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
+  const [chat, setChat] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatMembers, setChatMembers] = useState<string[]>(() =>
+    project.config.members.map((member) => member.route.id),
+  );
 
   useEffect(() => {
     if (!remote) return;
@@ -629,7 +653,26 @@ export function RemoteSessionPanel({
   }
   if (!remote) return null;
   const permissionLabel = access === "read" ? "只读" : access === "write" ? "读写" : "完全";
+  const members = project.config.members;
+  async function sendChat() {
+    const text = chat.trim();
+    if (!text || !onChat || chatBusy) return;
+    setChatBusy(true);
+    try {
+      const context = [
+        `远端目录：${remotePath}`,
+        entries.length ? `目录清单：${entries.map((entry) => `${entry.kind === "directory" ? "目录" : "文件"} ${entry.name}`).join("；")}` : "",
+        preview ? `当前读取文件 ${preview.path}：\n${preview.text.slice(0, 12000)}` : "",
+        commandResult ? `最近命令 ${commandResult.command}（退出码 ${commandResult.exitCode}）：\n${commandResult.stdout}\n${commandResult.stderr}` : "",
+      ].filter(Boolean).join("\n");
+      await onChat(text, chatMembers, context);
+      setChat("");
+    } finally {
+      setChatBusy(false);
+    }
+  }
   return (
+    <>
     <main className="project-main remote-session-main">
       <header>
         <div className="project-caption">
@@ -677,13 +720,37 @@ export function RemoteSessionPanel({
             <div className="inline"><input aria-label="远端命令" value={command} disabled={busy} onChange={(e) => setCommand(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void executeRemote(); }} /><button className="soft" disabled={busy || !command.trim()} onClick={() => void executeRemote()}>执行命令</button></div>
             {commandResult && <pre className={commandResult.ok ? "remote-command-output ok" : "remote-command-output error"}>{`退出码 ${commandResult.exitCode} · ${commandResult.elapsedMs} ms\n${commandResult.stdout}${commandResult.stderr ? `\n${commandResult.stderr}` : ""}`}</pre>}
             <label>执行权限<select aria-label="执行权限" value={access} disabled={busy} onChange={(e) => { const next = e.target.value as Access; setAccess(next); persist({ access: next }); }}>{<><option value="read">只读 · 禁止写入和危险命令</option><option value="write">读写 · 允许项目范围内修改</option><option value="full">完全 · 允许运行配置测试</option></>}</select></label>
-            {access !== "read" && <div className="remote-write-box"><b>写入远端文本文件</b><input aria-label="远端写入路径" value={writePath} placeholder="相对于项目根，例如 src/config.example.json" disabled={busy} onChange={(e) => setWritePath(e.target.value)} /><textarea aria-label="远端写入内容" value={writeContent} placeholder="文件内容，最大 512 KiB" disabled={busy} onChange={(e) => setWriteContent(e.target.value)} /><button className="soft" disabled={busy || !writePath.trim()} onClick={() => void writeRemoteFile()}>写入远端文件</button></div>}
+            {access !== "read" && <details className="remote-advanced"><summary>高级操作 · 写入远端文本文件</summary><div className="remote-write-box"><p className="caption">通常只需读取和执行远端任务。展开后才会启用远端文件写入。</p><input aria-label="远端写入路径" value={writePath} placeholder="相对于项目根，例如 src/config.example.json" disabled={busy} onChange={(e) => setWritePath(e.target.value)} /><textarea aria-label="远端写入内容" value={writeContent} placeholder="文件内容，最大 512 KiB" disabled={busy} onChange={(e) => setWriteContent(e.target.value)} /><button className="soft" disabled={busy || !writePath.trim()} onClick={() => void writeRemoteFile()}>写入远端文件</button></div></details>}
           </section>
         </div>
         <section className="remote-download-card"><div><b>按需下载副本</b><p>大型实验结果可以留在远端。只在需要本地工具分析时选择目标目录。</p></div><div className="inline"><input aria-label="本地下载目标目录" value={localPath} placeholder="可选的本地下载目标目录" disabled={busy} onChange={(e) => setLocalPath(e.target.value)} /><button className="soft" disabled={busy} onClick={async () => { try { const result = await invoke<string | null>("choose_project"); if (result) setLocalPath(result); } catch (e) { setMessage(String(e)); } }}><FolderOpen /> 选择</button><button className="soft" disabled={busy || !localPath.trim()} onClick={() => void download()}><DownloadSimple /> 下载副本</button></div></section>
+        <section className="remote-chat-card" aria-label="远端项目主控对话">
+          <div className="remote-console-heading"><b>远端项目主控对话</b><span className="caption">本地 Agent 通过 SSH 读取当前远端目录后分析</span></div>
+          {!!chatHistory.length && <div className="remote-chat-history">{chatHistory.slice(-8).map((turn, index) => <div key={`${turn.role}-${index}`} className={turn.role === "user" ? "remote-chat-turn user" : "remote-chat-turn assistant"}><b>{turn.role === "user" ? "你" : turn.model || "主控"}</b><p>{turn.text}</p></div>)}</div>}
+          <textarea aria-label="远端项目主控消息" value={chat} disabled={chatBusy || !onChat} placeholder="让主控分析远端实验、论文资料或项目文件。Enter 发送，Shift / Ctrl + Enter 换行" onChange={(e) => setChat(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey) { e.preventDefault(); void sendChat(); } }} />
+          <button className="soft" disabled={!chat.trim() || chatBusy || !onChat} onClick={() => void sendChat()}>{chatBusy ? "主控处理中…" : "发送给主控"}</button>
+        </section>
         {message && <p className="remote-session-message" role="status">{message}</p>}
       </div>
     </main>
+    {pool && <aside className="project-aside remote-agent-aside" aria-label="远端会话模型池">
+      <header><strong>远端会话模型池 · {members.length}</strong><button className="close" onClick={togglePool}>关闭</button></header>
+      {onResizePool && <SidebarResize side="right" width={poolWidth} min={260} max={520} onResize={onResizePool} />}
+      <div className="aside-controls"><b>本轮可用成员</b><small>每次远端分析可重新选择，不会固定带入下一轮</small></div>
+      <div className="seat-stack">
+        {members.map((member, index) => {
+          const main = index === project.config.main - 1;
+          const selected = chatMembers.includes(member.route.id);
+          return <div className="project-seat" key={member.route.id}>
+            <div className="inline"><Portrait route={member.route} size={36} /><div className="flex-text"><b>{member.label}</b><small>{member.route.model}</small></div><span className="seat-tag">{main ? "主控" : "成员"}</span></div>
+            <label className="remote-member-toggle"><input type="checkbox" checked={selected || main} disabled={main} onChange={(e) => setChatMembers((current) => e.target.checked ? [...new Set([...current, member.route.id])] : current.filter((id) => id !== member.route.id))} /> 本轮允许参与主控分析</label>
+            <small className="seat-note">{levels[member.access]} · {member.skill || "未填写专长"}</small>
+          </div>;
+        })}
+      </div>
+      <button className="dash-button" onClick={togglePool}>返回远端工作区</button>
+    </aside>}
+    </>
   );
 }
 

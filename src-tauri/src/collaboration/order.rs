@@ -56,7 +56,7 @@ pub struct Dispatch {
 pub fn queue(spec: &Spec, cells: &[Cell], stage: usize) -> Vec<Dispatch> {
     let keys = groups(spec);
     let mut indices: Vec<_> = (0..cells.len())
-        .filter(|i| cells[*i].task.stage == stage)
+        .filter(|i| cells[*i].task.stage == stage && cells[*i].task.enabled)
         .collect();
     indices.sort_by_key(|i| (cells[*i].task.model, *i));
     let mut visited = vec![false; cells.len()];

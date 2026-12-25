@@ -469,7 +469,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
             let finished = v
                 .cells
                 .iter()
-                .map(|c| c.state == "done")
+                .map(|c| matches!(c.state.as_str(), "done" | "skipped"))
                 .collect::<Vec<_>>();
             for item in &order {
                 let idx = item.index;
@@ -671,7 +671,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         .snapshot()
         .cells
         .iter()
-        .filter(|c| c.state != "done")
+        .filter(|c| !matches!(c.state.as_str(), "done" | "skipped"))
         .map(|c| c.task.stage)
         .min()
         .unwrap_or(1);
@@ -748,7 +748,11 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 ));
                 v.rollback_count += 1;
                 v.round = v.rollback_count;
-                for c in v.cells.iter_mut().filter(|c| c.task.stage >= restart) {
+                for c in v
+                    .cells
+                    .iter_mut()
+                    .filter(|c| c.task.stage >= restart && c.task.enabled)
+                {
                     c.state = "pending".into();
                     c.note.clear();
                     c.started = 0;
@@ -763,7 +767,11 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
             // ending with an empty delivery.
             if repair_enabled && v.rollback_count >= run.spec.max_rollback && !v.main_takeover {
                 v.main_takeover = true;
-                for c in v.cells.iter_mut().filter(|c| c.task.stage >= stage) {
+                for c in v
+                    .cells
+                    .iter_mut()
+                    .filter(|c| c.task.stage >= stage && c.task.enabled)
+                {
                     c.task.model = run.spec.main;
                     if !matches!(c.state.as_str(), "done") {
                         c.state = "pending".into();

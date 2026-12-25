@@ -462,7 +462,7 @@ fn ssh_output_timeout(alias: &str, remote_command: &str, timeout: Duration) -> R
 fn python_json(alias: &str, path: &str, script: &str) -> Res<String> {
     let encoded = BASE64.encode(script.as_bytes());
     let command = format!(
-        "python3 -c \"import base64;exec(base64.b64decode('{}'))\" -- {}",
+        "python3 -c \"import sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');import base64;exec(base64.b64decode('{}'))\" -- {}",
         encoded,
         shell_quote(path)
     );
@@ -476,6 +476,10 @@ fn powershell_output(alias: &str, script: &str) -> Res<String> {
 fn powershell_output_timeout(alias: &str, script: &str, timeout: Duration) -> Res<String> {
     // Windows OpenSSH starts cmd.exe or PowerShell on the remote host. An
     // encoded command avoids a second shell interpreting user-provided paths.
+    let script = format!(
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); [Console]::ErrorEncoding = New-Object System.Text.UTF8Encoding($false);\n{}",
+        script
+    );
     let encoded = BASE64.encode(
         script
             .encode_utf16()
@@ -572,7 +576,12 @@ fn python_exec(
         "timeout": timeout_seconds,
     });
     let data = BASE64.encode(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
-    let script = r#"import base64,json,subprocess,sys
+    let script = r#"import base64,json,subprocess,sys,locale
+try:
+    sys.stdout.reconfigure(encoding='utf-8',errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8',errors='replace')
+except Exception:
+    pass
 p=json.loads(base64.b64decode(sys.argv[1]))
 try:
     r=subprocess.run([p['program'],*p['args']],cwd=p['cwd'],capture_output=True,text=True,timeout=p['timeout'])
@@ -583,7 +592,7 @@ except Exception as e:
     print(json.dumps({'exitCode':127,'stdout':'','stderr':str(e)[:4096]},ensure_ascii=False))"#;
     let encoded = BASE64.encode(script.as_bytes());
     let remote = format!(
-        "python3 -c \"import base64;exec(base64.b64decode('{}'))\" -- {}",
+        "python3 -c \"import sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');import base64;exec(base64.b64decode('{}'))\" -- {}",
         encoded, data
     );
     let started = std::time::Instant::now();
@@ -655,12 +664,14 @@ fn python_write(alias: &str, path: &str, content: &str) -> Res<()> {
     let payload = json!({"path": path, "content": content});
     let data = BASE64.encode(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
     let script = r#"import base64,json,os,sys
+try: sys.stdout.reconfigure(encoding='utf-8',errors='replace')
+except Exception: pass
 p=json.loads(base64.b64decode(sys.argv[1]))
 os.makedirs(os.path.dirname(p['path']) or '.',exist_ok=True)
 with open(p['path'],'w',encoding='utf-8',newline='') as f:f.write(p['content'])"#;
     let encoded = BASE64.encode(script.as_bytes());
     let remote = format!(
-        "python3 -c \"import base64;exec(base64.b64decode('{}'))\" -- {}",
+        "python3 -c \"import sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');import base64;exec(base64.b64decode('{}'))\" -- {}",
         encoded, data
     );
     ssh_output(alias, &remote).map(|_| ())

@@ -1806,6 +1806,25 @@ aside.project-aside {
   color: var(--ink);
   font: 12px/1.5 var(--mono);
 }
+.remote-advanced {
+  display: grid;
+  gap: 8px;
+  margin-top: 3px;
+}
+.remote-advanced > summary {
+  cursor: pointer;
+  list-style: none;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+.remote-advanced > summary::-webkit-details-marker { display: none; }
+.remote-advanced > summary::before { content: "▸"; display: inline-block; margin-right: 6px; transition: transform .16s ease; }
+.remote-advanced[open] > summary::before { transform: rotate(90deg); }
+.remote-advanced .remote-write-box { margin-top: 0; }
+.task-assignment-controls { display: grid; grid-template-columns: max-content minmax(220px, 1fr); align-items: end; gap: 10px; }
+.task-enable { display: inline-flex !important; flex-direction: row; align-items: center; gap: 6px; padding-bottom: 9px; white-space: nowrap; }
+.task-enable input { accent-color: var(--accent); }
 .live-chat-message.left .live-chat-body {
   border-left: 3px solid var(--member, var(--accent));
 }
@@ -2223,6 +2242,26 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
 .remote-download-card .inline { flex: 1; justify-content: flex-end; }
 .remote-download-card input { min-width: 180px; }
 .remote-session-message { margin: 12px 0 0; color: var(--accent); }
+.remote-chat-card {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--raised));
+}
+.remote-chat-card textarea { min-height: 72px; resize: vertical; }
+.remote-chat-card > button { justify-self: end; }
+.remote-chat-history { display: grid; gap: 8px; max-height: 230px; overflow: auto; }
+.remote-chat-turn { padding: 8px 10px; border-radius: 10px; background: var(--panel); }
+.remote-chat-turn.user { border-right: 3px solid var(--accent); }
+.remote-chat-turn.assistant { border-left: 3px solid var(--member, var(--accent)); }
+.remote-chat-turn b { color: var(--accent); font-size: 12px; }
+.remote-chat-turn p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.remote-agent-aside { position: relative; }
+.remote-member-toggle { display: flex !important; flex-direction: row !important; align-items: center; gap: 6px; color: var(--hint); font-size: 12px; }
+.remote-member-toggle input { accent-color: var(--accent); }
 
 @media (max-width: 1079px) {
   .sidebar-resize { display: none; }

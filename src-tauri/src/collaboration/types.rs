@@ -237,6 +237,11 @@ fn default_max_rollback() -> usize {
 pub struct Task {
     pub stage: usize,
     pub model: usize,
+    /// A plan can be approved with a task temporarily disabled. This lets the
+    /// user run only a subset of the proposed members without deleting the
+    /// task from the conversation history.
+    #[serde(default = "default_task_enabled")]
+    pub enabled: bool,
     pub title: String,
     pub goal: String,
     pub why: String,
@@ -247,6 +252,9 @@ pub struct Task {
     pub writes: Vec<String>,
     #[serde(default)]
     pub after: Vec<usize>,
+}
+fn default_task_enabled() -> bool {
+    true
 }
 #[derive(Deserialize)]
 pub struct Plan {
@@ -269,9 +277,10 @@ pub struct Cell {
 }
 impl From<Task> for Cell {
     fn from(task: Task) -> Self {
+        let state = if task.enabled { "pending" } else { "skipped" };
         Self {
             task,
-            state: "pending".into(),
+            state: state.into(),
             ..Default::default()
         }
     }

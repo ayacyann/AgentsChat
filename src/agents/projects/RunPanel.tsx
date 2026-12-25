@@ -210,6 +210,7 @@ const cellStatus: Record<string, string> = {
   done: "已完成",
   failed: "失败",
   cancelled: "已停止",
+  skipped: "本轮跳过",
   rejected: "已退回",
 };
 export const seconds = (n: number) =>
@@ -703,28 +704,47 @@ export function RunPanel({
                             </p>
                           )}
                           {plan && (
-                            <label>
-                              执行模型
-                              <select
-                                aria-label={"任务模型 " + (i + 1)}
-                                disabled={pinned || loading}
-                                value={t.model}
-                                onChange={(e) =>
-                                  change(i, {
-                                    model: Number(e.target.value),
-                                    why: "用户手动指定",
-                                  })
-                                }
-                              >
-                                {spec.members.map((member, j) => (
-                                  <option key={member.route.id} value={j + 1}>
-                                    {member.label} ·{" "}
-                                    {describeRoute(member.route)} · 上限
-                                    {levels[taskAccess(spec, t, member)]}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
+                            <div className="task-assignment-controls">
+                              <label className="task-enable">
+                                <input
+                                  type="checkbox"
+                                  aria-label={"本轮执行任务 " + (i + 1)}
+                                  disabled={pinned || loading}
+                                  checked={t.enabled !== false}
+                                  onChange={(e) =>
+                                    change(i, {
+                                      enabled: e.target.checked,
+                                      why: e.target.checked
+                                        ? "用户重新纳入本轮执行"
+                                        : "用户暂不执行，可在下一轮重新启用",
+                                    })
+                                  }
+                                />
+                                本轮执行
+                              </label>
+                              <label>
+                                执行模型
+                                <select
+                                  aria-label={"任务模型 " + (i + 1)}
+                                  disabled={pinned || loading || t.enabled === false}
+                                  value={t.model}
+                                  onChange={(e) =>
+                                    change(i, {
+                                      model: Number(e.target.value),
+                                      why: "用户手动指定",
+                                    })
+                                  }
+                                >
+                                  {spec.members.map((member, j) => (
+                                    <option key={member.route.id} value={j + 1}>
+                                      {member.label} ·{" "}
+                                      {describeRoute(member.route)} · 上限
+                                      {levels[taskAccess(spec, t, member)]}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            </div>
                           )}
                           <p>{t.goal}</p>
                           <dl>

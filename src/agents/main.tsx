@@ -894,6 +894,81 @@ function App() {
       view: updated,
     });
   }
+  async function remoteConversation(message: string, members: string[], remoteContext = "") {
+    if (!project?.remote) throw Error("当前会话不是 SSH 远端项目");
+    const leadMember = project.config.members[project.config.main - 1];
+    if (!leadMember) throw Error("远端项目没有可用的主控模型");
+    const lead = withPref(leadMember.route);
+    const selected = project.config.members
+      .filter((member) => members.includes(member.route.id))
+      .map((member) => member.label)
+      .join("、");
+    const selectedMembers = project.config.members.filter((member) =>
+      members.includes(member.route.id),
+    );
+    const history = thread.rows
+      .filter((row) => row.kind !== "runtime")
+      .slice(-10)
+      .map((row) => `${row.model ? "主控" : "用户"}：${row.text}`)
+      .join("\n");
+    const sharedRequest =
+      `远端主机：${project.remote.profile}\n远端项目根目录：${project.remote.root}\n当前目录：${project.remote.cwd}\n本轮可用成员：${selected || leadMember.label}\n${remoteContext}\n历史公开对话：\n${history}\n\n用户请求：\n${message.trim()}`;
+    const memberReplies = await Promise.all(
+      selectedMembers
+        .filter((member) => member.route.id !== leadMember.route.id)
+        .map(async (member) => {
+          const route = withPref(member.route);
+          try {
+            const report = await invoke<string>("route_chat", {
+              route,
+              requestId: crypto.randomUUID(),
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "你是远端项目协作成员。根据提供的 SSH 目录、文件摘要和命令结果，输出简洁的公开分析、风险和可执行建议，不输出隐藏思考。",
+                },
+                { role: "user", content: sharedRequest },
+              ],
+            });
+            return { member, text: report };
+          } catch (error) {
+            return { member, text: `暂未完成本轮分析，${String(error)}` };
+          }
+        }),
+    );
+    const reports = memberReplies
+      .map(({ member, text }) => `${member.label}：${text}`)
+      .join("\n");
+    const response = await invoke<string>("route_chat", {
+      route: lead,
+      requestId: crypto.randomUUID(),
+      messages: [
+        {
+          role: "system",
+          content:
+            "你是 AgentsChat 的远端项目主控。你可以指导本地 Agent 通过 SSH 读取和操作远端项目。整合成员公开报告，只输出公开分析、实施方案、需要执行的命令和验收标准，不输出隐藏思考。",
+        },
+        {
+          role: "user",
+          content: `${sharedRequest}\n\n成员公开报告：\n${reports || "本轮没有额外成员报告，请由主控直接分析。"}`,
+        },
+      ],
+    });
+    change((current) => ({
+      ...current,
+      rows: [
+        ...current.rows,
+        { text: message.trim(), kind: "user" },
+        ...memberReplies.map(({ member, text }) => ({
+          text,
+          kind: "reply" as const,
+          extra: withPref(member.route),
+        })),
+        { text: response, kind: "reply", model: "primary", extra: lead },
+      ],
+    }));
+  }
   useEffect(() => {
     try {
       localStorage.setItem("agentschat.projects.1", JSON.stringify(projects));
@@ -1058,7 +1133,7 @@ function App() {
         } as CSSProperties
       }
       className={
-        "shell" + (pool && !project?.remote ? " open" : "") + (project ? " project-mode" : "")
+        "shell" + (pool ? " open" : "") + (project ? " project-mode" : "")
       }
     >
       <nav>
@@ -1178,6 +1253,18 @@ function App() {
           project={project}
           onChange={updateProject}
           remove={() => forget(project)}
+          pool={pool}
+          poolWidth={poolWidth}
+          onResizePool={setPoolWidth}
+          togglePool={() => setPool(!pool)}
+          onChat={remoteConversation}
+          chatHistory={thread.rows
+            .filter((row) => row.kind !== "runtime")
+            .map((row) => ({
+              role: row.kind === "user" ? ("user" as const) : ("assistant" as const),
+              text: row.text,
+              model: row.extra?.model,
+            }))}
         />
       ) : native && project && workflow ? (
         <Workspace

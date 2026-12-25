@@ -10,8 +10,8 @@ import {
 
 // A plan never contains model replies, terminal output, file data or grants.
 export function taskOnly(t: Task): Task {
-  const { stage, model, title, goal, why, accept, reads, writes, after } = t;
-  return { stage, model, title, goal, why, accept, reads, writes, after };
+  const { stage, model, enabled, title, goal, why, accept, reads, writes, after } = t;
+  return { stage, model, enabled, title, goal, why, accept, reads, writes, after };
 }
 
 export function interrupt(view: View): View {

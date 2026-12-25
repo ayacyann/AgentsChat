@@ -105,6 +105,8 @@ export type Spec = Omit<Config, "flowId" | "bindings"> & {
 export type Task = {
   stage: number;
   model: number;
+  /** Whether this task participates in the current approval run. */
+  enabled?: boolean;
   title: string;
   goal: string;
   why: string;
