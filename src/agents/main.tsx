@@ -912,7 +912,7 @@ function App() {
       .map((row) => `${row.model ? "主控" : "用户"}：${row.text}`)
       .join("\n");
     const sharedRequest =
-      `远端主机：${project.remote.profile}\n远端项目根目录：${project.remote.root}\n当前目录：${project.remote.cwd}\n本轮可用成员：${selected || leadMember.label}\n${remoteContext}\n历史公开对话：\n${history}\n\n用户请求：\n${message.trim()}`;
+      `远端主机：${project.remote.profile}\n远端项目根目录：${project.remote.root}\n当前目录：${project.remote.cwd}\n当前工作流：${workflow?.title || "通用协作"}\n工作流阶段：${workflow?.stages.map((stage) => stage.title).join(" → ") || "主控规划 → 执行 → 验收"}\n本轮可用成员：${selected || leadMember.label}\n${remoteContext}\n历史公开对话：\n${history}\n\n用户请求：\n${message.trim()}`;
     const memberReplies = await Promise.all(
       selectedMembers
         .filter((member) => member.route.id !== leadMember.route.id)
@@ -1258,6 +1258,9 @@ function App() {
           onResizePool={setPoolWidth}
           togglePool={() => setPool(!pool)}
           onChat={remoteConversation}
+          workflow={workflow}
+          workflows={workflows}
+          onWorkflow={(next) => switchWorkflow(thread.id, next)}
           chatHistory={thread.rows
             .filter((row) => row.kind !== "runtime")
             .map((row) => ({

@@ -2232,6 +2232,9 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
   border-radius: 14px;
   background: color-mix(in srgb, var(--accent) 7%, var(--raised));
 }
+.remote-workflow-bar { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 2fr); align-items: end; gap: 12px; margin-bottom: 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--raised); }
+.remote-workflow-bar label { display: grid; gap: 6px; }
+.remote-workflow-bar small { color: var(--hint); padding-bottom: 9px; overflow-wrap: anywhere; }
 .remote-session-banner p,
 .remote-download-card p { margin: 3px 0 0; color: var(--hint); font-size: 12px; }
 .remote-session-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(320px, .9fr); gap: 14px; margin: 14px 0; }

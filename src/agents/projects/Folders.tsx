@@ -486,6 +486,9 @@ export function RemoteSessionPanel({
   togglePool,
   onChat,
   chatHistory = [],
+  workflow,
+  workflows = [],
+  onWorkflow,
 }: {
   project: Project;
   onChange: (project: Project) => void;
@@ -496,6 +499,9 @@ export function RemoteSessionPanel({
   togglePool?: () => void;
   onChat?: (message: string, members: string[], remoteContext?: string) => Promise<void>;
   chatHistory?: RemoteChatTurn[];
+  workflow?: Flow;
+  workflows?: Flow[];
+  onWorkflow?: (flow: Flow) => void;
 }) {
   const remote = project.remote;
   const [remotePath, setRemotePath] = useState(remote?.cwd || remote?.root || "~");
@@ -687,6 +693,7 @@ export function RemoteSessionPanel({
         </button>
       </header>
       <div className="project-scroll remote-session-scroll">
+        {workflow && <section className="remote-workflow-bar" aria-label="远端会话工作流"><label><b>当前远端工作流</b><select aria-label="当前远端工作流" value={workflow.id} onChange={(e) => { const next = workflows.find((item) => item.id === e.target.value); if (next) onWorkflow?.(next); }}>{workflows.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label><small>{workflow.stages.map((stage) => stage.title).join(" → ")}</small></section>}
         <div className="remote-session-banner">
           <div>
             <strong>直接在远端工作区执行</strong>
