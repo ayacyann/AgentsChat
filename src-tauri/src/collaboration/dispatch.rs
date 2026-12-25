@@ -400,11 +400,14 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 .filter(|c| c.task.stage < stage && !c.task.writes.is_empty())
                 .map(|c| c.task.stage)
                 .min();
-            if let Some(restart) = first.filter(|_| run.spec.repair && v.rollback_count < run.spec.max_rollback) {
-                feedback=format!("这是第 {} 次修订。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}", v.rollback_count + 1, clip(&issues,1100));
+            if let Some(restart) =
+                first.filter(|_| run.spec.repair && v.rollback_count < run.spec.max_rollback)
+            {
+                let next_round = v.rollback_count + 1;
+                feedback=format!("这是第 {} 次修订。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}", next_round, clip(&issues,1100));
                 v.event(format!(
                     "验收退回，开始第 {} 次修订 · {}",
-                    v.rollback_count + 1,
+                    next_round,
                     clip(&issues, 500)
                 ));
                 v.rollback_count += 1;

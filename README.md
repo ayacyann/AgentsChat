@@ -290,7 +290,7 @@ Astra、Sol、Neon 和 [Helium](https://lm.ikale.io/#/library/gemini-helium) 是
 
 ### 4.3 本机接入样例：WorkBuddy 经 Magpie
 
-**已实测模型发现、两轮对话和文本协作。** 本机向 `http://127.0.0.1:3425/v1/models` 发送不带认证头的 GET 请求，收到 HTTP 200。早期基线中共见 10 项，0.4 发布复查时有 4 个明确供应商模型。下列两项均满足 `owned_by = workbuddy` 且 ID 以 `workbuddy/` 开头。该地址是本机预设。已通过显式 ID 向聊天端点发送合成测试题，没有导入 Magpie 上游账号或凭据。
+**已实测模型发现、两轮对话和文本协作。** 应用支持本机 Magpie 的两种状态。Magpie 允许匿名访问时，模型目录可直接通过 `http://127.0.0.1:3425/v1/models` 读取。Magpie 开启 API key 校验时，应用会从启动进程环境读取 `MAGPIE_API_KEY`，未设置时兼容读取 `MAGPIE_KEY`，并将其作为 Bearer 认证用于模型目录和聊天请求。密钥只在后端请求期间使用，不写入项目、配置文件或前端页面。早期基线中共见 10 项，0.4 发布复查时有 4 个明确供应商模型。下列两项均满足 `owned_by = workbuddy` 且 ID 以 `workbuddy/` 开头。该地址是本机预设。已通过显式 ID 向聊天端点发送合成测试题，没有导入 Magpie 上游账号或凭据。
 
 | 实际请求模型 ID | 网关声明的推理档位 | 建议头像 | 验证进度 |
 |---|---|---|---|
@@ -299,7 +299,14 @@ Astra、Sol、Neon 和 [Helium](https://lm.ikale.io/#/library/gemini-helium) 是
 
 两项在目录中都声明支持工具调用及图文输入。验证前只作为候选，不能依据声明开放本机工具。目录另含 `auto/deepseek-v4.1-flash`，即使当前归属显示 WorkBuddy，也不作为固定供应商测试目标。明确前缀只能约束请求路由，实际上游归属仍需网关返回信息确认。
 
-下例为文档中的拟定配置，不会自动导入。推理路径按 Chat Completions 惯例预填，待验证。发现接口不要求认证不代表推理也能免密。若需密钥，应由用户在 Magpie 中单独创建受限调用凭据并在应用内绑定。
+下例为文档中的拟定配置，不会自动导入。推理路径按 Chat Completions 惯例预填，待验证。发现接口不要求认证不代表推理也能免密。若 Magpie 开启认证，可在启动应用前设置本机进程环境变量。不要把真实值提交到仓库或写入项目文件。
+
+```powershell
+$env:MAGPIE_API_KEY = '<本机 Magpie 密钥>'
+& '.\\src-tauri\\target\\release\\AgentsChat.exe'
+```
+
+如果 Magpie 配置为匿名访问，省略该环境变量即可。应用不会把密钥同步到 WebView，也不会把它当作供应商配置保存。
 
 ```json
 {

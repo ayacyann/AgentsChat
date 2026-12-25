@@ -20,6 +20,8 @@ pub async fn generate(
     let mut req = generation_client()?.post(format!("{}/chat/completions", route.base));
     if !key.is_empty() {
         req = req.bearer_auth(key);
+    } else if route.magpie() {
+        req = crate::workbuddy::magpie_auth(req);
     }
     let stream = live::stream_enabled();
     live.connected(false);

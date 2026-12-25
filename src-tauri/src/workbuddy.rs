@@ -17,6 +17,20 @@ fn client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
+/// Add the local Magpie gateway credential when the user has enabled gateway
+/// authentication. The value is read only from the process environment and is
+/// never returned to the webview or written to project files.
+pub fn magpie_auth(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let key = std::env::var("MAGPIE_API_KEY")
+        .ok()
+        .or_else(|| std::env::var("MAGPIE_KEY").ok())
+        .filter(|v| !v.trim().is_empty());
+    match key {
+        Some(value) => request.bearer_auth(value),
+        None => request,
+    }
+}
+
 pub fn client(seconds: u64) -> Result<reqwest::Client, String> {
     client_builder()
         .timeout(Duration::from_secs(seconds))
@@ -46,7 +60,12 @@ pub async fn workbuddy_models() -> Result<Vec<String>, String> {
     workbuddy_models_at(&crate::agents::proxy::endpoint()).await
 }
 async fn workbuddy_models_at(base: &str) -> Result<Vec<String>, String> {
-    let data = read(client(5)?.get(format!("{base}/models")).send().await).await?;
+    let data = read(
+        magpie_auth(client(5)?.get(format!("{base}/models")))
+            .send()
+            .await,
+    )
+    .await?;
     let items = data["data"].as_array().ok_or("无法识别模型列表")?;
     Ok(MODELS
         .iter()
@@ -91,8 +110,7 @@ async fn workbuddy_chat(model: String, messages: Vec<Message>) -> Result<Value, 
         return Err("模型不在 WorkBuddy 目录中".into());
     }
     let data = read(
-        generation_client()?
-            .post(format!("{base}/chat/completions"))
+        magpie_auth(generation_client()?.post(format!("{base}/chat/completions")))
             .json(&json!({"model":model,"messages":messages,"stream":false}))
             .send()
             .await,

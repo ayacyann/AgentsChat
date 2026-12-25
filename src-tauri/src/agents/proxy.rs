@@ -459,10 +459,10 @@ pub struct Snapshot {
 pub async fn inspect_magpie() -> Result<Snapshot, String> {
     let state = cache();
     let base = base(&state);
-    let reply = crate::workbuddy::client(5)?
-        .get(format!("{base}/models"))
-        .send()
-        .await;
+    let reply =
+        crate::workbuddy::magpie_auth(crate::workbuddy::client(5)?.get(format!("{base}/models")))
+            .send()
+            .await;
     let (status, catalog) = match reply {
         Ok(r) if r.status().is_success() && r.content_length().unwrap_or(0) < 8 * 1024 * 1024 => {
             match r.json::<Value>().await {

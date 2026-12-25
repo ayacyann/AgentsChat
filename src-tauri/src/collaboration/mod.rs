@@ -107,12 +107,14 @@ impl Run {
         {
             let mut work = run.work.lock().unwrap();
             plan::validate(&run.spec, &work, &mut checked)?;
-            work.freeze(&checked)?;
+            work.freeze(&checked).map_err(ActionError::into_message)?;
         }
         let mut view = run.view.lock().unwrap();
         view.cells = checked.into_iter().map(Cell::from).collect();
         for (index, cell) in view.cells.iter_mut().enumerate() {
-            let Some(old) = previous.cells.get(index) else { continue };
+            let Some(old) = previous.cells.get(index) else {
+                continue;
+            };
             if old.task.stage == cell.task.stage && old.task.title == cell.task.title {
                 cell.output = old.output.clone();
                 cell.responses = old.responses.clone();

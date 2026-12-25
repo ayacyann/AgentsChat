@@ -183,8 +183,12 @@ pub async fn magpie_models() -> Result<Vec<String>, String> {
     models_at(&agents::proxy::endpoint()).await
 }
 async fn models_at(address: &str) -> Result<Vec<String>, String> {
-    let data =
-        crate::workbuddy::read(client(6)?.get(format!("{address}/models")).send().await).await?;
+    let data = crate::workbuddy::read(
+        crate::workbuddy::magpie_auth(client(6)?.get(format!("{address}/models")))
+            .send()
+            .await,
+    )
+    .await?;
     named_models(&data)
 }
 #[tauri::command]

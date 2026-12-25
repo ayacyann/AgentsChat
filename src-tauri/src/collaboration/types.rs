@@ -116,8 +116,6 @@ pub struct Spec {
     #[serde(default = "default_max_rollback")]
     pub max_rollback: usize,
     #[serde(default)]
-    pub main_takeover: bool,
-    #[serde(default)]
     pub report_on_failure: bool,
 }
 impl Spec {
@@ -334,6 +332,8 @@ pub struct View {
     pub rollback_count: usize,
     #[serde(default = "default_max_rollback")]
     pub max_rollback: usize,
+    #[serde(default)]
+    pub main_takeover: bool,
     pub file_count: usize,
     pub summary: String,
 }
