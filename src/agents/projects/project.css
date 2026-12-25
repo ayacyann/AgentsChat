@@ -2144,7 +2144,7 @@ aside.project-aside {
   z-index: 20;
   top: 0;
   bottom: 0;
-  width: 2px;
+  width: 9px;
   cursor: col-resize;
   touch-action: none;
   background: transparent;
@@ -2154,7 +2154,7 @@ aside.project-aside {
   position: absolute;
   top: 18%;
   bottom: 18%;
-  left: 0;
+  left: 4px;
   width: 1px;
   border-radius: 1px;
   background: transparent;
