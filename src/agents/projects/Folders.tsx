@@ -16,6 +16,7 @@ import {
   DownloadSimple,
   FileText,
   Plug,
+  SidebarSimple,
 } from "@phosphor-icons/react";
 import { Sheet } from "./Theme";
 import { Portrait } from "../Portrait";
@@ -76,10 +77,12 @@ function RemoteProjectPicker({
 }) {
   const [profiles, setProfiles] = useState<SshProfile[]>([]);
   const [profile, setProfile] = useState("");
+  const [configFile, setConfigFile] = useState("");
   const [remotePath, setRemotePath] = useState("~");
   const [rootPath, setRootPath] = useState("~");
   const [localPath, setLocalPath] = useState("");
   const [access, setAccess] = useState<Access>("read");
+  const [executionMode, setExecutionMode] = useState<"local" | "remote">("local");
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
   const [command, setCommand] = useState("pwd");
@@ -90,9 +93,19 @@ function RemoteProjectPicker({
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
 
+  async function loadProfiles(path = configFile) {
+    try {
+      const items = await invoke<SshProfile[]>("ssh_profiles", { configFile: path.trim() || null });
+      setProfiles(items);
+      setProfile(items[0]?.alias || "");
+      setMessage(items.length ? `已读取 ${items.length} 个 SSH Host` : "配置文件中没有可用 Host");
+    } catch (e) {
+      setMessage(String(e));
+    }
+  }
   useEffect(() => {
     let live = true;
-    invoke<SshProfile[]>("ssh_profiles")
+    invoke<SshProfile[]>("ssh_profiles", { configFile: null })
       .then((items) => {
         if (!live) return;
         setProfiles(items);
@@ -180,7 +193,7 @@ function RemoteProjectPicker({
       `ssh://${profile}/${rootPath.trim().replace(/^[/\\]+/, "")}`,
       `${profile} · ${last}`,
       access,
-      { profile, root: rootPath.trim(), cwd: remotePath.trim(), access },
+      { profile, root: rootPath.trim(), cwd: remotePath.trim(), access, executionMode, configFile: configFile.trim() || undefined },
     );
   }
   async function executeRemote() {
@@ -279,6 +292,13 @@ function RemoteProjectPicker({
               </option>
             ))}
           </select>
+        </label>
+        <label>
+          SSH 配置文件（可选）
+          <div className="inline">
+            <input aria-label="SSH 配置文件" value={configFile} placeholder="默认使用 ~/.ssh/config" onChange={(e) => setConfigFile(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void loadProfiles(); }} />
+            <button className="soft" disabled={busy} onClick={() => void loadProfiles()}>读取配置</button>
+          </div>
         </label>
         {current && (
           <div className="remote-ssh-summary">
@@ -466,9 +486,76 @@ function RemoteProjectPicker({
             <option value="full">完全权限 · 允许运行已配置测试</option>
           </select>
         </label>
+        <label>
+          任务执行位置
+          <select
+            aria-label="任务执行位置"
+            value={executionMode}
+            disabled={busy}
+            onChange={(e) => setExecutionMode(e.target.value as "local" | "remote")}
+          >
+            <option value="local">本地 Agent 执行 · 通过 SSH 读取远端上下文</option>
+            <option value="remote">远端 Agent 执行 · 在远端工作区运行任务</option>
+          </select>
+        </label>
       </div>
     </Sheet>
   );
+}
+
+/** Compact project settings used from the sidebar menu. The full SSH browser
+ * remains available when opening a new remote project, while existing remote
+ * projects only need these persistent settings in a sheet. */
+export function RemoteConfigSheet({
+  project,
+  close,
+  save,
+}: {
+  project: Project;
+  close: () => void;
+  save: (project: Project) => void;
+}) {
+  const current = project.remote;
+  const [profiles, setProfiles] = useState<SshProfile[]>([]);
+  const [profile, setProfile] = useState(current?.profile || "");
+  const [root, setRoot] = useState(current?.root || "~");
+  const [cwd, setCwd] = useState(current?.cwd || current?.root || "~");
+  const [access, setAccess] = useState<Access>(current?.access || "read");
+  const [executionMode, setExecutionMode] = useState<"local" | "remote">(current?.executionMode || "local");
+  const [configFile, setConfigFile] = useState(current?.configFile || "");
+  const [configText, setConfigText] = useState("");
+  const [configBusy, setConfigBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  useEffect(() => {
+    invoke<SshProfile[]>("ssh_profiles", { configFile: current?.configFile || null }).then((items) => {
+      setProfiles(items);
+      if (!profile) setProfile(items[0]?.alias || "");
+    }).catch((e) => setMessage(String(e)));
+    invoke<{ content: string }>("ssh_config_read", { configFile: current?.configFile || null }).then((result) => setConfigText(result.content || "")).catch(() => undefined);
+  }, []);
+  async function saveConfigFile() {
+    if (configBusy) return;
+    setConfigBusy(true);
+    try {
+      const result = await invoke<{ path: string }>("ssh_config_write", { configFile: configFile.trim() || "~/.ssh/config", content: configText });
+      setConfigFile(result.path);
+      const items = await invoke<SshProfile[]>("ssh_profiles", { configFile: result.path });
+      setProfiles(items);
+      if (!items.some((item) => item.alias === profile)) setProfile(items[0]?.alias || "");
+      setMessage(`已保存 SSH 配置 · ${result.path}`);
+    } catch (e) { setMessage(String(e)); } finally { setConfigBusy(false); }
+  }
+  return <Sheet title={`配置远端项目 · ${project.name}`} hint="这里仅保存 SSH、目录、权限和任务执行位置。远端文件仍保留在远端。" onClose={close} footer={<><button onClick={close}>取消</button><button className="strong" disabled={!profile || !root.trim() || !cwd.trim()} onClick={() => { save({ ...project, remote: { profile, root: root.trim(), cwd: cwd.trim(), access, executionMode, configFile: configFile.trim() || undefined }, config: { ...project.config, permission: access } }); close(); }}>保存配置</button></>}>
+    <div className="remote-config-sheet">
+      <label>SSH Host 别名<select aria-label="SSH Host 别名" value={profile} onChange={(e) => setProfile(e.target.value)}>{!profiles.length && <option value="">未找到 ~/.ssh/config</option>}{profiles.map((item) => <option key={item.alias} value={item.alias}>{item.alias} · {item.user}@{item.hostName}</option>)}</select></label>
+      <label>远端项目根目录<input aria-label="远端项目根目录" value={root} onChange={(e) => setRoot(e.target.value)} /></label>
+      <label>远端当前目录<input aria-label="远端当前目录" value={cwd} onChange={(e) => setCwd(e.target.value)} /></label>
+      <label>远端权限<select aria-label="远端权限" value={access} onChange={(e) => setAccess(e.target.value as Access)}><option value="read">只读</option><option value="write">读写</option><option value="full">完全权限</option></select></label>
+      <label>任务执行位置<select aria-label="任务执行位置" value={executionMode} onChange={(e) => setExecutionMode(e.target.value as "local" | "remote")}><option value="local">本地 Agent 执行</option><option value="remote">远端 Agent 执行</option></select></label>
+      <details className="remote-advanced"><summary>高级 · 自定义 SSH 配置文件</summary><div className="remote-write-box"><p className="caption">默认读取 ~/.ssh/config。填写其他路径后，可在这里直接维护 Host、HostName、User、IdentityFile 和转发配置。</p><input aria-label="SSH 配置文件路径" value={configFile} placeholder="默认 ~/.ssh/config，也可以填写项目专用文件" onChange={(e) => setConfigFile(e.target.value)} /><textarea aria-label="SSH 配置文件内容" value={configText} onChange={(e) => setConfigText(e.target.value)} placeholder={'Host example\n  HostName 192.0.2.10\n  User user\n  IdentityFile ~/.ssh/id_ed25519'} /><button className="soft" disabled={configBusy} onClick={() => void saveConfigFile()}>保存并重新读取 SSH 配置</button></div></details>
+      {message && <p role="alert">{message}</p>}
+    </div>
+  </Sheet>;
 }
 
 /**
@@ -507,6 +594,7 @@ export function RemoteSessionPanel({
   const [remotePath, setRemotePath] = useState(remote?.cwd || remote?.root || "~");
   const [rootPath, setRootPath] = useState(remote?.root || "~");
   const [access, setAccess] = useState<Access>(remote?.access || "read");
+  const [executionMode, setExecutionMode] = useState<"local" | "remote">(remote?.executionMode || "local");
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
   const [command, setCommand] = useState("pwd");
@@ -528,7 +616,12 @@ export function RemoteSessionPanel({
     setRemotePath(remote.cwd || remote.root || "~");
     setRootPath(remote.root || "~");
     setAccess(remote.access || "read");
-  }, [remote?.profile, remote?.root, remote?.cwd, remote?.access]);
+    setExecutionMode(remote.executionMode || "local");
+  }, [remote?.profile, remote?.root, remote?.cwd, remote?.access, remote?.executionMode]);
+  useEffect(() => {
+    if (!remote) return;
+    invoke("ssh_set_config", { configFile: remote.configFile || null }).catch((e) => setMessage(String(e)));
+  }, [remote?.configFile]);
 
   function persist(next: Partial<RemoteProject>) {
     if (!remote) return;
@@ -666,6 +759,7 @@ export function RemoteSessionPanel({
     setChatBusy(true);
     try {
       const context = [
+        `任务执行位置：${executionMode === "remote" ? "远端 Agent" : "本地 Agent"}`,
         `远端目录：${remotePath}`,
         entries.length ? `目录清单：${entries.map((entry) => `${entry.kind === "directory" ? "目录" : "文件"} ${entry.name}`).join("；")}` : "",
         preview ? `当前读取文件 ${preview.path}：\n${preview.text.slice(0, 12000)}` : "",
@@ -688,17 +782,23 @@ export function RemoteSessionPanel({
         <button title="重新测试连接" aria-label="重新测试连接" disabled={busy} onClick={() => void test()}>
           <ArrowsClockwise size={18} />
         </button>
+        <button title={pool ? "隐藏远端模型池" : "显示远端模型池"} aria-label={pool ? "隐藏远端模型池" : "显示远端模型池"} onClick={togglePool}>
+          <SidebarSimple size={18} />
+        </button>
         <button title="删除远端会话" aria-label="删除远端会话" disabled={busy} onClick={remove}>
           <Trash size={18} />
         </button>
       </header>
       <div className="project-scroll remote-session-scroll">
         {workflow && <section className="remote-workflow-bar" aria-label="远端会话工作流"><label><b>当前远端工作流</b><select aria-label="当前远端工作流" value={workflow.id} onChange={(e) => { const next = workflows.find((item) => item.id === e.target.value); if (next) onWorkflow?.(next); }}>{workflows.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label><small>{workflow.stages.map((stage) => stage.title).join(" → ")}</small></section>}
+        <details className="remote-tools">
+          <summary>远端工作区工具 · 浏览目录、读取文件和执行命令</summary>
         <div className="remote-session-banner">
           <div>
-            <strong>直接在远端工作区执行</strong>
-            <p>文件仍保留在 {remote.profile}。浏览和读取不会复制到本机，只有明确下载时才创建本地副本。</p>
+            <strong>{executionMode === "remote" ? "远端 Agent 执行" : "本地 Agent 执行"}</strong>
+            <p>{executionMode === "remote" ? "任务由远端工作区执行，主控通过 SSH 获取进度和结果。" : "本地 Agent 通过 SSH 读取远端上下文并分析，文件仍保留在远端。"} 浏览和读取不会复制到本机，只有明确下载时才创建本地副本。</p>
           </div>
+          <label className="remote-execution-mode">任务执行位置<select aria-label="任务执行位置" value={executionMode} disabled={busy} onChange={(e) => { const next = e.target.value as "local" | "remote"; setExecutionMode(next); persist({ executionMode: next }); }}><option value="local">本地 Agent</option><option value="remote">远端 Agent</option></select></label>
           <button className="soft" disabled={busy} onClick={() => void test()}>{ready ? "连接已确认" : "测试连接"}</button>
         </div>
         <div className="remote-session-grid">
@@ -731,8 +831,9 @@ export function RemoteSessionPanel({
           </section>
         </div>
         <section className="remote-download-card"><div><b>按需下载副本</b><p>大型实验结果可以留在远端。只在需要本地工具分析时选择目标目录。</p></div><div className="inline"><input aria-label="本地下载目标目录" value={localPath} placeholder="可选的本地下载目标目录" disabled={busy} onChange={(e) => setLocalPath(e.target.value)} /><button className="soft" disabled={busy} onClick={async () => { try { const result = await invoke<string | null>("choose_project"); if (result) setLocalPath(result); } catch (e) { setMessage(String(e)); } }}><FolderOpen /> 选择</button><button className="soft" disabled={busy || !localPath.trim()} onClick={() => void download()}><DownloadSimple /> 下载副本</button></div></section>
+        </details>
         <section className="remote-chat-card" aria-label="远端项目主控对话">
-          <div className="remote-console-heading"><b>远端项目主控对话</b><span className="caption">本地 Agent 通过 SSH 读取当前远端目录后分析</span></div>
+          <div className="remote-console-heading"><b>远端项目主控对话</b><span className="caption">{executionMode === "remote" ? "远端 Agent 执行任务，主控通过 SSH 获取结果" : "本地 Agent 通过 SSH 读取当前远端目录后分析"}</span></div>
           {!!chatHistory.length && <div className="remote-chat-history">{chatHistory.slice(-8).map((turn, index) => <div key={`${turn.role}-${index}`} className={turn.role === "user" ? "remote-chat-turn user" : "remote-chat-turn assistant"}><b>{turn.role === "user" ? "你" : turn.model || "主控"}</b><p>{turn.text}</p></div>)}</div>}
           <textarea aria-label="远端项目主控消息" value={chat} disabled={chatBusy || !onChat} placeholder="让主控分析远端实验、论文资料或项目文件。Enter 发送，Shift / Ctrl + Enter 换行" onChange={(e) => setChat(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey) { e.preventDefault(); void sendChat(); } }} />
           <button className="soft" disabled={!chat.trim() || chatBusy || !onChat} onClick={() => void sendChat()}>{chatBusy ? "主控处理中…" : "发送给主控"}</button>
@@ -755,7 +856,6 @@ export function RemoteSessionPanel({
           </div>;
         })}
       </div>
-      <button className="dash-button" onClick={togglePool}>返回远端工作区</button>
     </aside>}
     </>
   );
@@ -899,6 +999,8 @@ export function FolderList({
   onNew,
   onForget,
   onFold,
+  onConfigureProject,
+  onOpenDirectory,
   disabled,
 }: {
   projects: Project[];
@@ -911,6 +1013,8 @@ export function FolderList({
   onNew: (project: Project) => void;
   onForget: (project: Project) => void;
   onFold: (p: Project) => void;
+  onConfigureProject?: (project: Project) => void;
+  onOpenDirectory?: (project: Project) => void;
   disabled: boolean;
 }) {
   const [menu, toggle] = useState("");
@@ -926,7 +1030,7 @@ export function FolderList({
         const defaultFlow = projectDefault(project, workflows);
         const ongoing = items.some((t) => t.job && !ended(t.job.view));
         return (
-          <div className="project-folder" key={project.id}>
+          <div className="project-folder" key={project.id} onContextMenu={(event) => { event.preventDefault(); toggle(project.id); }}>
             <div className="folder-top">
               <button
                 title={project.path}
@@ -965,6 +1069,8 @@ export function FolderList({
             {menu === project.id && (
               <div className="folder-menu">
                 <small>{project.path}</small>
+                {project.remote && onConfigureProject && <button disabled={disabled} onClick={() => { toggle(""); onConfigureProject(project); }}><Plug size={13} />配置远端项目</button>}
+                {!project.remote && onOpenDirectory && <button disabled={disabled} onClick={() => { toggle(""); onOpenDirectory(project); }}><FolderOpen size={13} />打开项目目录</button>}
                 <label className="project-flow-default">
                   新任务默认工作流
                   <select

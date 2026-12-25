@@ -93,6 +93,10 @@ export type RemoteProject = {
   root: string;
   cwd: string;
   access: Access;
+  /** Which side is responsible for carrying out the task against the remote workspace. */
+  executionMode?: "local" | "remote";
+  /** Optional project-scoped OpenSSH config. Empty means the system default. */
+  configFile?: string;
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
   root: string;

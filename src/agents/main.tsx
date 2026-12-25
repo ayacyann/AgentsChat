@@ -38,7 +38,7 @@ import {
   Sparkle,
   FolderOpen,
 } from "@phosphor-icons/react";
-import { FolderList, FolderPicker, RemoteSessionPanel } from "./projects/Folders";
+import { FolderList, FolderPicker, RemoteConfigSheet, RemoteSessionPanel } from "./projects/Folders";
 import { SidebarResize } from "./SidebarResize";
 import { Workspace } from "./projects/Workspace";
 import {
@@ -345,6 +345,7 @@ function App() {
     [templates, flowOrder],
   );
   const [picker, pick] = useState<string | null>(null);
+  const [remoteConfig, setRemoteConfig] = useState<Project | null>(null);
   const [starting, lock] = useState(false);
   const project = projects.find((p) => p.id === thread.projectId);
   const workflow = project
@@ -584,6 +585,14 @@ function App() {
   }
   function updateProject(p: Project) {
     setProjects((list) => list.map((q) => (p.id === q.id ? p : q)));
+  }
+  async function openProjectDirectory(p: Project) {
+    if (p.remote) return;
+    try {
+      await invoke("open_local_project_directory", { path: p.path });
+    } catch (e) {
+      setError(String(e));
+    }
   }
   function switchWorkflow(id: string, workflow: Flow) {
     setThreads((prev) =>
@@ -912,7 +921,7 @@ function App() {
       .map((row) => `${row.model ? "主控" : "用户"}：${row.text}`)
       .join("\n");
     const sharedRequest =
-      `远端主机：${project.remote.profile}\n远端项目根目录：${project.remote.root}\n当前目录：${project.remote.cwd}\n当前工作流：${workflow?.title || "通用协作"}\n工作流阶段：${workflow?.stages.map((stage) => stage.title).join(" → ") || "主控规划 → 执行 → 验收"}\n本轮可用成员：${selected || leadMember.label}\n${remoteContext}\n历史公开对话：\n${history}\n\n用户请求：\n${message.trim()}`;
+      `远端主机：${project.remote.profile}\n远端项目根目录：${project.remote.root}\n当前目录：${project.remote.cwd}\n任务执行位置：${project.remote.executionMode === "remote" ? "远端 Agent 执行" : "本地 Agent 执行"}\n当前工作流：${workflow?.title || "通用协作"}\n工作流阶段：${workflow?.stages.map((stage) => stage.title).join(" → ") || "主控规划 → 执行 → 验收"}\n本轮可用成员：${selected || leadMember.label}\n${remoteContext}\n历史公开对话：\n${history}\n\n用户请求：\n${message.trim()}`;
     const memberReplies = await Promise.all(
       selectedMembers
         .filter((member) => member.route.id !== leadMember.route.id)
@@ -926,7 +935,7 @@ function App() {
                 {
                   role: "system",
                   content:
-                    "你是远端项目协作成员。根据提供的 SSH 目录、文件摘要和命令结果，输出简洁的公开分析、风险和可执行建议，不输出隐藏思考。",
+                    `你是远端项目协作成员。当前任务采用${project.remote?.executionMode === "remote" ? "远端 Agent 执行" : "本地 Agent 通过 SSH 访问远端"}。根据提供的 SSH 目录、文件摘要和命令结果，输出简洁的公开分析、风险和可执行建议，不输出隐藏思考。`,
                 },
                 { role: "user", content: sharedRequest },
               ],
@@ -947,7 +956,7 @@ function App() {
         {
           role: "system",
           content:
-            "你是 AgentsChat 的远端项目主控。你可以指导本地 Agent 通过 SSH 读取和操作远端项目。整合成员公开报告，只输出公开分析、实施方案、需要执行的命令和验收标准，不输出隐藏思考。",
+            `你是 AgentsChat 的远端项目主控。当前任务采用${project.remote?.executionMode === "remote" ? "远端 Agent 执行" : "本地 Agent 通过 SSH 访问远端"}。你可以指导 Agent 读取和操作远端项目。整合成员公开报告，只输出公开分析、实施方案、需要执行的命令和验收标准，不输出隐藏思考。`,
         },
         {
           role: "user",
@@ -1197,6 +1206,8 @@ function App() {
               onNew={(p) => projectTask(p)}
               onForget={forget}
               onFold={(p) => updateProject({ ...p, folded: !p.folded })}
+              onConfigureProject={(p) => setRemoteConfig(p)}
+              onOpenDirectory={openProjectDirectory}
               disabled={busy}
             />
           )}
@@ -1842,6 +1853,16 @@ function App() {
           selected={workflows.find((f) => f.id === picker)?.title}
           choose={openFolder}
           close={() => pick(null)}
+        />
+      )}
+      {remoteConfig && (
+        <RemoteConfigSheet
+          project={remoteConfig}
+          close={() => setRemoteConfig(null)}
+          save={(next) => {
+            updateProject(next);
+            setRemoteConfig(null);
+          }}
         />
       )}
       {dialog && (

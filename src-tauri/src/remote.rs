@@ -1,9 +1,7 @@
 //! OpenSSH-backed remote project discovery.
 //!
-//! Remote projects are intentionally copied to a local workspace before they
-//! enter the collaboration runner. The runner's existing path, permission,
-//! approval and rollback guards therefore remain the single authority for
-//! file access. This module only exposes SSH config discovery, connectivity,
+//! Remote projects remain on the SSH host unless the user explicitly imports
+//! a copy. This module exposes configurable SSH profiles, connectivity,
 //! read-only browsing, permission-gated remote commands and an explicit
 //! `scp -r` import.
 
@@ -14,6 +12,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
@@ -67,8 +66,43 @@ fn home() -> Res<PathBuf> {
     dirs::home_dir().ok_or_else(|| "无法找到本机用户目录".into())
 }
 
+static ACTIVE_CONFIG: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn active_config() -> &'static Mutex<Option<PathBuf>> {
+    ACTIVE_CONFIG.get_or_init(|| Mutex::new(None))
+}
+
+fn expand_config_path(value: &str) -> Res<PathBuf> {
+    let value = value.trim().trim_matches('"');
+    if value.is_empty() {
+        return Ok(home()?.join(".ssh").join("config"));
+    }
+    if value == "~" || value.starts_with("~/") || value.starts_with("~\\") {
+        return Ok(home()?.join(&value[2..]));
+    }
+    Ok(PathBuf::from(value))
+}
+
 fn config_path() -> Res<PathBuf> {
-    Ok(home()?.join(".ssh").join("config"))
+    let selected = active_config()
+        .lock()
+        .map_err(|_| "SSH 配置状态不可用")?
+        .clone();
+    Ok(selected.unwrap_or(home()?.join(".ssh").join("config")))
+}
+
+fn set_config_path(value: Option<String>) -> Res<PathBuf> {
+    let path = expand_config_path(value.as_deref().unwrap_or(""))?;
+    if !path.is_file() {
+        return Err(format!("SSH 配置文件不存在：{}", path.display()));
+    }
+    *active_config().lock().map_err(|_| "SSH 配置状态不可用")? =
+        if value.as_deref().unwrap_or("").trim().is_empty() {
+            None
+        } else {
+            Some(path.clone())
+        };
+    Ok(path)
 }
 
 fn display_identity(value: &str) -> String {
@@ -367,7 +401,7 @@ fn ssh_base(alias: &str) -> Res<Vec<String>> {
     if !valid_alias(alias) {
         return Err("SSH 别名只允许字母、数字、点、下划线和短横线".into());
     }
-    Ok(vec![
+    let mut args = vec![
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
@@ -376,8 +410,16 @@ fn ssh_base(alias: &str) -> Res<Vec<String>> {
         "ServerAliveInterval=30".into(),
         "-o".into(),
         "ServerAliveCountMax=6".into(),
-        alias.into(),
-    ])
+    ];
+    if let Some(path) = active_config()
+        .lock()
+        .map_err(|_| "SSH 配置状态不可用")?
+        .clone()
+    {
+        args.extend(["-F".into(), path.to_string_lossy().into_owned()]);
+    }
+    args.push(alias.into());
+    Ok(args)
 }
 
 fn run(mut command: Command, timeout: Duration) -> Res<Output> {
@@ -715,8 +757,13 @@ fn fallback_entries(alias: &str, path: &str) -> Res<Vec<RemoteEntry>> {
 }
 
 #[tauri::command]
-pub async fn ssh_profiles() -> Res<Vec<SshProfile>> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn ssh_profiles(config_file: Option<String>) -> Res<Vec<SshProfile>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(path) = config_file {
+            set_config_path(Some(path))?;
+        } else {
+            *active_config().lock().map_err(|_| "SSH 配置状态不可用")? = None;
+        }
         let path = config_path()?;
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("无法读取 SSH 配置 {}：{e}", path.display()))?;
@@ -724,6 +771,63 @@ pub async fn ssh_profiles() -> Res<Vec<SshProfile>> {
     })
     .await
     .map_err(|_| String::from("SSH 配置检查失败"))?
+}
+
+#[tauri::command]
+pub async fn ssh_set_config(config_file: Option<String>) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if config_file.as_deref().unwrap_or("").trim().is_empty() {
+            *active_config().lock().map_err(|_| "SSH 配置状态不可用")? = None;
+            return Ok(json!({"path": config_path()?.to_string_lossy(), "custom": false}));
+        }
+        let path = set_config_path(config_file)?;
+        Ok(json!({"path": path.to_string_lossy(), "custom": true}))
+    })
+    .await
+    .map_err(|_| String::from("SSH 配置切换失败"))?
+}
+
+#[tauri::command]
+pub async fn ssh_config_read(config_file: Option<String>) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = expand_config_path(config_file.as_deref().unwrap_or(""))?;
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        Ok(json!({"path": path.to_string_lossy(), "content": content}))
+    })
+    .await
+    .map_err(|_| String::from("SSH 配置读取失败"))?
+}
+
+#[tauri::command]
+pub async fn ssh_config_write(config_file: String, content: String) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = expand_config_path(&config_file)?;
+        if content.len() > 256 * 1024 {
+            return Err("SSH 配置文件不能超过 256 KiB".into());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("无法创建 SSH 配置目录：{e}"))?;
+        }
+        fs::write(&path, content)
+            .map_err(|e| format!("无法写入 SSH 配置 {}：{e}", path.display()))?;
+        *active_config().lock().map_err(|_| "SSH 配置状态不可用")? = Some(path.clone());
+        Ok(json!({"path": path.to_string_lossy()}))
+    })
+    .await
+    .map_err(|_| String::from("SSH 配置写入失败"))?
+}
+
+#[tauri::command]
+pub async fn open_local_project_directory(path: String) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = PathBuf::from(path.trim().trim_matches('"'));
+        if !path.is_dir() {
+            return Err("本地项目目录不存在或不是文件夹".into());
+        }
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| String::from("打开本地项目目录失败"))?
 }
 
 #[tauri::command]
