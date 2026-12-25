@@ -152,6 +152,7 @@ pub fn run() {
             crate::remote::ssh_list_directory,
             crate::remote::ssh_read_text,
             crate::remote::ssh_exec,
+            crate::remote::ssh_agent_chat,
             crate::remote::ssh_write_text,
             crate::remote::ssh_download_project,
             workbuddy_models,

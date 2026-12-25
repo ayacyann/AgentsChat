@@ -366,6 +366,10 @@ fn command_allowed(tokens: &[String], access: u8) -> Res<()> {
         "git", "node", "npm", "python", "python3", "pytest", "cargo", "go", "dotnet", "make",
         "mkdir", "touch", "cp", "mv", "rm", "del", "rmdir",
     ];
+    let agent_tools = [
+        "codex", "agy", "claude", "gemini", "dsh", "kimi", "qwen", "glm", "minimax",
+        "workbuddy", "antigravity", "zcode", "codebuddy", "trae", "mistral", "grok",
+    ];
     if read_only.contains(&program.as_str()) {
         return Ok(());
     }
@@ -376,7 +380,7 @@ fn command_allowed(tokens: &[String], access: u8) -> Res<()> {
             return Ok(());
         }
     }
-    if access >= 1 && write_tools.contains(&program.as_str()) {
+    if access >= 1 && (write_tools.contains(&program.as_str()) || agent_tools.contains(&program.as_str())) {
         if tokens
             .iter()
             .skip(1)
@@ -652,6 +656,55 @@ except Exception as e:
     )
 }
 
+fn python_agent_chat(
+    alias: &str,
+    cwd: &str,
+    tokens: &[String],
+    prompt: &str,
+    timeout_seconds: u64,
+) -> Res<RemoteExecResult> {
+    let payload = json!({
+        "cwd": cwd,
+        "program": tokens[0],
+        "args": &tokens[1..],
+        "prompt": prompt,
+        "timeout": timeout_seconds,
+    });
+    let data = BASE64.encode(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
+    let script = r#"import base64,json,subprocess,sys
+try:
+    sys.stdout.reconfigure(encoding='utf-8',errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8',errors='replace')
+except Exception:
+    pass
+p=json.loads(base64.b64decode(sys.argv[1]))
+try:
+    r=subprocess.run([p['program'],*p['args']],cwd=p['cwd'],input=p['prompt'],capture_output=True,text=True,timeout=p['timeout'])
+    print(json.dumps({'exitCode':r.returncode,'stdout':r.stdout[-65536:],'stderr':r.stderr[-65536:]},ensure_ascii=False))
+except subprocess.TimeoutExpired as e:
+    print(json.dumps({'exitCode':124,'stdout':str(e.stdout or '')[-65536:],'stderr':'远端 Agent 达到时间上限'},ensure_ascii=False))
+except Exception as e:
+    print(json.dumps({'exitCode':127,'stdout':'','stderr':str(e)[:4096]},ensure_ascii=False))"#;
+    let encoded = BASE64.encode(script.as_bytes());
+    let remote = format!(
+        "python3 -c \"import sys;sys.stdout.reconfigure(encoding='utf-8',errors='replace');import base64;exec(base64.b64decode('{}'))\" -- {}",
+        encoded, data
+    );
+    let started = std::time::Instant::now();
+    let raw = ssh_output_timeout(
+        alias,
+        &remote,
+        Duration::from_secs(timeout_seconds.saturating_add(15)),
+    )?;
+    parse_exec_output(
+        alias,
+        cwd,
+        &tokens.join(" "),
+        &raw,
+        started.elapsed().as_millis(),
+    )
+}
+
 fn powershell_exec(
     alias: &str,
     cwd: &str,
@@ -685,6 +738,40 @@ fn powershell_exec(
     )
 }
 
+fn powershell_agent_chat(
+    alias: &str,
+    cwd: &str,
+    tokens: &[String],
+    prompt: &str,
+    timeout_seconds: u64,
+) -> Res<RemoteExecResult> {
+    let payload = json!({
+        "cwd": cwd,
+        "program": tokens[0],
+        "args": &tokens[1..],
+        "prompt": prompt,
+        "timeout": timeout_seconds,
+    });
+    let data = BASE64.encode(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
+    let script = format!(
+        "$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')) | ConvertFrom-Json; $psi=New-Object Diagnostics.ProcessStartInfo; $psi.FileName=$p.program; $psi.WorkingDirectory=$p.cwd; $psi.Arguments=(@($p.args) | ForEach-Object {{ \"'\" + $_.Replace(\"'\",\"''\") + \"'\" }} ) -join ' '; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true; $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true; $proc=New-Object Diagnostics.Process; $proc.StartInfo=$psi; try {{ [void]$proc.Start(); $proc.StandardInput.Write($p.prompt); $proc.StandardInput.Close(); $outTask=$proc.StandardOutput.ReadToEndAsync(); $errTask=$proc.StandardError.ReadToEndAsync(); if(-not $proc.WaitForExit([int]$p.timeout*1000)){{ $proc.Kill(); [pscustomobject]@{{exitCode=124;stdout='';stderr='远端 Agent 达到时间上限'}} | ConvertTo-Json -Compress; exit }}; [pscustomobject]@{{exitCode=$proc.ExitCode;stdout=$outTask.Result[-65536..-1] -join '';stderr=$errTask.Result[-65536..-1] -join ''}} | ConvertTo-Json -Compress }} catch {{ [pscustomobject]@{{exitCode=127;stdout='';stderr=$_.Exception.Message}} | ConvertTo-Json -Compress }}",
+        data
+    );
+    let started = std::time::Instant::now();
+    let raw = powershell_output_timeout(
+        alias,
+        &script,
+        Duration::from_secs(timeout_seconds.saturating_add(15)),
+    )?;
+    parse_exec_output(
+        alias,
+        cwd,
+        &tokens.join(" "),
+        &raw,
+        started.elapsed().as_millis(),
+    )
+}
+
 fn execute_remote(
     profile: &str,
     root: &str,
@@ -700,6 +787,32 @@ fn execute_remote(
     command_allowed(&tokens, level)?;
     python_exec(profile, &cwd, &tokens, timeout_seconds)
         .or_else(|_| powershell_exec(profile, &cwd, &tokens, timeout_seconds))
+}
+
+fn execute_agent_chat(
+    profile: &str,
+    root: &str,
+    cwd: &str,
+    command: &str,
+    prompt: &str,
+    access: &str,
+    timeout_seconds: u64,
+) -> Res<RemoteExecResult> {
+    let level = remote_access(access)?;
+    if level < 1 {
+        return Err("远端 Agent 需要读写或完全权限，避免只读项目被模型修改".into());
+    }
+    if prompt.len() > 512 * 1024 {
+        return Err("远端 Agent 提示不能超过 512 KiB".into());
+    }
+    let root = normalize_remote_path(root)?;
+    let cwd = project_path(&root, cwd)?;
+    let tokens = command_tokens(command)?;
+    command_allowed(&tokens, level)?;
+    python_agent_chat(profile, &cwd, &tokens, prompt, timeout_seconds).or_else(|python_error| {
+        powershell_agent_chat(profile, &cwd, &tokens, prompt, timeout_seconds)
+            .map_err(|powershell_error| format!("远端 Agent 启动失败：{python_error}；{powershell_error}"))
+    })
 }
 
 fn python_write(alias: &str, path: &str, content: &str) -> Res<()> {
@@ -911,6 +1024,24 @@ pub async fn ssh_exec(
     })
     .await
     .map_err(|_| String::from("远端命令执行失败"))?
+}
+
+#[tauri::command]
+pub async fn ssh_agent_chat(
+    profile: String,
+    root: String,
+    cwd: String,
+    command: String,
+    prompt: String,
+    access: String,
+    timeout_seconds: Option<u64>,
+) -> Res<RemoteExecResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let timeout = timeout_seconds.unwrap_or(300).clamp(1, 1800);
+        execute_agent_chat(&profile, &root, &cwd, &command, &prompt, &access, timeout)
+    })
+    .await
+    .map_err(|_| String::from("远端 Agent 执行失败"))?
 }
 
 #[tauri::command]

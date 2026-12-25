@@ -930,6 +930,33 @@ function App() {
         .map(async (member) => {
           const route = withPref(member.route);
           try {
+            if (project.remote?.executionMode === "remote" && project.remote.cliCommand?.trim()) {
+              const command = project.remote.cliCommand
+                .trim()
+                .split("{model}")
+                .join(member.route.model);
+              const result = await invoke<{
+                ok: boolean;
+                stdout: string;
+                stderr: string;
+                exitCode: number;
+              }>("ssh_agent_chat", {
+                profile: project.remote.profile,
+                root: project.remote.root,
+                cwd: project.remote.cwd,
+                command,
+                prompt: sharedRequest,
+                access: project.remote.access,
+                timeoutSeconds: 1800,
+              });
+              const output = result.stdout.trim() || result.stderr.trim();
+              return {
+                member,
+                text: result.ok
+                  ? output || "远端 Agent 已完成本轮处理，但没有返回公开摘要。"
+                  : `远端 Agent 执行失败（退出码 ${result.exitCode}）：${output || "没有返回错误信息"}`,
+              };
+            }
             const report = await invoke<string>("route_chat", {
               route,
               requestId: crypto.randomUUID(),

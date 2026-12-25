@@ -43,6 +43,7 @@ export type { Route } from "./engines";
 type Source = "client" | "magpie" | "api";
 const titles = { client: "本机配置", magpie: "Magpie", api: "自定义 API" };
 type RemoteProviderDraft = {
+  location: "local" | "remote";
   profile: string;
   root: string;
   cwd: string;
@@ -58,6 +59,7 @@ function loadRemoteProvider(): RemoteProviderDraft {
     const value = JSON.parse(localStorage.getItem(remoteProviderKey) || "null");
     if (value && typeof value === "object")
       return {
+        location: value.location === "remote" ? "remote" : "local",
         profile: typeof value.profile === "string" ? value.profile : "",
         root: typeof value.root === "string" ? value.root : "~",
         cwd: typeof value.cwd === "string" ? value.cwd : "~",
@@ -67,10 +69,9 @@ function loadRemoteProvider(): RemoteProviderDraft {
         configFile: typeof value.configFile === "string" ? value.configFile : "",
       };
   } catch {}
-  return { profile: "", root: "~", cwd: "~", command: "", model: "", listCommand: "", configFile: "" };
+  return { location: "local", profile: "", root: "~", cwd: "~", command: "", model: "", listCommand: "", configFile: "" };
 }
 function RemoteProviderConfig() {
-  const [location, setLocation] = useState<"local" | "remote">("local");
   const [draft, setDraft] = useState<RemoteProviderDraft>(loadRemoteProvider);
   const [profiles, setProfiles] = useState<RemoteProfile[]>([]);
   const [message, setMessage] = useState("");
@@ -135,8 +136,8 @@ function RemoteProviderConfig() {
     finally { setBusy(false); }
   }
   return <section className="remote-provider-config" aria-label="SSH 远端 Agent 配置">
-    <div className="inline spaced"><b>执行位置</b><select aria-label="Agent 执行位置" value={location} onChange={(e) => setLocation(e.target.value as "local" | "remote")}><option value="local">本机 Agent</option><option value="remote">SSH 远端 Agent</option></select></div>
-    {location === "remote" && <>
+    <div className="inline spaced"><b>执行位置</b><select aria-label="Agent 执行位置" value={draft.location} onChange={(e) => patch({ location: e.target.value as "local" | "remote" })}><option value="local">本机 Agent</option><option value="remote">SSH 远端 Agent</option></select></div>
+    {draft.location === "remote" && <>
       <p className="caption">为远端窗口保存连接、工作目录、CLI 命令和模型。项目中仍可按工作流重新选择成员。</p>
       <label>SSH Host<select aria-label="远端 Agent SSH Host" value={draft.profile} onChange={(e) => patch({ profile: e.target.value })}><option value="">选择 SSH Host</option>{profiles.map((item) => <option key={item.alias} value={item.alias}>{item.alias} · {item.user}@{item.hostName}</option>)}</select></label>
       <label>SSH 配置文件<input aria-label="远端 Agent SSH 配置文件" value={draft.configFile} placeholder="默认 ~/.ssh/config" onChange={(e) => patch({ configFile: e.target.value })} /></label>
