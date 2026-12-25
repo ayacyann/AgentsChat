@@ -1,5 +1,6 @@
 use crate::routes::Route;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub type Res<T> = Result<T, String>;
 
@@ -117,6 +118,8 @@ pub struct Spec {
     pub max_rollback: usize,
     #[serde(default)]
     pub report_on_failure: bool,
+    #[serde(default)]
+    pub agent_context: HashMap<String, Vec<ConversationTurn>>,
 }
 impl Spec {
     pub fn member(&self, id: usize) -> Res<&Member> {
@@ -287,6 +290,17 @@ pub struct AgentResponse {
     #[serde(default)]
     pub accepted: bool,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTurn {
+    pub time: u64,
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub agent: String,
+}
 #[derive(Clone, Serialize)]
 pub struct Change {
     pub path: String,
@@ -336,6 +350,10 @@ pub struct View {
     pub main_takeover: bool,
     pub file_count: usize,
     pub summary: String,
+    #[serde(default)]
+    pub conversation: Vec<ConversationTurn>,
+    #[serde(default)]
+    pub agent_context: HashMap<String, Vec<ConversationTurn>>,
 }
 pub fn now() -> u64 {
     std::time::SystemTime::now()

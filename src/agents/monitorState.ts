@@ -2,6 +2,8 @@ export type MonitorOptions = {
   interval: number;
   remind: number;
   stream: boolean;
+  /** Seconds between public member progress reports to the lead. 0 disables. */
+  report?: number;
 };
 export const defaults: MonitorOptions = {
   interval: 10,
@@ -18,7 +20,9 @@ export function validMonitor(v: MonitorOptions) {
     Number.isInteger(v.remind) &&
     v.remind >= 0 &&
     v.remind <= 86400 &&
-    typeof v.stream === "boolean"
+    typeof v.stream === "boolean" &&
+    (v.report === undefined ||
+      (Number.isInteger(v.report) && v.report >= 0 && v.report <= 1800))
   );
 }
 export function loadMonitor() {

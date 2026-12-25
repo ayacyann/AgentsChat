@@ -6,7 +6,7 @@ import {
   type Route,
   type Gateway,
 } from "./engines.ts";
-import type { Job, Flow } from "./projects/schema.ts";
+import type { ConversationTurn, Job, Flow } from "./projects/schema.ts";
 
 // Seat identity is independent of the provider and model chosen for the task.
 export const seats = ["primary", "secondary"] as const;
@@ -28,6 +28,8 @@ export type Thread = {
   job?: Job;
   /** Completed project runs retained when a user continues in the same room. */
   jobHistory?: Job[];
+  /** Public per-agent context carried into the next task in this room. */
+  agentContext?: Record<string, ConversationTurn[]>;
   seed?: string;
   // A single chat started on a catalog row need not add it to the shared pool.
   soloOnly?: string;

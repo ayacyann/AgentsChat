@@ -92,6 +92,7 @@ export type Spec = Omit<Config, "flowId" | "bindings"> & {
   goal: string;
   title: string;
   stages: Stage[];
+  agentContext?: Record<string, ConversationTurn[]>;
 };
 export type Task = {
   stage: number;
@@ -121,6 +122,13 @@ export type AgentResponse = {
   kind: "runtime" | "reply" | string;
   text: string;
   accepted?: boolean;
+};
+export type ConversationTurn = {
+  time: number;
+  role: "user" | "assistant" | string;
+  text: string;
+  model?: string;
+  agent?: string;
 };
 export type Proof = {
   stage: number;
@@ -180,6 +188,8 @@ export type View = {
   mainTakeover?: boolean;
   fileCount: number;
   summary: string;
+  conversation?: ConversationTurn[];
+  agentContext?: Record<string, ConversationTurn[]>;
 };
 export type Job = {
   spec: Spec;
@@ -685,7 +695,12 @@ export function owner(r: Route) {
       ? "client:" + r.engine
       : "api:" + r.base.replace(/\/v1$/, "").toLowerCase();
 }
-export function getSpec(p: Project, f: Flow, goal: string): Spec {
+export function getSpec(
+  p: Project,
+  f: Flow,
+  goal: string,
+  agentContext: Record<string, ConversationTurn[]> = {},
+): Spec {
   const { flowId, bindings, ...c } = p.config;
   return {
     ...c,
@@ -702,6 +717,7 @@ export function getSpec(p: Project, f: Flow, goal: string): Spec {
               (m) => m.route.id === bindings[f.id + "." + i],
             ) + 1,
     })),
+    agentContext,
   };
 }
 export function checkSettings(

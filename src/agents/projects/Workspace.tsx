@@ -36,6 +36,7 @@ import {
   type Access,
   type Job,
   type View,
+  type ConversationTurn,
   ended,
   levels,
   checks,
@@ -85,6 +86,7 @@ type Props = {
   onView: (view: View) => void;
   onCustom: (flows: Flow[]) => void;
   again: (s: string, chosen?: Flow) => void;
+  continueConversation: (message: string) => Promise<void>;
   remove: () => void;
   issue: (r: Route) => string;
   refresh: () => void;
@@ -94,6 +96,8 @@ type Props = {
   onProvider: () => void;
   lock: (v: boolean) => void;
   unsaved: boolean;
+  agentContext?: Record<string, ConversationTurn[]>;
+  userAvatar?: string;
 };
 export function Workspace({
   project,
@@ -111,6 +115,7 @@ export function Workspace({
   onView,
   onCustom,
   again,
+  continueConversation,
   remove,
   issue,
   refresh,
@@ -120,6 +125,8 @@ export function Workspace({
   onProvider,
   lock,
   unsaved,
+  agentContext = {},
+  userAvatar = "",
 }: Props) {
   const goal = seed || "";
   const [busy, wait] = useState(false);
@@ -141,7 +148,7 @@ export function Workspace({
   const cfg = pendingSettings ?? project.config;
   const archived = !workflows.some((f) => f.id === flow.id);
   const choices = archived ? [...workflows, flow] : workflows;
-  const current = getSpec({ ...project, config: cfg }, flow, goal);
+  const current = getSpec({ ...project, config: cfg }, flow, goal, agentContext);
   const spec = job?.spec || current;
   const lead = spec.members[spec.main - 1];
   // A pre-0.5.4 job can have a lead other than #1. Reorder only the
@@ -315,6 +322,8 @@ export function Workspace({
             }}
             again={again}
             report={report}
+            continueConversation={continueConversation}
+            userAvatar={userAvatar}
           />
         ) : (
           <>

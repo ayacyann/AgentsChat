@@ -423,6 +423,23 @@ nav .new {
   background: #fff;
   vertical-align: middle;
 }
+.user-portrait {
+  flex: none;
+  position: relative;
+  display: inline-flex;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--raised, #fff);
+  vertical-align: middle;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--line2, #d8d4cc) 75%, transparent);
+}
+.user-portrait .face {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+}
 .dialog {
   width: min(560px, 96%);
 }

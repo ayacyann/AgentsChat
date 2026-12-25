@@ -10,6 +10,7 @@ mod types;
 mod worker;
 mod workspace;
 
+use crate::{routes, workbuddy::Message};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -34,6 +35,7 @@ struct Run {
     locks: Mutex<Vec<File>>,
     stop: Arc<AtomicBool>,
     pause: AtomicBool,
+    guidance: Mutex<Vec<String>>,
 }
 fn find(id: &str) -> Res<Arc<Run>> {
     RUNS.lock()
@@ -53,6 +55,7 @@ impl Run {
             started: now(),
             file_count: index.files.len(),
             max_rollback: spec.max_rollback,
+            agent_context: spec.agent_context.clone(),
             ..Default::default()
         };
         if index.limited {
@@ -66,6 +69,7 @@ impl Run {
             locks: Mutex::new(locks),
             stop: Default::default(),
             pause: AtomicBool::new(false),
+            guidance: Mutex::new(Vec::new()),
         }))
     }
     // A historical task is untrusted input, never an execution lease.
@@ -134,12 +138,60 @@ impl Run {
         view.rollback_count = previous.rollback_count;
         view.round = previous.round;
         view.main_takeover = previous.main_takeover;
+        view.conversation = previous.conversation;
+        view.agent_context = previous.agent_context;
         view.set("working", "已从中断位置继续，保留历史公开答复");
         drop(view);
         Ok(run)
     }
     fn snapshot(&self) -> View {
         self.view.lock().unwrap().clone()
+    }
+    fn take_guidance(&self) -> Vec<String> {
+        std::mem::take(&mut *self.guidance.lock().unwrap())
+    }
+    fn context_key(member: &Member) -> String {
+        // A route may intentionally be assigned to two different members.
+        // Keep their sessions separate while allowing the same member to carry
+        // context into a later task in the same room.
+        format!("{}::{}", member.label, member.route.id)
+    }
+    fn remember_agent_turn(&self, key: &str, agent: &str, role: &str, model: &str, text: &str) {
+        let mut view = self.view.lock().unwrap();
+        let history = view.agent_context.entry(key.to_owned()).or_default();
+        history.push(ConversationTurn {
+            time: now(),
+            role: role.into(),
+            text: clip(text, 12000),
+            model: model.to_owned(),
+            agent: agent.to_owned(),
+        });
+        if history.len() > 12 {
+            let drop = history.len() - 12;
+            history.drain(0..drop);
+        }
+    }
+    fn agent_context(&self, key: &str) -> String {
+        self.view
+            .lock()
+            .unwrap()
+            .agent_context
+            .get(key)
+            .map(|turns| {
+                turns
+                    .iter()
+                    .map(|turn| {
+                        let who = if turn.agent.is_empty() {
+                            turn.model.as_str()
+                        } else {
+                            &turn.agent
+                        };
+                        format!("{}（{}）：{}", who, turn.model, clip(&turn.text, 2500))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
     }
     fn halted(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -327,6 +379,118 @@ pub async fn flow_live(id: String, known: Vec<u64>) -> Res<Vec<crate::live::Fram
 #[tauri::command]
 pub async fn flow_status(id: String) -> Res<View> {
     Ok(find(&id)?.snapshot())
+}
+/// Continue the lead conversation without creating a second project room.
+/// During execution the lead's public guidance is queued for the next
+/// dispatch opportunity. After completion the frontend can use the returned
+/// conversation turn as the seed for the next plan.
+#[tauri::command]
+pub async fn flow_message(id: String, message: String) -> Res<View> {
+    let run = find(&id)?;
+    let text = message.trim().to_owned();
+    if text.is_empty() {
+        return Err("请输入要补充给主控的内容".into());
+    }
+    if text.chars().count() > 4000 {
+        return Err("单次追加消息不能超过 4000 字".into());
+    }
+    let before = run.snapshot();
+    let lead = run.spec.member(run.spec.main)?.route.clone();
+    let lead_member = run.spec.member(run.spec.main)?;
+    let lead_key = Run::context_key(lead_member);
+    let previous_context = run.agent_context(&lead_key);
+    {
+        let mut view = run.view.lock().unwrap();
+        view.conversation.push(ConversationTurn {
+            time: now(),
+            role: "user".into(),
+            text: text.clone(),
+            model: String::new(),
+            agent: "用户".into(),
+        });
+        view.event("用户追加消息，等待主控回应");
+    }
+    run.remember_agent_turn(&lead_key, &lead_member.label, "user", &lead.model, &text);
+    let tasks = before
+        .cells
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            format!(
+                "#{} {} · {} · {}",
+                i + 1,
+                c.task.title,
+                c.state,
+                if c.task.writes.is_empty() {
+                    "只读"
+                } else {
+                    "读写"
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = format!(
+        "你是当前项目的主控模型。用户正在同一会话中追加指导。请先理解用户意图，再给出可以交给尚未完成任务执行者的具体、可验证指导。不要声称已经修改文件，不要输出隐藏思维过程。当前工作流状态：{}。当前目标：{}。任务状态：\n{}\n\n这个主控模型此前的公开会话记录：\n{}\n\n用户追加消息：\n{}\n\n只返回公开答复和后续执行建议。",
+        before.status, run.spec.goal, tasks, previous_context, text
+    );
+    let _lease = loop {
+        match limits::chat(&limits::account(&lead), &lead.model) {
+            Ok(lease) => break lease,
+            Err(reason) if reason.contains("等待") => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if run.halted() {
+                    return Err("当前任务已停止，无法继续发送指导".into());
+                }
+            }
+            Err(reason) => return Err(reason),
+        }
+    };
+    let answer = routes::infer(
+        lead.clone(),
+        vec![
+            Message {
+                role: "system".into(),
+                content: "你是项目主控，只输出用户可见的公开答复。".into(),
+            },
+            Message {
+                role: "user".into(),
+                content: prompt,
+            },
+        ],
+        run.stop.clone(),
+        crate::live::Live::default(),
+    )
+    .await?;
+    run.remember_agent_turn(
+        &lead_key,
+        &lead_member.label,
+        "assistant",
+        &lead.model,
+        &answer,
+    );
+    // Keep the guidance lock and view lock in a single direction. The stage
+    // loop drains guidance first and then records its event in the view.
+    let queue_guidance = {
+        let view = run.view.lock().unwrap();
+        !view.terminal()
+    };
+    if queue_guidance {
+        run.guidance.lock().unwrap().push(answer.clone());
+    }
+    let mut view = run.view.lock().unwrap();
+    view.conversation.push(ConversationTurn {
+        time: now(),
+        role: "assistant".into(),
+        text: answer,
+        model: lead.model.clone(),
+        agent: lead_member.label.clone(),
+    });
+    view.event("主控已回复追加消息");
+    if queue_guidance {
+        view.event("主控指导已排入后续任务");
+    }
+    Ok(view.clone())
 }
 #[tauri::command]
 pub async fn flow_diff(id: String, path: String) -> Res<Diff> {

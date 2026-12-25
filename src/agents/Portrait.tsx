@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import appIcon from "../../src-tauri/agentschat-icons/128x128.png";
 import { brandBadges } from "./brandBadges";
 import { clientIcons } from "./clientIcons";
@@ -69,6 +69,41 @@ export function Portrait({
           <img src={badge} draggable={false} alt="" />
         </span>
       )}
+    </span>
+  );
+}
+
+/**
+ * The user's avatar is deliberately kept separate from model portraits.  A
+ * blank value always falls back to the packaged application mark so a custom
+ * avatar can never leave an empty speaker in a restored conversation.
+ */
+export function UserPortrait({
+  src,
+  size = 46,
+}: {
+  src?: string;
+  size?: number;
+}) {
+  const [failed, setFailed] = useState(false);
+  const image = src || appIcon;
+  useEffect(() => setFailed(false), [image]);
+  const safe = failed ? appIcon : image;
+  return (
+    <span
+      className="user-portrait"
+      style={{ width: size, height: size }}
+      title="用户"
+      data-placeholder={safe === appIcon ? "app" : undefined}
+    >
+      <img
+        className="face"
+        src={safe}
+        alt="用户"
+        draggable={false}
+        decoding="sync"
+        onError={() => setFailed(true)}
+      />
     </span>
   );
 }

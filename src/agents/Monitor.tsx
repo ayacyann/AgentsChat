@@ -38,8 +38,9 @@ const MonitorContext = createContext({
   editing: false,
   apply: async (_v: MonitorOptions) => {},
 });
-const sendOptions = async ({ interval, stream }: MonitorOptions) => {
-  if (isTauri()) await invoke("monitor_config", { interval, stream });
+const sendOptions = async ({ interval, stream, report }: MonitorOptions) => {
+  if (isTauri())
+    await invoke("monitor_config", { interval, stream, report: report ?? 180 });
 };
 export function MonitorProvider({ children }: { children: ReactNode }) {
   const [options, setOptions] = useState(loadMonitor);
@@ -48,7 +49,8 @@ export function MonitorProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (
       options.interval !== defaults.interval ||
-      options.stream !== defaults.stream
+      options.stream !== defaults.stream ||
+      (options.report ?? 180) !== (defaults.report ?? 180)
     )
       void sendOptions(options).catch(() =>
         warn("心跳设置同步失败，请重新保存"),
@@ -113,14 +115,24 @@ function Settings({ initial }: { initial: MonitorOptions }) {
   const [interval, check] = useState(String(initial.interval));
   const [remind, setRemind] = useState(String(initial.remind));
   const [stream, setStream] = useState(initial.stream);
+  const [reportInterval, setReportInterval] = useState(
+    String(initial.report ?? 180),
+  );
   const [error, report] = useState("");
   const [saving, save] = useState(false);
-  const next = { interval: Number(interval), remind: Number(remind), stream };
-  const valid = !!interval && !!remind && validMonitor(next);
+  const next = {
+    interval: Number(interval),
+    remind: Number(remind),
+    stream,
+    report: Number(reportInterval),
+  };
+  const valid =
+    interval !== "" && remind !== "" && reportInterval !== "" && validMonitor(next);
   function reset() {
     check(String(defaults.interval));
     setRemind(String(defaults.remind));
     setStream(defaults.stream);
+    setReportInterval(String(defaults.report ?? 180));
     report("");
   }
   return (
@@ -179,6 +191,26 @@ function Settings({ initial }: { initial: MonitorOptions }) {
               max={300}
               value={interval}
               onChange={(e) => check(e.target.value)}
+            />{" "}
+            秒
+          </span>
+        </label>
+        <label>
+          <div>
+            <strong>成员主动汇报间隔</strong>
+            <p>
+              默认 180 秒。到点后成员回报公开进度，由主控判断并把指导排入后续派发。填 0 可关闭。
+            </p>
+          </div>
+          <span>
+            <input
+              aria-label="成员主动汇报间隔"
+              type="number"
+              step={1}
+              min={0}
+              max={1800}
+              value={reportInterval}
+              onChange={(e) => setReportInterval(e.target.value)}
             />{" "}
             秒
           </span>

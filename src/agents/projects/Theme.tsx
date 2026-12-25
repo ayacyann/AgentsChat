@@ -17,6 +17,7 @@ import {
 import { readStorage } from "./schema";
 import { clientIcons } from "../clientIcons";
 import { Portrait } from "../Portrait";
+import appIcon from "../../../src-tauri/agentschat-icons/128x128.png";
 
 const familyColors: Record<Family, [string, string, string]> = {
   deepseek: ["深海蓝", "#4692fa", "#44c5cd"],
@@ -205,13 +206,18 @@ export function ThemePicker({
   current,
   update,
   close,
+  userAvatar,
+  updateUserAvatar,
 }: {
   current: Theme;
   update: (theme: Theme) => void;
   close: () => void;
+  userAvatar?: string;
+  updateUserAvatar: (avatar: string) => void;
 }) {
   const [before] = useState(current);
   const [failed, fail] = useState(false);
+  const [avatarError, setAvatarError] = useState("");
   const set = (patch: Partial<Theme>) => update({ ...current, ...patch });
   const cancel = () => {
     update(before);
@@ -279,6 +285,56 @@ export function ThemePicker({
             {name}
           </button>
         ))}
+      </div>
+      <h3>用户头像</h3>
+      <div className="user-avatar-setting">
+        <img
+          className="user-avatar-preview"
+          src={userAvatar || appIcon}
+          alt="用户头像预览"
+          draggable={false}
+        />
+        <div>
+          <b>用户</b>
+          <small>对话中显示在右侧。默认使用 AgentsChat 应用图标。</small>
+          <label className="soft user-avatar-upload">
+            选择图片
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              aria-label="选择用户头像"
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0];
+                e.currentTarget.value = "";
+                if (!file) return;
+                if (file.size > 1_500_000) {
+                  setAvatarError("图片不能超过 1.5 MB");
+                  return;
+                }
+                const reader = new FileReader();
+                reader.onload = () => {
+                  if (typeof reader.result === "string") {
+                    setAvatarError("");
+                    updateUserAvatar(reader.result);
+                  }
+                };
+                reader.onerror = () => setAvatarError("图片读取失败，请重新选择");
+                reader.readAsDataURL(file);
+              }}
+            />
+          </label>
+          <button
+            className="text-action"
+            type="button"
+            onClick={() => {
+              setAvatarError("");
+              updateUserAvatar("");
+            }}
+          >
+            恢复应用图标
+          </button>
+          {avatarError && <small role="alert">{avatarError}</small>}
+        </div>
       </div>
       <div className="paint-grid">
         {paint(

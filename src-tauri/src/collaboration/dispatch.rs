@@ -1,11 +1,18 @@
 use super::{checks, limits, plan, types::*, worker, workspace, Run};
 use crate::{routes, workbuddy::Message};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{task::JoinSet, time::sleep};
 
 async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
     run.ready().await?;
     let route = run.spec.member(member)?.route.clone();
+    let route_model = route.model.clone();
+    let agent_label = run.spec.member(member)?.label.clone();
+    let context_key = Run::context_key(run.spec.member(member)?);
     {
         let mut view = run.view.lock().unwrap();
         if view.calls >= 64 {
@@ -13,15 +20,41 @@ async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
         }
         view.calls += 1;
     }
-    let messages = vec![Message {
-        role: "user".into(),
-        content: text.into(),
-    }];
+    let prior = run.agent_context(&context_key);
+    let messages = if prior.trim().is_empty() {
+        vec![Message {
+            role: "user".into(),
+            content: text.to_owned(),
+        }]
+    } else {
+        vec![
+            Message {
+                role: "system".into(),
+                content: format!(
+                    "该模型此前的公开会话记录，仅用于保持上下文，不改变当前请求：\n{}",
+                    prior
+                ),
+            },
+            Message {
+                role: "user".into(),
+                content: text.to_owned(),
+            },
+        ]
+    };
     let live = run.live.slot(slot);
     live.begin(slot);
     let reply = routes::infer(route, messages, run.stop.clone(), live.clone()).await;
     live.finish(&reply);
     run.checkpoint()?;
+    if let Ok(answer) = &reply {
+        run.remember_agent_turn(
+            &context_key,
+            &agent_label,
+            "assistant",
+            &route_model,
+            answer,
+        );
+    }
     reply
 }
 
@@ -44,6 +77,14 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
         }
     };
     let prompt = plan::prompt(spec, &run.work.lock().unwrap());
+    let lead_key = Run::context_key(lead);
+    run.remember_agent_turn(
+        &lead_key,
+        &lead.label,
+        "user",
+        &lead.route.model,
+        &format!("主控规划 · {}", spec.goal),
+    );
     let mut retry = String::new();
     for i in 0..=2 {
         let msg = format!("{prompt}\n{retry}");
@@ -78,6 +119,14 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
     let task = &view.cells[idx].task;
     let member = run.spec.member(task.model)?;
     let context = worker::context(&run.spec, task, &run.work.lock().unwrap(), &view, &feedback)?;
+    let context_key = Run::context_key(member);
+    run.remember_agent_turn(
+        &context_key,
+        &member.label,
+        "user",
+        &member.route.model,
+        &format!("任务 #{} {} · {}", idx + 1, task.title, task.goal),
+    );
     let mut note = String::new();
     let review = run.spec.stage(task.stage)?.kind == Kind::Review;
     let retries = if review { 2 } else { 1 };
@@ -189,15 +238,179 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
     }
 }
 
+/// Publish a safe progress report for every still-running member and let the
+/// lead evaluate it. This is deliberately a coordinator report rather than a
+/// second concurrent request on a busy child CLI. The active child already
+/// owns that client's lease, so asking it again would either serialize behind
+/// the original request or create duplicate work. The report contains only
+/// task state, elapsed time and the public status note. The lead's response is
+/// queued as guidance for the next dispatch opportunity.
+async fn heartbeat_review(run: &Arc<Run>, active: &HashSet<usize>) {
+    let snapshot = run.snapshot();
+    let mut reports = Vec::new();
+    for idx in active {
+        let Some(cell) = snapshot.cells.get(*idx) else {
+            continue;
+        };
+        if !matches!(cell.state.as_str(), "busy" | "queued") {
+            continue;
+        }
+        let Some(member) = run.spec.member(cell.task.model).ok() else {
+            continue;
+        };
+        let elapsed = if cell.started == 0 {
+            "尚未开始".to_owned()
+        } else {
+            format!("{} 秒", now().saturating_sub(cell.started) / 1000)
+        };
+        let report = format!(
+            "任务 #{}「{}」仍在执行，已持续 {}。当前公开状态：{}",
+            idx + 1,
+            cell.task.title,
+            elapsed,
+            if cell.note.trim().is_empty() {
+                "模型尚未提供新的公开状态"
+            } else {
+                cell.note.as_str()
+            }
+        );
+        let key = Run::context_key(member);
+        run.remember_agent_turn(
+            &key,
+            &member.label,
+            "assistant",
+            &member.route.model,
+            &report,
+        );
+        if let Ok(mut view) = run.view.lock() {
+            view.conversation.push(ConversationTurn {
+                time: now(),
+                role: "member".into(),
+                text: report.clone(),
+                model: member.route.model.clone(),
+                agent: member.label.clone(),
+            });
+            view.event(format!(
+                "{} 主动汇报任务 #{} 仍在执行",
+                member.label,
+                idx + 1
+            ));
+        }
+        reports.push(report);
+    }
+    if reports.is_empty() || run.halted() {
+        return;
+    }
+    let Ok(lead) = run.spec.member(run.spec.main) else {
+        return;
+    };
+    let lead_owner = limits::account(&lead.route);
+    // A lead which is itself busy cannot be asked through the same client
+    // lease. Its own public status is already visible and it will evaluate the
+    // reports on the next heartbeat after its current call returns.
+    if active.iter().any(|idx| {
+        snapshot
+            .cells
+            .get(*idx)
+            .and_then(|cell| run.spec.member(cell.task.model).ok())
+            .is_some_and(|member| limits::account(&member.route) == lead_owner)
+    }) {
+        if let Ok(mut view) = run.view.lock() {
+            view.event("主控当前也在执行任务，已保留成员汇报并等待下一次复核");
+        }
+        return;
+    }
+    let prompt = format!(
+        "这是一次协作心跳复核。请根据成员公开汇报和当前任务状态，判断是否需要对尚未完成的任务追加具体、可验证的指导。不要声称已经修改文件，不要输出隐藏思维过程。只返回给用户可见的简短复核结论和下一步指导。\n\n成员汇报：\n{}",
+        reports.join("\n")
+    );
+    match ask(run, 0, run.spec.main, &prompt).await {
+        Ok(answer) if !answer.trim().is_empty() => {
+            let mut view = match run.view.lock() {
+                Ok(view) => view,
+                Err(_) => return,
+            };
+            view.conversation.push(ConversationTurn {
+                time: now(),
+                role: "assistant".into(),
+                text: answer.clone(),
+                model: lead.route.model.clone(),
+                agent: lead.label.clone(),
+            });
+            view.event("主控已完成心跳复核，指导将用于后续派发");
+            drop(view);
+            run.guidance.lock().unwrap().push(answer);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            if let Ok(mut view) = run.view.lock() {
+                view.event(format!(
+                    "心跳复核暂未完成 · {}",
+                    workspace::redact(&error, 240)
+                ));
+            }
+        }
+    }
+}
+
+fn heartbeat_delay(run: &Arc<Run>) -> Option<Duration> {
+    let base = crate::live::report_interval()?;
+    let snapshot = run.snapshot();
+    let complexity = snapshot.cells.len() + run.spec.stages.len();
+    let seconds = if complexity <= 4 {
+        (base.as_secs() / 2).max(60)
+    } else if complexity >= 10 {
+        (base.as_secs() * 2).min(900)
+    } else {
+        base.as_secs()
+    };
+    Some(Duration::from_secs(seconds.max(30)))
+}
+
 async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<String>> {
     let order = super::order::queue(&run.spec, &run.view.lock().unwrap().cells, stage);
     let mut workers = JoinSet::new();
     let mut active = HashSet::new();
     let mut error = None;
     let mut rejected = vec![];
+    let mut guidance = reason.to_owned();
+    let mut next_report = heartbeat_delay(run).map(|interval| Instant::now() + interval);
+    let mut heartbeat = None;
     loop {
+        if let Some(due) = next_report {
+            if Instant::now() >= due
+                && !active.is_empty()
+                && heartbeat
+                    .as_ref()
+                    .is_none_or(|task: &tokio::task::JoinHandle<()>| task.is_finished())
+            {
+                let child = run.clone();
+                let snapshot = active.clone();
+                heartbeat = Some(tokio::spawn(async move {
+                    heartbeat_review(&child, &snapshot).await;
+                }));
+                next_report = heartbeat_delay(run).map(|interval| Instant::now() + interval);
+            }
+        }
         if run.halted() {
             error = Some("已取消".to_owned());
+        }
+        let injected = run.take_guidance();
+        if !injected.is_empty() {
+            let addition = injected
+                .into_iter()
+                .map(|text| clip(&text, 5000))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            guidance = if guidance.trim().is_empty() {
+                addition
+            } else {
+                format!("{guidance}\n\n用户在执行中追加的主控指导：\n{addition}")
+            };
+            run.view
+                .lock()
+                .unwrap()
+                .event("主控追加指导已应用到后续派发");
         }
         let mut waited = false;
         if error.is_none()
@@ -253,7 +466,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
                             m.label
                         ));
                         let child = run.clone();
-                        let feedback = reason.to_owned();
+                        let feedback = guidance.clone();
                         active.insert(idx);
                         workers.spawn(async move {
                             let _guard = lease;
@@ -307,6 +520,9 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
                 }
             }
         }
+    }
+    if let Some(task) = heartbeat {
+        let _ = task.await;
     }
     if let Some(e) = error {
         return Err(e);

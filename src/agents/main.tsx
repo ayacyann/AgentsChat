@@ -166,6 +166,9 @@ function App() {
   const [prefs, save] = useState<Preferences>(() =>
     JSON.parse(localStorage.getItem("agentschat.names") || "{}"),
   );
+  const [userAvatar, setUserAvatar] = useState(() =>
+    localStorage.getItem("agentschat.user-avatar.1") || "",
+  );
   const withPref = (r: Route) => ({ ...r, ...prefs[r.id] });
   const title = (r: Route) =>
     withPref(r).displayName?.trim() || defaultTitle(r);
@@ -589,12 +592,7 @@ function App() {
     visit(next.id);
     pick(null);
   }
-  function continueProject(p: Project, seed = "", selected?: Flow) {
-    const currentJob = thread.job;
-    if (!currentJob) {
-      projectTask(p, seed, selected);
-      return;
-    }
+  function rowsFromJob(currentJob: Job): Row[] {
     const historicalRows: Row[] = currentJob.view.cells.flatMap((cell) => {
       const member = currentJob.spec.members[cell.model - 1];
       const route = member?.route;
@@ -605,21 +603,52 @@ function App() {
         stage: currentJob.spec.stages[cell.stage - 1]?.title,
       }));
     });
+    const conversationRows = (currentJob.view.conversation || []).map((turn) => ({
+      text: turn.text,
+      kind: turn.role === "user" ? ("user" as const) : ("reply" as const),
+      extra:
+        turn.role === "assistant"
+          ? currentJob.spec.members[currentJob.spec.main - 1]?.route
+          : turn.role === "member"
+            ? currentJob.spec.members.find((m) => m.label === turn.agent)?.route
+            : undefined,
+      stage: "主控对话",
+    }));
     const summary = currentJob.view.summary.trim();
+    return [
+      ...historicalRows,
+      ...conversationRows,
+      ...(summary
+        ? [
+            {
+              text: summary,
+              kind: "reply" as const,
+              extra: currentJob.spec.members[0]?.route,
+            },
+          ]
+        : []),
+    ];
+  }
+  function continueProject(
+    p: Project,
+    seed = "",
+    selected?: Flow,
+    sourceJob: Job | undefined = thread.job,
+  ) {
+    const currentJob = sourceJob;
+    if (!currentJob) {
+      projectTask(p, seed, selected);
+      return;
+    }
     change((t) => ({
       ...t,
       projectId: p.id,
       workflow: selected ?? workflow,
       seed,
+      agentContext: currentJob.view.agentContext,
       job: undefined,
       jobHistory: [...(t.jobHistory || []), currentJob],
-      rows: [
-        ...t.rows,
-        ...historicalRows,
-        ...(summary
-          ? [{ text: summary, kind: "reply" as const, extra: currentJob.spec.members[0]?.route }]
-          : []),
-      ],
+      rows: [...t.rows, ...rowsFromJob(currentJob)],
     }));
     setInput("");
     setError("");
@@ -746,6 +775,92 @@ function App() {
       return;
     }
     change((t) => ({ ...t, seed: undefined, job }));
+  }
+  async function continueConversation(message: string) {
+    const current = thread.job;
+    if (!current || !project) throw Error("当前会话还没有项目任务");
+    const activeRun = !ended(current.view);
+    let updated: View;
+    if (native) {
+      try {
+        updated = await invoke<View>("flow_message", {
+          id: current.view.id,
+          message,
+        });
+      } catch (e) {
+        if (activeRun) throw e;
+        updated = current.view;
+      }
+    } else {
+      updated = current.view;
+    }
+    if (updated === current.view) {
+      const lead = current.spec.members[current.spec.main - 1]?.route;
+      if (!lead) throw Error("当前任务没有可用的主控模型");
+      const previous = current.view.agentContext?.[lead.id] || [];
+      const context = previous
+        .slice(-8)
+        .map((turn) => `${turn.model || lead.model}：${turn.text}`)
+        .join("\n");
+      const response = await invoke<string>("route_chat", {
+        route: lead,
+        requestId: crypto.randomUUID(),
+        messages: [
+          {
+            role: "system",
+            content: "你是当前项目主控，只输出公开答复和下一轮执行建议。",
+          },
+          {
+            role: "user",
+            content:
+              `项目目标：${current.spec.goal}\n当前状态：${current.view.status}\n` +
+              `已有主控公开上下文：\n${context}\n\n用户追加要求：\n${message}`,
+          },
+        ],
+      });
+      updated = {
+        ...current.view,
+        version: current.view.version + 1,
+        conversation: [
+          ...(current.view.conversation || []),
+          { time: Date.now(), role: "user", text: message },
+          {
+            time: Date.now(),
+            role: "assistant",
+            text: response,
+            model: lead.model,
+          },
+        ],
+        agentContext: {
+          ...(current.view.agentContext || {}),
+          [lead.id]: [
+            ...(current.view.agentContext?.[lead.id] || []),
+            { time: Date.now(), role: "user", text: message, model: lead.model },
+            { time: Date.now(), role: "assistant", text: response, model: lead.model },
+          ].slice(-12),
+        },
+      };
+    }
+    if (!ended(updated)) {
+      change((t) =>
+        t.job && t.job.view.id === updated.id
+          ? { ...t, job: updateView(t.job, updated) }
+          : t,
+      );
+      return;
+    }
+    const answer = [...(updated.conversation || [])]
+      .reverse()
+      .find((turn) => turn.role === "assistant")?.text;
+    const nextGoal = [
+      "用户追加要求：",
+      message.trim(),
+      answer ? "\n主控模型建议：\n" + answer : "",
+    ].join("\n");
+    continueProject(project, nextGoal, workflow, {
+      ...current,
+      view: updated,
+    });
   }
   useEffect(() => {
     try {
@@ -1017,6 +1132,8 @@ function App() {
           project={project}
           job={thread.job}
           seed={thread.seed}
+          agentContext={thread.agentContext ?? thread.job?.view.agentContext}
+          userAvatar={userAvatar}
           setGoal={(seed) => change((t) => (t.job ? t : { ...t, seed }))}
           options={projectOptions}
           custom={templates}
@@ -1041,6 +1158,7 @@ function App() {
           again={(s, chosen) =>
             continueProject(project, s, chosen ?? (s ? workflow : undefined))
           }
+          continueConversation={continueConversation}
           remove={() => {
             if (confirm("删除本轮会话记录？项目文件会保留。"))
               removeRooms((t) => t.id === thread.id);
@@ -1551,6 +1669,16 @@ function App() {
         <ThemePicker
           current={theme}
           update={setTheme}
+          userAvatar={userAvatar}
+          updateUserAvatar={(avatar) => {
+            setUserAvatar(avatar);
+            try {
+              if (avatar) localStorage.setItem("agentschat.user-avatar.1", avatar);
+              else localStorage.removeItem("agentschat.user-avatar.1");
+            } catch {
+              setError("用户头像无法保存，本机存储空间可能已满");
+            }
+          }}
           close={() => paint(false)}
         />
       )}

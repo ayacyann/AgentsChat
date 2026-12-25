@@ -57,6 +57,7 @@ fn spec(dir: &Path) -> Spec {
         repair: true,
         max_rollback: 2,
         report_on_failure: false,
+        agent_context: Default::default(),
     }
 }
 fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
@@ -176,6 +177,68 @@ fn new_plans_require_the_lead_in_the_first_slot() {
     s.validate().unwrap();
     s.main = 2;
     assert!(s.validate().unwrap_err().contains("主控"));
+}
+#[test]
+fn agent_sessions_are_isolated_and_capped() {
+    let (_d, s, _w) = setup();
+    let run = Run::new(s).unwrap();
+    for i in 0..14 {
+        run.remember_agent_turn(
+            "成员甲::shared-route",
+            "成员甲",
+            "assistant",
+            "shared-model",
+            &format!("甲的第 {i} 条公开答复"),
+        );
+    }
+    run.remember_agent_turn(
+        "成员乙::shared-route",
+        "成员乙",
+        "assistant",
+        "shared-model",
+        "乙的独立答复",
+    );
+    let view = run.snapshot();
+    assert_eq!(view.agent_context["成员甲::shared-route"].len(), 12);
+    assert_eq!(view.agent_context["成员乙::shared-route"].len(), 1);
+    assert_eq!(
+        view.agent_context["成员甲::shared-route"][0].text,
+        "甲的第 2 条公开答复"
+    );
+    assert_eq!(
+        view.agent_context["成员乙::shared-route"][0].agent,
+        "成员乙"
+    );
+}
+#[test]
+fn conversation_and_agent_context_survive_resume() {
+    let (_d, s, _w) = setup();
+    let tasks = vec![task(1, 2, &[])];
+    let original = Run::restore_plan(s.clone(), tasks.clone()).unwrap();
+    let mut previous = original.snapshot();
+    previous.conversation.push(ConversationTurn {
+        time: 1,
+        role: "user".into(),
+        text: "继续检查边界条件".into(),
+        model: String::new(),
+        agent: "用户".into(),
+    });
+    previous.agent_context.insert(
+        "主控::lead".into(),
+        vec![ConversationTurn {
+            time: 2,
+            role: "assistant".into(),
+            text: "公开建议".into(),
+            model: "模型 A".into(),
+            agent: "主控".into(),
+        }],
+    );
+    drop(original);
+    let resumed = Run::resume(s, tasks, previous).unwrap();
+    let view = resumed.snapshot();
+    assert_eq!(view.conversation.len(), 1);
+    assert_eq!(view.conversation[0].text, "继续检查边界条件");
+    assert_eq!(view.agent_context["主控::lead"][0].text, "公开建议");
 }
 #[test]
 fn scope_block_reports_only_a_safe_location_and_can_be_retried() {

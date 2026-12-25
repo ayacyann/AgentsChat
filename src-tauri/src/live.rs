@@ -13,11 +13,20 @@ use std::{
 
 static INTERVAL: AtomicU64 = AtomicU64::new(10);
 static STREAM: AtomicBool = AtomicBool::new(true);
+// Public progress reports are intentionally separate from the short local
+// process probe.  The default is three minutes and can be disabled per user.
+static REPORT_INTERVAL: AtomicU64 = AtomicU64::new(180);
 
 #[tauri::command]
-pub fn monitor_config(interval: u64, stream: bool) -> Result<(), String> {
+pub fn monitor_config(interval: u64, stream: bool, report: Option<u64>) -> Result<(), String> {
     if !(1..=300).contains(&interval) {
         return Err("心跳间隔应为 1 至 300 秒".into());
+    }
+    if let Some(seconds) = report {
+        if seconds != 0 && !(30..=1800).contains(&seconds) {
+            return Err("成员主动汇报间隔应为 0 或 30 至 1800 秒".into());
+        }
+        REPORT_INTERVAL.store(seconds, Relaxed);
     }
     INTERVAL.store(interval, Relaxed);
     STREAM.store(stream, Relaxed);
@@ -25,6 +34,12 @@ pub fn monitor_config(interval: u64, stream: bool) -> Result<(), String> {
 }
 pub fn stream_enabled() -> bool {
     STREAM.load(Relaxed)
+}
+pub fn report_interval() -> Option<Duration> {
+    match REPORT_INTERVAL.load(Relaxed) {
+        0 => None,
+        seconds => Some(Duration::from_secs(seconds)),
+    }
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -335,8 +350,8 @@ mod tests {
         assert_eq!(current.len(), 1);
         assert_eq!(current[0].round, 2);
         assert!(current[0].text.is_empty());
-        assert!(monitor_config(0, true).is_err());
-        assert!(monitor_config(301, false).is_err());
+        assert!(monitor_config(0, true, None).is_err());
+        assert!(monitor_config(301, false, None).is_err());
     }
     #[test]
     fn transient_preview_filters_private_envelopes_secrets_and_limits_size() {

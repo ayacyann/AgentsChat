@@ -19,7 +19,8 @@ import {
   Flask,
 } from "@phosphor-icons/react";
 import { MonitorButton, useFrames, OutputHint, TaskOutput } from "../Monitor";
-import { Portrait } from "../Portrait";
+import { Portrait, UserPortrait } from "../Portrait";
+import { MarkdownBody } from "../../components/MarkdownBody";
 import { labels, describeRoute } from "../engines";
 import { Sheet, mark } from "./Theme";
 import { interrupt, offlineMessage, recoveryMode, taskOnly } from "./recovery";
@@ -34,6 +35,7 @@ import {
   type View,
   type Diff,
   type AgentResponse,
+  type ConversationTurn,
 } from "./schema";
 type ScopeBlock = { blockedFile: string; line: number; reason: string };
 function isScopeBlock(e: unknown): e is ScopeBlock {
@@ -45,6 +47,145 @@ function isScopeBlock(e: unknown): e is ScopeBlock {
     typeof b.line === "number" &&
     Number.isSafeInteger(b.line) &&
     b.line > 0
+  );
+}
+
+type LiveChatItem = {
+  time: number;
+  side: "left" | "right";
+  label: string;
+  model?: string;
+  stage?: string;
+  text: string;
+  route?: Job["spec"]["members"][number]["route"];
+  user?: boolean;
+  status?: boolean;
+};
+
+function LiveCollaboration({
+  job,
+  userAvatar,
+}: {
+  job: Job;
+  userAvatar?: string;
+}) {
+  const { spec, view: v } = job;
+  const lead = spec.members[spec.main - 1];
+  if (!lead) return null;
+  const items: LiveChatItem[] = [];
+  const addConversation = (turn: ConversationTurn) => {
+    const isUser = turn.role === "user";
+    const isMember = turn.role === "member";
+    items.push({
+      time: turn.time,
+      side: isUser || !isMember ? "right" : "left",
+      label: isUser ? "你" : turn.agent || lead.label || "主控",
+      model: isUser ? undefined : turn.model || lead.route.model,
+      text: turn.text,
+      route: isUser ? undefined : isMember ? spec.members.find((m) => m.label === turn.agent)?.route || lead.route : lead.route,
+      user: isUser,
+    });
+  };
+  for (const turn of v.conversation || []) addConversation(turn);
+
+  for (const cell of v.cells) {
+    const member = spec.members[cell.model - 1];
+    if (!member) continue;
+    for (const response of cell.responses || []) {
+      items.push({
+        time: response.time,
+        side: "left",
+        label: member.label,
+        model: response.model || member.route.model,
+        stage: cell.title,
+        text: response.text,
+        route: member.route,
+      });
+    }
+    if (["busy", "queued"].includes(cell.state)) {
+      items.push({
+        time: cell.started || v.started,
+        side: "left",
+        label: member.label,
+        model: member.route.model,
+        stage: cell.title,
+        text: cell.note ||
+          (cell.state === "busy" ? "正在执行已派发任务…" : "等待执行空位…"),
+        route: member.route,
+        status: true,
+      });
+    }
+  }
+  const latestEvent = [...v.events]
+    .reverse()
+    .find((event) => /规划|派发|阶段|检查|回退|完成|修订/.test(event.text));
+  const statusText = [v.message, latestEvent?.text]
+    .filter((text, i, all) => text && all.indexOf(text) === i)
+    .join("\n");
+  if (statusText) {
+    items.push({
+      time: latestEvent?.time || v.ended || v.started,
+      side: "right",
+      label: lead.label || "主控",
+      model: lead.route.model,
+      text: statusText,
+      route: lead.route,
+      status: true,
+    });
+  }
+  if (v.summary && ended(v)) {
+    items.push({
+      time: v.ended || Date.now(),
+      side: "right",
+      label: lead.label || "主控",
+      model: lead.route.model,
+      text: v.summary,
+      route: lead.route,
+      status: true,
+    });
+  }
+  const sorted = items
+    .filter((item) => item.text.trim())
+    .sort((a, b) => a.time - b.time);
+  return (
+    <section className="live-collaboration" aria-label="实时协作对话" aria-live="polite">
+      <div className="conversation-heading">
+        <strong>实时协作对话</strong>
+        <small>主控与用户在右侧，执行成员在左侧</small>
+      </div>
+      <div className="live-chat-feed">
+        {sorted.map((item, index) => (
+          <article
+            key={`${item.time}-${index}-${item.label}`}
+            className={`live-chat-message ${item.side} ${item.status ? "status" : ""}`}
+          >
+            {item.user ? (
+              <UserPortrait src={userAvatar} size={42} />
+            ) : item.route ? (
+              <Portrait route={item.route} size={42} />
+            ) : null}
+            <div className="live-chat-body">
+              <header>
+                <b>{item.label}</b>
+                {item.stage && <em>{item.stage}</em>}
+                {item.model && <small>{item.model}</small>}
+              </header>
+              <MarkdownBody
+                components={{
+                  img: () => null,
+                  a: ({ children }) => <span>{children}</span>,
+                }}
+              >
+                {item.text}
+              </MarkdownBody>
+            </div>
+          </article>
+        ))}
+        {!sorted.length && (
+          <p className="caption">主控会在这里解释目标并显示后续派发。</p>
+        )}
+      </div>
+    </section>
   );
 }
 const pathKey = (file: string) => file.replace(/\\/g, "/").toLowerCase();
@@ -156,6 +297,8 @@ export function RunPanel({
   routeProblem,
   again,
   report,
+  continueConversation,
+  userAvatar,
 }: {
   job: Job;
   onUpdate: (v: View) => void;
@@ -166,6 +309,8 @@ export function RunPanel({
   routeProblem: (id: number) => string;
   again: (goal: string) => void;
   report: (error: string) => void;
+  continueConversation: (message: string) => Promise<void>;
+  userAvatar?: string;
 }) {
   const { spec, view: v } = job;
   const draft = job.draft;
@@ -181,6 +326,8 @@ export function RunPanel({
   const [blocked, setBlocked] = useState<ScopeBlock | null>(null);
   const [scopeRevision, refreshScope] = useState(0);
   const [notice, setNotice] = useState("");
+  const [conversationInput, setConversationInput] = useState("");
+  const [conversationBusy, setConversationBusy] = useState(false);
   const finished = ended(v);
   const frames = useFrames(
     v.id,
@@ -279,6 +426,20 @@ export function RunPanel({
       ? data.map((t) => routeProblem(t.model)).find(Boolean)
       : "";
   const affected = blocked ? affectedTasks(data, blocked.blockedFile) : [];
+  async function sendConversation() {
+    const text = conversationInput.trim();
+    if (!text || conversationBusy) return;
+    setConversationBusy(true);
+    error("");
+    try {
+      await continueConversation(text);
+      setConversationInput("");
+    } catch (e) {
+      error(String(e));
+    } finally {
+      setConversationBusy(false);
+    }
+  }
   const canExclude =
     blocked &&
     affected.length > 0 &&
@@ -394,6 +555,7 @@ export function RunPanel({
             {v.status === "interrupted" ? offlineMessage(v) : v.message}
           </div>
         </div>
+        <LiveCollaboration job={job} userAvatar={userAvatar} />
         <div className="run-tabs">
           {(
             [
@@ -781,6 +943,51 @@ export function RunPanel({
             ))}
           </div>
         )}
+        {!!v.conversation?.length && (
+          <section className="run-conversation" aria-label="主控对话记录">
+            <div className="conversation-heading">
+              <strong>主控对话</strong>
+              <small>
+                {working
+                  ? "追加指导会排入尚未开始的任务"
+                  : "可以继续追问，主控会据此生成下一轮任务"}
+              </small>
+            </div>
+            {v.conversation.map((turn, i) => (
+              <div
+                key={i}
+                className={"conversation-turn " + turn.role}
+              >
+                <small>
+                  {turn.role === "user" ? "你" : turn.agent || "主控"}
+                  {turn.model ? " · " + turn.model : ""}
+                </small>
+                <p>{turn.text}</p>
+              </div>
+            ))}
+          </section>
+        )}
+        {!!Object.keys(v.agentContext || {}).length && (
+          <section className="agent-context-panel" aria-label="各 Agent 会话记忆">
+            <div className="conversation-heading">
+              <strong>各 Agent 会话记忆</strong>
+              <small>每个模型保留自己的公开上下文，返工时继续使用</small>
+            </div>
+            {Object.entries(v.agentContext || {}).map(([routeId, turns]) => (
+              <details key={routeId} className="agent-context-item">
+                <summary>
+                  {turns[0]?.agent || turns[0]?.model || routeId}
+                  {turns[0]?.model ? " · " + turns[0].model : ""}
+                </summary>
+                {turns.map((turn, i) => (
+                  <p key={i}>
+                    <b>{turn.role === "user" ? "任务" : "答复"}</b> {turn.text}
+                  </p>
+                ))}
+              </details>
+            ))}
+          </section>
+        )}
       </div>
       <div className="action-wrap">
         {fail && <p role="alert">{fail}</p>}
@@ -831,6 +1038,42 @@ export function RunPanel({
           </div>
         )}
         {plan && notice && <p role="status">{notice}</p>}
+        <div className="continuation-box">
+          <div className="inline spaced">
+            <b>继续与主控对话</b>
+            <small>
+              {working ? "执行中可插入指导" : finished ? "完成后可继续修改" : "先生成计划"}
+            </small>
+          </div>
+          <textarea
+            aria-label="继续与主控对话"
+            value={conversationInput}
+            disabled={conversationBusy || v.status === "planning" || plan}
+            placeholder={
+              working
+                ? "告诉主控需要调整的实现、优先级或验收要求。Enter 发送，Shift / Ctrl + Enter 换行"
+                : "对当前交付继续提问或提出修改。Enter 发送，Shift / Ctrl + Enter 换行"
+            }
+            onChange={(e) => setConversationInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.shiftKey || e.ctrlKey) return;
+              e.preventDefault();
+              void sendConversation();
+            }}
+          />
+          <button
+            className="strong"
+            disabled={
+              conversationBusy ||
+              !conversationInput.trim() ||
+              v.status === "planning" ||
+              plan
+            }
+            onClick={() => void sendConversation()}
+          >
+            {conversationBusy ? "主控思考中…" : "发送给主控"}
+          </button>
+        </div>
         <div className="run-actions">
           {!finished && v.status !== "applying" && (
             <button
