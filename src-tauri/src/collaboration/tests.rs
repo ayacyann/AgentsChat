@@ -55,6 +55,7 @@ fn spec(dir: &Path) -> Spec {
         rules: vec![],
         test: "node".into(),
         repair: true,
+        report_on_failure: false,
     }
 }
 fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
@@ -86,6 +87,136 @@ fn art(path: &str, s: &str) -> workspace::Artifact {
         description: None,
         author: 1,
     }
+}
+#[test]
+fn restored_plan_rechecks_scope_and_never_reuses_authorization() {
+    let (d, mut s, _) = setup();
+    s.rules.push(Rule {
+        path: "blocked".into(),
+        access: Access::Deny,
+    });
+    let t = task(1, 2, &["result.txt"]);
+    let prev = Run::restore_plan(s.clone(), vec![t.clone()]).unwrap();
+    let old_id = prev.snapshot().id;
+    assert!(Run::restore_plan(s.clone(), vec![t.clone()]).is_err());
+    drop(prev);
+    let mut bad = t.clone();
+    bad.reads = vec!["missing.txt".into()];
+    let resumed = Run::restore_plan(s.clone(), vec![bad]).unwrap();
+    let view = resumed.snapshot();
+    assert_ne!(view.id, old_id);
+    assert_eq!(view.status, "plan");
+    assert!(view.message.contains("missing.txt"));
+    assert_eq!(view.calls, 0);
+    assert!(view.changes.is_empty() && view.tests.is_empty());
+    assert_eq!(view.cells[0].state, "pending");
+    assert!(resumed.work.lock().unwrap().base.is_empty());
+    assert!(resumed.decide(None).is_err());
+    assert!(resumed
+        .decide(Some(vec![task(1, 2, &["blocked/me.txt"])]))
+        .is_err());
+    assert!(resumed
+        .decide(Some(vec![task(1, 2, &["../out.txt"])]))
+        .is_err());
+    fs::write(d.path().join("a.txt"), "password: DUMMY_VALUE_FOR_TESTS").unwrap();
+    let mut read = t.clone();
+    read.reads = vec!["a.txt".into()];
+    assert!(matches!(
+        resumed.decide(Some(vec![read])),
+        Err(ActionError::Blocked { line: 1, .. })
+    ));
+    assert_eq!(resumed.snapshot().status, "plan");
+    assert!(resumed.work.lock().unwrap().base.is_empty());
+    resumed.decide(Some(vec![t])).unwrap();
+    assert_eq!(resumed.snapshot().status, "working");
+    assert!(!d.path().join("result.txt").exists());
+}
+#[test]
+fn corrupt_saved_references_are_rejected_without_leaving_a_lock() {
+    let (_d, s, _) = setup();
+    let mut cyclic = task(1, 1, &[]);
+    cyclic.after = vec![1];
+    for tasks in [
+        vec![],
+        vec![task(9, 1, &[])],
+        vec![task(1, 9, &[])],
+        vec![cyclic],
+    ] {
+        assert!(Run::restore_plan(s.clone(), tasks).is_err());
+    }
+    let good = Run::restore_plan(s, vec![task(1, 2, &[])]).unwrap();
+    assert_eq!(good.snapshot().cells[0].task.model, 2);
+}
+#[tokio::test]
+async fn saving_a_pending_plan_releases_the_directory_but_cannot_authorize_work() {
+    let (d, s, _) = setup();
+    let tasks = vec![task(1, 2, &["pending.txt"])];
+    let run = Run::restore_plan(s.clone(), tasks.clone()).unwrap();
+    let original = register(&run).unwrap();
+    let id = original.id;
+    let save = |version| flow_action(id.clone(), version, "save".into(), None);
+    assert!(save(original.version + 1).await.is_err());
+    assert!(Run::new(s.clone()).is_err());
+    let saved = save(original.version).await.unwrap();
+    assert!(saved.terminal());
+    assert_eq!(saved.status, "saved");
+    assert_eq!(saved.cells[0].state, "pending");
+    assert_eq!(saved.calls, 0);
+    let next = Run::restore_plan(s, tasks).unwrap();
+    assert_ne!(next.snapshot().id, id);
+    assert_eq!(next.snapshot().status, "plan");
+    assert!(run.decide(None).is_err());
+    assert!(!d.path().join("pending.txt").exists());
+    RUNS.lock().unwrap().remove(&id);
+}
+#[test]
+fn new_plans_require_the_lead_in_the_first_slot() {
+    let (_d, mut s, _w) = setup();
+    s.validate().unwrap();
+    s.main = 2;
+    assert!(s.validate().unwrap_err().contains("主控"));
+}
+#[test]
+fn scope_block_reports_only_a_safe_location_and_can_be_retried() {
+    let (d, _s, mut w) = setup();
+    let path = d.path().join("config.yaml");
+    let mut t = task(1, 1, &[]);
+    t.reads = vec!["a.txt".into(), "config.yaml".into()];
+    for (content, label) in [
+        (
+            "env: sample\r\n  api_key:\t'DUMMY_VALUE_FOR_TESTS'\r\n",
+            "api_key",
+        ),
+        ("env: sample\n-----BEGIN PRIVATE KEY-----\n", "私钥"),
+        ("env: sample\nbinary\0test", "空字节"),
+        (
+            "env: sample\ntoken: short, token: DUMMY_VALUE_FOR_TESTS",
+            "token",
+        ),
+    ] {
+        fs::write(&path, content).unwrap();
+        w.index = workspace::scan(&w.root, &[]).unwrap();
+        let err = w.freeze(std::slice::from_ref(&t)).unwrap_err();
+        let json = serde_json::to_value(&err).unwrap();
+        assert_eq!(json["blockedFile"], "config.yaml");
+        assert_eq!(json["line"], 2);
+        assert!(json["reason"].as_str().unwrap().contains(label));
+        assert_eq!(json.as_object().unwrap().len(), 3);
+        assert!(!json.to_string().contains("DUMMY_VALUE"));
+        assert!(w.base.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    }
+    fs::write(&path, b"env: sample\na: 1\n\xff").unwrap();
+    let err = w.freeze(&[task(1, 1, &["config.yaml"])]).unwrap_err();
+    let json = serde_json::to_value(&err).unwrap();
+    assert_eq!(json["line"], 3);
+    assert!(json["reason"].as_str().unwrap().contains("UTF-8"));
+    assert!(w.base.is_empty());
+    fs::write(&path, "env: sample\napi_key: ${API_KEY}\n").unwrap();
+    w.freeze(&[t]).unwrap();
+    assert_eq!(w.base.len(), 2);
+    let generic = serde_json::to_value(ActionError::from("目录已变化")).unwrap();
+    assert_eq!(generic, "目录已变化");
 }
 #[test]
 fn normalized_paths_and_closed_modules() {
@@ -490,6 +621,56 @@ fn review_and_test_roles_are_scoped() {
     assert!(s.validate().is_err());
     s.stages[0].pinned = 2;
     assert!(s.validate().is_ok());
+}
+
+#[test]
+fn diagnostic_tests_check_only_explicit_reads_and_cannot_write() {
+    let (d, mut s, mut w) = setup();
+    let stop = Arc::new(AtomicBool::new(false));
+    s.test = "static".into();
+    s.report_on_failure = true;
+    s.permission = Access::Read;
+    s.stages = vec![
+        stage(Kind::Analysis, "梳理"),
+        stage(Kind::Test, "检查"),
+        stage(Kind::Summary, "报告"),
+    ];
+    s.validate().unwrap();
+    let mut tasks = [task(1, 1, &[]), task(2, 2, &[]), task(3, 1, &[])];
+    assert!(plan::validate(&s, &w, &mut tasks).is_err());
+    tasks[0].reads.push("a.txt".into());
+    plan::validate(&s, &w, &mut tasks).unwrap();
+    w.freeze(&tasks).unwrap();
+    let proof = |w: &Workspace| {
+        checks::run(
+            &s.test,
+            2,
+            1,
+            checks::material(&s, w, &stop).unwrap(),
+            stop.clone(),
+        )
+    };
+    let passed = proof(&w);
+    assert!(passed.ok && passed.text.contains("1 份文件"));
+    fs::write(d.path().join("a.txt"), "<<<<<<< HEAD\nconflict").unwrap();
+    w.freeze(&tasks).unwrap();
+    let failed = proof(&w);
+    assert!(!failed.ok);
+    let view = View {
+        tests: vec![failed],
+        ..View::default()
+    };
+    let message = worker::context(&s, &tasks[2], &w, &view, "").unwrap();
+    assert!(
+        message.contains("测试报告") && message.contains("未通过") && message.contains("合并冲突")
+    );
+    assert!(!message.contains("本轮待应用的变更"));
+    tasks[0].writes.push("a.txt".into());
+    assert!(plan::validate(&s, &w, &mut tasks).is_err());
+    s.stages[0].kind = Kind::Build;
+    assert!(s.validate().is_err());
+    s.stages[0].kind = Kind::Test;
+    assert!(s.validate().is_err());
 }
 
 #[test]

@@ -1,16 +1,11 @@
 use super::{checks, limits, plan, types::*, worker, workspace, Run};
 use crate::{routes, workbuddy::Message};
-use std::{
-    collections::HashSet,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::{task::JoinSet, time::sleep};
 
-async fn ask(run: &Run, member: usize, text: &str) -> Res<String> {
+async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
     run.ready().await?;
     let route = run.spec.member(member)?.route.clone();
-    let direct = route.engine == "direct";
     {
         let mut view = run.view.lock().unwrap();
         if view.calls >= 64 {
@@ -22,16 +17,10 @@ async fn ask(run: &Run, member: usize, text: &str) -> Res<String> {
         role: "user".into(),
         content: text.into(),
     }];
-    let future = routes::infer(route, messages, run.stop.clone());
-    tokio::pin!(future);
-    let reply = if direct {
-        tokio::select! {
-            res=&mut future=>res,
-            _=async{while !run.halted(){sleep(Duration::from_millis(100)).await}}=>Err("已停止请求".into())
-        }
-    } else {
-        future.await
-    };
+    let live = run.live.slot(slot);
+    live.begin(slot);
+    let reply = routes::infer(route, messages, run.stop.clone(), live.clone()).await;
+    live.finish(&reply);
     run.checkpoint()?;
     reply
 }
@@ -39,7 +28,6 @@ async fn ask(run: &Run, member: usize, text: &str) -> Res<String> {
 pub async fn generate(run: Arc<Run>) -> Res<()> {
     let spec = &run.spec;
     let lead = spec.member(spec.main)?;
-    let start = Instant::now();
     let _lease = loop {
         run.checkpoint()?;
         match limits::job(
@@ -50,9 +38,6 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
         ) {
             Ok(l) => break l,
             Err(e) => {
-                if start.elapsed() > Duration::from_secs(480) {
-                    return Err(e);
-                }
                 run.view.lock().unwrap().message = e;
                 sleep(Duration::from_millis(200)).await;
             }
@@ -65,7 +50,8 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
         if msg.chars().count() > 20000 {
             return Err("工作流说明太长，请精简模型或阶段说明".into());
         }
-        let raw = ask(&run, spec.main, &msg).await?;
+        let raw = ask(&run, 0, spec.main, &msg).await?;
+        run.live.slot(0).note("检查计划、依赖和权限");
         let result = plan::decode(spec, &run.work.lock().unwrap(), &raw);
         match result {
             Ok(tasks) => {
@@ -110,10 +96,12 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
         if review {
             msg.push_str(worker::REVIEW_RESPONSE);
         }
-        let raw = ask(&run, task.model, &msg).await?;
+        let raw = ask(&run, idx + 1, task.model, &msg).await?;
+        run.live.slot(idx + 1).note("核对任务交付格式与授权范围");
         let result = worker::decode(&run.spec, task, &run.work.lock().unwrap(), &raw);
         match result {
             Ok(worker::Outcome::Read(text)) => {
+                run.live.slot(idx + 1).note("补读已授权文件");
                 extra_reads += 1;
                 if extra_reads > 2 {
                     return Err("超过单任务补读次数，请缩小任务范围".into());
@@ -157,6 +145,11 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                 c.state = if product.accepted { "done" } else { "rejected" }.into();
                 c.note = String::new();
                 c.ended = now();
+                run.live.slot(idx + 1).note(if product.accepted {
+                    "已核对任务结果"
+                } else {
+                    "审查退回"
+                });
                 c.output = product.summary;
                 c.actual = member.route.model.clone();
                 v.event(format!(
@@ -194,7 +187,6 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
     let mut active = HashSet::new();
     let mut error = None;
     let mut rejected = vec![];
-    let mut idle = Instant::now();
     loop {
         if run.halted() {
             error = Some("已取消".to_owned());
@@ -271,18 +263,12 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
             if error.is_some() || !rejected.is_empty() {
                 break;
             }
-            if run.pause.load(std::sync::atomic::Ordering::Acquire) {
-                idle = Instant::now()
-            } else if idle.elapsed() > Duration::from_secs(480) {
-                return Err("资源长时间占用，已停止等待".into());
-            }
             sleep(Duration::from_millis(140)).await;
             continue;
         }
         if let Ok(Some(join)) =
             tokio::time::timeout(Duration::from_millis(140), workers.join_next()).await
         {
-            idle = Instant::now();
             let (idx, result) = join.map_err(|_| "子任务异常结束")?;
             active.remove(&idx);
             match result {
@@ -348,6 +334,7 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
 }
 pub async fn execute(run: Arc<Run>) -> Res<()> {
     let mut stage = 1;
+    let mut diagnostic_failed = false;
     let mut feedback = String::new();
     while stage <= run.spec.stages.len() {
         run.ready().await?;
@@ -361,7 +348,13 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         let mut reject = None;
         if phase.kind == Kind::Test {
             let proof = test(&run, stage).await?;
-            if !proof.ok {
+            if !proof.ok && run.spec.report_on_failure {
+                diagnostic_failed = true;
+                run.view
+                    .lock()
+                    .unwrap()
+                    .event("检查未通过，继续只读诊断并汇总报告");
+            } else if !proof.ok {
                 reject = Some(format!("测试未通过。{}", proof.text))
             }
         }
@@ -405,6 +398,9 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         let mut v = run.view.lock().unwrap();
         run.checkpoint()?;
         v.summary = v.cells.last().map(|c| c.output.clone()).unwrap_or_default();
+        if diagnostic_failed {
+            return Err("测试未通过，已汇总诊断报告，未应用文件".into());
+        }
         if !v.changes.is_empty() {
             v.set("preview", "执行完成，请核对文件差异和验收证据");
             true

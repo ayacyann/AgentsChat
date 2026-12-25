@@ -29,9 +29,9 @@ pub fn prompt(spec: &Spec, work: &Workspace) -> String {
         .iter()
         .filter(|rule| workspace::access(&spec.rules, &rule.path) != Access::Deny)
         .collect::<Vec<_>>();
-    let info = json!({"goal":spec.goal,"lead":spec.main,"maxParallel":spec.parallel,"perAccount":spec.account_limit,
+    let info = json!({"goal":spec.goal,"title":spec.title,"reportOnFailure":spec.report_on_failure,"lead":spec.main,"maxParallel":spec.parallel,"perAccount":spec.account_limit,
         "orderMode":spec.order_mode, "projectAccess":spec.permission,"rules":rules,"test":spec.test,"members":pool,"workflow":stages});
-    let prompt=format!("{SKILL}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。read 只能读，write 可读写，full 还允许运行用户批准的测试。deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。文件按相关性列出，数量较多时仅展示部分。\n{info}\n文件清单（共 {} 项）\n",work.index.files.len());
+    let prompt=format!("{SKILL}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。read 只能读，write 可读写，full 还允许运行用户批准的测试。deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。reportOnFailure 为 true 时检查现有项目，至少将一份相关文件填入 reads，所有 writes 为空。文件按相关性列出，数量较多时仅展示部分。\n{info}\n文件清单（共 {} 项）\n",work.index.files.len());
     let room = 18800usize.saturating_sub(prompt.chars().count());
     format!(
         "{}{}",
@@ -55,21 +55,19 @@ pub fn parse<T: DeserializeOwned>(raw: &str) -> Res<T> {
         )
     })
 }
-pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
+// Fields which cannot be corrected in the approval editor must already be
+// coherent before presenting a stored plan. A missing input or a changed
+// permission, in contrast, can be resolved by editing the proposed scope.
+pub(super) fn check_layout(spec: &Spec, tasks: &[Task]) -> Res<()> {
     if !(1..=16).contains(&tasks.len()) {
         return Err("任务总数应为 1 到 16".into());
     }
     let mut counted = vec![0; spec.stages.len()];
-    let mut created: HashMap<String, (String, usize)> = HashMap::new();
-    let mut all_writes = HashSet::new();
     let mut previous = 0;
-    let mut latest: HashMap<String, usize> = HashMap::new();
-    // Reads are mutually compatible. A later edit must also wait for earlier
-    // readers which could be queued behind a busy model.
-    let mut readers: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, t) in tasks.iter_mut().enumerate() {
+    for (i, t) in tasks.iter().enumerate() {
         let n = i + 1;
         let stage = spec.stage(t.stage)?;
+        spec.member(t.model)?;
         if t.stage < previous {
             return Err("请按工作流的阶段顺序排列 tasks".into());
         }
@@ -90,16 +88,47 @@ pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
                 }
             ));
         }
-        if [&t.title, &t.goal, &t.why, &t.accept]
+        if [&t.title, &t.why, &t.accept]
             .iter()
             .any(|v| v.trim().is_empty() || v.chars().count() > 1100)
             || t.title.chars().count() > 100
-            || t.reads.len() > 10
-            || t.writes.len() > 6
             || t.after.len() > 16
         {
             return Err(format!(
                 "任务 {n} 的标题、目标、理由、验收条件须完整，且文件范围不得超限"
+            ));
+        }
+        if t.after.iter().any(|p| *p == 0 || *p >= n) {
+            return Err(format!("任务 {n} 只能依赖更早的任务，不能成环"));
+        }
+    }
+    if let Some(i) = counted.iter().position(|n| *n == 0) {
+        return Err(format!(
+            "漏掉了第 {} 阶段，请覆盖全部 {} 个阶段",
+            i + 1,
+            counted.len()
+        ));
+    }
+    Ok(())
+}
+pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
+    check_layout(spec, tasks)?;
+    let mut created: HashMap<String, (String, usize)> = HashMap::new();
+    let mut all_writes = HashSet::new();
+    let mut latest: HashMap<String, usize> = HashMap::new();
+    // Reads are mutually compatible. A later edit must also wait for earlier
+    // readers which could be queued behind a busy model.
+    let mut readers: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, t) in tasks.iter_mut().enumerate() {
+        let n = i + 1;
+        let stage = spec.stage(t.stage)?;
+        if t.goal.trim().is_empty()
+            || t.goal.chars().count() > 1100
+            || t.reads.len() > 10
+            || t.writes.len() > 6
+        {
+            return Err(format!(
+                "任务 {n} 请填写 1 到 1100 字的执行要求，最多读取 10 个文件、写入 6 个文件"
             ));
         }
         let cap = spec.permitted(t)?;
@@ -113,9 +142,6 @@ pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
         }
         if stage.kind == Kind::Slides && t.writes.len() != 1 {
             return Err("slides 需要且仅需要一个新 .pptx".into());
-        }
-        if t.after.iter().any(|p| *p == 0 || *p >= n) {
-            return Err(format!("任务 {n} 只能依赖更早的任务，不能成环"));
         }
         let mut paths = HashSet::new();
         for (write, files) in [(false, &mut t.reads), (true, &mut t.writes)] {
@@ -171,12 +197,8 @@ pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
         t.reads.sort();
         t.reads.dedup();
     }
-    if let Some(i) = counted.iter().position(|n| *n == 0) {
-        return Err(format!(
-            "漏掉了第 {} 阶段，请覆盖全部 {} 个阶段",
-            i + 1,
-            counted.len()
-        ));
+    if spec.report_on_failure && tasks.iter().all(|t| t.reads.is_empty()) {
+        return Err("测试工作流需要在读取清单中列出至少一份已有的源文件或测试文件".into());
     }
     Ok(())
 }

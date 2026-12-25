@@ -1,7 +1,7 @@
 import {
   defaultTitle,
   type Route,
-  sameConnection,
+  connectionKey,
   isMagpie,
   clientIds,
   type Reports,
@@ -59,6 +59,7 @@ export type Stage = {
 };
 export type Flow = {
   id: string;
+  reportOnFailure?: boolean;
   title: string;
   description: string;
   stages: Stage[];
@@ -85,6 +86,7 @@ export type Project = {
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
   root: string;
+  reportOnFailure?: boolean;
   goal: string;
   title: string;
   stages: Stage[];
@@ -143,10 +145,12 @@ export const phases = {
   cancelled: "已取消",
   failed: "未通过",
   interrupted: "已中断",
+  saved: "已暂存",
 };
 export type View = {
   id: string;
   status: keyof typeof phases;
+  offlineFrom?: keyof typeof phases;
   message: string;
   cells: Cell[];
   events: { time: number; text: string }[];
@@ -163,9 +167,14 @@ export type View = {
   fileCount: number;
   summary: string;
 };
-export type Job = { spec: Spec; view: View };
+export type Job = {
+  spec: Spec;
+  view: View;
+  draft?: Task[];
+  restoredFrom?: string;
+};
 export const ended = (v: View) =>
-  ["done", "cancelled", "failed", "interrupted"].includes(v.status);
+  ["done", "cancelled", "failed", "interrupted", "saved"].includes(v.status);
 export const stage = (
   kind: Kind,
   title = kinds[kind] as string,
@@ -211,6 +220,172 @@ export const presets: Flow[] = [
     ],
   },
   {
+    id: "program-test",
+    title: "程序测试",
+    description: "核对接口、边界和回归用例，按证据汇总缺陷，不改源码。",
+    reportOnFailure: true,
+    stages: [
+      stage(
+        "analysis",
+        "梳理用例",
+        "读取已有实现、接口约定与测试文件，按模块列出正常、边界和异常输入的预期行为。将对应的实际文件纳入读取范围。",
+        true,
+      ),
+      stage(
+        "test",
+        "执行检查",
+        "解读指定检查的真实输出，列出已运行、失败、跳过与未覆盖的用例。静态检查不能证明程序运行结果。",
+      ),
+      stage(
+        "analysis",
+        "定位缺陷",
+        "从现有证据定位可复现的问题，给出涉及文件、最小复现步骤、预期和实际行为，标明推测，不修改文件。",
+      ),
+      stage(
+        "summary",
+        "测试报告",
+        "按影响程度汇总缺陷、验证证据和回归清单。明确未运行的用例、失败原因及是否满足验收条件。",
+      ),
+    ],
+  },
+  {
+    id: "game",
+    title: "游戏开发",
+    description: "从玩法规则到可玩的原型与回归检查。",
+    stages: [
+      stage(
+        "analysis",
+        "玩法设计",
+        "确定核心循环、输入方式、胜负条件、可测试规则和模块接口。",
+      ),
+      stage(
+        "build",
+        "开发原型",
+        "将玩法逻辑、渲染、操作和规则测试划分为独立文件。使用原创或获授权的元素。",
+      ),
+      test(),
+      stage(
+        "review",
+        "体验审查",
+        "审查操作反馈、可玩性和边界条件。未实际游玩时明确说明。",
+      ),
+      final(),
+    ],
+  },
+  {
+    id: "game-test",
+    title: "游戏测试",
+    description: "检查操作、玩法与状态切换，整理复现步骤和待实机验证项。",
+    reportOnFailure: true,
+    stages: [
+      stage(
+        "analysis",
+        "设计场景",
+        "按输入、碰撞、计分、暂停、胜负、重开与存档划分测试场景，读取实际规则和已有测试，注明触发条件与预期。",
+        true,
+      ),
+      stage(
+        "test",
+        "检查规则",
+        "结合本机检查输出核对规则与状态转换，把已验证结果与需要手动试玩的场景分开。无实际画面或帧率数据时不作体验结论。",
+      ),
+      stage(
+        "analysis",
+        "复核异常",
+        "列出可复现的状态、操作序列、实际与预期差异、相关文件及影响程度。单列需要实机确认的输入、画面和性能问题。",
+      ),
+      stage(
+        "summary",
+        "回归清单",
+        "汇总阻断问题、复测顺序和未验证的设备及场景，标明本次证据边界，不声称已完成未执行的试玩。",
+      ),
+    ],
+  },
+  {
+    id: "html-page",
+    title: "HTML 网页制作",
+    description: "从页面结构到响应式布局，交付可在电脑和手机上浏览的网页。",
+    stages: [
+      stage(
+        "analysis",
+        "规划页面",
+        "明确受众、主要操作和内容来源，梳理页面层次、导航、交互状态、桌面与手机布局。先核对已有项目的入口与样式约定。",
+      ),
+      stage(
+        "build",
+        "实现网页",
+        "沿用已有项目结构。新建静态站点默认交付可离线打开的 index.html，采用语义化 HTML、响应式 CSS 和必要的 JavaScript。实现真实可用的导航和交互，未接入的服务要明确标注。单文件由一位成员负责，拆分文件时先约定选择器、资源路径和事件。只使用原创或获授权的素材。",
+      ),
+      stage(
+        "test",
+        "运行检查",
+        "依据实际输出检查入口、资源路径、链接目标和交互逻辑，列出已验证项。静态检查不能证明浏览器渲染或交互正常。",
+      ),
+      stage(
+        "review",
+        "交互审查",
+        "复核首屏层次、手机窄屏溢出、图片替代文本、键盘焦点、按钮和表单反馈。区分代码审查与浏览器实测，给出待验证的具体操作。",
+      ),
+      stage(
+        "summary",
+        "交付网页",
+        "列出入口文件、打开或启动方式、已实现的功能、依赖及桌面和手机验收步骤，注明未连接的服务和未验证的行为。",
+      ),
+    ],
+  },
+  {
+    id: "html-game",
+    title: "HTML 游戏制作",
+    description: "制作离线可玩的浏览器游戏，覆盖操作、反馈和重玩。",
+    stages: [
+      stage(
+        "analysis",
+        "确定玩法",
+        "约定核心玩法、输入方式、状态机、胜负规则、画面适配和验收场景。默认交付可离线打开的 index.html。",
+      ),
+      stage(
+        "build",
+        "实现游戏",
+        "使用原生 HTML、CSS 与 JavaScript，按需用 Canvas 实现原创游戏。支持键盘和触屏、明确反馈、暂停和重新开始。仅用原创或获授权的本地素材。单文件交给一位成员，拆分文件时先约定接口。",
+      ),
+      test(),
+      stage(
+        "review",
+        "交互审查",
+        "核对入口、离线加载、触控与键盘、帧循环、碰撞与重置逻辑。区分代码推断和浏览器实测，列出仍需试玩的步骤。",
+      ),
+      final(),
+    ],
+  },
+  {
+    id: "html-video",
+    title: "HTML 视频制作",
+    description: "编排分镜和时间轴，交付可播放、暂停和拖动的网页动画。",
+    stages: [
+      stage(
+        "analysis",
+        "编写分镜",
+        "根据受众、画幅与总时长制定逐镜时间码、字幕、构图、运动和转场。默认使用无声画面。",
+      ),
+      stage(
+        "build",
+        "制作时间轴",
+        "用原生 HTML、CSS、SVG 或 Canvas 制作可离线打开的网页动画，以统一时间轴驱动画面和字幕，支持播放、暂停、跳转进度和重播。默认单文件 index.html 由一位成员负责，素材需原创或有授权。",
+      ),
+      test(),
+      stage(
+        "review",
+        "审查画面",
+        "核对总时长、镜头衔接、字幕安全区、进度跳转和重播。未在浏览器观察的效果标注待预览。",
+      ),
+      stage(
+        "summary",
+        "交付预览",
+        "说明如何打开 HTML、播放和检验关键时间点，列出待复核项，不将网页预览描述成已导出的视频文件。",
+      ),
+    ],
+  },
+  {
     id: "paper",
     title: "论文编写",
     description: "拟定研究方案，以代码与证据支撑论文。",
@@ -240,30 +415,6 @@ export const presets: Flow[] = [
     ],
   },
   {
-    id: "game",
-    title: "游戏开发",
-    description: "从玩法规则到可玩的原型与回归检查。",
-    stages: [
-      stage(
-        "analysis",
-        "玩法设计",
-        "确定核心循环、输入方式、胜负条件、可测试规则和模块接口。",
-      ),
-      stage(
-        "build",
-        "开发原型",
-        "将玩法逻辑、渲染、操作和规则测试划分为独立文件。使用原创或获授权的元素。",
-      ),
-      test(),
-      stage(
-        "review",
-        "体验审查",
-        "审查操作反馈、可玩性和边界条件。未实际游玩时明确说明。",
-      ),
-      final(),
-    ],
-  },
-  {
     id: "slides",
     title: "PPT 制作",
     description: "梳理观点、编排页面，导出可编辑的幻灯片。",
@@ -284,21 +435,6 @@ export const presets: Flow[] = [
     ],
   },
   {
-    id: "inspect",
-    title: "项目走查",
-    description: "只读了解现有实现、定位风险并制定改进方案。",
-    stages: [
-      stage(
-        "analysis",
-        "分模块研读",
-        "分别研读相关代码，引用文件名与具体行为，给出可复现问题。",
-        true,
-      ),
-      stage("analysis", "交叉核对", "复核各项发现及优先级，剔除无证据的猜测。"),
-      final(),
-    ],
-  },
-  {
     id: "general",
     title: "通用协作",
     description: "由主控按目标拆分，适用于多类交付物。",
@@ -313,6 +449,91 @@ export const presets: Flow[] = [
     ],
   },
 ];
+// Both start screens use the same order. Persist the selection by ID, never by position.
+export const workflowOrderKey = "agentschat.workflow-order.1";
+export function workflowCatalog(custom: Flow[], order: string[] = []) {
+  const remaining = new Map([...presets, ...custom].map((f) => [f.id, f]));
+  const sorted: Flow[] = [];
+  const ids = Array.isArray(order) ? [...order] : [];
+  // Older saved orders predate the webpage preset. Keep every manual move.
+  const htmlStart = ids.findIndex(
+    (id) => id === "html-game" || id === "html-video",
+  );
+  if (htmlStart >= 0 && !ids.includes("html-page"))
+    ids.splice(htmlStart, 0, "html-page");
+  for (const id of ids) {
+    const flow = remaining.get(id);
+    if (!flow) continue;
+    sorted.push(flow);
+    remaining.delete(id);
+  }
+  return sorted.concat([...remaining.values()]);
+}
+export function projectDefault(project: Project, flows: Flow[]) {
+  return flows.find((f) => f.id === project.config.flowId) || presets[0];
+}
+
+// Older drafts only knew their folder default. Executions already carry the
+// actual stage list, even when the corresponding template has since changed.
+export function restoreWorkflow(
+  project: Project,
+  flows: Flow[],
+  room: { id: string; workflow?: Flow; job?: Job },
+): Flow {
+  if (room.workflow) return room.workflow;
+  const spec = room.job?.spec;
+  // Only pre-snapshot drafts can depend on the retired read-only template.
+  if (!spec && project.config.flowId === "inspect")
+    return {
+      id: "saved-" + room.id,
+      title: "项目走查",
+      description: "只读了解现有实现、定位风险并制定改进方案。",
+      stages: [
+        stage(
+          "analysis",
+          "分模块研读",
+          "分别研读相关代码，引用文件名与具体行为，给出可复现问题。",
+          true,
+        ),
+        stage(
+          "analysis",
+          "交叉核对",
+          "复核各项发现及优先级，剔除无证据的猜测。",
+        ),
+        final(),
+      ],
+    };
+  if (!spec) return projectDefault(project, flows);
+  const stages = spec.stages.map((s) => ({ ...s, pinned: 0 }));
+  return (
+    flows.find(
+      (f) =>
+        f.title === spec.title &&
+        JSON.stringify(f.stages) === JSON.stringify(stages),
+    ) ?? {
+      id: "saved-" + room.id,
+      title: spec.title,
+      description: "按照这次会话保存的阶段执行。",
+      stages,
+      reportOnFailure: spec.reportOnFailure,
+    }
+  );
+}
+
+// A saved revision must not pick up a newer template's index-based bindings.
+export function workflowForRoom(saved: Flow, flows: Flow[], roomId: string) {
+  const latest = flows.find((f) => f.id === saved.id);
+  if (latest && JSON.stringify(latest) === JSON.stringify(saved)) return latest;
+  return { ...saved, id: "saved-" + roomId };
+}
+export function isDiagnostic(flow: Flow) {
+  return (
+    !!flow.reportOnFailure &&
+    flow.stages[flow.stages.length - 1]?.kind === "summary" &&
+    flow.stages.filter((s) => s.kind === "test").length === 1 &&
+    flow.stages.every((s) => ["analysis", "test", "summary"].includes(s.kind))
+  );
+}
 export const defaultSkills = (r: Route) => {
   const f = r.family || familyFor(r.model);
   return (
@@ -349,11 +570,29 @@ export function moveInList<T>(items: T[], from: number, to: number) {
   result.splice(to, 0, ...result.splice(from, 1));
   return result;
 }
+// Only an explicit promotion can change the first slot. The UI also clamps
+// pointer previews and keyboard moves, but state must enforce the same limit.
 export function reorderMembers(cfg: Config, from: number, to: number): Config {
-  const lead = cfg.members[cfg.main - 1];
+  if (from < 1 || to < 1 || cfg.main !== 1) return cfg;
   const members = moveInList(cfg.members, from, to);
-  // Stage bindings use route IDs. Only the lead is stored as a 1-based index.
-  return { ...cfg, members, main: Math.max(1, members.indexOf(lead) + 1) };
+  return members === cfg.members ? cfg : { ...cfg, members };
+}
+// Bindings use route IDs. Only main is a 1-based position.
+export function promoteMember(cfg: Config, index: number): Config {
+  if (!Number.isInteger(index) || !cfg.members[index]) return cfg;
+  if (cfg.main === 1 && index === 0) return cfg;
+  return { ...cfg, members: moveInList(cfg.members, index, 0), main: 1 };
+}
+// Migrate only editable project defaults. Never renumber an approved job.
+export function restoreProject(project: Project): Project {
+  const cfg = project.config;
+  if (cfg.main === 1) return project;
+  return {
+    ...project,
+    config: cfg.members[cfg.main - 1]
+      ? promoteMember(cfg, cfg.main - 1)
+      : { ...cfg, main: 1 },
+  };
 }
 export function withoutMember(cfg: Config, id: string): Config {
   if (!cfg.members.some((m) => m.route.id === id)) return cfg;
@@ -372,6 +611,13 @@ export function limitedAccess(project: Access, member: Access): Access {
   if (project === "read" || member === "read") return "read";
   return project === "write" || member === "write" ? "write" : "full";
 }
+export function taskAccess(spec: Spec, task: Task, member: Member): Access {
+  const phase = spec.stages[task.stage - 1];
+  return limitedAccess(
+    limitedAccess(spec.permission, phase.access),
+    member.access,
+  );
+}
 export function initialConfig(routes: Route[], flowId: string): Config {
   return {
     members: routes.map(member),
@@ -389,6 +635,7 @@ export function initialConfig(routes: Route[], flowId: string): Config {
 }
 export function projectRoutes(routes: Route[], reports: Reports = {}) {
   const expanded = [...routes];
+  const seen = new Set(routes.map(connectionKey));
   for (const engine of clientIds) {
     if (!installed(reports, engine) || nativeOnlyDefault(engine)) continue;
     for (const model of reports[engine]?.models || []) {
@@ -399,7 +646,10 @@ export function projectRoutes(routes: Route[], reports: Reports = {}) {
         "catalog-" + engine + "-" + hash(model.id),
       );
       if (model.name && model.name !== model.id) r.displayName = model.name;
-      if (!expanded.some((it) => sameConnection(it, r))) expanded.push(r);
+      const key = connectionKey(r);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      expanded.push(r);
     }
   }
   return expanded;
@@ -421,6 +671,7 @@ export function getSpec(p: Project, f: Flow, goal: string): Spec {
   return {
     ...c,
     goal: goal.trim(),
+    ...(isDiagnostic(f) ? { reportOnFailure: true, repair: false } : {}),
     title: f.title,
     root: p.path,
     stages: f.stages.map((s, i) => ({
@@ -429,7 +680,7 @@ export function getSpec(p: Project, f: Flow, goal: string): Spec {
         s.kind === "summary"
           ? c.main
           : c.members.findIndex(
-              (m) => m.route.id === bindings[flowId + "." + i],
+              (m) => m.route.id === bindings[f.id + "." + i],
             ) + 1,
     })),
   };

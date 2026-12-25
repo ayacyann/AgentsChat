@@ -37,6 +37,21 @@ export async function projectHost() {
     if (!catalog.includes(model)) return reply(400, {});
     if (/NEVER_SHARE_THIS|personal-notes\.txt/.test(prompt))
       state.leaked = true;
+    if (state.mode === "keyboard") {
+      state.requests.push([
+        "message",
+        model,
+        messages.find((m) => m.role === "user")?.content,
+      ]);
+      return reply(200, {
+        model,
+        choices: [
+          {
+            message: { role: "assistant", content: "已收到换行测试 " + model },
+          },
+        ],
+      });
+    }
     if (prompt === "确认单聊路由") {
       state.requests.push(["solo", model]);
       return reply(200, {
@@ -78,6 +93,29 @@ export async function projectHost() {
         ).workflow;
         const tasks = workflow.flatMap((s, index) => {
           const n = index + 1;
+          if (state.mode === "recovery" && s.kind === "analysis")
+            return [
+              entry(n, 1, "梳理展示内容与页面结构", [
+                "brief.txt",
+                "config.yaml",
+              ]),
+            ];
+          if (state.mode === "recovery" && s.kind === "build")
+            return [
+              entry(n, 2, "实现页面结构与响应式样式", [], ["index.html"], [1]),
+              entry(n, 1, "实现页面交互脚本", [], ["app.js"], [1]),
+            ];
+          if (
+            s.kind === "analysis" &&
+            n === 1 &&
+            ["program-test", "game-test"].includes(state.mode)
+          )
+            return [entry(n, 1, s.title, ["arithmetic.test.mjs"])];
+          if (
+            s.kind === "build" &&
+            ["html-page", "html-game", "html-video"].includes(state.mode)
+          )
+            return [entry(n, 1, s.title, [], ["index.html"])];
           if (s.kind === "build" && state.mode === "paper")
             return [
               entry(
@@ -126,6 +164,11 @@ export async function projectHost() {
         const task = JSON.parse(row.slice("本次任务 ".length));
         state.requests.push([task.title, model]);
         const samples = {
+          "app.js": "document.documentElement.dataset.ready = 'yes';",
+          "index.html":
+            '<!DOCTYPE html><html lang="zh"><title>' +
+            state.mode +
+            "</title><main>Local fixture</main></html>",
           "experiment.py": "print(21 * 2)",
           "paper.md": "# 小型实验\\n数据待核对。",
           "view.mjs": "export const size=20;",

@@ -92,13 +92,13 @@ pub fn workspace() -> Result<tempfile::TempDir, String> {
     Ok(tmp)
 }
 
-struct Managed {
-    child: Child,
+pub(super) struct Managed {
+    pub(super) child: Child,
     #[cfg(all(windows, not(test)))]
     _job: crate::acp_job::ProcessJob,
 }
 impl Managed {
-    fn new(cmd: &mut Command) -> Result<Self, String> {
+    pub(super) fn new(cmd: &mut Command) -> Result<Self, String> {
         #[cfg(all(windows, not(test)))]
         {
             use crate::acp_job::*;
@@ -160,6 +160,28 @@ pub fn run_cancellable(
     secs: u64,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Output, String> {
+    capture(cmd, dir, input, Some(Duration::from_secs(secs)), None, stop)
+}
+
+pub fn conversation(
+    cmd: &mut Command,
+    dir: &Path,
+    input: Option<&str>,
+    engine: &str,
+    live: &crate::live::Live,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Output, String> {
+    capture(cmd, dir, input, None, Some((engine, live)), stop)
+}
+
+fn capture(
+    cmd: &mut Command,
+    dir: &Path,
+    input: Option<&str>,
+    deadline: Option<Duration>,
+    monitor: Option<(&str, &crate::live::Live)>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Output, String> {
     if stop.load(std::sync::atomic::Ordering::Acquire) {
         return Err("已取消".into());
     }
@@ -181,6 +203,10 @@ pub fn run_cancellable(
             });
         }
     }
+    let mut tail = monitor.and_then(|(engine, live)| {
+        live.connected(true);
+        super::events::Tail::open(&out, engine, live)
+    });
     let start = Instant::now();
     let success = loop {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -192,13 +218,22 @@ pub fn run_cancellable(
         {
             return Err("客户端输出过大，已停止本次调用".into());
         }
-        if let Some(status) = process.child.try_wait().map_err(|_| "无法读取进程状态")? {
+        let status = process.child.try_wait().map_err(|_| "无法读取进程状态")?;
+        if let Some(tail) = &mut tail {
+            tail.poll(status.is_some());
+        }
+        if let Some(status) = status {
             break status.success();
         }
-        if start.elapsed() > Duration::from_secs(secs) {
-            return Err(format!("客户端 {secs} 秒未完成，已结束本次进程，未重试"));
+        if let Some((_, live)) = monitor {
+            live.probe();
         }
-        thread::sleep(Duration::from_millis(50))
+        if let Some(max) = deadline {
+            if start.elapsed() > max {
+                return Err(format!("本机命令 {} 秒未完成，已停止", max.as_secs()));
+            }
+        }
+        thread::sleep(Duration::from_millis(65))
     };
     drop(process);
     let text = |p: PathBuf| {

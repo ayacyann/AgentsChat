@@ -1,0 +1,253 @@
+.shell nav .monitor-trigger {
+  flex: none;
+  margin-top: 8px;
+}
+.monitor-trigger span {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--hint);
+  font-variant-numeric: tabular-nums;
+}
+.run-metrics .monitor-trigger.compact,
+.live-head button,
+.live-foot button {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--accent);
+  padding: 3px 6px;
+  border-radius: 6px;
+  gap: 5px;
+}
+.run-metrics .monitor-trigger.compact {
+  margin-left: auto;
+}
+.monitor-trigger.compact:hover,
+.live-head button:hover,
+.live-foot button:hover {
+  background: var(--tint);
+}
+.monitor-alert {
+  position: fixed;
+  inset: auto 10px 10px auto;
+  background: var(--raised, #fff);
+  padding: 12px;
+}
+.studio-sheet:has(.monitor-options) {
+  width: min(545px, 96vw);
+}
+.studio-sheet .monitor-options label,
+.monitor-advice {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 16px 0;
+  margin: 0;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+}
+.monitor-options .monitor-advice {
+  align-items: flex-start;
+  background: var(--tint);
+  border-radius: 13px;
+  padding: 14px;
+  border: none;
+  gap: 11px;
+}
+.monitor-advice svg {
+  flex: none;
+  color: var(--accent);
+  margin-top: 1px;
+}
+.monitor-options strong {
+  color: var(--text);
+  font-size: 14px;
+}
+.monitor-options p {
+  font-size: 12.5px;
+  color: var(--hint);
+  line-height: 1.65;
+  margin-top: 4px;
+}
+.monitor-options > p {
+  margin: 14px 0 0;
+}
+.monitor-options p[role="alert"] {
+  color: var(--danger);
+}
+.monitor-options label span {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex: none;
+}
+.studio-sheet .monitor-options input[type="number"] {
+  width: 92px;
+  font-variant-numeric: tabular-nums;
+}
+.studio-sheet .monitor-options input[type="checkbox"] {
+  margin: 0 5px;
+  flex: none;
+}
+.sheet-actions .monitor-reset {
+  margin-right: auto;
+  color: var(--accent);
+}
+.output-hint {
+  color: var(--ok);
+}
+.output-hint.quiet {
+  color: var(--warning);
+}
+.task-live {
+  font-size: 13px;
+  min-width: 0;
+  background: var(--control);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  margin: 0 0 12px;
+  line-height: 1.65;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.live-head,
+.live-foot,
+.live-head strong,
+.live-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.live-head,
+.live-foot {
+  padding: 9px 12px;
+  color: var(--hint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.live-head strong {
+  gap: 6px;
+  color: var(--chip, var(--accent));
+  font-size: 13px;
+}
+.live-head svg {
+  flex: none;
+}
+.live-head strong svg {
+  color: var(--ok);
+}
+.live-head > :last-child {
+  margin-left: auto;
+}
+.live-foot {
+  padding: 6px 12px;
+}
+.live-foot button {
+  margin-left: -5px;
+}
+.live-foot button[aria-expanded="true"] svg:last-child {
+  transform: rotate(180deg);
+}
+.live-head button {
+  color: var(--hint);
+  margin-right: -5px;
+}
+.task-live[data-quiet="true"] .live-head strong svg {
+  color: var(--warning);
+}
+.live-empty,
+.live-warning,
+.live-abstract {
+  padding: 9px 12px;
+  color: var(--hint);
+  font-size: 13px;
+}
+.live-warning {
+  background: color-mix(in oklab, var(--warning) 9%, transparent);
+  color: var(--warning);
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+.live-warning svg {
+  flex: none;
+}
+.live-abstract {
+  white-space: pre-wrap;
+  max-height: 145px;
+  overflow: auto;
+}
+.live-abstract b {
+  margin-right: 10px;
+  color: var(--text);
+}
+.live-content {
+  position: relative;
+}
+.task-live pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font:
+    13px/1.7 "Cascadia Mono",
+    Consolas,
+    "Microsoft YaHei UI",
+    monospace;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  max-height: clamp(120px, 29vh, 356px);
+  color: var(--text);
+  background: var(--raised);
+  padding: 12px;
+  border-block: 1px solid var(--line);
+  tab-size: 2;
+}
+.live-content .follow {
+  position: absolute;
+  bottom: 8px;
+  right: 16px;
+  font-size: 12px;
+  border-radius: 10px;
+  background: var(--layer);
+  border: 1px solid var(--line);
+  padding: 5px 10px;
+  color: var(--accent);
+  box-shadow: var(--shadow);
+}
+.task-live ol {
+  padding: 0 12px;
+  margin: 0 0 10px;
+  list-style: none;
+  max-height: 180px;
+  overflow: auto;
+}
+.task-live li {
+  font-size: 12px;
+  margin: 2px 0;
+}
+.task-live li time {
+  font-variant-numeric: tabular-nums;
+  margin-right: 14px;
+  color: var(--hint);
+}
+.chat-monitor {
+  margin-block: 16px;
+  max-width: 100%;
+  min-width: 0;
+}
+.chat-monitor .wait {
+  margin-bottom: 10px;
+}
+@media (max-height: 760px) {
+  .shell nav .monitor-trigger {
+    margin-top: 2px;
+    padding-block: 5px;
+  }
+  .shell nav .appearance-row {
+    margin-top: 0;
+  }
+  .shell nav .palette-link {
+    margin: 3px 0;
+  }
+}

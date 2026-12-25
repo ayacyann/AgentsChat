@@ -129,8 +129,10 @@ const dialogs = [];
 const button = (name) => page.getByRole("button", { name, exact: true });
 const cli = (id) => page.locator('.cli-item[data-client="' + id + '"]');
 const row = (id) =>
-  page.locator('.channel-detail > .configured[data-route="' + id + '"]');
-const remove = (id) => row(id).locator(".delete-route").click();
+  page.locator(
+    '.channel-detail .model-choice[data-inpool=true][data-route="' + id + '"]',
+  );
+const remove = (id) => row(id).locator("input[type=checkbox]").click();
 const option = (id) => page.locator('.model-option[data-route="' + id + '"]');
 const read = (key) =>
   page.evaluate(
@@ -150,7 +152,7 @@ const close = () => button("保存并关闭").click();
 const snap = async (name) => {
   const bad = await page
     .locator(
-      ".agent-settings,.cli-install,.install-heading,.install-command,.channel-detail,.connection-grid,.configured,.rail-list,.cli-item,.agent-rail,.model-option,.rail-filters,.install-command pre,.picker-filters,.candidate-list,.sheet-content",
+      ".agent-settings,.cli-install,.install-heading,.install-command,.channel-detail,.connection-grid,.model-choice,.choice-grid,.choice-identity,.rail-list,.cli-item,.agent-rail,.model-option,.rail-filters,.install-command pre,.picker-filters,.candidate-list,.sheet-content",
     )
     .evaluateAll((nodes) =>
       nodes
@@ -225,12 +227,25 @@ async function init(
       window.vault = [];
       window.docs = [];
       window.gateway = 0;
+      window.opened = [];
+      window.inferences = [];
       window.__TAURI_INTERNALS__ = {
         transformCallback() {
           return 1;
         },
         async invoke(method, args = {}) {
           const id = args.engine;
+          if (method === "open_agent_console") {
+            window.opened.push(args);
+            return;
+          }
+          if (method === "route_chat") {
+            window.inferences.push(args);
+            return (
+              args.messages.at(-1).content.match(/AC[A-F\d]{6}$/)?.[0] ??
+              "离线回复"
+            );
+          }
           if (method === "project_info")
             return { name: "Empty", path: args.path };
           if (method === "available_agents") {
@@ -242,6 +257,28 @@ async function init(
           }
           if (method === "inspect_agent") {
             window.probes.push(id);
+            if (id === "antigravity" && settings.hasAgy) {
+              return {
+                status: "authorized",
+                catalog: "account",
+                version: "1.6.4",
+                models: [
+                  { id: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+                  { id: "gemini-helium-high", name: "Gemini Helium (High)" },
+                  { id: "gemini-helium-xhigh", name: "Gemini Helium (XHigh)" },
+                  {
+                    id: "gemini-pro-orchestrator",
+                    name: "Gemini Orchestrator",
+                  },
+                  { id: "gemini-4-carbon-high", name: "Gemini Carbon (High)" },
+                  {
+                    id: "gemini-4-hydrogen-medium",
+                    name: "Gemini Hydrogen (Medium)",
+                  },
+                  { id: "claude-opus-5-5-low", name: "Claude Opus (Low)" },
+                ],
+              };
+            }
             return {
               status: !present.includes(id)
                 ? "missing"
@@ -324,6 +361,108 @@ async function init(
   await button("配置供应商").waitFor();
 }
 
+async function launchAndPreview() {
+  await init(
+    1280,
+    900,
+    true,
+    {
+      hasAgy: true,
+      gatewayModels: [
+        ...models,
+        linked,
+        "example/claude-opus-5-5",
+        "example/MiniMax-M4",
+        "example/kimi-k3.1-pro",
+        "example/qwen4-max",
+      ],
+    },
+    clientIds,
+  );
+  await settings("antigravity");
+  const local = button("本机配置");
+  assert.equal(await local.getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator(".model-choice").count(), 8);
+  const launch = page.locator(".launch");
+  const openDetails = async () => {
+    if (!(await launch.evaluate((el) => el.open)))
+      await launch.locator("summary").click();
+  };
+  await openDetails();
+  await snap("agy-models");
+  for (const id of clientIds) {
+    await cli(id).click();
+    await local.click();
+    await openDetails();
+    const code = await launch.locator("code").innerText();
+    assert.equal(code, recipes[id].launch);
+    assert.doesNotMatch(code, /:\\|:\/|\.exe\b|Tools/i);
+    await launch.locator(".open-cli").click();
+    assert.deepEqual(await page.evaluate(() => window.opened.at(-1)), {
+      engine: id,
+    });
+    assert.equal(
+      await page.locator(".model-choice").first().getAttribute("data-default"),
+      "true",
+    );
+    assert.equal(
+      await page.locator(".model-choice[data-default=true]").count(),
+      1,
+    );
+  }
+  await cli("antigravity").click();
+  const search = page.getByLabel("搜索当前模型");
+  await search.fill("helium");
+  assert.equal(await page.locator(".model-choice").count(), 3);
+  assert.equal(
+    await page.locator(".model-choice").first().getAttribute("data-default"),
+    "true",
+  );
+  const sample = page.locator('.model-choice[data-model="gemini-helium-high"]');
+  assert.equal(await sample.locator("input").isChecked(), false);
+  const before = await read("routes");
+  await sample.locator(".test-channel").click();
+  await sample.locator('[data-outcome="ok"]').waitFor();
+  assert.match(await page.locator(".connection-audit").innerText(), /测试通过/);
+  assert.equal(await sample.locator("input").isChecked(), false);
+  assert.deepEqual(await read("routes"), before);
+  await sample.locator(".chat-channel").click();
+  const input = page.getByLabel("输入消息");
+  await input.fill("只在这次对话使用");
+  await input.press("Enter");
+  await page.getByText("离线回复", { exact: true }).waitFor();
+  const [saved] = await read("rooms.2");
+  assert.equal(saved.slots[saved.mode].id, saved.soloOnly);
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.inferences.map((call) => call.route.model),
+    ),
+    ["gemini-helium-high", "gemini-helium-high"],
+  );
+  await page.reload();
+  await page.getByText("离线回复", { exact: true }).waitFor();
+  assert.deepEqual(await read("routes"), before);
+  await settings("antigravity");
+  assert.equal(await sample.locator("input").isChecked(), false);
+  // Exercise a separate Magpie model without adding it first, then select it.
+  await button("Magpie").click();
+  const proxy = page.locator('.model-choice[data-model="' + linked + '"]');
+  await proxy.locator(".test-channel").click();
+  await proxy.locator('[data-outcome="ok"]').waitFor();
+  assert.equal(await proxy.locator("input").isChecked(), false);
+  await proxy.locator("input").check();
+  assert.equal((await read("routes")).length, 1);
+  await snap("agent-google");
+  await cli("workbuddy").click();
+  await button("Magpie").click();
+  await page.getByLabel("选择 " + models[0], { exact: true }).check();
+  await page.getByLabel("选择 " + models[1], { exact: true }).check();
+  await snap("agent-workbuddy");
+  await page.close();
+  console.log(
+    "PASS 21 short commands and engine-only console requests, default row, signed-in agy priority, filter, preview test + standalone chat unchanged pool after reload",
+  );
+}
 async function workbuddyPortrait() {
   await init(1280, 900, true, {
     delayScan: true,
@@ -345,6 +484,25 @@ async function workbuddyPortrait() {
     });
     assert.equal(src, url);
   };
+  const logo = async (locator) => {
+    const src = await locator.evaluate(async (img) => {
+      await img.decode();
+      return img.naturalWidth && img.src;
+    });
+    assert(src && src !== url);
+    const svg = await locator.evaluate(async (img) =>
+      (await fetch(img.src)).text(),
+    );
+    assert.equal(
+      svg.trim().replaceAll("'", '"'),
+      (
+        await readFile(
+          "node_modules/@lobehub/icons-static-svg/icons/workbuddy-color.svg",
+          "utf8",
+        )
+      ).trim(),
+    );
+  };
   const pinned = page.locator(
     '.solo-row[data-route="native-workbuddy"] img.face',
   );
@@ -353,9 +511,9 @@ async function workbuddyPortrait() {
   );
   await actual(pinned);
   await button("配置供应商").click();
-  await actual(cli("workbuddy").locator(".cli-icon img"));
+  await logo(cli("workbuddy").locator(".cli-icon img"));
   await cli("workbuddy").click();
-  await actual(page.locator(".channel-title .cli-icon img"));
+  await logo(page.locator(".channel-title .cli-icon img"));
   await page.evaluate(() => window.finishScan());
   await page.locator(".mini-check:enabled").waitFor();
   await actual(row(work.id).locator(".face"));
@@ -364,7 +522,7 @@ async function workbuddyPortrait() {
   for (const id of ["opaque-workflow", "workbuddy/auto"]) {
     await actual(
       page
-        .locator(".choice-grid label")
+        .locator(".choice-grid .model-choice")
         .filter({ has: page.getByLabel("选择 " + id, { exact: true }) })
         .locator(".face"),
     );
@@ -378,7 +536,7 @@ async function workbuddyPortrait() {
   await snap("workbuddy-default");
   await close();
   await button("外观与配色").click();
-  await actual(page.locator('[data-swatch="client:workbuddy"] img'));
+  await logo(page.locator('[data-swatch="client:workbuddy"] img'));
   await actual(page.locator('[data-swatch="hunyuan"] .face'));
   const frames = await page.evaluate(() => [...new Set(window.framesSeen)]);
   assert.deepEqual(frames, [url]);
@@ -412,9 +570,39 @@ async function placeholder() {
   await snap("app-placeholder");
   await button("关闭窗口").click();
   await settings("direct");
+  await button("自定义 API").click();
   await usesAppIcon(row("no-art"));
   await page.route("**/assets/llama-*.png", (req) => req.abort());
+  let resume;
+  const held = new Promise((resolve) => {
+    resume = resolve;
+  });
+  await page.route("**/assets/gemma-*.png", async (req) => {
+    await held;
+    await req.continue();
+  });
   await button("形象与名称").click();
+  const pending = page
+    .locator('.gallery .portrait[data-family="gemma"] img.face')
+    .first();
+  try {
+    assert.equal(await pending.evaluate((img) => img.complete), false);
+    assert(
+      (
+        await pending.evaluate((img) => getComputedStyle(img).backgroundImage)
+      ).includes(navIcon),
+    );
+  } finally {
+    resume();
+  }
+  await page
+    .locator('.gallery .portrait[data-family="gemma"] img.face[data-ready]')
+    .first()
+    .waitFor();
+  assert.equal(
+    await pending.evaluate((img) => getComputedStyle(img).backgroundImage),
+    "none",
+  );
   await usesAppIcon(page.locator('.gallery button[aria-label="Llama"]'));
   await page.getByLabel("头像 no-art", { exact: true }).selectOption("gemini");
   const preview = page
@@ -431,7 +619,12 @@ async function placeholder() {
 async function removals() {
   await init();
   await settings("workbuddy");
-  assert.equal(await page.locator(".channel-detail > .configured").count(), 8);
+  assert.equal(
+    await page
+      .locator(".channel-detail .model-choice[data-inpool=true]")
+      .count(),
+    8,
+  );
   assert.equal(
     await row(work.id)
       .locator('.portrait[data-family="hunyuan"] img.face')
@@ -443,9 +636,7 @@ async function removals() {
     1,
   );
   assert.equal(await row(wbGlm.id).locator('[data-family="glm"]').count(), 1);
-  await page
-    .locator(".channel-detail")
-    .evaluate((n) => (n.scrollTop = n.scrollHeight));
+  await page.locator(".channel-detail").evaluate((n) => (n.scrollTop = 0));
   await snap("agent-remove");
   accept = false;
   await remove(work.id);
@@ -486,13 +677,15 @@ async function removals() {
   await remove(savedLink.id);
   assert.equal(await button("用代理单聊").count(), 0);
   await cli("codex").click();
-  await page.locator(".pool-fold[data-restore=false] summary").click();
-  const catalog = page
-    .locator(".pool-fold[data-restore=false] .configured")
-    .filter({ hasText: "gpt-6.3-astra" });
+  const catalog = page.locator('.model-choice[data-model="gpt-6.3-astra"]');
   const blocked = await catalog.getAttribute("data-route");
-  await catalog.locator(".delete-route").click();
+  assert.equal(await catalog.locator("input").isChecked(), false);
+  await catalog.locator("input").check();
+  assert.equal(await row(blocked).count(), 1);
+  await catalog.locator("input").uncheck();
+  assert.equal(await row(blocked).count(), 0);
   await cli("direct").click();
+  await button("自定义 API").click();
   const before = await page.evaluate(() =>
     JSON.stringify(
       Object.fromEntries(
@@ -527,6 +720,7 @@ async function removals() {
     [credential.id, null],
     [credential.id, null],
   ]);
+  await button("Magpie").click();
   assert.equal(await row("magpie-0").count(), 1);
   await remove("magpie-0");
   await close();
@@ -601,12 +795,10 @@ async function removals() {
   assert.equal(await option(work.id).count(), 0);
   await button("取消").click();
   await settings("workbuddy");
-  await page.locator(".pool-fold[data-restore=true] summary").click();
-  await page
-    .locator(
-      ".pool-fold[data-restore=true] [data-route=native-workbuddy] .restore-route",
-    )
-    .click();
+  const fixed = page.locator(".model-choice").first();
+  assert.equal(await fixed.getAttribute("data-route"), work.id);
+  assert.equal(await fixed.locator("input").isChecked(), false);
+  await fixed.locator("input").check();
   assert.equal(await row(work.id).count(), 1);
   const restored = await read("projects.1");
   assert.deepEqual(restored.find((p) => p.id === "p2").config.members, []);
@@ -615,7 +807,6 @@ async function removals() {
     [wbGlm.id],
   );
   await page.getByLabel("选择 " + extra[0], { exact: true }).check();
-  await page.locator(".channel-detail button.new").click();
   assert.equal(
     (await read("routes")).filter((r) => r.model === extra[0]).length,
     1,
@@ -750,7 +941,9 @@ async function emptyGateways() {
     await button("添加模型").click();
     assert.equal(await page.locator(".model-choice").count(), catalog.length);
     assert.equal(
-      await page.locator(".channel-detail > .configured").count(),
+      await page
+        .locator(".channel-detail .model-choice[data-inpool=true]")
+        .count(),
       0,
     );
     if (!catalog.length)
@@ -791,17 +984,33 @@ async function cleanStart() {
   assert.deepEqual((await read("rooms.2"))[0].slots, {});
   assert(!JSON.stringify(await read("rooms.2")).includes("workbuddy"));
   await settings("workbuddy");
-  assert.equal(await page.locator(".channel-detail > .configured").count(), 1);
   assert.equal(
-    await page.locator(".model-choice[data-inpool=true]").count(),
+    await page
+      .locator(".channel-detail .model-choice[data-inpool=true]")
+      .count(),
+    1,
+  );
+  assert.equal(
+    await page
+      .locator(".model-choice[data-inpool=true][data-default=false]")
+      .count(),
     0,
   );
   await cli("antigravity").click();
-  assert.equal(await page.locator(".channel-detail > .configured").count(), 1);
+  assert.equal(
+    await page
+      .locator(".channel-detail .model-choice[data-inpool=true]")
+      .count(),
+    1,
+  );
   assert.equal(await button("用代理单聊").count(), 0);
-  await button("选中代理模型").click();
-  assert.equal(await page.locator(".model-choice input:checked").count(), 1);
   assert.equal(await read("routes"), null);
+  const linkedRow = page.locator(".model-choice[data-linked=true] input");
+  await linkedRow.check();
+  assert.equal(await page.locator(".model-choice input:checked").count(), 2);
+  assert.equal((await read("routes"))[0].model, linked);
+  await linkedRow.uncheck();
+  assert.deepEqual(await read("routes"), []);
   await cli("workbuddy").click();
   await page.locator(".rail-filters button").last().click();
   assert.equal(await page.locator(".cli-item").count(), 16);
@@ -810,10 +1019,14 @@ async function cleanStart() {
   await snap("agent-install");
   await page.locator(".rail-filters button").first().click();
   await cli("direct").click();
-  assert.equal(await page.locator(".channel-detail > .configured").count(), 0);
+  assert.equal(
+    await page
+      .locator(".channel-detail .model-choice[data-inpool=true]")
+      .count(),
+    0,
+  );
   for (const m of models)
     await page.getByLabel("选择 " + m, { exact: true }).check();
-  await page.locator(".channel-detail button.new").click();
   const added = await read("routes");
   assert.deepEqual(
     added.map((r) => r.model),
@@ -845,6 +1058,7 @@ async function cleanStart() {
   );
 }
 try {
+  await launchAndPreview();
   await workbuddyPortrait();
   await placeholder();
   await removals();

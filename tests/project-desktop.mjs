@@ -1,5 +1,6 @@
 // Exercise the packaged WebView with a unique profile and a new toy project.
 // Pass --live only when the local WorkBuddy gateway is authorized for inference.
+import { checkBreaks } from "./composer-keys.mjs";
 import { chromium } from "playwright";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -19,22 +20,51 @@ import { models } from "../src/agents/workbuddy.ts";
 import { presets } from "../src/agents/projects/schema.ts";
 
 const live = process.argv.includes("--live"),
+  diagnostic = process.argv.includes("--diagnostic"),
   deck = process.argv.includes("--deck"),
-  sequenced = !deck && process.argv.includes("--sequenced");
+  web = process.argv.includes("--web"),
+  sequenced = process.argv.includes("--sequenced");
+assert([diagnostic, deck, web, sequenced].filter(Boolean).length <= 1);
+const artifact = deck ? "preview.pptx" : web ? "index.html" : null;
+const template = diagnostic
+  ? "program-test"
+  : web
+    ? "html-page"
+    : deck
+      ? "slides"
+      : "develop";
 const fixture = live ? null : await projectHost();
+if (fixture && (diagnostic || web)) fixture.state.mode = template;
 const port = Number(process.env.AGENTSCHAT_TEST_PORT || 19445);
 const scratch = path.resolve(".dev/agent-lab/project-desktop");
 await mkdir(scratch, { recursive: true });
 const profile = path.join(scratch, "wv-" + randomUUID());
 const root = await mkdtemp(
-  path.join(scratch, (live ? "live-" : "local-") + (deck ? "deck-" : "code-")),
+  path.join(
+    scratch,
+    (live ? "live-" : "local-") +
+      (diagnostic ? "diagnosis-" : web ? "web-" : deck ? "deck-" : "code-"),
+  ),
 );
 const shots = path.join(
   scratch,
-  (live ? "live-" : "host-") + (deck ? "deck" : sequenced ? "ordered" : "code"),
+  (live ? "live-" : "host-") +
+    (diagnostic
+      ? "diagnosis"
+      : web
+        ? "web"
+        : deck
+          ? "deck"
+          : sequenced
+            ? "ordered"
+            : "code"),
 );
 await mkdir(shots, { recursive: true });
-if (!deck) {
+const testScopeBlock = fixture && !artifact && !diagnostic && !sequenced;
+const localConfig = "mode: demo\r\napi_key: NEVER_SHARE_THIS_VALUE\r\n";
+if (testScopeBlock)
+  await writeFile(path.join(root, "config.yaml"), localConfig);
+if (!artifact) {
   await mkdir(path.join(root, "private"));
   await writeFile(
     path.join(root, "private/personal-notes.txt"),
@@ -47,13 +77,24 @@ if (!deck) {
     );
   }
 }
-const request = sequenced
-  ? "按本目录两份独立接口说明实现两个模块。第一项只读 addition.md 并创建 src/add.mjs，第二项只读 scaling.md 并创建 src/scale.mjs。两位成员每位各负责其中一个独立文件，按对应说明的一行代码实现。两项没有前后依赖，成员顺序由宿主调度。原样保留 arithmetic.test.mjs，完成后运行测试、审查和验收。"
-  : deck
-    ? "为新同事制作一份中文演示，主题是项目协作过程中的代码评审。请生成 5 页可编辑的 preview.pptx，包含工作分派、保护文件、验证代码和验收清单，不编造数据。"
-    : process.argv.includes("--auto")
-      ? "按本目录两份接口说明的单行实现要求，在 src/add.mjs 和 src/scale.mjs 补齐算术库，运行现有测试并审查后交付。保留原始说明和测试。"
-      : "按照两份独立的接口说明，并行实现两个模块。第一项只读 addition.md 并创建 src/add.mjs，第二项只读 scaling.md 并创建 src/scale.mjs。分别选两个不同模型并行，一项一个文件，不互相依赖。只按文件给出的单行实现，不要修改测试。之后运行已有的 arithmetic.test.mjs 并审查与验收。";
+const incorrect = "export const twice = (x) => x + 2;\n";
+if (diagnostic) {
+  await mkdir(path.join(root, "src"));
+  await writeFile(
+    path.join(root, "src/add.mjs"),
+    "export const add = (a,b) => a + b;\n",
+  );
+  await writeFile(path.join(root, "src/scale.mjs"), incorrect);
+}
+const request = diagnostic
+  ? "只读测试已有的算术模块。每阶段一项。请在梳理用例和定位缺陷时读取 arithmetic.test.mjs、src/add.mjs 和 src/scale.mjs，使用现有 Node 测试的真实证据。报告写明三项测试中通过与失败的数量、具体出错的函数、输入、期望与实得值及建议，控制在 240 字内。不修复、不写文件。"
+  : sequenced
+    ? "按本目录两份独立接口说明实现两个模块。第一项只读 addition.md 并创建 src/add.mjs，第二项只读 scaling.md 并创建 src/scale.mjs。两位成员每位各负责其中一个独立文件，按对应说明的一行代码实现。两项没有前后依赖，成员顺序由宿主调度。原样保留 arithmetic.test.mjs，完成后运行测试、审查和验收。"
+    : deck
+      ? "为新同事制作一份中文演示，主题是项目协作过程中的代码评审。请生成 5 页可编辑的 preview.pptx，包含工作分派、保护文件、验证代码和验收清单，不编造数据。"
+      : process.argv.includes("--auto")
+        ? "按本目录两份接口说明的单行实现要求，在 src/add.mjs 和 src/scale.mjs 补齐算术库，运行现有测试并审查后交付。保留原始说明和测试。"
+        : "按照两份独立的接口说明，并行实现两个模块。第一项只读 addition.md 并创建 src/add.mjs，第二项只读 scaling.md 并创建 src/scale.mjs。分别选两个不同模型并行，一项一个文件，不互相依赖。只按文件给出的单行实现，不要修改测试。之后运行已有的 arithmetic.test.mjs 并审查与验收。";
 const env = {
   ...process.env,
   WEBVIEW2_USER_DATA_FOLDER: profile,
@@ -109,8 +150,8 @@ async function state(wanted, wait = live ? 360000 : 40000) {
       console.log(current, msg);
       prev = msg;
     }
-    if (current === "failed" || current === "interrupted") throw Error(msg);
     if (current === wanted) return;
+    if (current === "failed" || current === "interrupted") throw Error(msg);
     if (await p.locator(".action-wrap [role=alert]").count())
       throw Error(await p.locator(".action-wrap [role=alert]").innerText());
     await pause(200);
@@ -162,17 +203,35 @@ async function exerciseBoundaries(spec) {
   );
   assert.match(invalid.message, /权限/);
   assert(!existsSync(path.join(root, "private", "secret.txt")));
-  for (const mode of ["paper", "game", "inspect", "general", "quad"]) {
+  for (const mode of [
+    "paper",
+    "game",
+    "program-test",
+    "game-test",
+    "html-page",
+    "html-game",
+    "html-video",
+    "general",
+    "quad",
+  ]) {
     const flow = presets.find(
       (f) => f.id === (mode === "quad" ? "general" : mode),
     );
     fixture.state.mode = mode;
-    const writing = ["paper", "game", "quad"].includes(mode);
+    const writing = [
+      "paper",
+      "game",
+      "html-page",
+      "html-game",
+      "html-video",
+      "quad",
+    ].includes(mode);
     const example = {
       ...cfg,
       title: flow.title,
       goal: "按各阶段的工作约定交付",
       stages: flow.stages,
+      reportOnFailure: !!flow.reportOnFailure,
       permission: writing ? "write" : "read",
     };
     if (mode === "game") example.accountLimit = 1;
@@ -216,6 +275,18 @@ async function exerciseBoundaries(spec) {
       );
       assert.equal(done.tests.length, 1);
     }
+    if (flow.reportOnFailure) {
+      assert.equal(done.tests.length, 1);
+      assert(done.tests[0].ok && done.tests[0].text.includes("1 份文件"));
+      assert.equal(done.cells.length, 4);
+      assert(done.summary.includes(flow.stages.at(-1).title));
+    }
+    if (mode.startsWith("html-")) {
+      assert.equal(done.changes.length, 1);
+      const html = await call("flow_diff", { id: todo.id, path: "index.html" });
+      assert(html.after.includes("<title>" + mode + "</title>"));
+      assert(!existsSync(path.join(root, "index.html")));
+    }
     if (mode === "quad") {
       assert.equal(done.peak, 4);
       assert.equal(done.cells[4].model, 3);
@@ -232,6 +303,55 @@ async function exerciseBoundaries(spec) {
       done.cells.length,
       "max concurrent",
       done.peak,
+    );
+  }
+  // Both successful and failing diagnoses must reach the reporting stage.
+  // Run only the bundled arithmetic example and a controlled failure in this test's scratch folder.
+  for (const mode of ["program-test", "game-test"]) {
+    const flow = presets.find((f) => f.id === mode);
+    const fail = mode === "game-test";
+    const sentinel = path.join(root, "expected-failure.test.mjs");
+    if (fail)
+      await writeFile(
+        sentinel,
+        "import test from 'node:test';test('expected failure',()=>{throw Error('fixture')});",
+      );
+    fixture.state.mode = mode;
+    const requested = await waitFor(
+      await call("flow_plan", {
+        spec: {
+          ...cfg,
+          permission: "full",
+          test: "node",
+          reportOnFailure: true,
+          repair: false,
+          stages: flow.stages,
+          goal: flow.description,
+          title: flow.title,
+        },
+      }),
+      "plan",
+    );
+    const waiting = await waitFor(
+      await advance(requested, "approve"),
+      "testApproval",
+    );
+    assert.equal(waiting.tests.length, 0);
+    const result = await waitFor(
+      await advance(waiting, "test"),
+      fail ? "failed" : "done",
+    );
+    assert.equal(result.tests.length, 1);
+    assert.equal(result.tests[0].ok, !fail, result.tests[0].text);
+    assert.equal(result.changes.length, 0);
+    assert(result.cells.every((c) => c.state === "done"));
+    assert(result.summary.includes(flow.stages.at(-1).title), result.message);
+    if (fail) assert.match(result.message, /未通过.*报告/);
+    console.log(
+      "PASS",
+      mode,
+      "approved Node test, report preserved",
+      result.status,
     );
   }
   // The model proposes tasks in reverse order. Verify arrival on the wire,
@@ -326,174 +446,132 @@ async function exerciseBoundaries(spec) {
     "PASS same file aliases, ordered edits, one review retry with retest, stale version, external edit, access denial and cancellation",
   );
 }
-try {
-  for (let i = 0; i < 80 && !b; i++) {
-    await pause(300);
-    try {
-      b = await chromium.connectOverCDP("http://127.0.0.1:" + port, {
-        timeout: 1000,
-      });
-    } catch {}
-    if (app.exitCode !== null) throw Error("desktop exit " + app.exitCode);
-  }
-  assert(b);
-  p = b.contexts()[0].pages()[0];
-  p.setDefaultTimeout(10000);
-  p.on("pageerror", (e) => errors.push(e.message));
-  p.on("dialog", (d) => d.accept());
-  await p.waitForFunction(() => window.__TAURI_INTERNALS__?.invoke);
-  const gateway = await call("inspect_magpie");
-  assert(
-    gateway.status === "online" &&
-      models.every((m) => gateway.models.includes(m)),
-  );
-  if (fixture) assert.equal(gateway.base, fixture.url + "/v1");
-  console.log("project", path.basename(root), live ? "Magpie" : "loopback");
-  // Configure this project's providers through the same UI used in a new profile.
-  await click("添加模型");
-  const sources = p.locator(".agent-settings");
+async function diagnose(spec, view) {
+  assert.equal(spec.title, "程序测试");
+  assert(spec.reportOnFailure && !spec.repair);
+  assert(view.cells.every((c) => !c.writes.length));
+  assert(view.cells.filter((c) => c.stage === 3).every((c) => c.model === 2));
+  assert(view.cells.some((c) => c.reads.includes("arithmetic.test.mjs")));
+  await p.getByRole("button", { name: /批准并执行/ }).click();
+  await state("testApproval");
+  const status = () => call("flow_status", { id: view.id });
+  assert.deepEqual((await status()).changes, []);
+  await click("授权本次测试");
+  await click("确认运行");
+  await state("failed");
+  const result = await status();
+  assert(result.cells.every((c) => c.state === "done"));
+  assert.deepEqual(result.changes, []);
+  assert.equal(result.tests.length, 1);
+  assert.equal(result.tests[0].ok, false);
+  assert.match(result.tests[0].text, /pass 1/);
+  assert.match(result.tests[0].text, /fail 2/);
+  assert(result.summary);
+  console.log("Report", result.summary.slice(0, 460));
+  if (live) assert.match(result.summary, /twice|scale\.mjs/i);
   assert.equal(
-    await sources.locator(".channel-detail > .configured").count(),
-    0,
+    await readFile(path.join(root, "src/scale.mjs"), "utf8"),
+    incorrect,
   );
-  const targets =
-    fixture && sequenced ? [...models, "mocktext/model-alpha"] : models;
-  for (const m of targets)
-    await sources.getByLabel("选择 " + m, { exact: true }).check();
-  await sources.locator("button.new").click();
-  await sources
-    .locator(".channel-detail > .configured")
-    .nth(targets.length - 1)
-    .waitFor();
-  await click("保存并关闭");
-  const savedRoutes = await p.evaluate(() =>
-    JSON.parse(localStorage.getItem("agentschat.routes")),
+  await p.locator(".deliverable").waitFor();
+  assert.match(
+    await p.locator(".deliverable .inline").innerText(),
+    /未通过 · 诊断报告/,
   );
-  assert.deepEqual(
-    savedRoutes.map((r) => r.model),
-    [...targets],
-  );
-  assert(
-    savedRoutes.every(
-      (r) => r.engine === "direct" && r.viaMagpie && r.base === gateway.base,
-    ),
-  );
+  const proofTab = p
+    .locator(".run-tabs button")
+    .filter({ hasText: "测试记录" });
+  assert.match(await proofTab.innerText(), /测试记录\s*1/);
+  await proofTab.click();
+  assert.match(await p.locator(".proof").innerText(), /fail 2/);
+  await p.locator(".run-tabs button").first().click();
+  await snap("report");
+  await p.locator(".board").screenshot({
+    path: path.join(shots, "diagnosis.png"),
+    animations: "disabled",
+  });
+  await p.reload();
+  await state("failed");
+  assert.equal((await record()).view.summary, result.summary);
   console.log(
-    "PASS manually configured only the test routes on an empty profile",
+    "PASS diagnosis, Node pass 1 / fail 2, no changes, failed status and saved report after reload",
+    result.calls,
+    "requests",
   );
-  if (fixture && sequenced) {
-    await click("选择单聊模型");
-    await p.locator('[data-filter="direct"]').click();
-    await p
-      .locator('.model-option[data-model="mocktext/model-alpha"] .model-select')
-      .click();
-    await p.locator("textarea").fill("确认单聊路由");
-    await click("发送");
-    await p
-      .getByText("单聊通道 mocktext/model-alpha", { exact: true })
-      .waitFor();
-    assert.deepEqual(fixture.state.requests.shift(), [
-      "solo",
-      "mocktext/model-alpha",
-    ]);
-    console.log(
-      "PASS direct solo selector, custom model confirmed by local host",
-    );
-    await click("新建协作");
-  }
-  await click("打开项目");
-  await p.getByLabel("项目路径").fill(root);
-  await p
-    .getByRole("dialog")
-    .getByRole("button", { name: "打开项目", exact: true })
-    .click();
-  await p.locator(".start-page").waitFor();
-  await p.locator(".flow-choice." + (deck ? "slides" : "develop")).click();
-  await click("项目设置");
-  if (sequenced) {
-    const groups = p.locator('.member-stack input[list="order-groups"]');
-    assert.equal(await groups.count(), 2);
-    for (const field of await groups.all()) await field.fill("开发");
-  }
-  await click("权限与测试");
-  await p
-    .locator(".access-choices button")
-    .nth(deck ? 1 : 2)
-    .click();
-  if (!deck) {
-    await click("添加模块规则");
-    await p.getByLabel("模块路径 1").fill("private");
-    await p.getByLabel("模块权限 1").selectOption("deny");
-    await click("添加模块规则");
-    await p.getByLabel("模块路径 2").fill("arithmetic.test.mjs");
-    await p.getByLabel("测试方式").selectOption("node");
-  }
-  await click("阶段与调度");
-  await p.getByLabel("同一账号并发").selectOption("2");
-  await click("保存设置");
-  if (sequenced) {
-    if (!(await p.locator(".project-aside").isVisible()))
-      await click("切换模型池");
-    const handles = p.locator(".seat-stack .order-grip");
-    await p.locator(".project-aside").evaluate((el) => (el.scrollTop = 0));
-    const a = await handles.nth(1).boundingBox(),
-      b = await handles.first().boundingBox();
-    assert(a && b);
-    await p.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
-    await p.mouse.down();
-    await p.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 10 });
-    await p.locator(".seat-stack .dragged").waitFor();
-    await p.mouse.up();
-    await p.locator(".seat-stack .sorting").waitFor({ state: "detached" });
-    const cap = p.locator(".seat-access select").first();
-    await cap.selectOption("read");
-    await click("管理");
-    const rows = p.locator(".member-stack > [data-order-item]");
-    assert.equal(
-      await rows.first().getAttribute("data-order-item"),
-      savedRoutes[1].id,
-    );
-    assert.equal(
-      await rows.first().locator('input[list="order-groups"]').inputValue(),
-      "开发",
-    );
-    assert.equal(
-      await rows.first().locator("select").last().inputValue(),
-      "read",
-    );
-    await click("取消");
-    await cap.selectOption("full");
-    if (await p.locator(".project-aside button.close").isVisible())
-      await click("关闭");
-    console.log("PASS WebView drag, panel-to-dialog cap and group sync");
-  }
-  await p.getByLabel("项目目标").fill(request);
-  await snap("setup");
-  await click("生成计划");
-  await click("授权并规划");
-  await state("plan");
-  const { spec, view } = await record();
-  assert.equal(spec.permission, deck ? "write" : "full");
-  assert.equal(spec.members.length, 2);
-  assert.deepEqual(
-    spec.members.map((m) => m.route.model),
-    sequenced ? [...models].reverse() : models,
+}
+async function checkBlockedConfig(view) {
+  const before = fixture.state.requests.length;
+  const approve = p.getByRole("button", { name: /批准并执行/ });
+  const warning = p.locator(".scope-blocked");
+  const first = p.locator('.task-card[data-task="0"]');
+  const second = p.locator('.task-card[data-task="1"]');
+  const writes = first.getByLabel("写入路径 1", { exact: true });
+  const read1 = first.getByLabel("读取路径 1", { exact: true });
+  const read2 = second.getByLabel("读取路径 2", { exact: true });
+  await first.locator(".scope-editor summary").click();
+  const original = await writes.inputValue();
+  await writes.fill(original + "\nCONFIG.YAML");
+  await approve.click();
+  await warning.waitFor();
+  assert.match(await warning.innerText(), /config\.yaml · 第 2 行/);
+  assert.match(await warning.innerText(), /api_key/);
+  assert.equal(await warning.getByText("移出读取清单").count(), 0);
+  await first.locator(".scope-editor summary").click();
+  await click("定位任务 #1 · 写入");
+  await p.waitForFunction(
+    () => document.activeElement?.getAttribute("aria-label") === "写入路径 1",
   );
-  if (sequenced) {
-    assert.equal(spec.main, 2);
-    assert(
-      spec.members.every((m) => m.group === "开发" && m.access === "full"),
-    );
-    assert.equal(
-      await p.locator(".seat-stack .order-grip, .seat-access select").count(),
-      0,
-    );
-  }
-  assert(
-    spec.members.every(
-      (m) => m.route.engine === "direct" && m.route.base === gateway.base,
+  assert.equal(
+    await writes.evaluate((el) =>
+      el.value.slice(el.selectionStart, el.selectionEnd),
     ),
+    "CONFIG.YAML",
   );
+  await writes.fill(original);
+  await warning.waitFor({ state: "hidden" });
+  await second.locator(".scope-editor summary").click();
+  const originalReads = [await read1.inputValue(), await read2.inputValue()];
+  await read1.fill(originalReads[0] + "\nconfig.yaml");
+  await read2.fill(originalReads[1] + "\nConfig.yaml");
+  await approve.click();
+  await warning.waitFor();
+  assert.equal(
+    await warning.getByRole("button", { name: /定位任务/ }).count(),
+    2,
+  );
+  assert(!/NEVER_SHARE_THIS/.test(await p.locator("body").innerText()));
+  assert(
+    !(await p.evaluate(() =>
+      JSON.stringify(localStorage).includes("NEVER_SHARE_THIS"),
+    )),
+  );
+  await p.locator(".action-wrap").screenshot({
+    path: path.join(shots, "protected.png"),
+    animations: "disabled",
+  });
+  await click("移出读取清单");
+  await warning.waitFor({ state: "hidden" });
+  assert.match(
+    await p.locator(".action-wrap [role=status]").innerText(),
+    /2 项任务/,
+  );
+  assert.deepEqual(
+    [await read1.inputValue(), await read2.inputValue()],
+    originalReads,
+  );
+  assert.equal(await writes.inputValue(), original);
+  assert.equal((await call("flow_status", { id: view.id })).status, "plan");
+  assert.equal(fixture.state.requests.length, before);
+  assert.equal(
+    await readFile(path.join(root, "config.yaml"), "utf8"),
+    localConfig,
+  );
+  assert(!fixture.state.leaked);
+  console.log(
+    "PASS protected YAML, masked cause and line, focus, manual write correction, read exclusion, explicit approval required",
+  );
+}
+async function runDevelopment(spec, view) {
   const writable = view.cells.filter((c) => c.writes.length);
   console.log(
     "Authorized task graph",
@@ -501,14 +579,14 @@ try {
   );
   assert.deepEqual(
     writable.flatMap((c) => c.writes).sort(),
-    deck ? ["preview.pptx"] : ["src/add.mjs", "src/scale.mjs"],
+    artifact ? [artifact] : ["src/add.mjs", "src/scale.mjs"],
   );
-  if (!deck) {
+  if (!artifact) {
     assert.equal(writable.length, 2);
     assert.equal(new Set(writable.map((c) => c.model)).size, 2);
   }
   await snap("plan");
-  if (fixture && !deck && !sequenced) {
+  if (fixture && !artifact && !sequenced) {
     await assert.rejects(call("flow_plan", { spec }), /已有任务/);
     const tasks = structuredClone(view.cells);
     tasks[0].writes = ["arithmetic.test.mjs"];
@@ -522,9 +600,10 @@ try {
       /模块权限/,
     );
     assert.equal((await call("flow_status", { id: view.id })).status, "plan");
+    await checkBlockedConfig(view);
   }
   await p.getByRole("button", { name: /批准并执行/ }).click();
-  if (fixture && !deck && !sequenced) {
+  if (fixture && !artifact && !sequenced) {
     await state("working");
     await click("暂停派发");
     await state("paused");
@@ -532,7 +611,7 @@ try {
     assert.equal((await call("flow_status", { id: view.id })).status, "paused");
     await click("继续执行");
   }
-  if (!deck) {
+  if (!artifact) {
     await state("testApproval");
     assert(
       !existsSync(path.join(root, "src")),
@@ -573,7 +652,7 @@ try {
   const verified = await call("flow_status", { id: view.id });
   assert(verified.tests.at(-1).ok);
   assert(verified.cells.every((c) => c.state === "done"));
-  if (!deck) {
+  if (!artifact) {
     if (sequenced) {
       const built = verified.cells
         .filter((c) => c.writes.length)
@@ -598,7 +677,19 @@ try {
     assert.match(verified.tests.at(-1).text, /pass 3/);
     assert(!existsSync(path.join(root, "src")));
   } else {
-    assert(!existsSync(path.join(root, "preview.pptx")));
+    assert(!existsSync(path.join(root, artifact)));
+    if (web) {
+      assert.equal(spec.title, "HTML 网页制作");
+      assert.equal(spec.test, "static");
+      assert.equal(writable[0].model, 1);
+      assert.equal(verified.cells.find((cell) => cell.stage === 4).model, 2);
+      const diff = await call("flow_diff", { id: view.id, path: artifact });
+      assert.match(diff.after, /<html\b/i);
+      if (live) {
+        assert.match(diff.after, /海风书屋/);
+        assert.match(diff.after, /viewport/i);
+      }
+    }
   }
   await p.locator(".file-line").first().waitFor();
   await snap("accept");
@@ -609,7 +700,7 @@ try {
   await p.getByRole("button", { name: /验收并应用/ }).click();
   await click("返回检查");
   assert.equal((await call("flow_status", { id: view.id })).status, "preview");
-  assert(!existsSync(path.join(root, deck ? "preview.pptx" : "src")));
+  assert(!existsSync(path.join(root, artifact || "src")));
   await p.getByRole("button", { name: /验收并应用/ }).click();
   await click("确认写入");
   await state("done");
@@ -618,6 +709,10 @@ try {
     const data = await readFile(path.join(root, "preview.pptx"));
     assert.equal(data.toString("utf8", 0, 2), "PK");
     console.log("Verified PPTX", data.length);
+  } else if (web) {
+    const html = await readFile(path.join(root, artifact), "utf8");
+    assert.match(html, /<html\b/i);
+    console.log("Verified HTML", html.length, "characters");
   } else {
     for (const name of ["add", "scale"])
       assert(
@@ -649,12 +744,278 @@ try {
   await state("done");
   assert.equal((await record()).view.id, view.id);
   if (fixture) {
-    if (!deck && !sequenced) {
+    if (!artifact && !sequenced) {
       assert.equal(fixture.state.peak, 2);
+      assert.equal(
+        await readFile(path.join(root, "config.yaml"), "utf8"),
+        localConfig,
+      );
       await exerciseBoundaries(spec);
       assert.equal(fixture.state.peak, 4);
     }
     assert(!fixture.state.leaked);
+  }
+}
+try {
+  for (let i = 0; i < 80 && !b; i++) {
+    await pause(300);
+    try {
+      b = await chromium.connectOverCDP("http://127.0.0.1:" + port, {
+        timeout: 1000,
+      });
+    } catch {}
+    if (app.exitCode !== null) throw Error("desktop exit " + app.exitCode);
+  }
+  assert(b);
+  p = b.contexts()[0].pages()[0];
+  p.setDefaultTimeout(10000);
+  p.on("pageerror", (e) => errors.push(e.message));
+  p.on("dialog", (d) => d.accept());
+  await p.waitForFunction(() => window.__TAURI_INTERNALS__?.invoke);
+  const gateway = await call("inspect_magpie");
+  assert(
+    gateway.status === "online" &&
+      models.every((m) => gateway.models.includes(m)),
+  );
+  if (fixture) assert.equal(gateway.base, fixture.url + "/v1");
+  console.log("project", path.basename(root), live ? "Magpie" : "loopback");
+  // Configure this project's providers through the same UI used in a new profile.
+  await click("添加模型");
+  const sources = p.locator(".agent-settings");
+  assert.equal(
+    await sources
+      .locator(".channel-detail .model-choice[data-inpool=true]")
+      .count(),
+    0,
+  );
+  const targets =
+    fixture && sequenced ? [...models, "mocktext/model-alpha"] : models;
+  for (const m of targets)
+    await sources.getByLabel("选择 " + m, { exact: true }).check();
+  await sources
+    .locator(".channel-detail .model-choice[data-inpool=true]")
+    .nth(targets.length - 1)
+    .waitFor();
+  await click("保存并关闭");
+  const savedRoutes = await p.evaluate(() =>
+    JSON.parse(localStorage.getItem("agentschat.routes")),
+  );
+  assert.deepEqual(
+    savedRoutes.map((r) => r.model),
+    [...targets],
+  );
+  assert(
+    savedRoutes.every(
+      (r) => r.engine === "direct" && r.viaMagpie && r.base === gateway.base,
+    ),
+  );
+  console.log(
+    "PASS manually configured only the test routes on an empty profile",
+  );
+  if (fixture && sequenced) {
+    await click("选择单聊模型");
+    await p.locator('[data-filter="direct"]').click();
+    await p
+      .locator('.model-option[data-model="mocktext/model-alpha"] .model-select')
+      .click();
+    const soloBox = p.getByLabel("输入消息");
+    await checkBreaks(soloBox);
+    await soloBox.fill("确认单聊路由");
+    await soloBox.press("Enter");
+    await p
+      .getByText("单聊通道 mocktext/model-alpha", { exact: true })
+      .waitFor();
+    assert.deepEqual(fixture.state.requests.shift(), [
+      "solo",
+      "mocktext/model-alpha",
+    ]);
+    console.log(
+      "PASS direct solo selector, custom model confirmed by local host",
+    );
+    await click("新建协作");
+  }
+  await click("打开项目");
+  await p.getByLabel("项目路径").fill(root);
+  await p
+    .getByRole("dialog")
+    .getByRole("button", { name: "打开项目", exact: true })
+    .click();
+  await p.locator(".start-page").waitFor();
+  await p.locator(".flow-choice." + template).click();
+  await click("项目设置");
+  if (sequenced) {
+    const groups = p.locator('.member-stack input[list="order-groups"]');
+    assert.equal(await groups.count(), 2);
+    for (const field of await groups.all()) await field.fill("开发");
+  }
+  await click("权限与测试");
+  await p
+    .locator(".access-choices button")
+    .nth(artifact ? 1 : 2)
+    .click();
+  if (!artifact) {
+    await click("添加模块规则");
+    await p.getByLabel("模块路径 1").fill("private");
+    await p.getByLabel("模块权限 1").selectOption("deny");
+    await click("添加模块规则");
+    await p.getByLabel("模块路径 2").fill("arithmetic.test.mjs");
+    await p.getByLabel("测试方式").selectOption("node");
+  }
+  await click("阶段与调度");
+  await p.getByLabel("同一账号并发").selectOption("2");
+  if (diagnostic)
+    await p.getByLabel("固定模型 定位缺陷").selectOption(savedRoutes[1].id);
+  if (web) {
+    await p.getByLabel("固定模型 实现网页").selectOption(savedRoutes[0].id);
+    await p.getByLabel("固定模型 交互审查").selectOption(savedRoutes[1].id);
+  }
+  await click("保存设置");
+  if (sequenced) {
+    if (!(await p.locator(".project-aside").isVisible()))
+      await click("切换模型池");
+    const leadRow = p.locator(".project-seat").first();
+    assert.equal(await leadRow.locator(".order-grip").count(), 0);
+    assert.equal(await leadRow.locator(".lead-lock").count(), 1);
+    assert(await p.locator(".seat-stack .order-grip").isDisabled());
+    await p.locator(".project-seat button.seat-tag").click();
+    assert.equal(
+      await leadRow.getAttribute("data-order-item"),
+      savedRoutes[1].id,
+    );
+    const cap = p.locator(".seat-access select").first();
+    await cap.selectOption("read");
+    await click("管理");
+    const rows = p.locator(".member-stack > [data-order-item]");
+    assert.equal(
+      await rows.first().getAttribute("data-order-item"),
+      savedRoutes[1].id,
+    );
+    assert.equal(
+      await rows.first().locator('input[list="order-groups"]').inputValue(),
+      "开发",
+    );
+    assert.equal(
+      await rows.first().locator("select").last().inputValue(),
+      "read",
+    );
+    await click("取消");
+    await cap.selectOption("full");
+    if (await p.locator(".project-aside button.close").isVisible())
+      await click("关闭");
+    console.log("PASS WebView fixed lead, panel promotion, cap and group sync");
+  }
+  if (web) {
+    await p.getByTitle("填入示例任务").click();
+    const input = p.getByLabel("项目目标");
+    const sample = await input.inputValue();
+    assert.match(sample, /海风书屋/);
+    await input.fill(
+      sample +
+        " 每阶段只安排一个任务。只写 index.html 这一个文件，内联样式和脚本，设置 viewport。提供三场活动，使用按钮筛选和原生 details 展开详情。不要加载远程资源，页面代码控制在 4500 字以内。",
+    );
+  } else await p.getByLabel("项目目标").fill(request);
+  await snap("setup");
+  await click("生成计划");
+  await click("授权并规划");
+  await state("plan");
+  const { spec, view } = await record();
+  assert.equal(spec.permission, artifact ? "write" : "full");
+  assert.equal(spec.members.length, 2);
+  assert.deepEqual(
+    spec.members.map((m) => m.route.model),
+    sequenced ? [...models].reverse() : models,
+  );
+  if (sequenced) {
+    assert.equal(spec.main, 1);
+    assert.equal(spec.stages.at(-1).pinned, 1);
+    assert(
+      spec.members.every((m) => m.group === "开发" && m.access === "full"),
+    );
+    assert.equal(
+      await p.locator(".seat-stack .order-grip, .seat-access select").count(),
+      0,
+    );
+  }
+  assert(
+    spec.members.every(
+      (m) => m.route.engine === "direct" && m.route.base === gateway.base,
+    ),
+  );
+  if (diagnostic) await diagnose(spec, view);
+  else await runDevelopment(spec, view);
+  // A finished run is immutable. Changing its sidebar workflow creates a fresh task.
+  const afterDone = p.getByLabel("选择工作流并新建任务");
+  if (!(await afterDone.isVisible())) await p.getByLabel("切换模型池").click();
+  await afterDone.selectOption("game-test");
+  await p.locator(".start-page").waitFor();
+  const readRooms = () =>
+    p.evaluate(() => JSON.parse(localStorage.getItem("agentschat.rooms.2")));
+  const [draft, finished] = await readRooms();
+  assert.equal(draft.workflow.id, "game-test");
+  assert.equal(draft.job, undefined);
+  assert.equal(finished.job.view.id, view.id);
+  assert.equal(finished.job.spec.title, spec.title);
+  assert.equal(finished.workflow.title, spec.title);
+  assert.equal(finished.job.view.status, diagnostic ? "failed" : "done");
+  await p
+    .locator('.project-entry[data-room="' + finished.id + '"] .project-room')
+    .click();
+  await p.reload();
+  await p.getByLabel("选择工作流并新建任务").waitFor();
+  assert.equal(
+    await p.locator(".project-entry.active").getAttribute("data-room"),
+    finished.id,
+  );
+  assert.equal((await readRooms())[0].workflow.id, "game-test");
+  console.log(
+    "PASS finished workflow protected, new draft created and older active room restored",
+  );
+  if (fixture && sequenced) {
+    // Recreate a 0.5.3 save in this disposable WebView profile only. The
+    // second member was the lead and task identifiers used the old order.
+    const rooms = await readRooms();
+    const archived = rooms.find((r) => r.id === finished.id).job;
+    const beforeLabels = await p
+      .locator(".task-card summary .flex-text small")
+      .allTextContents();
+    assert.equal(beforeLabels.length, archived.view.cells.length);
+    archived.spec.main = 2;
+    archived.spec.members.reverse();
+    for (const stage of archived.spec.stages)
+      if (stage.pinned) stage.pinned = 3 - stage.pinned;
+    for (const task of archived.view.cells) task.model = 3 - task.model;
+    for (const file of archived.view.changes)
+      if (file.author) file.author = 3 - file.author;
+    await p.evaluate(
+      (rooms) =>
+        localStorage.setItem("agentschat.rooms.2", JSON.stringify(rooms)),
+      rooms,
+    );
+    await p.reload();
+    await afterDone.waitFor();
+    const rows = p.locator(".project-seat");
+    assert.equal(
+      await rows.first().getAttribute("data-order-item"),
+      archived.spec.members[1].route.id,
+    );
+    assert.match(await rows.first().locator(".seat-tag").innerText(), /主控/);
+    assert.equal(
+      await rows.locator("button.seat-tag,.order-grip,.seat-access").count(),
+      0,
+    );
+    assert.deepEqual(
+      await p.locator(".task-card summary .flex-text small").allTextContents(),
+      beforeLabels,
+    );
+    const afterReload = (await readRooms()).find(
+      (r) => r.id === finished.id,
+    ).job;
+    assert.deepEqual(afterReload.spec, archived.spec);
+    assert.deepEqual(afterReload.view.cells, archived.view.cells);
+    assert.deepEqual(afterReload.view.changes, archived.view.changes);
+    console.log(
+      "PASS archived lead displayed first, assignment labels, snapshot, authors and original indices preserved",
+    );
   }
   assert.deepEqual(errors, []);
 } catch (err) {

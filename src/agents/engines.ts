@@ -1,3 +1,4 @@
+import installers from "./installers.json" with { type: "json" };
 import { defaultName, familyFor, familyIds, type Family } from "./catalog.ts";
 
 export const engines = {
@@ -28,29 +29,6 @@ export const labels = { ...engines, direct: "API 直连" };
 export type Engine = keyof typeof labels;
 export const clientIds = Object.keys(engines) as Client[];
 export const engineIds = Object.keys(labels) as Engine[];
-export const commandNames: Record<Client, string> = {
-  zulu: "zulu",
-  cursor: "cursor-agent",
-  kiro: "kiro-cli",
-  perplexity: "perplexity",
-  codex: "codex",
-  antigravity: "agy",
-  zcode: "zcode",
-  workbuddy: "codebuddy",
-  dsh: "dsh",
-  claude: "claude",
-  kimi: "kimi",
-  minimax: "mcode",
-  qwen: "qwen",
-  gemini: "gemini",
-  grok: "grok",
-  trae: "traecli",
-  vibe: "vibe",
-  opencode: "opencode",
-  pi: "pi",
-  copilot: "copilot",
-  qoder: "qodercli",
-};
 export const defaultFamily: Partial<Record<Client, Family>> = {
   zulu: "ernie",
   perplexity: "perplexity",
@@ -133,8 +111,7 @@ export type Choice = { id: string; name: string };
 export type Report = {
   status: Status;
   version?: string;
-  path?: string;
-  host?: string;
+  catalog?: "account" | "client" | "config";
   hint?: string;
   models?: Choice[];
   setup?: boolean | null;
@@ -262,6 +239,10 @@ export function describeRoute(r: Route) {
         : r.provider,
   ].join(" · ");
 }
+// Use the same identity as sameConnection for directory indexes. Names are editable.
+export function connectionKey(r: Route) {
+  return JSON.stringify([r.engine, r.auth, r.model, r.base]);
+}
 export function sameConnection(a: Route, b: Route) {
   return (
     a.engine === b.engine &&
@@ -289,6 +270,7 @@ export function disabledReason(
     if (
       r.auth === "client" &&
       r.model !== "@default" &&
+      (reports[r.engine]?.catalog ?? "account") === "account" &&
       list?.length &&
       !list.some((m) => m.id === r.model)
     )
@@ -324,34 +306,7 @@ export function quickRoutes(reports: Reports): Route[] {
     .filter((engine) => installed(reports, engine))
     .map((engine) => fromClient(engine, "@default", "native-" + engine));
 }
-export function launchCommand(engine: Client, report?: Report) {
-  const quote = (name: string) => "'" + name.replace(/'/g, "''") + "'";
-  const args = [
-    "minimax",
-    "codex",
-    "antigravity",
-    "qoder",
-    "trae",
-    "grok",
-    "kimi",
-    "copilot",
-    "zcode",
-    "zulu",
-    "cursor",
-    "kiro",
-    "perplexity",
-  ].includes(engine)
-    ? " login"
-    : engine === "claude" || engine === "opencode"
-      ? " auth login"
-      : "";
-  if (!report?.path) return commandNames[engine] + args;
-  if (engine === "dsh" && report.path.endsWith("DeepSeek Harness.exe"))
-    return "& " + quote(report.path);
-  return (
-    "& " +
-    (report.host ? quote(report.host) + " " : "") +
-    quote(report.path) +
-    args
-  );
+// Installation paths and the Node executable stay in the desktop process.
+export function launchCommand(engine: Client) {
+  return installers[engine].launch;
 }

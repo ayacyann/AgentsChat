@@ -23,7 +23,7 @@ try {
   }
   $image=$null
   foreach($item in 'addition.md','scaling.md','arithmetic.test.mjs'){$files+='examples/parallel-math/'+$item}
-  foreach($name in 'project-overview','project-permissions','project-board','project-theme','project-light','project-editor','project-solo','project-native','project-members','project-channels','project-sorted','project-ordered','agent-install','agent-remove','agent-avatars','agent-empty','agent-catalog','agent-google','agent-verified','agent-workbuddy','agent-pair-google','agent-pair','gpt-reference','families','preview','portraits-large','portraits-art'){
+  foreach($name in 'project-overview','project-home','project-web','project-promoted','project-protected','project-recovery','project-live','project-heartbeat','project-room-flow','project-saved-flow','project-diagnosis','project-order','agent-agy','project-permissions','project-board','project-theme','project-light','project-editor','project-solo','project-native','project-members','project-channels','project-sorted','project-ordered','agent-install','agent-remove','agent-avatars','agent-empty','agent-catalog','agent-google','agent-verified','agent-workbuddy','agent-pair-google','agent-pair','gpt-reference','families','preview','portraits-large','portraits-art'){
     if(Test-Path -LiteralPath "release/$name.png"){$files+="$name.png"}
   }
   $files+=Get-ChildItem -LiteralPath release/THIRD_PARTY_NOTICES -File | Where-Object {$_.Name -match 'LICENSE|^provider-quota\.md$'} | ForEach-Object {'THIRD_PARTY_NOTICES/'+$_.Name}

@@ -53,7 +53,11 @@ export function Portrait({
       title={title}
     >
       <img
+        key={hasArt ? url : appIcon}
         className="face"
+        onLoad={(e) => {
+          e.currentTarget.dataset.ready = "true";
+        }}
         draggable={false}
         alt={title}
         decoding={family === "hunyuan" || !hasArt ? "sync" : "auto"}

@@ -1,9 +1,12 @@
+mod catalog;
+mod codex;
 mod config;
 pub mod discovery;
-mod grok;
+mod events;
 pub mod install;
 pub(crate) mod process;
 pub mod proxy;
+mod relay;
 mod response;
 
 use crate::{routes::Route, workbuddy::Message};
@@ -66,6 +69,7 @@ pub fn launch(
     messages: Vec<Message>,
     secret: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    live: crate::live::Live,
 ) -> Result<String, String> {
     let engine = route.engine.as_str();
     let prog = discovery::resolve(engine).ok_or("未检测到对应客户端，请安装后重新检测。")?;
@@ -74,18 +78,37 @@ pub fn launch(
     let task = root.join("task");
     let mut cmd = discovery::command(engine, &prog, &task);
     let prompt = format!("{TEXT}\n{}", json!(messages));
-    let guard = if engine == "grok" && !route.native() {
-        Some(grok::Bridge::start(&route, &prompt, &secret)?)
+    let guard = if matches!(engine, "grok" | "dsh" | "kimi") && !route.native() {
+        Some(relay::Bridge::start(
+            &route,
+            &prompt,
+            &secret,
+            live.clone(),
+        )?)
     } else {
         None
     };
     let selected = if let Some(bridge) = guard.as_ref() {
         let mut local = route.clone();
         local.base = bridge.base.clone();
+        if engine == "dsh" {
+            config::dsh_patch(&local, root)?;
+        }
         config::prepare(&local, &mut cmd, root, bridge.key())?
     } else {
         config::prepare(&route, &mut cmd, root, &secret)?
     };
+    if engine == "codex" {
+        if let Some(result) = codex::try_stream(&mut cmd, &route, &task, &prompt, &stop, &live) {
+            return result;
+        }
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("已取消".into());
+        }
+        live.note("当前 Codex 使用命令行消息模式");
+        cmd = discovery::command(engine, &prog, &task);
+        config::prepare(&route, &mut cmd, root, &secret)?;
+    }
     let mut input = Some(prompt.as_str());
     let stream;
     let answer_file = root.join("answer.txt");
@@ -104,6 +127,7 @@ pub fn launch(
             }
             cmd.args([
                 "exec",
+                "--json",
                 "--skip-git-repo-check",
                 "--ephemeral",
                 "--sandbox",
@@ -137,7 +161,7 @@ pub fn launch(
                 "stream-json",
                 "--disable-slash-commands",
                 "--print-timeout",
-                "150s",
+                "0s",
             ]);
             if route.native() {
                 cmd.args(["--settings", config::AGY_PERMISSIONS]);
@@ -164,7 +188,9 @@ pub fn launch(
             cmd.args([
                 "--print",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--include-partial-messages",
+                "--verbose",
                 "--tools",
                 "",
                 "--strict-mcp-config",
@@ -177,7 +203,9 @@ pub fn launch(
             model_arg(&mut cmd, &selected);
         }
         "dsh" => {
-            config::dsh_patch(&route, root)?;
+            if route.native() {
+                config::dsh_patch(&route, root)?;
+            }
             cmd.args(["headless", "--patch"])
                 .arg(root.join("route.json"))
                 .args([
@@ -185,6 +213,7 @@ pub fn launch(
                     "read-only",
                     "--approval-policy",
                     "never",
+                    "--json",
                     "-",
                 ]);
         }
@@ -200,7 +229,9 @@ pub fn launch(
                     "",
                     "--strict-mcp-config",
                     "--output-format",
-                    "json",
+                    "stream-json",
+                    "--include-partial-messages",
+                    "--verbose",
                 ]);
             model_arg(&mut cmd, &selected);
         }
@@ -213,6 +244,8 @@ pub fn launch(
                 "exec",
                 "--input",
                 "-",
+                "--output-format",
+                "stream-json",
                 "--max-steps",
                 "1",
                 "--permission",
@@ -226,7 +259,7 @@ pub fn launch(
         }
         "qwen" | "gemini" => {
             if engine == "qwen" {
-                cmd.arg("--safe-mode");
+                cmd.args(["--safe-mode", "--include-partial-messages"]);
                 if !route.native() {
                     cmd.args(["--auth-type", "openai", "--openai-base-url", &route.base]);
                 }
@@ -237,7 +270,7 @@ pub fn launch(
                 "--approval-mode",
                 "plan",
                 "--output-format",
-                "json",
+                "stream-json",
                 "-p",
                 TEXT,
             ]);
@@ -296,6 +329,8 @@ pub fn launch(
         "pi" => {
             cmd.args([
                 "-p",
+                "--mode",
+                "json",
                 "--no-session",
                 "--no-tools",
                 "--no-extensions",
@@ -355,7 +390,14 @@ pub fn launch(
         "cursor" => {
             cmd.env("NO_OPEN_BROWSER", "1")
                 .env("CURSOR_INVOKED_AS", "cursor-agent")
-                .args(["--print", "--mode", "ask", "--output-format", "json"]);
+                .args([
+                    "--print",
+                    "--mode",
+                    "ask",
+                    "--output-format",
+                    "stream-json",
+                    "--stream-partial-output",
+                ]);
             model_arg(&mut cmd, &selected);
         }
         "perplexity" => {
@@ -370,8 +412,7 @@ pub fn launch(
                 "--on-interaction",
                 "fail",
                 "--no-save-assets",
-                "--timeout",
-                "150s",
+                "--json",
                 "--output-last-message",
             ])
             .arg(&answer_file);
@@ -395,7 +436,7 @@ pub fn launch(
         }
         _ => return Err("未知客户端".into()),
     }
-    let result = process::run_cancellable(&mut cmd, root, input, 170, &stop)?;
+    let result = process::conversation(&mut cmd, root, input, engine, &live, &stop)?;
     if let Some(bridge) = guard.as_ref() {
         bridge.finish()?
     }
@@ -432,7 +473,7 @@ mod tests {
     }
     #[test]
     fn agy_catalog() {
-        let names=discovery::parse_agy("Fetching available models...\nAvailable models:\n  Gemini 4 Neon (High)\n  * Gemini 4 Helium (High) (current)\n");
+        let names=catalog::parse_agy("Fetching available models...\nAvailable models:\n  Gemini 4 Neon (High)\n  * Gemini 4 Helium (High) (current)\n");
         assert_eq!(names.len(), 2);
         assert_eq!(names[1].id, "Gemini 4 Helium (High)");
     }

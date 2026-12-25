@@ -286,68 +286,82 @@ pub fn lock_root(p: &Path) -> Res<Vec<File>> {
     }
     Ok(locks)
 }
-pub fn sensitive(body: &str) -> bool {
-    body.contains('\0')
-        || body.lines().any(|s| {
-            let low = s.to_lowercase();
-            if low.contains("-----begin ") && low.contains("private key-----") {
-                return true;
+fn sensitive_line(s: &str) -> Option<&'static str> {
+    if s.contains('\0') {
+        return Some("检测到空字节，可能是二进制内容或非 UTF-8 编码");
+    }
+    let low = s.to_lowercase();
+    if low.contains("-----begin ") && low.contains("private key-----") {
+        return Some("检测到私钥标记");
+    }
+    if [
+        "sk-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "akia",
+        "xoxb-",
+        "bearer ",
+    ]
+    .iter()
+    .any(|p| {
+        low.match_indices(p).any(|(start, prefix)| {
+            // An ordinary identifier like task-runner-... isn't a token.
+            if low[..start].ends_with(|ch: char| ch.is_ascii_alphanumeric()) {
+                return false;
             }
-            if [
-                "sk-",
-                "github_pat_",
-                "ghp_",
-                "gho_",
-                "akia",
-                "xoxb-",
-                "bearer ",
-            ]
-            .iter()
-            .any(|p| {
-                low.match_indices(p).any(|(start, prefix)| {
-                    // An ordinary identifier like task-runner-... isn't a token.
-                    if low[..start].ends_with(|ch: char| ch.is_ascii_alphanumeric()) {
-                        return false;
-                    }
-                    let v = &low[start + prefix.len()..];
-                    v.chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || "-._".contains(*c))
-                        .count()
-                        >= 18
-                })
-            }) {
-                return true;
-            }
-            [
-                "api_key",
-                "api-key",
-                "apikey",
-                "password",
-                "private_key",
-                "access_token",
-                "secret_key",
-                "client_secret",
-                "token",
-            ]
-            .iter()
-            .any(|k| {
-                low.match_indices(k).any(|(start, key)| {
-                    let v = &low[start + key.len()..];
-                    let v = v.trim_start_matches([' ', '\'', '"']);
-                    if !v.starts_with([':', '=']) {
-                        return false;
-                    }
-                    let v = v[1..].trim_start_matches([' ', '\'', '"']);
-                    !["process.env", "std::env", "self."]
-                        .iter()
-                        .any(|prefix| v.starts_with(prefix))
-                        && v.chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || "-._+/=".contains(*c))
-                            .count()
-                            >= 12
-                })
-            })
+            let v = &low[start + prefix.len()..];
+            v.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || "-._".contains(*c))
+                .take(18)
+                .count()
+                == 18
         })
+    }) {
+        return Some("检测到疑似密钥或访问令牌");
+    }
+    // These are fixed labels. Do not copy arbitrary keys or values into errors.
+    [
+        ("api_key", "api_key 字段疑似包含密钥"),
+        ("api-key", "api-key 字段疑似包含密钥"),
+        ("apikey", "apikey 字段疑似包含密钥"),
+        ("password", "password 字段疑似包含密码"),
+        ("private_key", "private_key 字段疑似包含私钥"),
+        ("access_token", "access_token 字段疑似包含令牌"),
+        ("secret_key", "secret_key 字段疑似包含密钥"),
+        ("client_secret", "client_secret 字段疑似包含凭据"),
+        ("token", "token 字段疑似包含令牌"),
+    ]
+    .into_iter()
+    .find_map(|(key, reason)| {
+        low.match_indices(key)
+            .any(|(start, key)| {
+                let v = &low[start + key.len()..];
+                let trim = [' ', '\t', '\'', '"'];
+                let v = v.trim_start_matches(trim);
+                if !v.starts_with([':', '=']) {
+                    return false;
+                }
+                let v = v[1..].trim_start_matches(trim);
+                !["process.env", "std::env", "self."]
+                    .iter()
+                    .any(|prefix| v.starts_with(prefix))
+                    && v.chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || "-._+/=".contains(*c))
+                        .take(12)
+                        .count()
+                        == 12
+            })
+            .then_some(reason)
+    })
+}
+fn first_blocked_line(body: &str) -> Option<(usize, &'static str)> {
+    body.lines()
+        .enumerate()
+        .find_map(|(i, s)| sensitive_line(s).map(|reason| (i + 1, reason)))
+}
+pub fn sensitive(body: &str) -> bool {
+    first_blocked_line(body).is_some()
 }
 pub fn redact(s: &str, limit: usize) -> String {
     let mut out = String::new();
@@ -486,15 +500,15 @@ pub fn check_path(root: &Path, rel: &str) -> Res<PathBuf> {
     }
     Ok(joined)
 }
-pub(crate) fn original(root: &Path, rel: &str) -> Res<Option<Vec<u8>>> {
+pub(crate) fn original(root: &Path, rel: &str) -> Result<Option<Vec<u8>>, ActionError> {
     let path = check_path(root, rel)?;
     let f = match File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(format!("无法读取 · {rel}")),
+        Err(_) => return Err(format!("无法读取 · {rel}").into()),
     };
     if hardlink(&f)? {
-        return Err(format!("跳过硬链接 · {rel}"));
+        return Err(format!("跳过硬链接 · {rel}").into());
     }
     if rel.to_lowercase().ends_with(".pptx") {
         return Err("对于现有 PPT 请指定新的输出文件名".into());
@@ -504,11 +518,22 @@ pub(crate) fn original(root: &Path, rel: &str) -> Res<Option<Vec<u8>>> {
         .read_to_end(&mut bytes)
         .map_err(|_| "读取失败")?;
     if bytes.len() > MAX_FILE {
-        return Err(format!("单文件超过 512 KiB · {rel}"));
+        return Err(format!("单文件超过 512 KiB · {rel}").into());
     }
-    let body = std::str::from_utf8(&bytes).map_err(|_| format!("仅支持 UTF-8 文本 · {rel}"))?;
-    if sensitive(body) {
-        return Err(format!("内容可能含有密钥或二进制数据，未发送 · {rel}"));
+    let blocked = |line, reason| ActionError::Blocked {
+        path: rel.to_owned(),
+        line,
+        reason,
+    };
+    let body = std::str::from_utf8(&bytes).map_err(|e| {
+        let line = 1 + bytes[..e.valid_up_to()]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        blocked(line, "无法按 UTF-8 读取，可能是其他编码或二进制文件")
+    })?;
+    if let Some((line, reason)) = first_blocked_line(body) {
+        return Err(blocked(line, reason));
     }
     Ok(Some(bytes))
 }
@@ -547,7 +572,7 @@ impl Workspace {
             changes: Default::default(),
         }
     }
-    pub fn freeze(&mut self, tasks: &[Task]) -> Res<()> {
+    pub fn freeze(&mut self, tasks: &[Task]) -> Result<(), ActionError> {
         let mut base = HashMap::new();
         let mut size = 0;
         for task in tasks {
@@ -557,7 +582,7 @@ impl Workspace {
                 }
                 let src = original(&self.root, path)?;
                 if src.is_some() != self.index.files.contains_key(&path.to_lowercase()) {
-                    return Err(format!("目录已变化或文件不在允许范围，请重新规划 · {path}"));
+                    return Err(format!("目录已变化或文件不在允许范围，请重新规划 · {path}").into());
                 }
                 size += src.as_ref().map_or(0, Vec::len);
                 if size > 16 * 1024 * 1024 {
@@ -639,7 +664,7 @@ impl Workspace {
     }
 
     fn unchanged(&self, rel: &str) -> Res<()> {
-        if original(&self.root, rel)? != self.base[rel] {
+        if original(&self.root, rel).map_err(ActionError::into_message)? != self.base[rel] {
             return Err(format!(
                 "文件已有外部改动，已阻止覆盖。请保留新内容并重新规划 · {rel}"
             ));

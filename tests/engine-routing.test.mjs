@@ -18,7 +18,7 @@ import {
 import {
   fresh,
   restoreThread,
-  retainSavedMagpie,
+  retainSavedSelections,
   webOptions,
 } from "../src/agents/sessions.ts";
 import { projectRoutes } from "../src/agents/projects/schema.ts";
@@ -157,11 +157,11 @@ test("upgrade removes unused examples, preserves old replies and never guesses a
     primary: direct[0],
   });
   assert.deepEqual(
-    retainSavedMagpie([], [], () => false),
+    retainSavedSelections([], [], () => false),
     [],
   );
   assert.deepEqual(
-    retainSavedMagpie(
+    retainSavedSelections(
       [proxy],
       [...direct, ...direct],
       (r) => r.id === "magpie-1",
@@ -220,8 +220,36 @@ test("configuration evidence is distinct from successful authentication", () => 
   assert.equal(accountLabel({ status: "detected" }), "状态待确认");
   assert.equal(accountLabel({ status: "login", setup: true }), "需登录");
   assert.equal(accountLabel({ status: "authorized" }), "已登录");
-  assert.equal(
-    launchCommand("claude", { path: "C:/local/it's here/claude.exe" }),
-    "& 'C:/local/it''s here/claude.exe' auth login",
+  assert.equal(launchCommand("claude"), "claude auth login");
+  assert.equal(launchCommand("antigravity"), "agy login");
+  assert.equal(launchCommand("codex"), "codex login");
+  for (const id of clientIds) {
+    const command = launchCommand(id, {
+      path: "C:/private/path/to/client.exe",
+      host: "node.exe",
+    });
+    assert.match(command, /^[a-z0-9-]+(?: [a-z0-9-]+)*$/, id);
+  }
+});
+
+test("native discovery and saved selection are separate, client lists are hints", () => {
+  const sol = projectRoutes(quickRoutes(reports), reports).find(
+    (r) => r.model === "sol",
   );
+  assert(sol && sol.id.startsWith("catalog-codex-"));
+  assert.deepEqual(
+    retainSavedSelections([], [sol, sol], () => false),
+    [sol],
+  );
+  assert.deepEqual(
+    retainSavedSelections([], [sol], () => true),
+    [],
+  );
+  for (const catalog of ["client", "config"]) {
+    const other = fromClient("codex", "unlisted", "manual");
+    assert.equal(
+      disabledReason(other, { codex: { ...reports.codex, catalog } }, gateway),
+      "",
+    );
+  }
 });

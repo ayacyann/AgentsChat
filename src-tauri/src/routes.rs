@@ -188,12 +188,17 @@ async fn models_at(address: &str) -> Result<Vec<String>, String> {
     named_models(&data)
 }
 #[tauri::command]
-pub async fn route_chat(route: Route, messages: Vec<Message>) -> Result<String, String> {
+pub async fn route_chat(
+    route: Route,
+    messages: Vec<Message>,
+    request_id: Option<String>,
+) -> Result<String, String> {
     let _guard = crate::collaboration::limits::chat(
         &crate::collaboration::limits::account(&route),
         &route.model,
     )?;
-    infer(route, messages, Default::default()).await
+    let chat = crate::live::Chat::register(request_id)?;
+    infer(route, messages, chat.stop.clone(), chat.live.clone()).await
 }
 
 // Every project inference already holds a scheduler lease. Interactive chat
@@ -202,8 +207,55 @@ pub(crate) async fn infer(
     route: Route,
     messages: Vec<Message>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    live: crate::live::Live,
 ) -> Result<String, String> {
-    check(&messages)?;
+    let pending = async {
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            live.probe();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let key = tokio::select! {
+        _ = pending => return Err("已停止请求".into()),
+        key = prepare(&route, &messages, &stop) => key?,
+    };
+    let answer = if route.engine == "direct" {
+        let request = crate::generation::generate(&route, &messages, &key, &live);
+        tokio::pin!(request);
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("已停止请求".into());
+            }
+            live.probe();
+            tokio::select! {
+                result = &mut request => break result?,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => (),
+            }
+        }
+    } else {
+        // Wait for the managed process tree to be reaped before dropping its lease.
+        tauri::async_runtime::spawn_blocking(move || {
+            agents::launch(route, messages, key, stop, live)
+        })
+        .await
+        .map_err(|_| "执行 Agent 异常退出")??
+    };
+    let visible = crate::live::public_text(&answer);
+    if visible.trim().is_empty() {
+        return Err("未返回公开答复".into());
+    }
+    Ok(visible)
+}
+
+async fn prepare(
+    route: &Route,
+    messages: &[Message],
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    check(messages)?;
     route.verify()?;
     if route.magpie() {
         let mut current = agents::proxy::inspect_magpie().await?;
@@ -255,40 +307,7 @@ pub(crate) async fn infer(
             .get_password()
             .map_err(|_| "凭据不可用，请重新配置")?
     };
-    if route.engine == "direct" {
-        let mut req = client(120)?.post(format!("{}/chat/completions", route.base));
-        if !key.is_empty() {
-            req = req.bearer_auth(key);
-        }
-        let response = req
-            .json(&json!({"model":route.model,"messages":messages,"stream":false}))
-            .send()
-            .await
-            .map_err(|_| "无法连接供应商，请检查基址和网络")?;
-        if !response.status().is_success() {
-            return Err(format!("供应商 HTTP {}", response.status()));
-        }
-        let value: Value = response.json().await.map_err(|_| "供应商返回的不是 JSON")?;
-        if value["model"] != route.model
-            && !(route.magpie()
-                && route
-                    .model
-                    .split_once('/')
-                    .is_some_and(|(_, id)| value["model"] == id))
-        {
-            return Err("直连响应模型不匹配".into());
-        }
-        if value["choices"][0]["finish_reason"] == "length" {
-            return Err("回复被截断".into());
-        }
-        return value["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or("直连未返回文本".into());
-    }
-    tauri::async_runtime::spawn_blocking(move || agents::launch(route, messages, key, stop))
-        .await
-        .map_err(|_| "执行 Agent 异常退出")?
+    Ok(key)
 }
 
 #[cfg(test)]

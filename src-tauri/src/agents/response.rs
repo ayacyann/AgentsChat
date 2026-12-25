@@ -103,6 +103,15 @@ fn records(raw: &str) -> Vec<Value> {
             .collect()
     }
 }
+pub(super) fn valid_result(value: &Value) -> bool {
+    value["is_error"] != true
+        && value["subtype"].as_str().is_none_or(|s| s == "success")
+        && !matches!(
+            value["stop_reason"].as_str(),
+            Some("max_tokens" | "model_context_window_exceeded" | "refusal" | "length")
+        )
+}
+
 pub fn parse(engine: &str, out: &str, native: bool) -> Result<String, String> {
     let invalid = || "客户端未返回完整的最终答复，已停止本轮协作。".to_owned();
     let text = match engine {
@@ -113,11 +122,56 @@ pub fn parse(engine: &str, out: &str, native: bool) -> Result<String, String> {
                 .rev()
                 .find(|v| v["type"] == "result" || v["result"].is_string())
                 .ok_or_else(invalid)?;
-            if last["is_error"] == true || last["subtype"].as_str().is_some_and(|s| s != "success")
-            {
+            if !valid_result(last) {
                 return Err(failure(&last.to_string(), native));
             }
             last["result"].as_str().ok_or_else(invalid)?.to_string()
+        }
+        "dsh" => {
+            let list = records(out);
+            let last = list
+                .iter()
+                .rev()
+                .find(|v| v["type"] == "final")
+                .ok_or_else(invalid)?;
+            if last["reason"]["kind"] != "completed" {
+                return Err(failure(out, native));
+            }
+            last["text"].as_str().ok_or_else(invalid)?.to_owned()
+        }
+        "gemini" if out.lines().count() > 1 && serde_json::from_str::<Value>(out).is_err() => {
+            let list = records(out);
+            if !list
+                .last()
+                .is_some_and(|r| r["type"] == "result" && r["status"] == "success")
+                || list
+                    .iter()
+                    .any(|r| r["type"] == "error" && r["severity"] != "warning")
+            {
+                return Err(failure(out, native));
+            }
+            list.iter()
+                .filter(|v| v["type"] == "message" && v["role"] == "assistant")
+                .filter_map(|v| v["content"].as_str())
+                .collect::<String>()
+        }
+        "pi" => {
+            let list = records(out);
+            let message = &list
+                .iter()
+                .rev()
+                .find(|v| v["type"] == "message_end" && v["message"]["role"] == "assistant")
+                .ok_or_else(invalid)?["message"];
+            if message["stopReason"] != "stop" || list.iter().any(|e| e["aborted"] == true) {
+                return Err(failure(out, native));
+            }
+            message["content"]
+                .as_array()
+                .ok_or_else(invalid)?
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str())
+                .collect::<String>()
         }
         "zcode" | "gemini" => {
             let value: Value = serde_json::from_str(out).map_err(|_| invalid())?;
@@ -195,8 +249,9 @@ pub fn parse(engine: &str, out: &str, native: bool) -> Result<String, String> {
             }
             answer.to_owned()
         }
-        "pi" | "dsh" | "vibe" | "copilot" | "grok" | "codex" | "trae" | "minimax" | "kiro"
-        | "perplexity" => out.to_owned(),
+        "vibe" | "copilot" | "grok" | "codex" | "trae" | "minimax" | "kiro" | "perplexity" => {
+            out.to_owned()
+        }
         _ => return Err(invalid()),
     };
     let trimmed = text.trim();

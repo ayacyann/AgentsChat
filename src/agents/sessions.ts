@@ -6,7 +6,7 @@ import {
   type Route,
   type Gateway,
 } from "./engines.ts";
-import type { Job } from "./projects/schema.ts";
+import type { Job, Flow } from "./projects/schema.ts";
 
 // Seat identity is independent of the provider and model chosen for the task.
 export const seats = ["primary", "secondary"] as const;
@@ -22,8 +22,12 @@ export type Row = {
 };
 export type Thread = {
   projectId?: string;
+  // Project drafts keep the full template revision independently of the folder.
+  workflow?: Flow;
   job?: Job;
   seed?: string;
+  // A single chat started on a catalog row need not add it to the shared pool.
+  soloOnly?: string;
   extra?: Route[];
   id: string;
   mode: Seat | "team";
@@ -75,18 +79,23 @@ export function restoreThread(t: Thread | LegacyThread): Thread {
   };
 }
 
-// Only bring forward Magpie routes the user already pinned or assigned.
+// Keep legacy catalog selections the user pinned or assigned, even after
+// changing the catalog UI to explicit checkboxes.
 // An old catalog, a binding or an unused starter conversation is not consent.
-export function retainSavedMagpie(
+export function retainSavedSelections(
   saved: Route[],
   referenced: Route[],
   excluded: (r: Route) => boolean,
 ) {
   const list = [...saved];
   for (const r of referenced) {
-    if (!r || r.auth !== "none" || !isMagpie(r) || excluded(r)) continue;
-    if (!/^(?:magpie-[01]$|quick-|project-|linked-|dsh-flash$)/.test(r.id))
-      continue;
+    if (!r || excluded(r)) continue;
+    const nativeSelection = r.auth === "client" && r.id.startsWith("catalog-");
+    const legacyProxy =
+      r.auth === "none" &&
+      isMagpie(r) &&
+      /^(?:magpie-[01]$|quick-|project-|linked-|dsh-flash$)/.test(r.id);
+    if (!nativeSelection && !legacyProxy) continue;
     if (!list.some((item) => item.id === r.id || sameConnection(item, r)))
       list.push(r);
   }

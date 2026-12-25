@@ -11,7 +11,7 @@
 
 ## 客户端和模型
 
-0.5.2 起，WorkBuddy 的客户端列表、标题、配色选择和默认通道共用 `hunyuan.png`，模型卡片采用混元角标。已识别的具体型号保留各自的头像。未匹配到形象或图片加载失败时，头像使用应用的 `128x128.png`，有明确执行客户端时保留对应角标。上述头像不指定上游模型。旧版截图中的 [WorkBuddy 图标](https://lobehub.com/zh/icons/workbuddy)来自 Lobe Icons。
+0.5.3 使用 [Lobe Icons 的 WorkBuddy 标识](https://lobehub.com/zh/icons/workbuddy)作为客户端列表、标题和客户端配色选项的图标，资源为 `@lobehub/icons-static-svg/icons/workbuddy-color.svg`。WorkBuddy 默认模型使用 `hunyuan.png` 和混元角标，已识别的具体型号使用各自的头像，手动设置优先。未知型号、加载中和加载失败时使用应用的 `128x128.png` 作为占位。标识和头像仅用于区分来源，不会改变实际调用的模型。
 
 0.4 版在执行通道列表增加 21 个客户端标识。映射位于 `src/agents/clientIcons.ts`，所用 SVG 与模型角标来自同一套 [Lobe Icons](https://github.com/lobehub/lobe-icons)，见 [MIT 许可原文](THIRD_PARTY_NOTICES/lobe-icons-LICENSE)。客户端图标标识执行工具，模型头像标识推理目标，两者在混合通道中可能不同。图标和产品名称的商标权归相应权利人所有。
 

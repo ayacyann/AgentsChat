@@ -2,7 +2,7 @@ import type { Client } from "./engines";
 import codex from "@lobehub/icons-static-svg/icons/codex-color.svg?url";
 import antigravity from "@lobehub/icons-static-svg/icons/antigravity-color.svg?url";
 import zcode from "@lobehub/icons-static-svg/icons/zai.svg?url";
-import workbuddy from "../assets/characters/hunyuan.png?url";
+import workbuddy from "@lobehub/icons-static-svg/icons/workbuddy-color.svg?url";
 import dsh from "@lobehub/icons-static-svg/icons/deepseek-color.svg?url";
 import claude from "@lobehub/icons-static-svg/icons/claudecode-color.svg?url";
 import kimi from "@lobehub/icons-static-svg/icons/kimi-color.svg?url";

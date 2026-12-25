@@ -497,6 +497,12 @@ nav .new {
   object-fit: cover;
   border-radius: 50%;
 }
+/* Keep the app icon visible while a full-size portrait is still decoding. */
+.portrait .face:not([data-ready]) {
+  background: #fff url("../../src-tauri/agentschat-icons/128x128.png") center /
+    cover no-repeat;
+  color: transparent;
+}
 /* Hold the badge's lower left corner clear of the hand-drawn hair clip. */
 .portrait .brand-badge {
   position: absolute;
@@ -541,7 +547,6 @@ nav .new {
 .rail-title,
 .model-heading,
 .gateway-meta,
-.configured,
 .launch > div,
 .dialog-feedback {
   display: flex;
@@ -565,7 +570,6 @@ nav .new {
   font-weight: 550;
 }
 .pool-clients span,
-.configured button,
 .connection-status button,
 .recheck {
   font-size: 12px;
@@ -584,20 +588,17 @@ nav .new {
 .card .connection-status {
   margin-top: 2px;
 }
-.connection-status button,
-.configured button {
+.connection-status button {
   background: #ffffff0a;
   border: 1px solid var(--line);
   border-radius: 7px;
   padding: 4px 10px;
 }
-.connection-status button:hover,
-.configured button:hover {
+.connection-status button:hover {
   background: #bcaaff25;
 }
 .connection-status small[data-outcome="ok"],
-[data-status="authorized"],
-.model-choice[data-inpool="true"] small:last-child svg {
+[data-status="authorized"] {
   color: #77e0bc;
 }
 .connection-status small[data-outcome="fail"],
@@ -788,12 +789,6 @@ nav .new {
   border-radius: 13px;
   padding: 7px;
 }
-.shell .cli-icon[data-family="hunyuan"],
-.shell .paint-item[data-swatch="client:workbuddy"] > img {
-  padding: 0;
-  border-radius: 50%;
-  overflow: hidden;
-}
 .channel-title h2 {
   display: flex;
   align-items: center;
@@ -876,57 +871,6 @@ button:focus-visible {
 .model-heading {
   margin: 16px 0 9px;
 }
-.choice-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-.agent-settings .model-choice {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  background: #2b2c36;
-  border: 1px solid var(--line);
-  border-radius: 11px;
-  padding: 9px 11px 9px 14px;
-  cursor: pointer;
-  min-width: 0;
-}
-.model-choice[data-selected="true"],
-.model-choice:hover {
-  background: #35344a;
-  border-color: #bcaaff55;
-}
-.model-choice[data-inpool="true"] {
-  cursor: default;
-}
-.model-choice > span:nth-child(2) {
-  min-width: 0;
-  flex: 1;
-}
-.model-choice b,
-.model-choice small {
-  display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 1.55;
-}
-.model-choice b,
-.configured b {
-  font-size: 13px;
-  font-weight: 550;
-}
-.model-choice small {
-  font-size: 11px;
-}
-.model-choice input {
-  margin: 0;
-  flex: none;
-  width: 15px;
-  height: 15px;
-  accent-color: #cabfff;
-}
 .api-row {
   display: grid;
   grid-template-columns: minmax(110px, 0.62fr) minmax(0, 1fr);
@@ -965,16 +909,6 @@ button:focus-visible {
   padding-top: 14px;
   margin-top: 18px;
 }
-.configured {
-  justify-content: flex-start;
-  padding: 9px 3px;
-  border-bottom: 1px solid var(--line);
-}
-.configured > div {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
 .dialog-feedback {
   padding: 8px 23px;
   font-size: 13px;
@@ -1003,10 +937,6 @@ button:focus-visible {
   }
   .channel-detail {
     padding: 17px 18px;
-  }
-  .agent-settings .model-choice {
-    gap: 9px;
-    padding: 8px;
   }
   .dialog .gallery {
     grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -1076,28 +1006,8 @@ button:focus-visible {
 .bound-route b {
   margin: 0 6px 0 0;
 }
-.agent-settings .model-choice[data-linked="true"] {
-  border-color: #74e0c44d;
-  background: #233635;
-}
 @media (max-width: 920px) {
   .audit-actions {
     gap: 7px;
   }
-}
-.configured .test-report {
-  white-space: normal;
-  overflow-wrap: anywhere;
-  margin-top: 4px;
-}
-.configured .test-report[data-outcome="ok"] {
-  color: #82e3c5;
-}
-.configured .test-report[data-outcome="fail"] {
-  color: #ffb688;
-}
-.configured .test-channel {
-  border: 1px solid var(--line);
-  color: #cfdaff;
-  background: transparent;
 }

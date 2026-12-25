@@ -110,6 +110,9 @@ try {
       return records.map((r) => r.family);
     }
     await check(".intro");
+    await page.setViewportSize({ width, height: 900 });
+    await check(".intro");
+    await page.setViewportSize({ width, height: 760 });
     if (width < 1080) await page.getByLabel("切换模型池").click();
     await check(".card");
     if (width < 1080) await page.locator("aside .close").click();
@@ -172,7 +175,7 @@ try {
     assert.deepEqual(await check(".gallery"), familyIds);
     assert.deepEqual(
       [...sizes].sort((a, b) => a - b),
-      [20, 28, 36, 46, 50, 64, 76],
+      [20, 28, 36, 46, 48, 50, 64, 76],
     );
     console.log(
       "PASS",

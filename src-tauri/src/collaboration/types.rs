@@ -2,6 +2,41 @@ use crate::routes::Route;
 use serde::{Deserialize, Serialize};
 
 pub type Res<T> = Result<T, String>;
+
+// Keep ordinary command errors as strings. For a blocked file the UI needs a
+// path and a location to find the affected tasks, never any part of the line.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum ActionError {
+    Message(String),
+    Blocked {
+        #[serde(rename = "blockedFile")]
+        path: String,
+        line: usize,
+        reason: &'static str,
+    },
+}
+impl From<String> for ActionError {
+    fn from(value: String) -> Self {
+        Self::Message(value)
+    }
+}
+impl From<&str> for ActionError {
+    fn from(value: &str) -> Self {
+        Self::Message(value.into())
+    }
+}
+impl ActionError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Message(s) => s,
+            Self::Blocked { path, line, reason } => {
+                format!("{path} 第 {line} 行 · {reason}，已停止读取")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
@@ -75,6 +110,8 @@ pub struct Spec {
     pub test: String,
     #[serde(default)]
     pub repair: bool,
+    #[serde(default)]
+    pub report_on_failure: bool,
 }
 impl Spec {
     pub fn member(&self, id: usize) -> Res<&Member> {
@@ -110,6 +147,9 @@ impl Spec {
         {
             return Err("请检查模型池、阶段数、权限和并发上限".into());
         }
+        if self.main != 1 {
+            return Err("主控必须是项目模型池的第一位，请重新选择主控".into());
+        }
         self.member(self.main)?;
         let mut members = std::collections::HashSet::new();
         for m in &self.members {
@@ -124,6 +164,18 @@ impl Spec {
             {
                 return Err("模型池包含无效或重复通道".into());
             }
+        }
+        // Only a diagnostic workflow may continue past failed test evidence.
+        // A caller must never be able to use this flag to reach a write or apply step.
+        if self.report_on_failure
+            && (!self.stages.last().is_some_and(|s| s.kind == Kind::Summary)
+                || self.stages.iter().filter(|s| s.kind == Kind::Test).count() != 1
+                || self
+                    .stages
+                    .iter()
+                    .any(|s| !matches!(s.kind, Kind::Analysis | Kind::Test | Kind::Summary)))
+        {
+            return Err("失败后汇总只适用于一次测试、只读分析并由主控总结的工作流".into());
         }
         for r in &mut self.rules {
             r.path = super::workspace::relative(r.path.trim_end_matches(['/', '\\']))?;
@@ -288,6 +340,9 @@ impl View {
         }
     }
     pub fn terminal(&self) -> bool {
-        matches!(self.status.as_str(), "failed" | "cancelled" | "done")
+        matches!(
+            self.status.as_str(),
+            "failed" | "cancelled" | "done" | "saved"
+        )
     }
 }

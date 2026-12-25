@@ -4,10 +4,21 @@ use std::time::Duration;
 
 pub const MODELS: [&str; 2] = ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.3-flash"];
 
-pub fn client(seconds: u64) -> Result<reqwest::Client, String> {
+pub fn generation_client() -> Result<reqwest::Client, String> {
+    client_builder()
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .map_err(|_| "无法初始化模型连接".into())
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+}
+
+pub fn client(seconds: u64) -> Result<reqwest::Client, String> {
+    client_builder()
         .timeout(Duration::from_secs(seconds))
         .build()
         .map_err(|_| "无法初始化本机连接".into())
@@ -80,7 +91,7 @@ async fn workbuddy_chat(model: String, messages: Vec<Message>) -> Result<Value, 
         return Err("模型不在 WorkBuddy 目录中".into());
     }
     let data = read(
-        client(120)?
+        generation_client()?
             .post(format!("{base}/chat/completions"))
             .json(&json!({"model":model,"messages":messages,"stream":false}))
             .send()
@@ -104,7 +115,12 @@ pub fn run() {
             crate::collaboration::choose_project,
             crate::collaboration::project_info,
             crate::collaboration::flow_plan,
+            crate::collaboration::flow_restore_plan,
             crate::collaboration::flow_status,
+            crate::collaboration::flow_live,
+            crate::live::monitor_config,
+            crate::live::route_live,
+            crate::live::route_cancel,
             crate::collaboration::flow_action,
             crate::collaboration::flow_diff,
             workbuddy_models,
@@ -112,6 +128,7 @@ pub fn run() {
             crate::routes::route_secret,
             crate::agents::available_agents,
             crate::agents::install::agent_install_docs,
+            crate::agents::install::open_agent_console,
             crate::agents::install::install_agent,
             crate::agents::install::cancel_agent_install,
             crate::agents::inspect_agent,

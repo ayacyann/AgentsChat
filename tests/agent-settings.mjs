@@ -1,3 +1,4 @@
+import { checkBreaks } from "./composer-keys.mjs";
 import { preview } from "vite";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
@@ -193,15 +194,21 @@ try {
     assert.deepEqual(overflow, []);
     if (process.argv.includes("--preview"))
       await panel.screenshot({ path: ".dev/agent-lab/ui" + width + ".png" });
-    await panel.locator(".new").click();
+    const selected = panel.locator(".model-choice[data-inpool=true]");
+    assert.equal(await selected.count(), 3);
+    assert.equal(await selected.first().getAttribute("data-default"), "true");
     assert.equal(
-      await panel.locator(".channel-detail > .configured").count(),
-      3,
+      await panel.getByText("加入模型池", { exact: true }).count(),
+      0,
+    );
+    assert.equal(
+      await panel.getByText("已在模型池", { exact: false }).count(),
+      0,
     );
     await engine.selectOption("antigravity");
     assert.equal(
       await panel
-        .locator(".channel-detail > .configured button:text-is('单聊')")
+        .locator(".model-choice[data-inpool=true] .chat-channel")
         .isDisabled(),
       true,
     );
@@ -230,7 +237,10 @@ try {
       1,
     );
     assert.equal(await byName("用代理单聊").count(), 0);
-    assert.equal(await byName("选中代理模型").isEnabled(), true);
+    assert.equal(
+      await panel.locator(".model-choice[data-linked=true] input").isEnabled(),
+      true,
+    );
     await inspect("changed");
     assert.match(await panel.locator(".bound-route").innerText(), /不一致/);
     assert.equal(await byName("用代理单聊").count(), 0);
@@ -245,10 +255,9 @@ try {
     assert.equal(await page.evaluate(() => window.requests.length), 0);
     await byName("Magpie").click();
     await panel.getByLabel("选择 gemini-2/gemini-4-hydrogen").check();
-    await panel.locator(".new").click();
     assert.equal(
       await panel
-        .locator(".channel-detail > .configured button:text-is('单聊'):enabled")
+        .locator(".model-choice[data-inpool=true] .chat-channel:enabled")
         .count(),
       1,
     );
@@ -281,15 +290,12 @@ try {
     );
     await page.evaluate(() => (window.keyPresent = false));
     await inspect("online");
-    assert.match(
-      await panel.locator(".channel-detail > .configured").last().innerText(),
-      /系统凭据缺失/,
-    );
+    assert.match(await selected.last().innerText(), /系统凭据缺失/);
     await page.evaluate(() => (window.keyPresent = true));
     await inspect("online");
     assert.equal(
       await panel
-        .locator(".channel-detail > .configured button:text-is('单聊')")
+        .locator(".model-choice[data-inpool=true] .chat-channel")
         .last()
         .isEnabled(),
       true,
@@ -306,8 +312,12 @@ try {
       .waitFor();
     assert.equal(await page.locator("article").count(), 0);
     if (width < 1080) await page.locator("aside .close").click();
-    await page.locator("textarea").fill("检查同一客户端两个不同模型的协作");
-    await page.getByLabel("发送", { exact: true }).click();
+    const teamBox = page.getByLabel("输入消息");
+    await checkBreaks(teamBox);
+    await teamBox.fill("检查同一客户端两个不同模型的协作");
+    await teamBox.evaluate((el) => el.setSelectionRange(7, 7));
+    await teamBox.press("Shift+Enter");
+    await teamBox.press("Enter");
     await page
       .locator("article em")
       .getByText("定稿", { exact: true })
@@ -318,6 +328,10 @@ try {
       ["gpt-6.3-astra", "gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.3-astra"],
     );
     assert.equal(records[0].messages.length, 1);
+    assert.equal(
+      records[1].messages[1].content,
+      "检查同一客户端\n两个不同模型的协作",
+    );
     assert(!records[1].messages.some((m) => m.content.includes("连通性检查")));
     await page.reload();
     await page.locator("article").last().waitFor();
@@ -325,7 +339,7 @@ try {
     await open.click();
     await engine.selectOption("antigravity");
     await panel
-      .locator(".channel-detail > .configured button:text-is('单聊'):enabled")
+      .locator(".model-choice[data-inpool=true] .chat-channel:enabled")
       .first()
       .click();
     assert.equal(await page.getByRole("dialog").count(), 0);
@@ -340,9 +354,7 @@ try {
     await engine.selectOption("antigravity");
     await inspect("switched");
     assert.equal(await byName("用代理单聊").count(), 0);
-    await byName("选中代理模型").click();
-    assert.equal(await byName("用代理单聊").count(), 0);
-    await panel.locator(".new").click();
+    await panel.locator(".model-choice[data-linked=true] input").check();
     await byName("用代理单聊").click();
     await page.locator("textarea").fill("代理绑定变更");
     await page.getByLabel("发送", { exact: true }).click();
@@ -372,7 +384,10 @@ try {
     if (width < 1080) await page.locator("aside .close").click();
     await open.click();
     await engine.selectOption("antigravity");
-    await panel.locator(".test-channel:enabled").first().click();
+    await panel
+      .locator(".model-choice[data-inpool=true] .test-channel:enabled")
+      .first()
+      .click();
     await panel.locator(".test-report[data-outcome=ok]").waitFor();
     assert.match(
       await panel.locator(".audit-actions").innerText(),
@@ -381,13 +396,16 @@ try {
     assert.equal(await page.locator("article").count(), 1);
     assert.equal(await page.evaluate(() => window.requests.length), 3);
     await inspect("offline");
-    assert.equal(await panel.locator(".test-report").count(), 0);
+    assert.equal(
+      await panel.locator(".test-report[data-outcome=ok]").count(),
+      0,
+    );
     assert.equal(await panel.locator(".test-channel:enabled").count(), 0);
     assert.deepEqual(errors, []);
     console.log(
       "PASS",
       width,
-      "discovery, recheck, protocols, names, credential separation, batch add, collaboration, reload, login isolation",
+      "discovery, recheck, protocols, names, credential separation, immediate selection, collaboration, reload, login isolation",
     );
     await page.close();
   }

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
@@ -39,7 +39,12 @@ import {
   FolderOpen,
 } from "@phosphor-icons/react";
 import { FolderList, FolderPicker } from "./projects/Folders";
-import { Workspace, FlowIcon } from "./projects/Workspace";
+import { Workspace } from "./projects/Workspace";
+import {
+  WorkflowChoices,
+  SortWorkflows,
+  WorkflowOrder,
+} from "./projects/Workflows";
 import {
   ThemePicker,
   ModeSwitch,
@@ -57,8 +62,16 @@ import {
   withoutMember,
   readStorage,
   presets,
+  workflowCatalog,
+  workflowOrderKey,
+  projectDefault,
+  restoreWorkflow,
+  restoreProject,
+  workflowForRoom,
   ended,
 } from "./projects/schema";
+import { composerKey } from "./composer";
+import { interrupt, updateView } from "./projects/recovery";
 import "./projects/project.css";
 import "./projects/order.css";
 
@@ -66,7 +79,7 @@ import {
   seats,
   fresh,
   restoreThread,
-  retainSavedMagpie,
+  retainSavedSelections,
   webOptions,
   type Seat,
   type Row,
@@ -92,14 +105,21 @@ import {
   routeStorage,
 } from "./pool";
 import "./provider.css";
+import {
+  MonitorButton,
+  MonitorProvider,
+  MonitorSettings,
+  ChatMonitor,
+} from "./Monitor";
 
 const native = isTauri();
-async function api(path: string, input?: unknown) {
+async function api(path: string, input?: unknown, signal?: AbortSignal) {
   const r = await fetch(
     "/api/" + path,
     input
       ? {
           method: "POST",
+          signal,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(input),
         }
@@ -112,16 +132,35 @@ async function api(path: string, input?: unknown) {
   return data;
 }
 const storage = "agentschat.rooms.2";
-function initial(): Thread[] {
+const activeRoomKey = "agentschat.active-room.1";
+function initial(projects: Project[], templates: Flow[]): Thread[] {
   try {
     const data = JSON.parse(localStorage.getItem(storage) || "[]");
-    if (Array.isArray(data) && data.length) return data.map(restoreThread);
+    if (Array.isArray(data) && data.length) {
+      const flows = workflowCatalog(templates);
+      return data.map(restoreThread).map((t) => {
+        const project =
+          t.projectId && projects.find((p) => p.id === t.projectId);
+        return project
+          ? { ...t, workflow: restoreWorkflow(project, flows, t) }
+          : t;
+      });
+    }
   } catch {}
   return [fresh()];
 }
 function App() {
-  const [threads, setThreads] = useState(initial);
-  const [active, select] = useState(threads[0].id);
+  const [projects, setProjects] = useState<Project[]>(() =>
+    readStorage<Project[]>("agentschat.projects.1", []).map(restoreProject),
+  );
+  const [templates, setTemplates] = useState<Flow[]>(() =>
+    readStorage("agentschat.workflows.1", []),
+  );
+  const [threads, setThreads] = useState(() => initial(projects, templates));
+  const [active, select] = useState(() => {
+    const last = readStorage<string>(activeRoomKey, "");
+    return threads.some((t) => t.id === last) ? last : threads[0].id;
+  });
   const thread = threads.find((t) => t.id === active) ?? threads[0];
   const { mode, lead, rows, extra = [] } = thread;
   const [prefs, save] = useState<Preferences>(() =>
@@ -131,21 +170,20 @@ function App() {
   const title = (r: Route) =>
     withPref(r).displayName?.trim() || defaultTitle(r);
 
-  const [projects, setProjects] = useState<Project[]>(() =>
-    readStorage("agentschat.projects.1", []),
-  );
   const [excluded, setExcluded] = useState(exclusions);
   const [custom, setCustom] = useState<Route[]>(() => {
     const stored = readStorage<Route[]>(routeStorage, []);
     if (!native) return [];
     const pins = readStorage<Route[]>(pinStorage, []);
-    return retainSavedMagpie(
+    return retainSavedSelections(
       stored,
       [
         ...(Array.isArray(pins) ? pins : []),
         ...projects.flatMap((p) => p.config.members.map((m) => m.route)),
         ...threads
-          .filter((t) => !t.job && !t.rows.length && !t.projectId)
+          .filter(
+            (t) => !t.job && !t.rows.length && !t.projectId && !t.soloOnly,
+          )
           .flatMap((t) => [...Object.values(t.slots), ...(t.extra || [])]),
       ],
       (r) => excluded.includes(discoveryKey(r)),
@@ -158,17 +196,30 @@ function App() {
   const [dialog, show] = useState<Engine | null>(null);
   const hidden = new Set(excluded);
   const visible = (r: Route) => !hidden.has(discoveryKey(r));
-  const knownRoutes = native
-    ? [
-        ...quickRoutes(reports).filter(
-          (r) => !custom.some((c) => sameConnection(c, r)),
-        ),
-        ...custom,
-      ]
-    : webOptions(proxy);
+  const knownRoutes = useMemo(
+    () =>
+      native
+        ? [
+            ...quickRoutes(reports).filter(
+              (r) => !custom.some((c) => sameConnection(c, r)),
+            ),
+            ...custom,
+          ]
+        : webOptions(proxy),
+    [reports, custom, proxy],
+  );
   const options = knownRoutes.filter(visible);
-  const catalog = native ? projectRoutes(knownRoutes, reports) : knownRoutes;
-  const projectOptions = catalog.filter(visible).map(withPref);
+  const catalog = useMemo(
+    () =>
+      native && dialog ? projectRoutes(knownRoutes, reports) : knownRoutes,
+    [knownRoutes, reports, !!dialog],
+  );
+  const projectOptions = options.map(withPref);
+  const soloOnly = (r: Route) =>
+    mode !== "team" &&
+    thread.soloOnly === r.id &&
+    thread.slots[mode]?.id === r.id &&
+    sameConnection(thread.slots[mode]!, r);
   const slots: Slots = {};
   for (const seat of seats) {
     const entry = thread.slots[seat];
@@ -180,7 +231,10 @@ function App() {
     const route = slots[seat];
     return (
       !route ||
-      (!rows.length && !inPool(route) && (!checking || !visible(route)))
+      (!rows.length &&
+        !soloOnly(route) &&
+        !inPool(route) &&
+        (!checking || !visible(route)))
     );
   };
   const name = (seat: Seat) =>
@@ -188,14 +242,15 @@ function App() {
   const describe = (seat: Seat) =>
     emptySeat(seat) ? "请选择可用通道" : describeRoute(slots[seat]!);
   function reason(r: Route) {
+    if (soloOnly(r)) return routeIssue(r);
     if (!visible(r)) return "已从模型池删除";
     // A completed conversation keeps its original target, even if it was
     // selected from an older catalog. Never add it to a new user's choices.
     if (
       native &&
       rows.length &&
-      isMagpie(r) &&
-      r.auth === "none" &&
+      ((isMagpie(r) && r.auth === "none") ||
+        (r.auth === "client" && r.id.startsWith("catalog-"))) &&
       [...Object.values(thread.slots), ...extra].some(
         (old) => old.id === r.id && sameConnection(old, r),
       )
@@ -215,10 +270,12 @@ function App() {
     if (!native) {
       const request = { messages, model: r.model as Model };
       validate(request);
-      return api("chat", request);
+      return api("chat", request, signal);
     }
     if (signal?.aborted) throw new Error("已取消本轮对话");
-    return through(r, messages).catch((err) => {
+    const requestId = crypto.randomUUID();
+    if (signal === abort.current?.signal) setRequest(requestId);
+    return through(r, messages, requestId, signal).catch((err) => {
       if (r.auth === "client" && /要求登录|请重新登录/.test(String(err)))
         markLogin(r.engine);
       throw err;
@@ -229,6 +286,8 @@ function App() {
 
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("");
+  const [requestId, setRequest] = useState("");
+  const probe = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
   const [pool, setPool] = useState(window.innerWidth >= 1080);
   const [testing, test] = useState("");
@@ -243,9 +302,6 @@ function App() {
   const abort = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const emptySelect = useRef<HTMLSelectElement>(null);
-  const [templates, setTemplates] = useState<Flow[]>(() =>
-    readStorage("agentschat.workflows.1", []),
-  );
   const [theme, setTheme] = useState(loadTheme);
   useEffect(() => {
     if (!native) return;
@@ -261,9 +317,24 @@ function App() {
       });
   }, [theme.mode]);
   const [colors, paint] = useState(false);
+  const [flowOrder, setFlowOrder] = useState(() =>
+    readStorage<string[]>(workflowOrderKey, []),
+  );
+  const [sortingFlows, sortFlows] = useState(false);
+  const workflows = useMemo(
+    () => workflowCatalog(templates, flowOrder),
+    [templates, flowOrder],
+  );
   const [picker, pick] = useState<string | null>(null);
   const [starting, lock] = useState(false);
   const project = projects.find((p) => p.id === thread.projectId);
+  const workflow = project
+    ? workflowForRoom(
+        restoreWorkflow(project, workflows, thread),
+        workflows,
+        thread.id,
+      )
+    : undefined;
   const projectMembers = thread.job?.spec ?? project?.config;
   const focusRoute = projectMembers
     ? projectMembers.members[projectMembers.main - 1]?.route
@@ -276,6 +347,7 @@ function App() {
     ...required.map((seat) => slots[seat]),
     ...(team ? extra : []),
   ].filter((r): r is Route => !!r);
+  const pictured = participating.filter((r) => inPool(r) || soloOnly(r));
   const incomplete = required.some(emptySeat);
   const identical =
     new Set(participating.map((r) => r.id)).size !== participating.length;
@@ -286,7 +358,7 @@ function App() {
     setCustom(routes);
     setExcluded(keys);
   }
-  async function deleteRoute(r: Route, label: string) {
+  async function deleteRoute(r: Route, label: string, fromCheckbox = false) {
     const matches = (o: Route) => matchesRemoval(o, r);
     if (
       threads.some(
@@ -303,36 +375,56 @@ function App() {
     const affected = projects.filter((p) =>
       p.config.members.some((m) => matches(m.route)),
     );
-    const confirmed = confirm(
-      [
-        "从模型池删除「" + label + "」？",
-        describeRoute(r) +
-          " · " +
-          (r.model === "@default" ? "默认模型" : r.model),
-        "将从常用列表和后续选择中移除。历史对话与已完成任务保留。",
-        affected.length
-          ? "同时移除 " +
-            affected.length +
-            " 个项目中的该成员及其阶段绑定。若为主控，由首位剩余成员接任。"
-          : "",
-        hasKey
-          ? "同时删除此通道保存在 Windows 凭据库的密钥。再次使用需要重新配置。"
-          : discoveryKey(r)
-            ? "不会卸载客户端或修改供应商。默认项可恢复，其他模型可重新添加。"
-            : "不会修改外部供应商配置。",
-      ]
-        .filter(Boolean)
-        .join("\n"),
+    const pins = readStorage<Route[] | null>(pinStorage, null);
+    const pinned = Array.isArray(pins) && pins.some(matches);
+    const inDraft = threads.some(
+      (t) =>
+        !t.rows.length &&
+        !t.job &&
+        [...Object.values(t.slots), ...(t.extra || [])].some(matches),
     );
+    const reversible =
+      fromCheckbox &&
+      !hasKey &&
+      !affected.length &&
+      !pinned &&
+      !inDraft &&
+      !prefs[r.id];
+    const confirmed =
+      reversible ||
+      confirm(
+        [
+          "从模型池删除「" + label + "」？",
+          describeRoute(r) +
+            " · " +
+            (r.model === "@default" ? "默认模型" : r.model),
+          "将从常用列表和后续选择中移除。历史对话与已完成任务保留。",
+          pinned ? "此通道也会从左栏的常用模型中移除。" : "",
+          inDraft ? "未开始的对话会清空此通道。" : "",
+          affected.length
+            ? "同时移除 " +
+              affected.length +
+              " 个项目中的该成员及其阶段绑定。若为主控，由首位剩余成员接任。"
+            : "",
+          hasKey
+            ? "同时删除此通道保存在 Windows 凭据库的密钥。再次使用需要重新配置。"
+            : discoveryKey(r)
+              ? "不会卸载客户端或修改供应商。默认项可恢复，其他模型可重新添加。"
+              : "不会修改外部供应商配置。",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      );
     if (!confirmed) return false;
     const keys = removeFromDiscovery(excluded, r);
     const routes = custom.filter((c) => !matches(c));
-    const pins = readStorage<Route[] | null>(pinStorage, null);
     const cleaned = { ...prefs };
     const removed = new Set([
       r.id,
       ...catalog.filter(matches).map((c) => c.id),
     ]);
+    if (r.auth === "client" && r.model === "@default")
+      removed.add("native-" + r.engine);
     for (const id of removed) delete cleaned[id];
     const nextProjects = projects.map((p) => {
       if (!affected.includes(p)) return p;
@@ -384,8 +476,8 @@ function App() {
     setError("");
     void refresh();
   }
-  async function testRoute(route: Route) {
-    if (busy || !routeReady(route)) return;
+  async function testRoute(route: Route, preview = false) {
+    if (busy || (preview ? !!routeIssue(route) : !routeReady(route))) return;
     if (
       !confirm(
         "向 " +
@@ -396,16 +488,22 @@ function App() {
       )
     )
       return;
+    const control = new AbortController();
+    probe.current = control;
     test(route.id);
     const code = "AC" + crypto.randomUUID().slice(0, 6).toUpperCase();
     try {
-      const result = await deliver(route, [
-        {
-          role: "user",
-          content:
-            "连通性检查。只回复以下短码，不要加标点，不要调用工具。" + code,
-        },
-      ]);
+      const result = await deliver(
+        route,
+        [
+          {
+            role: "user",
+            content:
+              "连通性检查。只回复以下短码，不要加标点，不要调用工具。" + code,
+          },
+        ],
+        control.signal,
+      );
       const ok = result.text.trim() === code;
       record((prev) => ({
         ...prev,
@@ -419,9 +517,13 @@ function App() {
     } catch (e) {
       record((prev) => ({
         ...prev,
-        [route.id]: { ok: false, message: String(e) },
+        [route.id]: {
+          ok: false,
+          message: control.signal.aborted ? "测试已停止" : String(e),
+        },
       }));
     } finally {
+      probe.current = null;
       test("");
     }
   }
@@ -444,11 +546,13 @@ function App() {
         </small>
         <button
           title={why || "仅发送一条测试消息"}
-          aria-label={"测试 " + title(r)}
-          disabled={busy || !!why}
-          onClick={() => testRoute(r)}
+          aria-label={testing === r.id ? "停止测试" : "测试 " + title(r)}
+          disabled={testing !== r.id && (busy || !!why)}
+          onClick={() =>
+            testing === r.id ? probe.current?.abort() : testRoute(r)
+          }
         >
-          测试
+          {testing === r.id ? "停止" : "测试"}
         </button>
       </div>
     );
@@ -462,16 +566,25 @@ function App() {
   function updateProject(p: Project) {
     setProjects((list) => list.map((q) => (p.id === q.id ? p : q)));
   }
-  function projectTask(p: Project, seed = "") {
-    const next = { ...fresh(), projectId: p.id, seed };
+  function switchWorkflow(id: string, workflow: Flow) {
+    setThreads((prev) =>
+      prev.map((t) =>
+        t.id === id && t.projectId && !t.job ? { ...t, workflow } : t,
+      ),
+    );
+  }
+  function projectTask(p: Project, seed = "", selected?: Flow) {
+    const next = {
+      ...fresh(),
+      projectId: p.id,
+      seed,
+      workflow: selected ?? projectDefault(p, workflows),
+    };
     setProjects((prev) => [
       { ...p, folded: false },
       ...prev.filter((it) => it.id !== p.id),
     ]);
-    setThreads((prev) => [
-      next,
-      ...prev.filter((t) => t.job || t.seed?.trim() || t.projectId !== p.id),
-    ]);
+    setThreads((prev) => [next, ...prev]);
     visit(next.id);
     pick(null);
   }
@@ -494,10 +607,12 @@ function App() {
       path,
       config: initialConfig(candidates, picker || "develop"),
     };
+    // Choosing a workflow when opening an existing folder applies only to
+    // this new conversation. A separate sidebar action changes its default.
     projectTask(
-      picker
-        ? { ...project, config: { ...project.config, flowId: picker } }
-        : project,
+      project,
+      "",
+      workflows.find((f) => f.id === picker),
     );
   }
   function removeRooms(remove: (t: Thread) => boolean) {
@@ -565,12 +680,7 @@ function App() {
             const current = prev.find((t) => t.job?.view.id === id);
             if (!current?.job || ended(current.job.view)) return prev;
             const old = current.job.view;
-            const updated: View = result ?? {
-              ...old,
-              status: "interrupted",
-              message: "应用已退出，未验收的改动未写入。",
-              ended: Date.now(),
-            };
+            const updated = result ?? interrupt(old);
             if (
               updated.version < old.version ||
               JSON.stringify(updated) === JSON.stringify(old)
@@ -578,7 +688,7 @@ function App() {
               return prev;
             return prev.map((t) =>
               t === current
-                ? { ...t, job: { ...current.job!, view: updated } }
+                ? { ...t, job: updateView(current.job!, updated) }
                 : t,
             );
           });
@@ -592,7 +702,13 @@ function App() {
       clearTimeout(timer);
     };
   }, [background]);
-  function saveJob(job: Job) {
+  function saveJob(job: Job, separate = false) {
+    if (separate && project && workflow) {
+      const next = { ...fresh(), projectId: project.id, workflow, job };
+      setThreads((prev) => [next, ...prev]);
+      visit(next.id);
+      return;
+    }
     change((t) => ({ ...t, seed: undefined, job }));
   }
   useEffect(() => {
@@ -617,22 +733,32 @@ function App() {
         };
       });
       localStorage.setItem(storage, JSON.stringify(reduced));
+      localStorage.setItem(activeRoomKey, JSON.stringify(active));
       setUnsaved(false);
     } catch {
       setUnsaved(true);
     }
-  }, [threads, projects, templates]);
+  }, [threads, projects, templates, active]);
   useEffect(() => {
-    bottom.current?.scrollIntoView({ block: "end" });
+    if (rows.length || status || error)
+      bottom.current?.scrollIntoView({ block: "end" });
+    else bottom.current?.parentElement?.scrollTo({ top: 0 });
     setCopied(-1);
   }, [rows, status, error]);
-  function create(next: Thread["mode"], selected?: Route) {
+  function create(
+    next: Thread["mode"],
+    selected?: Route,
+    onlyThisChat = false,
+  ) {
     if (busy) return;
     const t = fresh(next, lead);
     if (next === "team" && team && !project)
       for (const seat of seats)
         if (inPool(slots[seat])) t.slots[seat] = slots[seat];
-    if (selected && next !== "team") t.slots[next] = selected;
+    if (selected && next !== "team") {
+      t.slots[next] = selected;
+      if (onlyThisChat) t.soloOnly = selected.id;
+    }
     if (next === "team" && team && !project) t.extra = extra.filter(inPool);
     setThreads((prev) => [
       t,
@@ -725,6 +851,7 @@ function App() {
       if (control.signal.aborted)
         setError("已停止后续派发，当前请求可能已计费。");
       setStatus("");
+      setRequest("");
       abort.current = null;
     }
   }
@@ -783,6 +910,14 @@ function App() {
             <FolderList
               projects={projects}
               rooms={threads}
+              workflows={workflows}
+              onWorkflow={switchWorkflow}
+              onDefault={(p, flow) =>
+                updateProject({
+                  ...p,
+                  config: { ...p.config, flowId: flow.id },
+                })
+              }
               active={thread.id}
               onVisit={visit}
               onNew={(p) => projectTask(p)}
@@ -813,6 +948,7 @@ function App() {
               </button>
             ))}
         </section>
+        {native && <MonitorButton />}
         <div className="appearance-row">
           <button className="palette-link" onClick={() => paint(true)}>
             <Palette size={18} />
@@ -830,7 +966,8 @@ function App() {
           基于 CrewVela · MIT
         </footer>
       </nav>
-      {native && project ? (
+      {native && <MonitorSettings />}
+      {native && project && workflow ? (
         <Workspace
           key={thread.id}
           project={project}
@@ -839,10 +976,27 @@ function App() {
           setGoal={(seed) => change((t) => (t.job ? t : { ...t, seed }))}
           options={projectOptions}
           custom={templates}
+          workflows={workflows}
+          flow={workflow}
+          onWorkflow={(next) => switchWorkflow(thread.id, next)}
+          onSort={() => sortFlows(true)}
           change={updateProject}
           onJob={saveJob}
+          onView={(view) =>
+            change((t) => {
+              if (
+                !t.job ||
+                t.job.view.id !== view.id ||
+                t.job.view.version > view.version
+              )
+                return t;
+              return { ...t, job: updateView(t.job, view) };
+            })
+          }
           onCustom={setProjectTemplates}
-          again={(s) => projectTask(project, s)}
+          again={(s, chosen) =>
+            projectTask(project, s, chosen ?? (s ? workflow : undefined))
+          }
           remove={() => {
             if (confirm("删除本轮会话记录？项目文件会保留。"))
               removeRooms((t) => t.id === thread.id);
@@ -890,7 +1044,7 @@ function App() {
               {!rows.length && (
                 <div className="intro">
                   <div>
-                    {!participating.some(inPool) && (
+                    {!pictured.length && (
                       <img
                         src={appIcon}
                         className="empty-art"
@@ -899,11 +1053,9 @@ function App() {
                         height={82}
                       />
                     )}
-                    {participating
-                      .filter((r) => inPool(r))
-                      .map((r, i) => (
-                        <Portrait key={i} route={withPref(r)} size={76} />
-                      ))}
+                    {pictured.map((r, i) => (
+                      <Portrait key={i} route={withPref(r)} size={76} />
+                    ))}
                   </div>
                   <h1>
                     {incomplete
@@ -925,14 +1077,14 @@ function App() {
                         : "从本机服务实际提供的模型中选择通道。"
                       : team
                         ? name(lead) +
-                          "起草，" +
+                          " 起草，" +
                           name(reviewer) +
                           (extra.length
                             ? "等 " + (extra.length + 1) + " 位成员"
                             : "") +
-                          "独立审查，再由" +
+                          " 独立审查，再由 " +
                           name(lead) +
-                          "修订。"
+                          " 修订。"
                         : "当前对话只发送给 " + name(mode)}
                   </p>
                   {incomplete ? (
@@ -990,15 +1142,12 @@ function App() {
                     <div className="start-project">
                       <span>
                         <Sparkle weight="fill" /> 在项目目录中协作
+                        <SortWorkflows open={() => sortFlows(true)} />
                       </span>
-                      <div>
-                        {presets.slice(0, 4).map((f) => (
-                          <button key={f.id} onClick={() => pick(f.id)}>
-                            <FlowIcon id={f.id} size={18} />
-                            {f.title}
-                          </button>
-                        ))}
-                      </div>
+                      <WorkflowChoices
+                        flows={workflows}
+                        choose={(f) => pick(f.id)}
+                      />
                     </div>
                   )}
                 </div>
@@ -1045,31 +1194,28 @@ function App() {
                   </div>
                 );
               })}
-              {status && <p className="wait">{status}…</p>}
+              {status &&
+                (native ? (
+                  <ChatMonitor key={requestId} id={requestId} status={status} />
+                ) : (
+                  <p className="wait">{status}…</p>
+                ))}
               {(error || unsaved) && (
                 <p role="alert">
                   {error} {unsaved && "本地存储已满，当前内容尚未保存。"}
                 </p>
               )}
-              <div ref={bottom} />
+              <div ref={bottom} hidden={!rows.length && !status && !error} />
             </section>
             <div className="input">
               <textarea
                 aria-label="输入消息"
-                placeholder="输入消息，Enter 发送，Shift + Enter 换行"
+                placeholder="输入消息，Enter 发送，Shift / Ctrl + Enter 换行"
+                aria-keyshortcuts="Enter Shift+Enter Control+Enter"
                 maxLength={8000}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.nativeEvent.isComposing
-                  ) {
-                    e.preventDefault();
-                    void run();
-                  }
-                }}
+                onKeyDown={(e) => composerKey(e, setInput, () => void run())}
               />
               <div>
                 <small>
@@ -1092,11 +1238,11 @@ function App() {
                   <button
                     onClick={() => {
                       abort.current?.abort();
-                      setStatus("等待当前调用结束");
+                      setStatus("正在停止当前请求");
                     }}
                   >
                     <Stop />
-                    停止接力
+                    {team ? "停止接力" : "停止生成"}
                   </button>
                 ) : (
                   <button
@@ -1216,7 +1362,11 @@ function App() {
                         (o) => o.id === e.target.value,
                       );
                       if (!r) return;
-                      change((t) => ({ ...t, slots: { ...t.slots, [m]: r } }));
+                      change((t) => ({
+                        ...t,
+                        soloOnly: undefined,
+                        slots: { ...t.slots, [m]: r },
+                      }));
                     }}
                   >
                     {!inPool(slots[m]) && (
@@ -1338,10 +1488,18 @@ function App() {
           close={() => paint(false)}
         />
       )}
+      {sortingFlows && (
+        <WorkflowOrder
+          flows={workflows}
+          defaults={workflowCatalog(templates)}
+          save={setFlowOrder}
+          close={() => sortFlows(false)}
+        />
+      )}
       {picker !== null && (
         <FolderPicker
           projects={projects}
-          selected={presets.find((f) => f.id === picker)?.title}
+          selected={workflows.find((f) => f.id === picker)?.title}
           choose={openFolder}
           close={() => pick(null)}
         />
@@ -1352,8 +1510,9 @@ function App() {
           initialEngine={dialog}
           inventory={inventory}
           options={options}
-          onUse={(r) => create(firstSeat, r)}
+          onUse={(r, preview) => create(firstSeat, r, preview)}
           onTest={testRoute}
+          stopTest={() => probe.current?.abort()}
           testing={testing}
           trials={trials}
           prefs={prefs}
@@ -1364,14 +1523,15 @@ function App() {
           custom={custom}
           update={updatePool}
           onDelete={deleteRoute}
-          removed={catalog.filter((r) => !visible(r))}
-          discovered={catalog.filter(
-            (r) => visible(r) && !knownRoutes.includes(r),
-          )}
+          discovered={catalog.filter((r) => r.auth === "client")}
           close={() => show(null)}
         />
       )}
     </div>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <MonitorProvider>
+    <App />
+  </MonitorProvider>,
+);

@@ -39,6 +39,7 @@ const MAX_EXPANDED: u64 = 3 * 1024 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Recipe {
+    launch: String,
     docs: String,
     version: String,
     package: Option<String>,
@@ -622,6 +623,43 @@ impl Job {
     }
 }
 
+// Show a short command in the UI even when a managed launcher is not on PATH.
+// Never accept executable names, arguments or working directories from the webview.
+#[tauri::command]
+pub async fn open_agent_console(engine: String) -> Result<(), String> {
+    let spec = recipe(&engine)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let prog = discovery::resolve(&engine).ok_or("未找到客户端，请先安装并重新检测。")?;
+        let cwd = dirs::data_local_dir()
+            .ok_or(IO_ERROR)?
+            .join("AgentsChat/terminal")
+            .join(&engine);
+        fs::create_dir_all(&cwd).map_err(|_| IO_ERROR)?;
+        let mut cmd = discovery::command(&engine, &prog, &cwd);
+        // Replace the hidden console flag used for background probes. No shell is involved.
+        cmd.creation_flags(0x0000_0010)
+            .env_remove("NO_COLOR")
+            .args(spec.launch.split_ascii_whitespace().skip(1));
+        if engine == "cursor" {
+            cmd.env("CURSOR_INVOKED_AS", "cursor-agent");
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "无法启动客户端。请重新检测或复制短命令在终端运行。")?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = spec;
+        Err("请复制命令到终端执行。".into())
+    }
+}
+
 #[tauri::command]
 pub fn agent_install_docs(engine: String) -> Result<(), String> {
     let url = recipe(&engine)?.docs;
@@ -673,6 +711,20 @@ mod tests {
         for engine in discovery::ENGINES {
             let release = recipe(engine).unwrap();
             assert!(!release.version.is_empty());
+            let mut launch = release.launch.split_ascii_whitespace();
+            let name = launch.next().unwrap();
+            assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+            let args: Vec<_> = launch.collect();
+            assert!(matches!(
+                args.as_slice(),
+                [] | ["login"] | ["auth", "login"] | ["web"]
+            ));
+            if engine == "antigravity" {
+                assert_eq!(release.launch, "agy login");
+            }
+            if engine == "codex" {
+                assert_eq!(release.launch, "codex login");
+            }
             assert!(release.docs.starts_with("https://"));
             if let Some(pkg) = release.package {
                 assert!(!pkg.starts_with('-') && !pkg.contains("://"));

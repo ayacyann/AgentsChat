@@ -9,7 +9,10 @@ const port = Number(process.env.AGENTSCHAT_TEST_PORT || 19438);
 const profile = path.resolve(".dev", "wv-" + randomUUID());
 const fixture = process.argv.includes("--fixture")
   ? await (await import("./loopback-fixture.mjs")).loopbackFixture()
-  : null;
+  : process.argv.includes("--monitor") ||
+      process.argv.includes("--live-project")
+    ? await (await import("./monitor-fixture.mjs")).monitorFixture()
+    : null;
 if (fixture) process.env.MAGPIE_ADDR = fixture.host;
 // An invalid override is process-local. It exercises the native error
 // boundary without hiding or replacing anything in the user's actual PATH.
@@ -111,7 +114,9 @@ try {
       .waitFor({ timeout: 10000 });
     await panel.locator("[data-client=direct]").click();
     assert.equal(
-      await panel.locator(".channel-detail > .configured").count(),
+      await panel
+        .locator(".channel-detail .model-choice[data-inpool=true]")
+        .count(),
       0,
     );
     assert.equal(await panel.locator(".model-choice input:checked").count(), 0);
@@ -120,9 +125,11 @@ try {
       Object.keys(inv).find((k) => inv[k] && k !== "workbuddy") || "workbuddy";
     await panel.locator("[data-client=" + focus + "]").click();
     const first = panel.locator(
-      ".channel-detail > .configured[data-route=native-" + focus + "]",
+      ".channel-detail .model-choice[data-inpool=true][data-route=native-" +
+        focus +
+        "]",
     );
-    await first.locator(".delete-route").click();
+    await first.locator("input").uncheck({ timeout: 60000 });
     await first.waitFor({ state: "detached", timeout: 6000 });
     await click("保存并关闭");
     // Simulate a pin saved by an older build, before any discovery report.
@@ -176,10 +183,11 @@ try {
     );
     await click("配置供应商");
     await panel.locator("[data-client=" + focus + "]").click();
-    await panel.locator(".pool-fold[data-restore=true] summary").click();
-    await panel
-      .locator(".pool-fold [data-route=native-" + focus + "] .restore-route")
-      .click();
+    const pinned = panel.locator(".model-choice[data-default=true]").first();
+    await pinned.waitFor({ timeout: 60000 });
+    assert.equal(await pinned.getAttribute("data-route"), "native-" + focus);
+    assert.equal(await pinned.locator("input").isChecked(), false);
+    await pinned.locator("input").check();
     await first.waitFor({ timeout: 6000 });
     if (inv.workbuddy) {
       await panel.locator("[data-client=workbuddy]").click();
@@ -188,22 +196,24 @@ try {
       );
       await face.waitFor({ timeout: 60000 });
       await expectIcon(face, hunyuan);
-      await expectIcon(
-        panel.locator("[data-client=workbuddy] .cli-icon img"),
-        hunyuan,
-      );
-      await expectIcon(panel.locator(".channel-title .cli-icon img"), hunyuan);
+      const logo = await panel
+        .locator("[data-client=workbuddy] .cli-icon img")
+        .evaluate((img) => img.src);
+      assert.notEqual(logo, hunyuan);
+      assert.match(decodeURIComponent(logo), /workbuddy|work-buddy/i);
+      await expectIcon(panel.locator(".channel-title .cli-icon img"), logo);
     }
     console.log(
       "PASS native app theme, empty gateway pool, guarded Kimi install IPC, delete, profile reload, restore, app icon fallback" +
         (inv.workbuddy ? ", WorkBuddy Hunyuan" : ""),
     );
-  } else if (fixture) await fixture.run(call, inv);
+  } else if (fixture) await fixture.run(call, inv, p);
   else {
     if (!tests.includes("--fast")) {
       await Promise.all(
         Object.keys(inv).map(async (engine) => {
           const info = await call("inspect_agent", { engine });
+          assert(!("path" in info || "host" in info), engine);
           console.log(
             engine,
             info.status,

@@ -1,7 +1,7 @@
 import { chromium } from "playwright";
 import { engineIds } from "../src/agents/engines.ts";
 import { models } from "../src/agents/workbuddy.ts";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
@@ -65,6 +65,12 @@ try {
   const root = ".dev/agent-lab/";
   const open = p.getByRole("button", { name: "配置供应商", exact: true });
   const panel = p.getByRole("dialog");
+  const capturePanel = async (name) => {
+    await panel
+      .locator("img")
+      .evaluateAll((images) => Promise.all(images.map((i) => i.decode())));
+    await panel.screenshot({ path: root + name + ".png" });
+  };
   const rail = panel.locator(".rail-list");
   const byName = (n) => panel.getByRole("button", { name: n, exact: true });
   const view =
@@ -117,9 +123,10 @@ try {
   await byName("重新检测").click();
   await panel.locator("button.recheck:disabled").waitFor();
   await expectReady();
+  await byName("Codex").click();
   await byName("本机配置").click();
   const names = await panel
-    .locator(".choice-grid input")
+    .locator(".choice-grid .model-choice[data-default=false] input")
     .evaluateAll((nodes) =>
       nodes.map((el) => el.getAttribute("aria-label").slice(3)),
     );
@@ -130,14 +137,69 @@ try {
     await panel.getByLabel("选择 " + a, { exact: true }).check();
     await panel.getByLabel("选择 " + s, { exact: true }).check();
     await panel.locator(".channel-detail").evaluate((n) => (n.scrollTop = 0));
-    await panel.screenshot({ path: root + "agent-catalog.png" });
-    await panel.locator("button.new").click();
-    await panel.locator(".configured").nth(2).waitFor();
+    await capturePanel("agent-catalog");
+    await panel.locator(".model-choice[data-inpool=true]").nth(2).waitFor();
     console.log("Added two Codex models", a, s);
-  } else await panel.screenshot({ path: root + "agent-catalog.png" });
+  } else await capturePanel("agent-catalog");
   await byName("Antigravity").click();
   await byName("检查登录与代理").click();
   await panel.locator(".mini-check:enabled").waitFor({ timeout: 40000 });
+  await byName("本机配置").click();
+  const nativeRows = panel.locator(".model-choice[data-default=false]");
+  const ids = await nativeRows.evaluateAll((nodes) =>
+    nodes.map((n) => n.dataset.model),
+  );
+  if (process.argv.includes("--verify-agy")) {
+    const output = execFileSync("agy", ["models"], {
+      encoding: "utf8",
+      timeout: 35000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const expected = output
+      .split(/\r?\n/)
+      .filter((row) => row.includes("\t"))
+      .map((row) => row.split("\t")[0].trim());
+    assert(expected.length > 0);
+    assert.deepEqual([...ids].sort(), [...new Set(expected)].sort());
+    assert.equal(
+      await panel.locator(".launch code").textContent(),
+      "agy login",
+    );
+    assert(!/([A-Za-z]:[\\/]|@gmail\.)/i.test(await panel.innerText()));
+    assert.equal(
+      await panel.locator(".model-choice").first().getAttribute("data-default"),
+      "true",
+    );
+    assert.equal(await nativeRows.locator("input:checked").count(), 0);
+    const picks = [
+      ids.find((id) => id.includes("neon")),
+      ids.find((id) => id.includes("helium")),
+    ].filter(Boolean);
+    for (const id of picks)
+      await panel.getByLabel("选择 " + id, { exact: true }).check();
+    await panel.locator(".channel-detail").evaluate((n) => (n.scrollTop = 0));
+    await capturePanel("agent-agy");
+    await byName("检查登录与代理").click();
+    await panel.locator(".mini-check:enabled").waitFor({ timeout: 60000 });
+    assert.deepEqual(
+      (
+        await panel
+          .locator(".model-choice[data-default=false][data-inpool=true]")
+          .evaluateAll((nodes) => nodes.map((n) => n.dataset.model))
+      ).sort(),
+      picks.sort(),
+    );
+    for (const id of picks)
+      await panel.getByLabel("选择 " + id, { exact: true }).uncheck();
+    assert.equal(await nativeRows.locator("input:checked").count(), 0);
+    console.log(
+      "PASS matched agy models in WebView2",
+      ids.length,
+      "IDs, rechecked, selected and removed",
+      picks.length,
+    );
+  }
   const snapshot = await call("inspect_magpie");
   console.log(
     "Manual probe",
@@ -163,14 +225,15 @@ try {
       1,
     );
     assert.equal(await byName("用代理单聊").count(), 0);
-    await byName("选中代理模型").click();
-    await panel.locator("button.new").click();
+    await panel.locator(".model-choice[data-linked=true] input").check();
     await byName("用代理单聊").waitFor();
     assert(await byName("用代理单聊").isEnabled());
     await panel.locator(".channel-detail").evaluate((n) => (n.scrollTop = 0));
-    await panel.screenshot({ path: root + "agent-google.png" });
+    await capturePanel("agent-google");
     if (live && google && process.argv.includes("--check")) {
-      await panel.locator(".test-channel:enabled").first().click();
+      await panel
+        .locator(".model-choice[data-linked=true] .test-channel:enabled")
+        .click();
       await panel
         .locator(
           ".test-report[data-outcome=ok],.test-report[data-outcome=fail]",
@@ -182,15 +245,16 @@ try {
       );
       assert.equal(await p.locator("article").count(), 0);
       await panel.locator(".channel-detail").evaluate((n) => (n.scrollTop = 0));
-      await panel.screenshot({ path: root + "agent-verified.png" });
+      await capturePanel("agent-verified");
       console.log("Verified proxy test in configuration panel");
     }
     console.log("Detected binding manually added", bound);
   } else if (gemini) {
     await panel.getByLabel("选择 " + gemini, { exact: true }).check();
-    await panel.screenshot({ path: root + "agent-google.png" });
-    await panel.locator("button.new").click();
-    await panel.getByText("已加入 1 个模型", { exact: false }).waitFor();
+    await capturePanel("agent-google");
+    assert(
+      await panel.getByLabel("选择 " + gemini, { exact: true }).isChecked(),
+    );
     console.log("Added Antigravity", gemini);
   } else if (google) throw Error("Magpie has no Gemini model");
   if (!google) {
@@ -201,17 +265,20 @@ try {
       await byName(client).click();
       await byName("Magpie").click();
       assert.equal(
-        await panel.locator(".model-choice[data-inpool=true]").count(),
+        await panel
+          .locator(".model-choice[data-inpool=true][data-default=false]")
+          .count(),
         0,
       );
       await panel.getByLabel("选择 " + model, { exact: true }).check();
-      await panel.locator("button.new").click();
-      await panel.locator(".model-choice[data-inpool=true]").waitFor();
+      await panel
+        .locator(".model-choice[data-inpool=true][data-default=false]")
+        .waitFor();
       if (client === "WorkBuddy") {
         await panel.locator(".channel-detail").evaluate((n) => {
           n.scrollTop = 0;
         });
-        await panel.screenshot({ path: root + "agent-workbuddy.png" });
+        await capturePanel("agent-workbuddy");
       }
     }
     console.log("Added WorkBuddy/DeepSeek and ZCode/GLM manually");

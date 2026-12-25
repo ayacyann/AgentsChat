@@ -1,14 +1,14 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowsClockwise,
-  CheckCircle,
+  TerminalWindow,
   Copy,
   PlugsConnected,
   Plus,
 } from "@phosphor-icons/react";
 import { families, familyIds, defaultName, type Family } from "./catalog";
-import { Portrait } from "./Portrait";
+import { ChannelChoices, type ModelCard } from "./ChannelChoices";
 import { AgentInstall } from "./AgentInstall";
 import { RouteAppearance } from "./RouteAppearance";
 import { clientIcons } from "./clientIcons";
@@ -24,7 +24,6 @@ import {
   defaultTitle,
   canProxy,
   gatewayLabels,
-  describeRoute,
   labels,
   engineIds,
   clientIds,
@@ -33,8 +32,9 @@ import {
   fromClient,
   fromMagpie,
   nativeOnlyDefault,
-  providerName,
+  isMagpie,
   sameConnection,
+  connectionKey,
   accountLabel,
   installed,
   isGoogle,
@@ -55,10 +55,7 @@ function initial(engine: Engine) {
 }
 export function ClientIcon({ engine }: { engine: Engine }) {
   return (
-    <span
-      className="cli-icon"
-      data-family={engine === "workbuddy" ? "hunyuan" : undefined}
-    >
+    <span className="cli-icon">
       {engine === "direct" ? (
         <PlugsConnected size={18} />
       ) : (
@@ -73,7 +70,6 @@ export function Routes({
   custom,
   update,
   onDelete,
-  removed,
   discovered,
   close,
   inventory,
@@ -81,6 +77,7 @@ export function Routes({
   onUse,
   initialEngine,
   onTest,
+  stopTest,
   testing,
   trials,
 }: {
@@ -88,15 +85,19 @@ export function Routes({
   savePrefs: (p: Preferences) => void;
   custom: Route[];
   update: (routes: Route[], added: Route[]) => void;
-  onDelete: (route: Route, label: string) => Promise<boolean>;
-  removed: Route[];
+  onDelete: (
+    route: Route,
+    label: string,
+    fromCheckbox?: boolean,
+  ) => Promise<boolean>;
   discovered: Route[];
   close: () => void;
   inventory: Inventory;
   options: Route[];
-  onUse: (r: Route) => void;
+  onUse: (r: Route, preview?: boolean) => void;
   initialEngine: Engine;
-  onTest: (r: Route) => Promise<void>;
+  onTest: (r: Route, preview?: boolean) => Promise<void>;
+  stopTest: () => void;
   testing: string;
   trials: Record<string, { ok: boolean; message: string }>;
 }) {
@@ -114,7 +115,6 @@ export function Routes({
   const [tab, switchTab] = useState<"channels" | "appearance">("channels");
   const [form, set] = useState(() => initial(initialEngine));
   const [chosenSource, setSource] = useState<Source | null>(null);
-  const [selected, select] = useState<string[]>([]);
   const [key, setKey] = useState("");
   const [feedback, say] = useState({ error: false, text: "" });
   const [locked, lock] = useState(false);
@@ -153,7 +153,14 @@ export function Routes({
   const configuredProxy = hasBinding || inventory.savedProxy(engine);
   const preferProxy =
     engine === "direct" ||
-    (supportsProxy && (configuredProxy || binding?.state === "catalog"));
+    (supportsProxy &&
+      (configuredProxy || binding?.state === "catalog") &&
+      !(
+        status === "authorized" ||
+        (status === "scanning" &&
+          report?.catalog === "account" &&
+          report.models?.length)
+      ));
   const source: Source = chosenSource ?? (preferProxy ? "magpie" : "client");
   const choices: Choice[] =
     source === "magpie"
@@ -167,14 +174,12 @@ export function Routes({
     key ||
     form.base ||
     form.model ||
-    form.displayName ||
-    selected.length
+    form.displayName
   );
   const current = options
     .filter((r) => r.engine === engine)
     .sort((a, b) => Number(b.model === linked) - Number(a.model === linked));
-  const hidden = removed.filter((r) => r.engine === engine);
-  const extra = discovered.filter((r) => r.engine === engine);
+  const nativeList = discovered.filter((r) => r.engine === engine);
   const linkedRoute = current.find(
     (r) =>
       r.model === linked &&
@@ -182,34 +187,19 @@ export function Routes({
       r.base === fromMagpie(engine, r.model, "check", proxy.base).base &&
       !routeIssue(r),
   );
-  const nativeChecked = current.some(
-    (r) => r.auth === "client" && trials[r.id]?.ok && !routeIssue(r),
-  );
-  const proxyChecked = current.some(
-    (r) =>
-      r.auth === "none" &&
-      r.base === fromMagpie(engine, r.model, "check", proxy.base).base &&
-      trials[r.id]?.ok &&
-      !routeIssue(r),
-  );
   const available = installed(reports, engine);
   const pending = !!client && status === "scanning";
   const none = !!client && status === "missing";
   const manual =
-    source === "api" ||
-    (source === "client" && !choices.length && !nativeOnlyDefault(engine));
+    source === "api" || (source === "client" && !nativeOnlyDefault(engine));
   const compatible = clientProtocol[engine];
   const fail = (text: string) => say({ text, error: true });
   const note = (text = "") => say({ text, error: false });
-  function finish(r?: Route) {
-    if (
-      dirty &&
-      !confirm("还没有将当前选择加入模型池，退出会放弃这部分更改。继续吗？")
-    )
-      return;
+  function finish(r?: Route, preview = false) {
+    if (dirty && !confirm("手填通道尚未保存。继续并放弃这些输入吗？")) return;
     try {
       savePrefs(draft);
-      if (r) onUse(r);
+      if (r) onUse(r, preview);
       close();
     } catch {
       fail("无法保存设置，请先检查本机存储空间。");
@@ -220,7 +210,6 @@ export function Routes({
     if (next === "direct" || !missingClients.includes(next)) showMissing(false);
     set({ ...initial(next), family });
     setSource(mode);
-    select([]);
     setKey("");
     copy(false);
     note();
@@ -228,23 +217,25 @@ export function Routes({
     document.querySelector(".channel-detail")?.scrollTo(0, 0);
   }
   function choose(next: Engine, family?: Family) {
-    const mode =
-      chosenSource === "magpie" && !!clientProtocol[next] ? "magpie" : null;
-    reset(next, mode, family);
+    reset(next, null, family);
   }
   const display = (r: Route) =>
     draft[r.id]?.displayName?.trim() ||
     r.displayName?.trim() ||
     defaultTitle(r);
-  async function remove(r: Route) {
+  async function remove(r: Route, reversible = false) {
     if (busy) return;
     lock(true);
     try {
       const title = display(r);
-      if (!(await onDelete(r, title))) return;
+      if (!(await onDelete(r, title, reversible))) return;
       const next = { ...draft };
       delete next[r.id];
       edit(next);
+      if (reversible) {
+        note();
+        return;
+      }
       note(
         "已删除「" +
           title +
@@ -259,14 +250,6 @@ export function Routes({
       lock(false);
     }
   }
-  function restore(r: Route) {
-    try {
-      update(custom, [r]);
-      note("已恢复「" + display(r) + "」，可再次选择。");
-    } catch (e) {
-      fail(String(e));
-    }
-  }
   function make(id: string): Route {
     const uuid = crypto.randomUUID();
     if (source === "api")
@@ -277,71 +260,146 @@ export function Routes({
         model: id,
         id: uuid,
       };
-    const r =
-      source === "magpie"
-        ? fromMagpie(engine, id, uuid, proxy.base)
-        : fromClient(engine as Client, id, uuid);
+    const r = fromClient(engine as Client, id, uuid);
     if (form.family) r.family = form.family;
-    const name = choices.find((m) => m.id === id)?.name;
     if (form.displayName.trim()) r.displayName = form.displayName.trim();
-    else if (name && name !== defaultTitle(r)) r.displayName = name;
     return r;
   }
-  function alreadyInPool(id: string) {
-    return current.some(
-      (r) =>
-        r.model === id &&
-        r.auth === (source === "magpie" ? "none" : "client") &&
-        (source !== "magpie" ||
-          r.base === fromMagpie(engine, id, "check", proxy.base).base),
+  // Keep previews stable while typing, toggling other rows and awaiting tests.
+  const gatewayRows = useMemo(
+    () =>
+      online.map((id) =>
+        fromMagpie(engine, id, crypto.randomUUID(), proxy.base),
+      ),
+    [engine, online, proxy.base],
+  );
+  const nativeChecked = nativeList.some(
+    (r) => r.auth === "client" && trials[r.id]?.ok && !routeIssue(r),
+  );
+  const proxyChecked = [...current, ...gatewayRows].some(
+    (r) =>
+      r.auth === "none" &&
+      r.base === fromMagpie(engine, r.model, "check", proxy.base).base &&
+      trials[r.id]?.ok &&
+      !routeIssue(r),
+  );
+  const listedModels = new Set(choices.map((c) => c.id));
+  const candidates =
+    source === "magpie"
+      ? gatewayRows
+      : source === "client"
+        ? nativeList.filter(
+            (r) => r.model !== "@default" && listedModels.has(r.model),
+          )
+        : [];
+  const cards: ModelCard[] = [];
+  const describe = (r: Route, selected: boolean, listed: boolean) => {
+    const route = { ...r, ...draft[r.id] };
+    cards.push({
+      route,
+      selected,
+      listed,
+      reason: routeIssue(r),
+      linked:
+        source === "magpie" &&
+        r.model === linked &&
+        r.base === fromMagpie(engine, r.model, "check", proxy.base).base,
+    });
+  };
+  const defaultRow = nativeList.find((r) => r.model === "@default");
+  if (defaultRow)
+    describe(
+      defaultRow,
+      current.some((r) => r.id === defaultRow.id),
+      true,
     );
+  const savedHere = current.filter(
+    (r) =>
+      r.model !== "@default" &&
+      (source === "client"
+        ? r.auth === "client"
+        : source === "magpie"
+          ? isMagpie(r)
+          : r.auth !== "client" && !isMagpie(r)),
+  );
+  const savedByConnection = new Map(
+    savedHere.map((r) => [connectionKey(r), r]),
+  );
+  const shown = new Set<string>();
+  for (const preview of candidates) {
+    const known = savedByConnection.get(connectionKey(preview));
+    if (known) shown.add(known.id);
+    describe(known ?? preview, !!known, true);
+  }
+  // Unavailable and manually added entries still have a removal control.
+  for (const r of savedHere) if (!shown.has(r.id)) describe(r, true, false);
+  const heading =
+    source === "magpie"
+      ? "供应商模型"
+      : source === "api"
+        ? "自定义模型"
+        : report?.catalog === "config"
+          ? "已配置模型"
+          : report?.catalog === "client"
+            ? "客户端型号"
+            : report?.models?.length
+              ? "账号模型"
+              : "本机模型";
+  function toggleCard(card: ModelCard) {
+    if (busy) return;
+    setSource(source);
+    const { route: r, selected, listed } = card;
+    if (selected) return void remove(r, listed);
+    try {
+      update(r.model === "@default" ? custom : [...custom, r], [r]);
+      note();
+    } catch (e) {
+      fail(String(e));
+    }
   }
   async function add() {
-    const ids = manual ? [form.model.trim()] : selected;
-    if (!ids.length || !ids[0]) return fail("请选择模型或填写模型 ID。");
+    if (busy) return;
+    const id = form.model.trim();
+    if (!id || id === "@default") return fail("请填写具体的模型 ID。");
     if (
       source === "api" &&
       (!form.base.trim() ||
         !form.provider.trim() ||
         (!key.trim() && form.auth !== "none"))
-    )
+    ) {
       return fail("请填写供应商名称、基址和所需密钥。");
-    if (
-      !manual &&
-      (ids.some((id) => !choices.some((c) => c.id === id)) ||
-        (source === "magpie" && proxy.status !== "online"))
-    )
-      return fail("模型目录已更新，请重新选择。");
-    const pending = ids
-      .map(make)
-      .filter(
-        (r) =>
-          source === "api" || !current.some((item) => sameConnection(item, r)),
-      );
-    if (!pending.length) return fail("这些通道已在模型池中，可直接选择。");
-    const created: Route[] = [];
+    }
+    const route = make(id);
+    if (source !== "api" && current.some((r) => sameConnection(r, route)))
+      return fail("此型号已在模型池中。");
+    const secret = !["client", "none"].includes(route.auth);
     lock(true);
+    let saved = false;
     try {
-      for (const route of pending) {
-        await invoke("route_secret", {
-          route,
-          secret: ["client", "none"].includes(route.auth) ? null : key.trim(),
-        });
-        created.push(route);
-      }
-      update([...custom, ...pending], pending);
+      await invoke("route_secret", {
+        route,
+        secret: secret ? key.trim() : null,
+      });
+      saved = true;
+      update([...custom, route], [route]);
       setKey("");
       set(initial(engine));
-      select([]);
-      note(
-        "已加入 " +
-          pending.length +
-          " 个模型。可直接单聊，或在新建协作中选择这些通道。",
-      );
+      note("已加入「" + display(route) + "」。");
     } catch (e) {
-      for (const route of created)
-        if (["bearer", "key", "gemini"].includes(route.auth))
-          await invoke("route_secret", { route, secret: null }).catch(() => {});
+      if (saved && secret)
+        await invoke("route_secret", { route, secret: null }).catch(() => {});
+      fail(String(e));
+    } finally {
+      lock(false);
+    }
+  }
+  async function openTerminal(client: Client) {
+    if (busy) return;
+    lock(true);
+    try {
+      await invoke("open_agent_console", { engine: client });
+      note("已启动 " + labels[client] + "。操作完成后，点「检查登录与代理」。");
+    } catch (e) {
       fail(String(e));
     } finally {
       lock(false);
@@ -370,9 +428,7 @@ export function Routes({
       模型显示名称（选填）
       <input
         maxLength={48}
-        placeholder={
-          defaultName(form.model || selected[0] || "") || "默认使用模型名称"
-        }
+        placeholder={defaultName(form.model) || "默认使用模型名称"}
         value={form.displayName}
         onChange={(e) => set({ ...form, displayName: e.target.value })}
       />
@@ -408,6 +464,11 @@ export function Routes({
               形象与名称
             </button>
           </div>
+          {testing && (
+            <button className="soft" onClick={stopTest}>
+              停止测试
+            </button>
+          )}
           <button className="done" disabled={busy} onClick={() => finish()}>
             保存并关闭
           </button>
@@ -622,10 +683,10 @@ export function Routes({
                         ) : binding.state === "changed" ? (
                           "本机设置与代理记录不一致，请核对 Magpie 的 Agent 配置。"
                         ) : binding.state === "catalog" ? (
-                          "检测到 WorkBuddy 模型目录。请勾选要使用的模型并加入模型池。"
+                          "已检测到 WorkBuddy 模型目录，可在 Magpie 页勾选。"
                         ) : proxy.status === "online" ? (
                           linked ? (
-                            "检测到代理模型 " + linked + "。选择并加入后可用。"
+                            "已绑定 " + linked + "，勾选后加入模型池。"
                           ) : (
                             "Magpie 当前未提供已绑定的模型 " + binding.selected
                           )
@@ -633,30 +694,15 @@ export function Routes({
                           "网关尚未就绪，无法确认代理绑定。"
                         )}
                       </span>
-                      {hasBinding &&
-                        !linkedRoute &&
-                        source === "magpie" &&
-                        linked &&
-                        !alreadyInPool(linked) &&
-                        !selected.includes(linked) && (
-                          <button
-                            className="use-linked"
-                            disabled={busy || checking}
-                            onClick={() => {
-                              setSource("magpie");
-                              if (selected.length)
-                                set({
-                                  ...form,
-                                  displayName: "",
-                                  family: undefined,
-                                });
-                              select([...selected, linked]);
-                              note();
-                            }}
-                          >
-                            选中代理模型
-                          </button>
-                        )}
+                      {hasBinding && !linkedRoute && source !== "magpie" && (
+                        <button
+                          className="use-linked"
+                          disabled={busy || checking}
+                          onClick={() => reset(engine, "magpie")}
+                        >
+                          查看代理模型
+                        </button>
+                      )}
                       {linkedRoute && (
                         <button
                           className="use-linked"
@@ -697,13 +743,20 @@ export function Routes({
                   .map((k) => (
                     <button
                       key={k}
+                      aria-label={titles[k]}
                       aria-pressed={source === k}
                       disabled={busy}
                       onClick={() => {
                         if (k !== source) reset(engine, k, form.family);
+                        else setSource(k);
                       }}
                     >
                       {titles[k]}
+                      {k === "client" && !!report?.models?.length && (
+                        <span className="source-count">
+                          {report.models.length}
+                        </span>
+                      )}
                     </button>
                   ))}
               </div>
@@ -732,14 +785,14 @@ export function Routes({
                   )}
                   {!pending && !none && (
                     <details className="launch" open={status === "login"}>
-                      <summary>在 PowerShell 中启动或登录</summary>
+                      <summary>在终端启动或登录</summary>
                       <div>
-                        <code>{launchCommand(client, report)}</code>
+                        <code>{launchCommand(client)}</code>
                         <button
                           onClick={async () => {
                             try {
                               await navigator.clipboard.writeText(
-                                launchCommand(client, report),
+                                launchCommand(client),
                               );
                               copy(true);
                             } catch {
@@ -750,17 +803,26 @@ export function Routes({
                           <Copy size={15} />
                           {copied ? "已复制" : "复制"}
                         </button>
+                        <button
+                          className="open-cli"
+                          disabled={busy || !available}
+                          onClick={() => void openTerminal(client)}
+                          title="用检测到的客户端打开独立终端"
+                        >
+                          <TerminalWindow size={15} />
+                          在终端启动
+                        </button>
                       </div>
                       <small>
-                        请在终端完成登录或配置，然后重新检测。不会自动读取终端输入的密钥。
+                        命令未加入 PATH
+                        时，可直接点「在终端启动」。完成登录后重新检测。
                       </small>
                     </details>
                   )}
                   {pending && <small>正在检查客户端版本和可用目录…</small>}
                   {canPick && !choices.length && (
                     <small>
-                      可以直接使用下方的默认通道。指定模型时请填写此客户端识别的名称或
-                      ID。
+                      可使用默认配置，或手填客户端支持的模型 ID 或别名。
                     </small>
                   )}
                 </>
@@ -871,246 +933,60 @@ export function Routes({
                   </div>
                 </>
               )}
-              {canPick && choices.length > 0 && (
-                <>
-                  <div className="model-heading">
-                    <b>
-                      {source === "magpie"
-                        ? "供应商模型"
-                        : engine === "gemini"
-                          ? "客户端模型"
-                          : "账号模型"}{" "}
-                      · {choices.length}
-                    </b>
-                    <small>可多选，已选 {selected.length}</small>
-                  </div>
-                  <div className="choice-grid">
-                    {choices.map((m) => {
-                      const used = alreadyInPool(m.id);
-                      const active = selected.includes(m.id);
-                      return (
-                        <label
-                          className="model-choice"
-                          title={used ? "已在模型池 · " + m.id : m.id}
-                          key={m.id}
-                          data-linked={linked === m.id}
-                          data-selected={active}
-                          data-inpool={used}
-                        >
-                          <Portrait
-                            route={{ engine, model: m.id, family: form.family }}
-                            size={32}
-                          />
-                          <span>
-                            <b>{m.name}</b>
-                            <small>
-                              {source === "magpie"
-                                ? (linked === m.id ? "当前代理 · " : "") +
-                                  providerName(m.id)
-                                : m.id}
-                            </small>
-                          </span>
-                          {used ? (
-                            <small title="在模型池中">
-                              <CheckCircle weight="fill" size={17} />
-                            </small>
-                          ) : (
-                            <input
-                              type="checkbox"
-                              aria-label={"选择 " + m.id}
-                              checked={active}
-                              onChange={() => {
-                                setSource(source);
-                                select(
-                                  active
-                                    ? selected.filter((id) => id !== m.id)
-                                    : [...selected, m.id],
-                                );
-                                note();
-                                if (!active && selected.length)
-                                  set({
-                                    ...form,
-                                    displayName: "",
-                                    family: undefined,
-                                  });
-                              }}
-                            />
-                          )}
-                        </label>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
               {canPick && manual && (
-                <label className="model-id">
-                  模型 ID
-                  <input
-                    placeholder={
-                      source === "client"
-                        ? "客户端可用的模型名或别名"
-                        : "供应商返回的完整模型 ID"
-                    }
-                    value={form.model}
-                    onChange={(e) => {
-                      setSource(source);
-                      set({ ...form, model: e.target.value });
-                    }}
-                  />
-                </label>
-              )}
-              {canPick && (manual || selected.length === 1) && (
-                <div className="fields">
-                  {editName}
-                  {face(form.family)}
-                </div>
-              )}
-              {canPick && (manual || !!choices.length) && (
-                <button
-                  className="new"
-                  onClick={add}
-                  disabled={
-                    busy ||
-                    (!manual &&
-                      (!selected.length ||
-                        (source === "magpie" && proxy.status !== "online")))
+                <details
+                  className="manual-model"
+                  open={
+                    source === "api" ||
+                    !choices.length ||
+                    !!form.family ||
+                    !!form.model ||
+                    !!form.displayName
                   }
+                  key={engine + source}
                 >
-                  <Plus size={16} />
-                  {source === "api"
-                    ? "保存新通道"
-                    : selected.length
-                      ? "加入模型池 · " + selected.length
-                      : "加入模型池"}
-                </button>
-              )}
-              {current.length > 0 && (
-                <>
-                  <div className="model-heading">
-                    <b>已在模型池 · {current.length}</b>
-                    <small>测试会发送随机短码，可能消耗额度</small>
+                  <summary>手动填写模型 ID</summary>
+                  <label className="model-id">
+                    模型 ID
+                    <input
+                      placeholder={
+                        source === "client"
+                          ? "客户端可用的模型名或别名"
+                          : "供应商返回的完整模型 ID"
+                      }
+                      value={form.model}
+                      onChange={(e) => {
+                        setSource(source);
+                        set({ ...form, model: e.target.value });
+                      }}
+                    />
+                  </label>
+                  <div className="fields">
+                    {editName}
+                    {face(form.family)}
                   </div>
-                  {current.map((r) => {
-                    const why = routeIssue(r);
-                    const view = { ...r, ...draft[r.id] };
-                    const result = trials[r.id];
-                    return (
-                      <div className="configured" key={r.id} data-route={r.id}>
-                        <Portrait route={view} size={32} />
-                        <div>
-                          <b>{view.displayName || defaultTitle(r)}</b>
-                          <small>
-                            {describeRoute(r)}
-                            {why ? " · " + why : ""}
-                          </small>
-                          {(testing === r.id || result) && (
-                            <small
-                              aria-live="polite"
-                              className="test-report"
-                              data-outcome={
-                                testing === r.id
-                                  ? "pending"
-                                  : result.ok
-                                    ? "ok"
-                                    : "fail"
-                              }
-                            >
-                              {testing === r.id ? "等待回复…" : result.message}
-                            </small>
-                          )}
-                        </div>
-                        <button
-                          className="test-channel"
-                          aria-label={"测试 " + defaultTitle(r)}
-                          disabled={busy || !!why}
-                          title={why || "仅发送一次随机短码"}
-                          onClick={() => void onTest(r)}
-                        >
-                          测试
-                        </button>
-                        <button
-                          disabled={busy || !!why}
-                          onClick={() => finish(r)}
-                        >
-                          单聊
-                        </button>
-                        <button
-                          className="delete-route"
-                          aria-label={
-                            "删除 " + display(r) + " · " + describeRoute(r)
-                          }
-                          title={"从模型池删除 " + display(r)}
-                          disabled={busy}
-                          onClick={() => void remove(r)}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    );
-                  })}
-                </>
+                  <button className="new" onClick={add} disabled={busy}>
+                    <Plus size={16} />
+                    {source === "api" ? "保存新通道" : "添加手填模型"}
+                  </button>
+                </details>
               )}
-              {current.length === 0 && !pending && (
-                <small className="pool-empty">此执行方式尚未加入模型池。</small>
-              )}
-              {[
-                { list: hidden, title: "已删除 · 可恢复", undo: true },
-                { list: extra, title: "目录中可直接选择", undo: false },
-              ].map(
-                ({ list, title, undo }) =>
-                  list.length > 0 && (
-                    <details
-                      className="pool-fold"
-                      key={engine + title}
-                      data-restore={undo}
-                    >
-                      <summary>
-                        {title} · {list.length}
-                      </summary>
-                      <small>
-                        {undo
-                          ? "恢复后可重新选择。原有项目成员和常用项需自行添加。"
-                          : "这些通道由本机目录自动发现，会出现在单聊和添加成员列表。可删除不常用的通道。"}
-                      </small>
-                      {list.map((r) => (
-                        <div
-                          key={r.id}
-                          className="configured"
-                          data-route={r.id}
-                        >
-                          <Portrait
-                            route={{ ...r, ...draft[r.id] }}
-                            size={30}
-                          />
-                          <div>
-                            <b>{display(r)}</b>
-                            <small>
-                              {describeRoute(r)} ·{" "}
-                              {r.model === "@default" ? "默认模型" : r.model}
-                            </small>
-                          </div>
-                          <button
-                            className={undo ? "restore-route" : "delete-route"}
-                            aria-label={
-                              (undo ? "恢复 " : "删除 ") +
-                              display(r) +
-                              " · " +
-                              describeRoute(r)
-                            }
-                            disabled={busy}
-                            onClick={() => (undo ? restore(r) : void remove(r))}
-                          >
-                            {undo ? "恢复" : "删除"}
-                          </button>
-                        </div>
-                      ))}
-                    </details>
-                  ),
-              )}
+              <ChannelChoices
+                key={engine + "/" + source}
+                heading={heading}
+                engine={engine}
+                cards={cards}
+                busy={busy}
+                testing={testing}
+                trials={trials}
+                toggle={toggleCard}
+                test={({ route, selected }) => void onTest(route, !selected)}
+                chat={({ route, selected }) => finish(route, !selected)}
+              />
               <small className="agent-footnote">
                 {inventory.checkedAt &&
                   "上次检测 " + inventory.checkedAt + " · "}
-                复检只检查配置和目录。账号状态待确认时，可点模型旁的「测试」验证实际回复。
+                勾选即加入，取消勾选即移除。测试和单聊不改变选中状态。测试会发送短码，可能消耗额度。
               </small>
             </section>
           </div>
@@ -1130,9 +1006,33 @@ export function Routes({
     </div>
   );
 }
-export async function through(route: Route, messages: Message[]) {
+export async function through(
+  route: Route,
+  messages: Message[],
+  requestId: string,
+  signal?: AbortSignal,
+) {
   const start = Date.now();
-  const text = await invoke<string>("route_chat", { route, messages });
+  signal?.throwIfAborted();
+  let text: string;
+  let finished = false;
+  let retry = 0;
+  // A click can race registration of an asynchronous Tauri command.
+  const cancel = async () => {
+    const stopped = await invoke<boolean>("route_cancel", {
+      id: requestId,
+    }).catch(() => false);
+    if (!stopped && !finished) retry = window.setTimeout(cancel, 150);
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    text = await invoke<string>("route_chat", { route, messages, requestId });
+    signal?.throwIfAborted();
+  } finally {
+    finished = true;
+    window.clearTimeout(retry);
+    signal?.removeEventListener("abort", cancel);
+  }
   if (!text.trim()) throw Error("客户端未返回有效文本");
   return { text, elapsed: Date.now() - start, model: route.model };
 }

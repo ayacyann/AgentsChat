@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CaretDown,
@@ -8,10 +8,20 @@ import {
   Trash,
   Files,
   PaperPlaneTilt,
+  ArrowCounterClockwise,
   DotsThree,
 } from "@phosphor-icons/react";
 import { Sheet } from "./Theme";
-import { ended, phases, type Project, type Job } from "./schema";
+import { recoveryMode } from "./recovery";
+import {
+  ended,
+  phases,
+  type Project,
+  type Job,
+  type Flow,
+  projectDefault,
+  workflowForRoom,
+} from "./schema";
 
 export function FolderPicker({
   projects,
@@ -117,10 +127,19 @@ export function FolderPicker({
     </Sheet>
   );
 }
-export type Room = { id: string; projectId?: string; seed?: string; job?: Job };
+export type Room = {
+  id: string;
+  projectId?: string;
+  seed?: string;
+  job?: Job;
+  workflow?: Flow;
+};
 export function FolderList({
   projects,
   rooms,
+  workflows,
+  onWorkflow,
+  onDefault,
   active,
   onVisit,
   onNew,
@@ -130,6 +149,9 @@ export function FolderList({
 }: {
   projects: Project[];
   rooms: Room[];
+  workflows: Flow[];
+  onWorkflow: (id: string, flow: Flow) => void;
+  onDefault: (p: Project, flow: Flow) => void;
   active: string;
   onVisit: (r: string) => void;
   onNew: (project: Project) => void;
@@ -138,10 +160,16 @@ export function FolderList({
   disabled: boolean;
 }) {
   const [menu, toggle] = useState("");
+  const selectedRoom = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    toggle("");
+    selectedRoom.current?.scrollIntoView({ block: "nearest" });
+  }, [active]);
   return (
     <>
       {projects.map((project) => {
         const items = rooms.filter((t) => t.projectId === project.id);
+        const defaultFlow = projectDefault(project, workflows);
         const ongoing = items.some((t) => t.job && !ended(t.job.view));
         return (
           <div className="project-folder" key={project.id}>
@@ -183,6 +211,26 @@ export function FolderList({
             {menu === project.id && (
               <div className="folder-menu">
                 <small>{project.path}</small>
+                <label className="project-flow-default">
+                  新任务默认工作流
+                  <select
+                    aria-label={"默认工作流 " + project.name}
+                    value={defaultFlow.id}
+                    disabled={disabled}
+                    onChange={(e) => {
+                      const flow = workflows.find(
+                        (f) => f.id === e.target.value,
+                      );
+                      if (flow) onDefault(project, flow);
+                    }}
+                  >
+                    {workflows.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <button
                   disabled={disabled || ongoing}
                   onClick={() => {
@@ -196,37 +244,95 @@ export function FolderList({
               </div>
             )}
             {!project.folded &&
-              items.map((t) => (
-                <button
-                  key={t.id}
-                  disabled={disabled}
-                  className={
-                    "project-room " + (t.id === active ? "chosen" : "")
-                  }
-                  onClick={() => onVisit(t.id)}
-                  title={
-                    t.job?.spec.goal ||
-                    (t.seed?.trim() ? "草稿 · " + t.seed.trim() : "新项目任务")
-                  }
-                >
-                  {t.job && !ended(t.job.view) ? (
-                    <span
-                      className="activity-dot"
-                      title={phases[t.job.view.status]}
-                    />
-                  ) : t.job ? (
-                    <Files size={14} />
-                  ) : (
-                    <PaperPlaneTilt size={14} />
-                  )}
-                  <span>
-                    {t.job?.spec.goal ||
-                      (t.seed?.trim()
-                        ? "草稿 · " + t.seed.trim()
-                        : "新项目任务")}
-                  </span>
-                </button>
-              ))}
+              items.map((t) => {
+                const activeRoom = t.id === active;
+                const label =
+                  t.job?.spec.goal ||
+                  (t.seed?.trim() ? "草稿 · " + t.seed.trim() : "新项目任务");
+                const current =
+                  activeRoom && t.workflow
+                    ? workflowForRoom(t.workflow, workflows, t.id)
+                    : t.workflow || defaultFlow;
+                const recover = t.job && recoveryMode(t.job.view);
+                const caption =
+                  (t.job?.spec.title || current.title) +
+                  (recover === "plan"
+                    ? " · 可恢复"
+                    : recover
+                      ? " · 可重跑"
+                      : "");
+                return (
+                  <div
+                    className={"project-entry " + (activeRoom ? "active" : "")}
+                    key={t.id}
+                    data-room={t.id}
+                    ref={activeRoom ? selectedRoom : undefined}
+                  >
+                    <button
+                      disabled={disabled}
+                      className={"project-room " + (activeRoom ? "chosen" : "")}
+                      onClick={() => onVisit(t.id)}
+                      aria-label={label}
+                      title={label + " · " + caption}
+                    >
+                      {t.job && !ended(t.job.view) ? (
+                        <span
+                          className="activity-dot"
+                          title={phases[t.job.view.status]}
+                        />
+                      ) : recover ? (
+                        <ArrowCounterClockwise
+                          size={15}
+                          aria-label={
+                            recover === "plan" ? "可恢复计划" : "可复用任务清单"
+                          }
+                        />
+                      ) : t.job ? (
+                        <Files size={14} />
+                      ) : (
+                        <PaperPlaneTilt size={14} />
+                      )}
+                      <span>{label}</span>
+                    </button>
+                    {activeRoom && !t.job ? (
+                      <select
+                        className="room-flow"
+                        disabled={disabled}
+                        aria-label={"会话工作流 " + project.name}
+                        value={current.id}
+                        title="仅切换当前会话的工作流"
+                        onChange={(e) => {
+                          const flow = workflows.find(
+                            (f) => f.id === e.target.value,
+                          );
+                          if (flow) onWorkflow(t.id, flow);
+                        }}
+                      >
+                        {current.id.startsWith("saved-") && (
+                          <option value={current.id}>
+                            {current.title} · 会话版本
+                          </option>
+                        )}
+                        {workflows.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.title}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <button
+                        disabled={disabled}
+                        className="room-flow"
+                        title={caption}
+                        aria-label={"打开 " + caption + " · " + label}
+                        onClick={() => onVisit(t.id)}
+                      >
+                        {caption}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
           </div>
         );
       })}

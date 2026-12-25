@@ -30,26 +30,45 @@ pub struct Material {
     pub static_result: Res<String>,
     total: usize,
 }
-fn validate(w: &Workspace) -> Res<String> {
+fn check_text(path: &str, text: &str) -> Res<()> {
+    if text
+        .lines()
+        .any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> "))
+    {
+        return Err(format!("{path} 存在未解决的合并冲突"));
+    }
+    if path.to_lowercase().ends_with(".json") {
+        serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).map_err(
+            |e| {
+                format!(
+                    "{path} JSON 解析失败 · 第 {} 行第 {} 列",
+                    e.line(),
+                    e.column()
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn validate(w: &Workspace, diagnostic: bool) -> Res<String> {
+    if diagnostic {
+        // The approved plan freezes exactly the files that may be read for diagnosis.
+        let mut paths = w.base.keys().collect::<Vec<_>>();
+        if paths.is_empty() {
+            return Err("未指定可检查的文件".into());
+        }
+        paths.sort_unstable();
+        for p in &paths {
+            check_text(p, w.text(p).ok_or("无法读取指定文件")?)?;
+        }
+        return Ok(format!(
+            "已检查读取清单中的 {} 份文件，仅检查合并冲突标记和 JSON 格式，未执行项目代码。",
+            paths.len()
+        ));
+    }
     for a in w.changes.values() {
-        let text = a.text();
-        if text
-            .lines()
-            .any(|l| l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> "))
-        {
-            return Err(format!("{} 存在未解决的合并冲突", a.path));
-        }
-        if a.path.to_lowercase().ends_with(".json") {
-            serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
-                .map_err(|e| {
-                    format!(
-                        "{} JSON 解析失败 · 第 {} 行第 {} 列",
-                        a.path,
-                        e.line(),
-                        e.column()
-                    )
-                })?;
-        }
+        check_text(&a.path, a.text())?;
         if a.description.is_some() {
             super::slides::verify(&a.bytes)?
         }
@@ -62,7 +81,7 @@ fn validate(w: &Workspace) -> Res<String> {
 pub fn material(spec: &Spec, w: &Workspace, stop: &AtomicBool) -> Res<Material> {
     let mut result = Material {
         snapshot: None,
-        static_result: validate(w),
+        static_result: validate(w, spec.report_on_failure && spec.test == "static"),
         total: 0,
     };
     if spec.test == "static" || result.static_result.is_err() {

@@ -1,4 +1,7 @@
-use super::process::{self, Program};
+use super::{
+    catalog,
+    process::{self, Program},
+};
 use serde::Serialize;
 use std::{
     env, fs,
@@ -336,8 +339,9 @@ pub struct Choice {
 #[derive(Serialize, Default, Debug)]
 pub struct Report {
     pub status: String,
-    pub path: String,
-    pub host: Option<String>,
+    /// Directory provenance is separate from authentication. No path or identity is sent to the UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<&'static str>,
     pub version: String,
     pub hint: String,
     pub models: Vec<Choice>,
@@ -396,33 +400,6 @@ pub fn valid_id(model: &str, display: bool) -> bool {
         && !model.starts_with('/')
         && !model.contains("://")
 }
-pub fn parse_agy(text: &str) -> Vec<Choice> {
-    let mut result = vec![];
-    for line in text.lines() {
-        let id = line
-            .trim()
-            .trim_start_matches(['*', '-', '•', '✓', '>', ' '])
-            .trim_end_matches(" (default)")
-            .trim_end_matches(" (current)")
-            .trim();
-        if !valid_id(id, true)
-            || !id.chars().any(|c| c.is_ascii_digit())
-            || !id.chars().any(|c| c.is_ascii_alphabetic())
-            || id.ends_with(':')
-            || id.to_lowercase().contains("available models")
-        {
-            continue;
-        }
-        if !result.iter().any(|m: &Choice| m.id == id) {
-            result.push(Choice {
-                id: id.into(),
-                name: id.into(),
-            })
-        }
-    }
-    result
-}
-
 pub fn inspect(engine: &str) -> Result<Report, String> {
     if !ENGINES.contains(&engine) {
         return Err("不支持此客户端".into());
@@ -441,12 +418,20 @@ pub fn inspect(engine: &str) -> Result<Report, String> {
         setup: dirs::home_dir()
             .as_deref()
             .and_then(|d| local_setup(engine, d)),
-        path: prog.entry.to_string_lossy().into_owned(),
-        host: prog.host.as_ref().map(|p| p.to_string_lossy().into_owned()),
         ..Default::default()
     };
     let probe = |args: &[&str], limit| {
-        process::run(command(engine, &prog, &task).args(args), dir, None, limit)
+        let mut cmd = command(engine, &prog, &task);
+        if engine == "opencode" {
+            cmd.env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+                .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "1")
+                .env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+        }
+        if engine == "cursor" {
+            cmd.env("NO_OPEN_BROWSER", "1")
+                .env("CURSOR_INVOKED_AS", "cursor-agent");
+        }
+        process::run(cmd.args(args), dir, None, limit)
     };
     match probe(&["--version"], if engine == "kiro" { 22 } else { 12 }) {
         Ok(out) if out.success => {
@@ -484,65 +469,27 @@ pub fn inspect(engine: &str) -> Result<Report, String> {
         }
         match process::codex_models(&prog, &task) {
             Ok(models) => {
+                r.catalog = Some("account");
                 for m in models {
                     if let Some(id) = m["model"]
                         .as_str()
                         .or(m["id"].as_str())
                         .filter(|s| valid_id(s, false))
                     {
-                        r.models.push(Choice {
-                            id: id.into(),
-                            name: m["displayName"].as_str().unwrap_or(id).to_owned(),
-                        });
+                        catalog::add(&mut r.models, id, m["displayName"].as_str().unwrap_or(id));
                     }
                 }
             }
             Err(_) => r.hint = "模型目录暂时不可用，可重新检测或手填 ID。".into(),
         }
     } else if engine == "antigravity" {
-        match probe(&["models"], 16) {
-            Ok(out) if out.success && !super::needs_login(&format!("{} {}", out.out, out.err)) => {
-                r.models = parse_agy(&out.out);
-                if !r.models.is_empty() {
-                    r.status = "authorized".into()
-                } else {
-                    r.hint = "未读取到可选模型，请按 agy models 的结果手填。".into()
-                }
-            }
-            Ok(out) if super::needs_login(&format!("{} {}", out.out, out.err)) => {
-                r.status = "login".into();
-                r.hint = "请运行 agy 登录 Google 账号，再点重新检测。桌面版和 CLI 的登录可能独立。"
-                    .into();
-            }
-            _ => r.hint = "agy models 暂时不可用，请检查网络或登录。".into(),
-        }
-    } else if engine == "gemini" {
-        // This is a CLI catalog, not proof of permission to invoke those models.
-        if let Ok(output) = probe(&["models", "--output-format", "json"], 12) {
-            if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&output.out) {
-                for item in items {
-                    if let Some(id) = item["modelId"]
-                        .as_str()
-                        .or_else(|| item["id"].as_str())
-                        .filter(|v| valid_id(v, false))
-                    {
-                        if !r.models.iter().any(|c| c.id == id) {
-                            r.models.push(Choice {
-                                id: id.to_owned(),
-                                name: item["displayName"].as_str().unwrap_or(id).to_owned(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        catalog::antigravity(&mut r, &probe);
     } else if matches!(
         engine,
-        "trae" | "qoder" | "zulu" | "kiro" | "cursor" | "perplexity" | "grok"
+        "trae" | "qoder" | "zulu" | "kiro" | "cursor" | "perplexity"
     ) {
         let args: &[&str] = match engine {
             "trae" => &["login", "status"],
-            "grok" => &["models"],
             "kiro" => &["whoami"],
             "perplexity" => &["--json", "account", "status"],
             _ => &["status"],
@@ -558,6 +505,8 @@ pub fn inspect(engine: &str) -> Result<Report, String> {
             } else if out.success
                 && (signed_in == Some(true)
                     || msg.to_ascii_lowercase().contains("logged in")
+                    || msg.to_ascii_lowercase().contains("signed in")
+                    || (engine == "kiro" && !msg.trim().is_empty())
                     || msg.contains("已登录"))
             {
                 r.status = "authorized".into()
@@ -574,18 +523,9 @@ pub fn inspect(engine: &str) -> Result<Report, String> {
             }
         }
     } else if engine == "minimax" {
-        if let Ok(out) = probe(&["provider", "list"], 10) {
-            if out.success
-                && out
-                    .out
-                    .lines()
-                    .any(|l| l.trim_start().starts_with('*') && l.contains("minimax_oauth"))
-            {
-                r.hint =
-                    "本机模式使用 MiniMax 账号。请在终端登录后用「测试」确认，或直接选择代理。"
-                        .into();
-            } else if out.success && out.out.contains("active") {
-                r.setup = Some(true)
+        if let Ok(out) = probe(&["provider", "list", "--json"], 12) {
+            if out.success {
+                catalog::minimax(&mut r, &out.out)
             }
         }
     } else if engine == "claude" {
@@ -608,10 +548,29 @@ pub fn inspect(engine: &str) -> Result<Report, String> {
             }
         }
     } else if engine == "workbuddy" {
-        r.hint = "本机账号由 CodeBuddy CLI 管理。也可直接选 Magpie 或自定义接口，无需复用桌面凭据。"
-            .into()
+        if let Ok(out) = probe(&["--help"], 10) {
+            if out.success {
+                r.models = catalog::buddy_help(&format!("{}\n{}", out.out, out.err));
+                if !r.models.is_empty() {
+                    r.catalog = Some("client");
+                    r.hint = "以下型号来自 CodeBuddy CLI 的支持列表。实际可用范围取决于当前账号。"
+                        .into();
+                }
+            }
+        }
     } else if engine == "zcode" {
         r.hint = "本机模式由 ZCode 自己选用当前模型。指定模型请用 Magpie 或自定义接口。".into()
+    }
+    if r.status != "login" {
+        catalog::read_list(engine, &mut r, &probe);
+        if matches!(engine, "kimi" | "vibe" | "qwen" | "claude") {
+            if let Some(home) = dirs::home_dir() {
+                r.models = catalog::configured(engine, &home);
+                if !r.models.is_empty() {
+                    r.catalog = Some("config");
+                }
+            }
+        }
     }
     Ok(r)
 }

@@ -1,9 +1,114 @@
+import { checkBreaks } from "./composer-keys.mjs";
 import { preview } from "vite";
 import { chromium } from "playwright";
 import { models } from "../src/agents/workbuddy.ts";
 import { clientIds } from "../src/agents/engines.ts";
 import { configured, seedProfile } from "./sample-pool.mjs";
-import { presets } from "../src/agents/projects/schema.ts";
+import {
+  presets,
+  getSpec,
+  initialConfig,
+  workflowCatalog,
+  workflowForRoom,
+  restoreWorkflow,
+} from "../src/agents/projects/schema.ts";
+const titles = [
+  "程序开发",
+  "程序测试",
+  "游戏开发",
+  "游戏测试",
+  "HTML 网页制作",
+  "HTML 游戏制作",
+  "HTML 视频制作",
+  "论文编写",
+  "PPT 制作",
+  "通用协作",
+];
+assert.deepEqual(
+  presets.map((f) => f.title),
+  titles,
+);
+assert.deepEqual(
+  workflowCatalog([], ["game", "game", "removed"]).map((f) => f.id),
+  ["game", ...presets.filter((f) => f.id !== "game").map((f) => f.id)],
+);
+const oldOrder = Object.freeze([
+  "game",
+  "develop",
+  "html-game",
+  "html-video",
+  "paper",
+]);
+const upgraded = workflowCatalog([], oldOrder).map((f) => f.id);
+assert.deepEqual(upgraded.slice(0, 6), [
+  "game",
+  "develop",
+  "html-page",
+  "html-game",
+  "html-video",
+  "paper",
+]);
+assert.equal(upgraded.length, presets.length);
+const manualOrder = [...oldOrder, "html-page"];
+assert.deepEqual(
+  workflowCatalog([], manualOrder)
+    .slice(0, manualOrder.length)
+    .map((f) => f.id),
+  manualOrder,
+);
+const retired = { config: initialConfig([], "inspect"), path: "D:/older" };
+assert.deepEqual(
+  workflowCatalog([], ["inspect", ...oldOrder]).map((flow) => flow.id),
+  upgraded,
+);
+const legacyDraft = restoreWorkflow(retired, presets, { id: "historic" });
+assert.equal(legacyDraft.id, "saved-historic");
+assert.deepEqual(
+  legacyDraft.stages.map((s) => s.kind),
+  ["analysis", "analysis", "summary"],
+);
+assert.equal(
+  legacyDraft.stages.every((s) => s.access === "read"),
+  true,
+);
+const prior = structuredClone(presets[1]);
+const project = { config: initialConfig([], "game"), path: "D:/old" };
+assert.equal(restoreWorkflow(project, presets, { id: "draft" }).id, "game");
+assert.equal(
+  restoreWorkflow(project, presets, {
+    id: "old",
+    job: { spec: getSpec(project, prior, "example") },
+  }).id,
+  prior.id,
+);
+prior.stages[0].title = "以往用例";
+assert.equal(workflowForRoom(prior, presets, "old").id, "saved-old");
+assert.equal(workflowForRoom(prior, [], "old").stages[0].title, "以往用例");
+for (const flow of presets) {
+  const spec = getSpec(
+    { config: initialConfig([], flow.id), path: "D:/sample" },
+    flow,
+    "目标",
+  );
+  assert.equal(spec.title, flow.title);
+  assert.equal(spec.permission, "read");
+  assert.equal(spec.test, "static");
+  if (["program-test", "game-test"].includes(flow.id)) {
+    assert.equal(spec.reportOnFailure, true);
+    assert.equal(spec.repair, false);
+    assert.deepEqual(
+      spec.stages.map((s) => s.kind),
+      ["analysis", "test", "analysis", "summary"],
+    );
+    assert(
+      !getSpec(
+        { config: initialConfig([], flow.id), path: "D:/sample" },
+        { ...flow, stages: [...presets[0].stages] },
+        "",
+      ).reportOnFailure,
+    );
+  } else assert(!spec.reportOnFailure);
+}
 import { mkdir } from "node:fs/promises";
 import assert from "node:assert/strict";
 
@@ -213,6 +318,58 @@ try {
       "The color swatch should stay round",
     );
     assert.equal(await p.locator(".shell").getAttribute("data-mode"), "light");
+    const checkWorkflows = async (extras = [], checkVisible = false) => {
+      assert.deepEqual(
+        await p.locator(".flow-choice strong").allTextContents(),
+        [...titles, ...extras],
+      );
+      const layout = await p.locator(".flow-choice").evaluateAll((nodes) =>
+        nodes.map((n) => {
+          const { top, bottom, width, height } = n.getBoundingClientRect();
+          const label = n.querySelector("strong");
+          const panel = n
+            .closest(".feed,.project-scroll")
+            .getBoundingClientRect();
+          return {
+            top,
+            width,
+            height,
+            clipped: label.scrollWidth > label.clientWidth + 1,
+            visible: top >= panel.top - 1 && bottom <= panel.bottom + 1,
+          };
+        }),
+      );
+      if (checkVisible)
+        assert(
+          layout.slice(0, titles.length).every((r) => r.visible),
+          width + " " + JSON.stringify(layout),
+        );
+      assert(
+        layout.every(
+          (item) =>
+            Math.abs(item.width - layout[0].width) < 1 &&
+            Math.abs(item.height - layout[0].height) < 1,
+        ),
+        "Every workflow card has equal dimensions at " +
+          width +
+          ": " +
+          JSON.stringify(layout),
+      );
+      assert(
+        layout.slice(0, titles.length).every((item) => !item.clipped),
+        "A built-in title was truncated at " +
+          width +
+          ": " +
+          JSON.stringify(layout),
+      );
+      for (const first of [0, 2, 4, 6, 8])
+        assert.equal(
+          layout[first].top,
+          layout[first + 1].top,
+          "Related choices should share a row",
+        );
+    };
+    await checkWorkflows([], true);
     await grab("home");
     await fits("home");
     await click("切换到深色");
@@ -233,10 +390,46 @@ try {
       .click();
     await p.locator(".start-page").waitFor();
     assert.equal(await p.locator(".flow-choice").count(), presets.length);
+    await checkWorkflows([], true);
     await grab("overview");
     await fits("overview");
     for (const f of presets) {
       await p.locator(".flow-choice." + f.id).click();
+      if (f.id.includes("-")) {
+        const goal = p.getByLabel("项目目标");
+        await p.getByTitle("填入示例任务").click();
+        assert.match(
+          await goal.inputValue(),
+          f.id.startsWith("html-") ? /index\.html/ : /检查|核对/,
+        );
+        if (f.id === "html-page") {
+          assert.match(await goal.inputValue(), /海风书屋/);
+          assert.deepEqual(
+            await p.locator(".flow-path span").allTextContents(),
+            [
+              "主控规划",
+              "规划页面",
+              "实现网页",
+              "运行检查",
+              "交互审查",
+              "交付网页",
+            ],
+          );
+          const pathBox = await p.locator(".flow-path").boundingBox();
+          const inputBox = await p.getByLabel("项目目标").boundingBox();
+          assert(
+            pathBox.y + pathBox.height + 12 < inputBox.y,
+            "Workflow stages should stay above the input at " + width,
+          );
+          await grab("web");
+        }
+        await goal.fill("");
+        if (f.reportOnFailure)
+          assert.match(
+            await p.locator(".compose-project footer").innerText(),
+            /静态检查/,
+          );
+      }
       assert.equal(
         await p.locator(".flow-path span").count(),
         f.stages.length + 1,
@@ -342,25 +535,218 @@ try {
     await p.getByText("主控 · GLM 5.3 Flash").waitFor();
     await fits("light");
     await grab("light");
-    await p.getByLabel("项目目标").fill("请处理本次实验");
-    await click("生成计划");
+    const goalBox = p.getByLabel("项目目标");
+    await checkBreaks(goalBox);
+    await goalBox.fill("请处理本次实验");
+    await goalBox.press("Enter");
     await p.getByRole("button", { name: "授权并规划" }).waitFor();
     await click("取消");
     await click("展开或收起 海风小站");
     assert.equal(await p.locator(".project-room").count(), 0);
     await click("展开或收起 海风小站");
     await click("新任务 海风小站");
+    await checkWorkflows(["实验笔记"]);
+    const current = () =>
+      p.locator(".flow-choice[aria-pressed=true] strong").innerText();
+    const projectFlows = () =>
+      p.evaluate(
+        () =>
+          JSON.parse(localStorage.getItem("agentschat.projects.1"))[0].config
+            .flowId,
+      );
+    assert.equal(await current(), "程序开发");
+    const sidebar = p.getByLabel("会话工作流 海风小站");
+    await sidebar.selectOption("html-page");
+    assert.equal(await current(), "HTML 网页制作");
+    await p.reload();
+    await p.locator(".start-page").waitFor();
+    assert.equal(await current(), "HTML 网页制作");
+    assert.equal(await projectFlows(), "develop");
+    await sidebar.selectOption("program-test");
+    assert.equal(await current(), "程序测试");
+    if (!(await p.locator(".project-aside").isVisible()))
+      await click("切换模型池");
+    const activeFlow = p.getByLabel("当前任务工作流");
+    assert.equal(await activeFlow.inputValue(), "program-test");
+    await activeFlow.selectOption("game-test");
+    assert.equal(await current(), "游戏测试");
+    assert.equal(await sidebar.inputValue(), "game-test");
+    if (width < 1080) await p.locator(".project-aside .close").click();
+    await click("文件夹选项 海风小站");
+    const folderDefault = p.getByLabel("默认工作流 海风小站");
+    assert.equal(await folderDefault.inputValue(), "develop");
+    await folderDefault.selectOption("html-game");
+    assert.equal(await current(), "游戏测试");
+    await grab("room-flow");
+    await click("文件夹选项 海风小站");
     assert.equal(await p.getByLabel("项目目标").inputValue(), "");
+    assert.equal(await projectFlows(), "html-game");
     await click("草稿 · 请处理本次实验");
+    assert.equal(await current(), "实验笔记");
     assert.equal(await p.getByLabel("项目目标").inputValue(), "请处理本次实验");
     await p.reload();
     await p.locator(".shell[data-mode=light] .start-page").waitFor();
+    assert.equal(await p.getByLabel("项目目标").inputValue(), "请处理本次实验");
+    assert.equal(await current(), "实验笔记");
+    await p.getByTitle("新项目任务 · 游戏测试", { exact: true }).click();
     assert.equal(await p.getByLabel("项目目标").inputValue(), "");
+    assert.equal(await current(), "游戏测试");
+    await click("新任务 海风小站");
+    assert.equal(await current(), "HTML 游戏制作");
+    assert.equal(await p.locator(".project-room").count(), 3);
     await click("草稿 · 请处理本次实验");
+    assert.equal(await current(), "实验笔记");
     assert.equal(await p.getByLabel("项目目标").inputValue(), "请处理本次实验");
     await click("新建协作");
     await p.locator(".intro").waitFor();
+    await checkWorkflows(["实验笔记"]);
     await grab("chat-light");
+    for (const title of [
+      "程序测试",
+      "游戏测试",
+      "HTML 网页制作",
+      "HTML 游戏制作",
+      "HTML 视频制作",
+      "实验笔记",
+    ]) {
+      await p
+        .locator(".start-project .flow-choice")
+        .filter({ hasText: title })
+        .click();
+      await p
+        .getByRole("dialog")
+        .getByText("为「" + title + "」选择项目", { exact: true })
+        .waitFor();
+      await p.locator(".path-choice").first().click();
+      await p.locator(".start-page").waitFor();
+      assert.equal(
+        await p.locator(".flow-choice[aria-pressed=true] strong").textContent(),
+        title,
+      );
+      assert.equal(await projectFlows(), "html-game");
+      await click("新建协作");
+    }
+    await click("工作流排序");
+    const order = p.locator(".workflow-order .order-grip");
+    await order.first().dragTo(order.nth(2));
+    const sorted = () =>
+      p.locator(".workflow-order .order-row b").allTextContents();
+    assert.deepEqual((await sorted()).slice(0, 3), [
+      "程序测试",
+      "游戏开发",
+      "程序开发",
+    ]);
+    await order.last().press("Home");
+    await click("取消");
+    await checkWorkflows(["实验笔记"]);
+    await click("工作流排序");
+    await order.last().press("Home");
+    await grab("order");
+    await click("保存排序");
+    const firstTitle = () =>
+      p.locator(".flow-choice strong").first().innerText();
+    assert.equal(await firstTitle(), "实验笔记");
+    await click("新任务 海风小站");
+    assert.equal(await firstTitle(), "实验笔记");
+    assert.equal(await current(), "HTML 游戏制作");
+    await p.reload();
+    await p.locator(".start-page").waitFor();
+    assert.equal(await firstTitle(), "实验笔记");
+    await click("工作流排序");
+    await click("恢复默认顺序");
+    await click("保存排序");
+    await checkWorkflows(["实验笔记"]);
+    await click("草稿 · 请处理本次实验");
+    assert.equal(await current(), "实验笔记");
+    const original = await sidebar.inputValue();
+    // Update the shared template in a second task. The first uses its saved revision.
+    await click("新任务 海风小站");
+    await sidebar.selectOption(original);
+    await p.getByLabel("项目目标").fill("模板新版草稿");
+    await click("编辑工作流");
+    await p.getByLabel("阶段名称 5").fill("新成果复核");
+    await click("保存工作流");
+    const tail = () => p.locator(".flow-path span").last().innerText();
+    assert.equal(await tail(), "新成果复核");
+    await click("草稿 · 请处理本次实验");
+    assert.equal(await tail(), "验收说明");
+    assert.match(await sidebar.inputValue(), /^saved-/);
+    assert.equal(
+      await p.locator(".flow-choice[aria-pressed=true] small").textContent(),
+      "会话版本",
+    );
+    await grab("saved-flow");
+    await click("草稿 · 模板新版草稿");
+    assert.equal(await sidebar.inputValue(), original);
+    await click("编辑工作流");
+    await click("删除");
+    assert.match(await sidebar.inputValue(), /^saved-/);
+    assert.equal(await tail(), "新成果复核");
+    assert.equal(await projectFlows(), "html-game");
+    await p.reload();
+    await p.locator(".start-page").waitFor();
+    assert.equal(await current(), "实验笔记");
+    assert.equal(await tail(), "新成果复核");
+    await click("草稿 · 请处理本次实验");
+    assert.equal(await tail(), "验收说明");
+    await click("新建协作");
+    await checkWorkflows();
+    // Emulate an upgrade with a retired default and long user-defined titles.
+    const added = Array.from({ length: 5 }, (_, index) => ({
+      ...presets[0],
+      id: "custom-extra-" + index,
+      title: "自定义长标题 " + index + " · 从产品开发到发布后的回访与数据整理",
+    }));
+    await p.evaluate(
+      ({ templates, order }) => {
+        const projects = JSON.parse(
+          localStorage.getItem("agentschat.projects.1"),
+        );
+        const rooms = JSON.parse(localStorage.getItem("agentschat.rooms.2"));
+        projects[0].config.flowId = "inspect";
+        const oldDraft = rooms.find(
+          (t) => t.projectId === projects[0].id && !t.job,
+        );
+        delete oldDraft.workflow;
+        localStorage.setItem("agentschat.rooms.2", JSON.stringify(rooms));
+        localStorage.setItem("agentschat.projects.1", JSON.stringify(projects));
+        localStorage.setItem(
+          "agentschat.workflows.1",
+          JSON.stringify(templates),
+        );
+        localStorage.setItem(
+          "agentschat.workflow-order.1",
+          JSON.stringify(order),
+        );
+      },
+      {
+        templates: added,
+        order: [
+          "inspect",
+          ...presets.map((f) => f.id).filter((id) => id !== "html-page"),
+        ],
+      },
+    );
+    await p.reload();
+    await p.locator(".intro").waitFor();
+    const extraTitles = added.map((item) => item.title);
+    await checkWorkflows(extraTitles);
+    assert.match(
+      await p.locator(".flow-choice").last().getAttribute("title"),
+      /自定义长标题 4/,
+    );
+    await p
+      .getByTitle(/ · 项目走查$/)
+      .first()
+      .click();
+    assert.equal(await current(), "项目走查");
+    assert.equal(await tail(), "主控验收");
+    await click("新任务 海风小站");
+    assert.equal(await current(), "程序开发");
+    await checkWorkflows(extraTitles);
+    await p.locator(".flow-choice").last().click();
+    assert.equal(await current(), extraTitles.at(-1));
+    await click("新建协作");
     await click("配置供应商");
     await p.getByRole("dialog").waitFor();
     await grab("models-light");
@@ -368,7 +754,7 @@ try {
     console.log(
       "PASS",
       width,
-      "folders, six templates, custom editor, per-member/module permissions, scheduling, 40 theme choices, persistence, overflow",
+      "folders, all ten ordered workflows on both screens, independent saved drafts, sidebar defaults, reorder, custom editor, per-member/module permissions, scheduling, 40 theme choices, persistence, overflow",
     );
   }
   assert.deepEqual(errors, []);

@@ -17,7 +17,7 @@ import { Portrait } from "../Portrait";
 import { describeRoute, type Route, labels } from "../engines";
 import { Sheet, mark } from "./Theme";
 import { ModelPicker } from "../ModelPicker";
-import { OrderGrip } from "./OrderGrip";
+import { MemberGrip } from "./OrderGrip";
 import {
   type Config,
   type Flow,
@@ -33,6 +33,7 @@ import {
   stage,
   owner,
   checkSettings,
+  isDiagnostic,
   orderModes,
   reorderMembers,
   withoutMember,
@@ -115,7 +116,11 @@ export function FlowEditor({
             <button
               className="danger"
               onClick={() => {
-                if (confirm("删除这个自定义工作流？已完成的会话记录会保留。"))
+                if (
+                  confirm(
+                    "从模板列表删除这个工作流？已选用它的草稿和历史会话会保留原有阶段。",
+                  )
+                )
                   remove();
               }}
             >
@@ -285,7 +290,9 @@ export function FlowEditor({
 
 type Tab = "members" | "access" | "routing";
 export function Settings({
-  config,
+  draft,
+  edit,
+  promote,
   flow,
   tab,
   options,
@@ -295,7 +302,9 @@ export function Settings({
   refresh,
   checking,
 }: {
-  config: Config;
+  draft: Config;
+  edit: (next: Config) => void;
+  promote: (index: number) => void;
   flow: Flow;
   tab: Tab | "add";
   options: Route[];
@@ -305,7 +314,6 @@ export function Settings({
   refresh: () => void;
   checking: boolean;
 }) {
-  const [draft, edit] = useState<Config>(() => structuredClone(config));
   const [panel, go] = useState<Tab>(tab === "add" ? "members" : tab);
   const jump = useRef<HTMLHeadingElement>(null);
   function goToPicker() {
@@ -403,8 +411,8 @@ export function Settings({
             </button>
           </div>
           <p className="caption">
-            拖动左侧手柄调整顺序。专长与优先级相当时优先选靠前的成员，优先级 5
-            最高。
+            主控固定在第一位，其他成员可拖动排序。专长与优先级相当时优先选靠前的成员，优先级
+            5 最高。
             {orderMode === "specialty"
               ? "同一顺序组按位置依次执行。组名留空时，专长相同的成员自动成组。"
               : "当前采用「" +
@@ -420,7 +428,7 @@ export function Settings({
                 style={mark(m.route)}
               >
                 <div className="inline">
-                  <OrderGrip
+                  <MemberGrip
                     index={i}
                     total={members.length}
                     label={m.label}
@@ -436,29 +444,38 @@ export function Settings({
                       <small className="problem">{issue(m.route)}</small>
                     )}
                   </div>
-                  <div className="nudge">
-                    <button
-                      aria-label={"上移 " + m.label}
-                      title="上移"
-                      disabled={i === 0}
-                      onClick={() => move(i, i - 1)}
-                    >
-                      <ArrowUp />
-                    </button>
-                    <button
-                      aria-label={"下移 " + m.label}
-                      title="下移"
-                      disabled={i === members.length - 1}
-                      onClick={() => move(i, i + 1)}
-                    >
-                      <ArrowDown />
-                    </button>
-                  </div>
+                  {i > 0 && (
+                    <div className="nudge">
+                      <button
+                        aria-label={"上移 " + m.label}
+                        title="上移"
+                        disabled={i === 1}
+                        onClick={() => move(i, i - 1)}
+                      >
+                        <ArrowUp />
+                      </button>
+                      <button
+                        aria-label={"下移 " + m.label}
+                        title="下移"
+                        disabled={i === members.length - 1}
+                        onClick={() => move(i, i + 1)}
+                      >
+                        <ArrowDown />
+                      </button>
+                    </div>
+                  )}
                   <button
                     className="pick-lead"
+                    disabled={i === 0}
                     aria-label={"设为主控 " + m.label}
                     aria-pressed={draft.main === i + 1}
-                    onClick={() => patch({ main: i + 1 })}
+                    title={i === 0 ? "主控固定在第一位" : "设为主控并移到首位"}
+                    onClick={(e) => {
+                      promote(i);
+                      e.currentTarget
+                        .closest(".sheet-content")
+                        ?.scrollTo({ top: 0 });
+                    }}
                   >
                     <Crown weight={draft.main === i + 1 ? "fill" : "regular"} />
                     {draft.main === i + 1 ? "主控" : "设为主控"}
@@ -739,14 +756,20 @@ export function Settings({
             {new Set(members.map((m) => owner(m.route))).size}{" "}
             个账号组。只有文件范围和依赖互不冲突时才并行。
           </p>
-          <label className="check-field">
-            <input
-              type="checkbox"
-              checked={draft.repair}
-              onChange={(e) => patch({ repair: e.target.checked })}
-            />
-            测试或审查未通过时，允许原成员修订一次并复验
-          </label>
+          {isDiagnostic(flow) ? (
+            <p className="caption">
+              此流程只诊断问题，不改文件。测试失败后继续汇总报告，并保留未通过状态。
+            </p>
+          ) : (
+            <label className="check-field">
+              <input
+                type="checkbox"
+                checked={draft.repair}
+                onChange={(e) => patch({ repair: e.target.checked })}
+              />
+              测试或审查未通过时，允许原成员修订一次并复验
+            </label>
+          )}
           <h3>阶段绑定 · {flow.title}</h3>
           {flow.stages.map((s, i) => {
             const k = flow.id + "." + i;

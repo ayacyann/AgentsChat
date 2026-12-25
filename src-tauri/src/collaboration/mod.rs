@@ -20,13 +20,16 @@ use std::{
     },
     time::Duration,
 };
+pub(crate) use types::now;
 use types::*;
+pub(crate) use workspace::redact;
 use workspace::{Diff, Workspace};
 
 static RUNS: LazyLock<Mutex<HashMap<String, Arc<Run>>>> = LazyLock::new(Default::default);
 struct Run {
     spec: Spec,
     view: Mutex<View>,
+    live: crate::live::Board,
     work: Mutex<Workspace>,
     locks: Mutex<Vec<File>>,
     stop: Arc<AtomicBool>,
@@ -37,7 +40,7 @@ fn find(id: &str) -> Res<Arc<Run>> {
         .unwrap()
         .get(id)
         .cloned()
-        .ok_or_else(|| "本次任务已离线，未应用的改动不会自动恢复。请重新规划。".into())
+        .ok_or_else(|| "本轮执行已离线。可从已保存的任务清单恢复计划。".into())
 }
 impl Run {
     fn new(mut spec: Spec) -> Res<Arc<Self>> {
@@ -51,18 +54,46 @@ impl Run {
             file_count: index.files.len(),
             ..Default::default()
         };
-        view.set("planning", "主控正在根据目录和模型池拆分目标");
         if index.limited {
             view.event("项目较大，文件清单只包含部分可见文件。")
         }
         Ok(Arc::new(Self {
             spec,
             view: Mutex::new(view),
+            live: Default::default(),
             work: Mutex::new(Workspace::new(dir, index)),
             locks: Mutex::new(locks),
             stop: Default::default(),
             pause: AtomicBool::new(false),
         }))
+    }
+    // A historical task is untrusted input, never an execution lease.
+    // Reacquire the directory and use a new id with no prior approvals,
+    // file contents, test results, counters or model output.
+    fn restore_plan(spec: Spec, tasks: Vec<Task>) -> Res<Arc<Self>> {
+        let run = Self::new(spec)?;
+        plan::check_layout(&run.spec, &tasks)?;
+        let mut checked = tasks.clone();
+        let validation = plan::validate(&run.spec, &run.work.lock().unwrap(), &mut checked);
+        let mut view = run.view.lock().unwrap();
+        match validation {
+            Ok(()) => {
+                view.cells = checked.into_iter().map(Cell::from).collect();
+                view.set(
+                    "plan",
+                    "原计划已恢复。请核对分工和文件范围，批准后开始执行。",
+                );
+            }
+            Err(reason) => {
+                // Missing inputs, a changed permission or an unfinished edit
+                // must be correctable in the normal path editor. decide()
+                // always validates the full plan again before reading files.
+                view.cells = tasks.into_iter().map(Cell::from).collect();
+                view.set("plan", format!("原计划已载入，请先调整 · {reason}"));
+            }
+        }
+        drop(view);
+        Ok(run)
     }
     fn snapshot(&self) -> View {
         self.view.lock().unwrap().clone()
@@ -98,6 +129,9 @@ impl Run {
                 }
             }
         }
+        self.release_workspace();
+    }
+    fn release_workspace(&self) {
         let mut w = self.work.lock().unwrap();
         w.base.clear();
         w.changes.clear();
@@ -130,7 +164,7 @@ impl Run {
             }
         });
     }
-    fn decide(&self, tasks: Option<Vec<Task>>) -> Res<()> {
+    fn decide(&self, tasks: Option<Vec<Task>>) -> Result<(), ActionError> {
         let mut view = self.view.lock().unwrap();
         if view.status != "plan" {
             return Err("计划不再等待批准".into());
@@ -193,11 +227,7 @@ pub async fn project_info(path: String) -> Res<Value> {
     .await
     .map_err(|_| "项目检查失败")?
 }
-#[tauri::command]
-pub async fn flow_plan(spec: Spec) -> Res<View> {
-    let run = tauri::async_runtime::spawn_blocking(move || Run::new(spec))
-        .await
-        .map_err(|_| "项目读取失败")??;
+fn register(run: &Arc<Run>) -> Res<View> {
     let view = run.snapshot();
     {
         let mut map = RUNS.lock().unwrap();
@@ -215,9 +245,33 @@ pub async fn flow_plan(spec: Spec) -> Res<View> {
         }
         map.insert(view.id.clone(), run.clone());
     }
+    Ok(view)
+}
+#[tauri::command]
+pub async fn flow_plan(spec: Spec) -> Res<View> {
+    let run = tauri::async_runtime::spawn_blocking(move || Run::new(spec))
+        .await
+        .map_err(|_| "项目读取失败")??;
+    run.view
+        .lock()
+        .unwrap()
+        .set("planning", "主控正在根据目录和模型池拆分目标");
+    let view = register(&run)?;
     run.start(true);
     Ok(view)
 }
+#[tauri::command]
+pub async fn flow_restore_plan(spec: Spec, tasks: Vec<Task>) -> Res<View> {
+    let run = tauri::async_runtime::spawn_blocking(move || Run::restore_plan(spec, tasks))
+        .await
+        .map_err(|_| "无法重新检查项目目录，请确认目录仍然可用")??;
+    register(&run)
+}
+#[tauri::command]
+pub async fn flow_live(id: String, known: Vec<u64>) -> Res<Vec<crate::live::Frame>> {
+    Ok(find(&id)?.live.frames(&known))
+}
+
 #[tauri::command]
 pub async fn flow_status(id: String) -> Res<View> {
     Ok(find(&id)?.snapshot())
@@ -234,7 +288,7 @@ pub async fn flow_action(
     version: u32,
     action: String,
     tasks: Option<Vec<Task>>,
-) -> Res<View> {
+) -> Result<View, ActionError> {
     let run = find(&id)?;
     let mut close = false;
     {
@@ -248,6 +302,15 @@ pub async fn flow_action(
         let old = view.status.clone();
         match (old.as_str(), action.as_str()) {
             ("plan", "approve") => (),
+            // The local conversation owns the edited checklist. A saved
+            // plan releases the directory and cannot be approved by old id.
+            ("plan", "save") => {
+                view.set(
+                    "saved",
+                    "计划已暂存。可在项目设置调整模型和权限，再恢复原计划。",
+                );
+                run.release_workspace()
+            }
             ("working", "pause") => {
                 run.pause.store(true, Ordering::Release);
                 view.set("paused", "已暂停新派发，已启动的任务会完成当前调用")

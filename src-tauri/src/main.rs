@@ -4,6 +4,8 @@
 mod acp_job;
 mod agents;
 mod collaboration;
+mod generation;
+mod live;
 mod routes;
 mod workbuddy;
 

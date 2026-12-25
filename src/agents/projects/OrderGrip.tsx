@@ -3,7 +3,29 @@ import {
   useRef,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { DotsSixVertical } from "@phosphor-icons/react";
+import { DotsSixVertical, LockSimple } from "@phosphor-icons/react";
+
+type GripProps = {
+  index: number;
+  total: number;
+  label: string;
+  move: (from: number, to: number) => void;
+};
+
+export function MemberGrip(props: GripProps) {
+  if (props.index === 0)
+    return (
+      <span
+        className="lead-lock"
+        role="img"
+        aria-label="主控固定在第一位"
+        title="主控固定在第一位，选择其他成员设为主控即可更换"
+      >
+        <LockSimple size={15} weight="duotone" />1
+      </span>
+    );
+  return <OrderGrip {...props} firstMovable={1} />;
+}
 
 // Drag only the handle. Inputs, permission selectors and scrolling the card
 // stay native in both WebView2 and browsers. Keep the actual array unchanged
@@ -13,17 +35,18 @@ export function OrderGrip({
   total,
   label,
   move,
-}: {
-  index: number;
-  total: number;
-  label: string;
-  move: (from: number, to: number) => void;
-}) {
+  firstMovable = 0,
+}: GripProps & { firstMovable?: number }) {
   const stop = useRef<null | (() => void)>(null);
   useEffect(() => () => stop.current?.(), []);
-  const title = "拖动排序 · 也可按 ↑ ↓ 移动，Home / End 置顶或置底";
+  const fixed = index < firstMovable || total - firstMovable < 2;
+  const title = fixed
+    ? "添加更多成员后可调整顺序"
+    : firstMovable
+      ? "仅成员可排序 · ↑ ↓ 移动，Home / End 移到成员首位或末位"
+      : "拖动排序 · 也可按 ↑ ↓ 移动，Home / End 置顶或置底";
   function start(e: ReactPointerEvent<HTMLButtonElement>) {
-    if (e.button || !e.isPrimary || total < 2 || stop.current) return;
+    if (e.button || !e.isPrimary || fixed || stop.current) return;
     const grip = e.currentTarget;
     const group = grip.closest<HTMLElement>("[data-order-list]");
     const scroller = group?.closest<HTMLElement>(
@@ -52,7 +75,7 @@ export function OrderGrip({
     );
     const scrollStart = scroller.scrollTop;
     const base = rects[index];
-    const gap = rects[1].top - rects[0].bottom;
+    const gap = rects[firstMovable + 1].top - rects[firstMovable].bottom;
     const inBounds = () =>
       x >= bounds.left - 10 &&
       x <= bounds.right + 10 &&
@@ -61,13 +84,14 @@ export function OrderGrip({
     const draw = () => {
       const delta = y - startY + scroller.scrollTop - scrollStart;
       const shift = Math.max(
-        rects[0].top - base.top,
+        rects[firstMovable].top - base.top,
         Math.min(delta, rects[total - 1].bottom - base.bottom),
       );
       const center = base.top + base.height / 2 + shift;
       target = index;
       let best = Number.POSITIVE_INFINITY;
       rects.forEach((rect, i) => {
+        if (i < firstMovable) return;
         const dist = Math.abs(rect.top + rect.height / 2 - center);
         if (dist < best) {
           target = i;
@@ -76,6 +100,7 @@ export function OrderGrip({
       });
       if (!inBounds()) target = index;
       cards.forEach((c, i) => {
+        if (i < firstMovable) return;
         const step =
           i > index && i <= target ? -1 : i < index && i >= target ? 1 : 0;
         c.style.setProperty(
@@ -163,7 +188,7 @@ export function OrderGrip({
       type="button"
       className="order-grip"
       data-position={index + 1}
-      disabled={total < 2}
+      disabled={fixed}
       title={title}
       aria-label={
         "排序 " + label + "，第 " + (index + 1) + " 位，共 " + total + " 位"
@@ -176,13 +201,13 @@ export function OrderGrip({
           {
             ArrowUp: index - 1,
             ArrowDown: index + 1,
-            Home: 0,
+            Home: firstMovable,
             End: total - 1,
           } as Record<string, number>
         )[e.key];
         if (to === undefined) return;
         e.preventDefault();
-        if (to >= 0 && to < total && to !== index) {
+        if (to >= firstMovable && to < total && to !== index) {
           const grip = e.currentTarget;
           move(index, to);
           requestAnimationFrame(() => {

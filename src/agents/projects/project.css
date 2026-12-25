@@ -170,10 +170,8 @@
     .cli-item,
     .saved,
     .model-choice,
-    .configured,
     .launch code,
     .agent-rail input,
-    .configured b,
     .route-edit input
   ) {
   color: var(--text);
@@ -187,7 +185,6 @@
     .cli-item,
     .launch,
     .channel-title,
-    .configured,
     .dialog-feedback
   ) {
   border-color: var(--line2);
@@ -201,8 +198,7 @@
     .notice,
     .agent-rail,
     .bound-route,
-    .engine-line,
-    .configured
+    .engine-line
   ) {
   background: var(--control);
 }
@@ -217,7 +213,6 @@
     .dialog-feedback,
     .model-choice small,
     .appearance p,
-    .configured small,
     .channel-title small
   ) {
   color: var(--hint);
@@ -227,7 +222,6 @@
     .dialog .done,
     .bound-route b,
     .appearance button,
-    .configured button,
     .connection-status button,
     .agent-rail .recheck
   ) {
@@ -375,8 +369,13 @@
   color: var(--danger);
   font-size: 12px;
 }
+.intro:has(.start-project) {
+  width: 100%;
+  max-width: 760px;
+  min-width: 0;
+}
 .intro .start-project {
-  margin: 27px auto 0;
+  margin: 24px auto 0;
   padding-top: 18px;
   border-top: 1px solid var(--line);
   color: var(--hint);
@@ -391,24 +390,30 @@
 .start-project > span svg {
   color: var(--accent);
 }
-.start-project > div {
-  display: flex;
-  gap: 7px;
-  flex-wrap: wrap;
-  justify-content: center;
+.start-project .flow-grid {
   margin-top: 12px;
 }
-.shell .start-project button {
+.shell .start-project .flow-choice {
   margin: 0;
-  gap: 6px;
+  gap: 8px;
   padding: 8px 10px;
-  font-size: 12px;
   background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 11px;
   color: var(--text);
-  border: 1px solid var(--line2);
+  box-shadow: none;
 }
-.start-project button svg {
-  color: var(--accent);
+.start-project .flow-choice strong {
+  font-size: 13px;
+}
+.start-project .flow-choice .flow-symbol {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+.shell .flow-grid .flow-choice:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--tint);
 }
 
 /* Shared settings and workflow editor */
@@ -885,14 +890,36 @@
 }
 .flow-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 157px), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: 1fr;
   gap: 10px;
+}
+.start-inner,
+.start-project {
+  container-name: workflow;
+  container-type: inline-size;
+}
+/* Keep each development and testing pair on one row. */
+@container workflow (min-width: 664px) {
+  .flow-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container workflow (min-width: 570px) {
+  .flow-grid.compact {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container workflow (width < 315px) {
+  .flow-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .flow-grid .flow-choice {
   position: relative;
-  padding: 14px 13px;
+  padding: 11px 10px;
   justify-content: flex-start;
-  gap: 11px;
+  gap: 9px;
   text-align: left;
   background: var(--raised);
   border-radius: 14px;
@@ -901,9 +928,13 @@
 }
 .flow-choice span:last-child {
   min-width: 0;
-  overflow-wrap: anywhere;
 }
 .flow-choice strong {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 600;
   font-size: 14px;
 }
@@ -920,8 +951,8 @@
 .flow-choice[aria-pressed="true"]::after {
   content: "";
   position: absolute;
-  right: 11px;
-  top: 11px;
+  right: 8px;
+  top: 8px;
   height: 6px;
   width: 6px;
   background: var(--accent);
@@ -937,25 +968,37 @@
   color: var(--accent);
   background: var(--tint);
 }
-.flow-choice.develop {
+:is(.flow-choice, .order-row).develop {
   --symbol: #609af7;
 }
-.flow-choice.paper {
+:is(.flow-choice, .order-row).program-test {
+  --symbol: #6893d4;
+}
+:is(.flow-choice, .order-row).game-test {
+  --symbol: #56ae77;
+}
+:is(.flow-choice, .order-row).html-page {
+  --symbol: #288fb9;
+}
+:is(.flow-choice, .order-row).html-game {
+  --symbol: #c47eea;
+}
+:is(.flow-choice, .order-row).html-video {
+  --symbol: #ea6d88;
+}
+:is(.flow-choice, .order-row).paper {
   --symbol: #a884e8;
 }
-.flow-choice.game {
+:is(.flow-choice, .order-row).game {
   --symbol: #41b09b;
 }
-.flow-choice.slides {
+:is(.flow-choice, .order-row).slides {
   --symbol: #e99167;
 }
-.flow-choice.inspect {
-  --symbol: #3aafce;
-}
-.flow-choice.general {
+:is(.flow-choice, .order-row).general {
   --symbol: #df7dae;
 }
-.flow-choice .flow-symbol {
+:is(.flow-choice, .order-row) .flow-symbol {
   background: color-mix(in oklab, var(--symbol, var(--tone)) 13%, transparent);
   color: color-mix(in oklab, var(--symbol, var(--tone)) 70%, var(--text));
 }
@@ -1093,7 +1136,7 @@ aside.project-aside {
   color: var(--hint);
 }
 .seat-limit,
-.seat-tag {
+.project-seat .seat-tag {
   flex: none;
   padding: 2px 6px;
   font-size: 11px;
@@ -1103,10 +1146,20 @@ aside.project-aside {
   color: var(--hint);
   background: var(--hover);
 }
-.seat-tag {
+.project-seat .seat-tag {
+  white-space: nowrap;
   gap: 3px;
   color: var(--chip);
   background: color-mix(in oklab, var(--chip) 12%, transparent);
+}
+.project-seat button.seat-tag {
+  min-height: 25px;
+  border: 1px solid color-mix(in oklab, var(--chip) 20%, transparent);
+}
+.shell .project-seat button.seat-tag:hover {
+  color: var(--accent);
+  background: var(--tint);
+  border-color: var(--accent);
 }
 .shell .project-aside .dash-button {
   margin: 3px 0 0;
@@ -1265,6 +1318,42 @@ aside.project-aside {
 }
 .board[data-phase="failed"] .phase-msg {
   color: var(--danger);
+}
+.board[data-phase="interrupted"] .phase-msg,
+.shell .state.interrupted {
+  color: var(--warning);
+}
+.recovery-hint {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--text);
+  background: var(--tint);
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.recovery-hint svg {
+  flex: none;
+  color: var(--accent);
+}
+.recovery-entry {
+  display: grid;
+  gap: 5px;
+  padding: 10px 0;
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.recovery-entry select {
+  width: 100%;
+  min-width: 0;
+}
+.recovery-entry small {
+  color: var(--warning);
 }
 .run-tabs {
   gap: 4px;
@@ -1501,8 +1590,45 @@ aside.project-aside {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+.scope-blocked {
+  max-height: 30vh;
+  overflow-y: auto;
+  border: 1px solid color-mix(in oklab, var(--warning) 34%, transparent);
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  background: color-mix(in oklab, var(--warning) 6%, var(--raised));
+  overflow-wrap: anywhere;
+}
+.scope-blocked [role="alert"] {
+  color: var(--text);
+}
+.scope-blocked strong {
+  display: block;
+  color: var(--warning);
+}
+.scope-blocked strong svg {
+  vertical-align: -2px;
+  margin-right: 6px;
+}
+.scope-blocked p {
+  margin: 0;
+  color: var(--hint);
+}
+.scope-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.scope-options .soft {
+  font-size: 12px;
+  padding: 5px 9px;
+}
 .run-actions {
   justify-content: flex-end;
+  flex-wrap: wrap;
 }
 @media (min-width: 1380px) {
   .shell.open.project-mode {
@@ -1645,17 +1771,6 @@ aside.project-aside {
 .shell .agent-settings :is([data-status="login"], [data-status="error"]) {
   color: var(--warning);
 }
-.shell .agent-settings .model-choice[data-linked="true"] {
-  background: color-mix(in oklab, var(--ok) 9%, var(--raised));
-  border-color: color-mix(in oklab, var(--ok) 29%, transparent);
-}
-.shell .agent-settings .model-choice[data-selected="true"] {
-  background: var(--tint);
-  border-color: var(--accent);
-}
-.shell .agent-settings .model-choice input {
-  accent-color: var(--tone);
-}
 .shell .agent-settings .bound-route {
   color: var(--text);
 }
@@ -1670,9 +1785,6 @@ aside.project-aside {
 .shell .paint-item {
   transition: none;
 }
-.shell .flow-grid {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
 .project-caption b {
   white-space: nowrap;
 }
@@ -1680,9 +1792,6 @@ aside.project-aside {
   container-type: inline-size;
 }
 @container (width<530px) {
-  .shell .flow-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .flow-grid .flow-choice {
     padding: 10px;
   }
@@ -1805,5 +1914,250 @@ aside.project-aside {
   }
   .project-scroll.start-page {
     padding-block: 15px;
+  }
+}
+
+/* Keep the paired workflow rows visible on short desktop windows. */
+@media (max-height: 820px) {
+  .shell .feed:has(.start-project) {
+    padding-block: 12px;
+  }
+  .intro:has(.start-project) {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    column-gap: 14px;
+    row-gap: 2px;
+    text-align: left;
+    align-items: center;
+  }
+  .intro:has(.start-project) > div:first-child {
+    grid-column: 1;
+    grid-row: 1 / 3;
+    gap: 5px;
+    max-width: 112px;
+  }
+  .intro:has(.start-project) :is(.portrait, .empty-art) {
+    max-width: 48px;
+    max-height: 48px;
+  }
+  .intro:has(.start-project) h1 {
+    grid-column: 2;
+    margin: 0;
+    font-size: 18px;
+  }
+  .intro:has(.start-project) p {
+    grid-column: 2;
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .shell .intro:has(.start-project) > :is(button, .setup-actions) {
+    grid-column: 3;
+    grid-row: 1 / 3;
+    margin: 0;
+    gap: 5px;
+    flex-direction: column;
+    white-space: nowrap;
+  }
+  .shell .intro:has(.start-project) > button {
+    flex-direction: row;
+  }
+  .shell .intro .setup-actions button {
+    padding: 5px 9px;
+  }
+  .intro .start-project {
+    grid-column: 1 / -1;
+    margin: 14px 0 0;
+    padding-top: 12px;
+  }
+  .shell .start-project .flow-choice {
+    padding-block: 6px;
+  }
+  @container workflow (width < 664px) {
+    .flow-grid:not(.compact) .flow-choice {
+      padding: 7px 10px;
+    }
+    .sequence {
+      padding-block: 6px 0;
+    }
+    .flow-path {
+      margin-top: 0;
+    }
+    .flow-choice span:last-child {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+    .flow-choice small {
+      margin: 0;
+      white-space: nowrap;
+    }
+    .flow-choice .flow-symbol {
+      width: 27px;
+      height: 27px;
+      border-radius: 8px;
+    }
+    .flow-choice[aria-pressed="true"]::after {
+      top: 5px;
+      right: 5px;
+    }
+  }
+}
+@media (max-height: 680px) {
+  .shell .feed:has(.start-project) {
+    padding-block: 7px;
+  }
+  .intro .start-project {
+    margin-top: 6px;
+    padding-top: 6px;
+  }
+  .start-project .flow-grid {
+    margin-top: 6px;
+  }
+  .flow-grid {
+    gap: 5px;
+  }
+  .shell .flow-grid .flow-choice {
+    padding: 4px 8px;
+  }
+  .shell .flow-grid .flow-symbol {
+    height: 24px;
+    width: 24px;
+  }
+  .flow-choice strong {
+    font-size: 13px;
+  }
+  .project-main .start-inner .inline > h3 {
+    margin-block: 4px;
+  }
+}
+
+.start-project > span {
+  position: relative;
+}
+.shell .start-project .sort-flows {
+  position: absolute;
+  right: 0;
+  padding: 2px 4px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+}
+.shell .start-project .sort-flows:hover {
+  background: var(--tint);
+}
+.shell nav .project-entry {
+  min-width: 0;
+  margin-block: 4px;
+  border-radius: 10px;
+  padding: 2px 0 5px;
+}
+.shell nav .project-entry.active {
+  background: var(--tint);
+  color: var(--accent);
+}
+.shell nav section .project-entry .project-room {
+  padding: 4px 7px 2px 16px;
+  margin: 0;
+  background: transparent;
+}
+.shell nav .project-entry:hover {
+  background: var(--hover);
+}
+.shell nav .project-entry .room-flow {
+  display: block;
+  text-align: left;
+  color: var(--hint);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 1px 2px;
+  border: 1px solid transparent;
+  background: transparent;
+  line-height: 1.5;
+  margin: 0 0 0 36px;
+  border-radius: 5px;
+  width: calc(100% - 44px);
+  cursor: pointer;
+}
+.shell nav .project-entry.active .room-flow {
+  color: var(--accent);
+}
+.shell nav .project-entry select.room-flow {
+  color: var(--text);
+  border-color: var(--line2);
+  background: var(--raised);
+}
+.shell nav .project-flow-default {
+  display: block;
+  color: var(--hint);
+  font-size: 12px;
+  padding-block: 6px;
+  border-block: 1px solid var(--line);
+  margin-block: 5px;
+}
+.shell nav .project-flow-default select {
+  display: block;
+  margin-top: 5px;
+  font-size: 12px;
+  padding: 5px;
+  width: 100%;
+  text-overflow: ellipsis;
+}
+.aside-workflow {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.aside-workflow label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 10px;
+}
+.aside-workflow span {
+  overflow-wrap: anywhere;
+  color: var(--accent);
+}
+.aside-workflow select {
+  width: 100%;
+  font-size: 13px;
+  padding: 7px;
+  text-overflow: ellipsis;
+}
+.aside-workflow span + select {
+  grid-column: 1/-1;
+}
+.aside-workflow small {
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+@media (max-height: 630px) {
+  @container workflow (min-width: 500px) and (width < 664px) {
+    .flow-grid:not(.compact) {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+    .shell .flow-grid:not(.compact) .flow-choice {
+      padding: 6px;
+      gap: 5px;
+      min-height: 43px;
+    }
+    .flow-grid:not(.compact) .flow-choice strong {
+      font-size: 12px;
+    }
+    .flow-grid:not(.compact) .flow-choice:not([data-flow^="saved-"]) small {
+      display: none;
+    }
+  }
+}
+@media (max-height: 680px) {
+  .compose-project .input textarea {
+    min-height: 40px;
+    height: 44px;
+  }
+  .project-scroll.start-page {
+    padding-block: 9px;
   }
 }

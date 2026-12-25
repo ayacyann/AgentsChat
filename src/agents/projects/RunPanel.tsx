@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CaretRight,
@@ -18,20 +18,46 @@ import {
   Lightning,
   Flask,
 } from "@phosphor-icons/react";
+import { MonitorButton, useFrames, OutputHint, TaskOutput } from "../Monitor";
 import { Portrait } from "../Portrait";
 import { labels, describeRoute } from "../engines";
 import { Sheet, mark } from "./Theme";
+import { interrupt, offlineMessage, recoveryMode, taskOnly } from "./recovery";
 import {
   commands,
+  taskAccess,
   phases,
   ended,
   levels,
-  type Cell,
   type Task,
   type Job,
   type View,
   type Diff,
 } from "./schema";
+type ScopeBlock = { blockedFile: string; line: number; reason: string };
+function isScopeBlock(e: unknown): e is ScopeBlock {
+  if (!e || typeof e !== "object") return false;
+  const b = e as Partial<ScopeBlock>;
+  return (
+    typeof b.blockedFile === "string" &&
+    typeof b.reason === "string" &&
+    typeof b.line === "number" &&
+    Number.isSafeInteger(b.line) &&
+    b.line > 0
+  );
+}
+const pathKey = (file: string) => file.replace(/\\/g, "/").toLowerCase();
+function affectedTasks(data: Task[], file: string) {
+  const matches = (path: string) => pathKey(path) === pathKey(file);
+  return data.flatMap((t, i) => {
+    const access = t.writes.some(matches)
+      ? "writes"
+      : t.reads.some(matches)
+        ? "reads"
+        : null;
+    return access ? [{ i, access }] : [];
+  });
+}
 const cellStatus: Record<string, string> = {
   pending: "待执行",
   queued: "排队",
@@ -43,14 +69,10 @@ const cellStatus: Record<string, string> = {
 };
 export const seconds = (n: number) =>
   n >= 60000
-    ? Math.floor(n / 60000) + " 分 " + Math.round((n % 60000) / 1000) + " 秒"
+    ? Math.floor(n / 60000) + " 分 " + Math.floor((n % 60000) / 1000) + " 秒"
     : (n / 1000).toFixed(1) + " 秒";
 const time = (stamp: number) =>
   new Date(stamp).toLocaleTimeString("zh-CN", { hour12: false });
-function plain(c: Cell): Task {
-  const { stage, model, title, goal, why, accept, reads, writes, after } = c;
-  return { stage, model, title, goal, why, accept, reads, writes, after };
-}
 function DiffPanel({ data, close }: { data: Diff; close: () => void }) {
   const a = data.before.split("\n"),
     b = data.after.split("\n");
@@ -126,30 +148,49 @@ function DiffPanel({ data, close }: { data: Diff; close: () => void }) {
 export function RunPanel({
   job,
   onUpdate,
+  onDraft,
+  onRestore,
+  restoring,
+  unsaved,
+  routeProblem,
   again,
   report,
 }: {
   job: Job;
   onUpdate: (v: View) => void;
+  onDraft: (tasks: Task[]) => void;
+  onRestore: () => void;
+  restoring: boolean;
+  unsaved: boolean;
+  routeProblem: (id: number) => string;
   again: (goal: string) => void;
   report: (error: string) => void;
 }) {
   const { spec, view: v } = job;
-  const [draft, edit] = useState<Task[] | null>(null);
+  const draft = job.draft;
+  const edit = (tasks: Task[]) => onDraft(tasks.map(taskOnly));
+  const mode = recoveryMode(v);
   const [tab, pick] = useState<"tasks" | "files" | "events">("tasks");
   const [loading, set] = useState(false);
   const [decision, confirmAction] = useState<string | null>(null);
   const [diff, show] = useState<Diff | null>(null);
   const [now, clock] = useState(Date.now());
   const [fail, error] = useState("");
+  const board = useRef<HTMLDivElement>(null);
+  const [blocked, setBlocked] = useState<ScopeBlock | null>(null);
+  const [scopeRevision, refreshScope] = useState(0);
+  const [notice, setNotice] = useState("");
   const finished = ended(v);
+  const frames = useFrames(
+    v.id,
+    ["planning", "working", "paused", "stopping"].includes(v.status),
+  );
   const plan = v.status === "plan",
     testing = v.status === "testApproval",
     preview = v.status === "preview",
     working = v.status === "working";
   useEffect(() => {
     confirmAction(null);
-    if (plan && !draft) edit(v.cells.map(plain));
     if (testing || preview) pick("files");
     if (finished || v.status === "failed") pick("tasks");
   }, [v.status]);
@@ -172,12 +213,7 @@ export function RunPanel({
       } catch (e) {
         if (stop) return;
         if (String(e).includes("离线")) {
-          onUpdate({
-            ...v,
-            status: "interrupted",
-            ended: Date.now(),
-            message: String(e),
-          });
+          onUpdate(interrupt(v));
           return;
         }
         error("无法刷新进度 · " + String(e));
@@ -203,17 +239,24 @@ export function RunPanel({
     confirmAction(null);
     set(true);
     error("");
+    setBlocked(null);
+    setNotice("");
     report("");
     try {
       const updated = await invoke<View>("flow_action", {
         id: v.id,
         version: v.version,
         action,
-        tasks: action === "approve" ? draft : null,
+        tasks: action === "approve" ? (draft ?? null) : null,
       });
       onUpdate(updated);
     } catch (e) {
-      error(String(e));
+      if (String(e).includes("执行已离线")) {
+        onUpdate(interrupt(v));
+      } else if (action === "approve" && isScopeBlock(e)) {
+        pick("tasks");
+        setBlocked(e);
+      } else error(String(e));
     } finally {
       set(false);
     }
@@ -229,13 +272,77 @@ export function RunPanel({
   const running = v.cells.filter((c) => c.state === "busy").length;
   const last = v.tests[v.tests.length - 1];
   const progress = v.cells.length ? (100 * done) / v.cells.length : 0;
-  const data = plan ? draft || v.cells : v.cells;
+  const data = plan || mode === "plan" ? (draft ?? v.cells) : v.cells;
+  const unavailable =
+    plan && job.restoredFrom
+      ? data.map((t) => routeProblem(t.model)).find(Boolean)
+      : "";
+  const affected = blocked ? affectedTasks(data, blocked.blockedFile) : [];
+  const canExclude =
+    blocked &&
+    affected.length > 0 &&
+    affected.every(({ access }) => access === "reads") &&
+    (!spec.reportOnFailure ||
+      data.some((t) =>
+        t.reads.some((p) => pathKey(p) !== pathKey(blocked.blockedFile)),
+      ));
+  function locate(i: number, access: string) {
+    pick("tasks");
+    requestAnimationFrame(() => {
+      const card = board.current?.querySelector<HTMLDetailsElement>(
+        '[data-task="' + i + '"]',
+      );
+      const editor = card?.querySelector<HTMLDetailsElement>(".scope-editor");
+      const field = editor?.querySelector<HTMLTextAreaElement>(
+        '[data-access="' + access + '"]',
+      );
+      if (!card || !editor || !field) return;
+      card.open = editor.open = true;
+      field.focus({ preventScroll: true });
+      const start = field.value
+        .split("\n")
+        .findIndex(
+          (p) => blocked && pathKey(p.trim()) === pathKey(blocked.blockedFile),
+        );
+      if (start >= 0) {
+        const lines = field.value.split("\n");
+        const pos = lines
+          .slice(0, start)
+          .reduce((n, line) => n + line.length + 1, 0);
+        field.setSelectionRange(pos, pos + lines[start].length);
+      }
+      field.scrollIntoView({ block: "center" });
+    });
+  }
+  function excludeReads() {
+    if (!blocked || !canExclude || loading) return;
+    edit(
+      data.map((t) => ({
+        ...t,
+        reads: t.reads.filter(
+          (p) => pathKey(p) !== pathKey(blocked.blockedFile),
+        ),
+      })),
+    );
+    refreshScope((n) => n + 1);
+    setNotice(
+      "已从 " +
+        affected.length +
+        " 项任务的读取清单移除该路径。磁盘文件未改动，请核对计划后重新批准。",
+    );
+    setBlocked(null);
+    pick("tasks");
+  }
   function change(i: number, patch: Partial<Task>) {
-    edit(data.map((t, n) => (i === n ? { ...t, ...patch } : t)));
+    const next = data.map((t, n) => (i === n ? { ...t, ...patch } : t));
+    edit(next);
+    setNotice("");
+    if (blocked && !affectedTasks(next, blocked.blockedFile).length)
+      setBlocked(null);
   }
   return (
     <>
-      <div className="project-scroll board" data-phase={v.status}>
+      <div ref={board} className="project-scroll board" data-phase={v.status}>
         <div className="run-top">
           <div className="inline spaced">
             <small className="eyebrow">
@@ -266,6 +373,7 @@ export function RunPanel({
               <Timer />
               {seconds(Math.max(0, (v.ended || now) - v.started))}
             </span>
+            {!finished && <MonitorButton compact />}
           </div>
           <div
             className={
@@ -274,13 +382,17 @@ export function RunPanel({
           >
             <i style={{ width: progress + "%" }} />
           </div>
-          <div className="phase-msg">{v.message}</div>
+          <div className="phase-msg">
+            {v.status === "interrupted" ? offlineMessage(v) : v.message}
+          </div>
         </div>
         <div className="run-tabs">
           {(
             [
               ["tasks", "任务", GitBranch, v.cells.length],
-              ["files", "改动与测试", Files, v.changes.length],
+              spec.reportOnFailure
+                ? (["files", "测试记录", Flask, v.tests.length] as const)
+                : (["files", "改动与测试", Files, v.changes.length] as const),
               ["events", "调度记录", Clock, v.events.length],
             ] as const
           ).map(([key, label, Icon, n]) => (
@@ -309,17 +421,30 @@ export function RunPanel({
                 </div>
               </div>
             )}
+            {frames[0] && v.status === "planning" && (
+              <TaskOutput now={now} frame={frames[0]} />
+            )}
             {plan && (
               <p className="callout">
                 <ShieldCheck />
-                批准后按计划提供文件正文、上游摘要及变更。可改派模型或收窄读写范围。所有修改均须最后验收。
+                {spec.reportOnFailure
+                  ? "请核对读取清单和负责检查的模型。本轮只做诊断，不改项目文件。"
+                  : "批准后按计划提供文件正文、上游摘要及变更。可改派模型或收窄读写范围。所有修改均须最后验收。"}
               </p>
             )}
             {finished && v.summary && (
               <div className="deliverable">
                 <div className="inline">
-                  <CheckCircle size={19} />
-                  交付摘要
+                  {v.status === "failed" ? (
+                    <Warning size={19} />
+                  ) : (
+                    <CheckCircle size={19} />
+                  )}
+                  {spec.reportOnFailure
+                    ? last?.ok
+                      ? "测试报告"
+                      : "未通过 · 诊断报告"
+                    : "交付摘要"}
                 </div>
                 <p>{v.summary}</p>
               </div>
@@ -355,6 +480,7 @@ export function RunPanel({
                       <details
                         key={i}
                         className="task-card"
+                        data-task={i}
                         style={mark(m?.route)}
                         data-state={cell.state}
                         open={
@@ -377,6 +503,9 @@ export function RunPanel({
                                 ? "· 修订 " + (cell.attempt - 1)
                                 : ""}{" "}
                               {dur ? "· " + dur : ""}
+                              {cell.state === "busy" && (
+                                <OutputHint frame={frames[i + 1]} now={now} />
+                              )}
                             </small>
                           </div>
                           {!plan && (
@@ -388,12 +517,24 @@ export function RunPanel({
                         </summary>
                         {!!cell.note && <p className="waiting">{cell.note}</p>}
                         <div className="task-body">
+                          {frames[i + 1] && !plan && (
+                            <TaskOutput
+                              frame={frames[i + 1]}
+                              now={now}
+                              outcome={cell.state}
+                            />
+                          )}
+                          {cell.state === "busy" && !frames[i + 1] && (
+                            <p className="live-empty">
+                              正在准备任务上下文，等待客户端…
+                            </p>
+                          )}
                           {plan && (
                             <label>
                               执行模型
                               <select
                                 aria-label={"任务模型 " + (i + 1)}
-                                disabled={pinned}
+                                disabled={pinned || loading}
                                 value={t.model}
                                 onChange={(e) =>
                                   change(i, {
@@ -405,8 +546,8 @@ export function RunPanel({
                                 {spec.members.map((member, j) => (
                                   <option key={member.route.id} value={j + 1}>
                                     {member.label} ·{" "}
-                                    {describeRoute(member.route)} ·{" "}
-                                    {levels[member.access]}
+                                    {describeRoute(member.route)} · 上限
+                                    {levels[taskAccess(spec, t, member)]}
                                   </option>
                                 ))}
                               </select>
@@ -441,6 +582,7 @@ export function RunPanel({
                                 <textarea
                                   rows={3}
                                   aria-label={"执行要求 " + (i + 1)}
+                                  disabled={loading}
                                   maxLength={1100}
                                   value={t.goal}
                                   onChange={(e) =>
@@ -453,12 +595,22 @@ export function RunPanel({
                                   {k === "reads" ? "读取" : "写入"}路径 ·
                                   每行一项
                                   <textarea
-                                    key={v.id + i + k}
+                                    key={v.id + i + k + scopeRevision}
+                                    data-access={k}
+                                    aria-label={
+                                      (k === "reads"
+                                        ? "读取路径 "
+                                        : "写入路径 ") +
+                                      (i + 1)
+                                    }
                                     rows={2}
                                     defaultValue={t[k].join("\n")}
                                     disabled={
-                                      k === "writes" &&
-                                      !["build", "slides"].includes(phase.kind)
+                                      loading ||
+                                      (k === "writes" &&
+                                        !["build", "slides"].includes(
+                                          phase.kind,
+                                        ))
                                     }
                                     onChange={(e) =>
                                       change(i, {
@@ -493,7 +645,10 @@ export function RunPanel({
                 <div>
                   <b>等待你确认测试</b>
                   <code className="cmd">{commands[spec.test]}</code>
-                  请核对下面的变更。只在信任项目代码时运行，临时副本不提供系统级沙箱。
+                  {spec.reportOnFailure
+                    ? "将在临时副本运行现有测试。"
+                    : "请核对下面的变更。"}
+                  只在信任项目代码时运行，临时副本不提供系统级沙箱。
                 </div>
               </div>
             )}
@@ -503,12 +658,14 @@ export function RunPanel({
                 本轮工作流未运行测试，请先核对变更。
               </div>
             )}
-            {preview && last && spec.test === "static" && (
-              <div className="callout">
-                <Flask />
-                只做了静态检查，未执行项目代码。
-              </div>
-            )}
+            {(preview || spec.reportOnFailure) &&
+              last &&
+              spec.test === "static" && (
+                <div className="callout">
+                  <Flask />
+                  只做了静态检查，未执行项目代码。
+                </div>
+              )}
             {!!v.afterTest?.length && (
               <div className="callout">
                 <Warning />
@@ -518,7 +675,11 @@ export function RunPanel({
                 </span>
               </div>
             )}
-            <h3>文件变更 · {v.changes.length}</h3>
+            <h3>
+              {spec.reportOnFailure
+                ? "测试目录"
+                : "文件变更 · " + v.changes.length}
+            </h3>
             <small className="mono-path">{spec.root}</small>
             {v.changes.map((c) => (
               <button
@@ -545,7 +706,9 @@ export function RunPanel({
                 )}
               </button>
             ))}
-            {!v.changes.length && <p className="caption">当前没有候选修改。</p>}
+            {!v.changes.length && !spec.reportOnFailure && (
+              <p className="caption">当前没有候选修改。</p>
+            )}
             <h3>本机测试 · {v.tests.length}</h3>
             {v.tests.map((p, i) => (
               <details
@@ -586,6 +749,53 @@ export function RunPanel({
       </div>
       <div className="action-wrap">
         {fail && <p role="alert">{fail}</p>}
+        {unavailable && <p role="alert">{unavailable}</p>}
+        {mode && (
+          <div className="recovery-hint">
+            <ArrowsClockwise size={17} />
+            <span>
+              {mode === "plan"
+                ? "已保留 " +
+                  v.cells.length +
+                  " 项分工和文件路径。恢复不调用模型，批准后才执行。"
+                : "可在新会话中复用清单，从头执行。未验收的改动无法从这条记录还原。"}
+            </span>
+          </div>
+        )}
+        {plan && blocked && (
+          <div className="scope-blocked">
+            <div role="alert">
+              <strong>
+                <Warning weight="fill" />
+                {blocked.blockedFile} · 第 {blocked.line} 行
+              </strong>
+              <span>{blocked.reason}。正文未发送，计划尚未执行。</span>
+            </div>
+            <p>如需此文件，请将任务路径改为已脱敏的 UTF-8 副本。</p>
+            <div className="scope-options">
+              {affected.map(({ i, access }) => (
+                <button
+                  key={i}
+                  className="soft"
+                  disabled={loading}
+                  onClick={() => locate(i, access)}
+                >
+                  定位任务 #{i + 1} · {access === "reads" ? "读取" : "写入"}
+                </button>
+              ))}
+              {canExclude && (
+                <button
+                  className="soft"
+                  disabled={loading}
+                  onClick={excludeReads}
+                >
+                  移出读取清单
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {plan && notice && <p role="status">{notice}</p>}
         <div className="run-actions">
           {!finished && v.status !== "applying" && (
             <button
@@ -619,7 +829,21 @@ export function RunPanel({
           )}
           {plan && (
             <button
-              disabled={loading}
+              className="soft"
+              disabled={loading || unsaved}
+              title={
+                unsaved
+                  ? "存储空间不足，无法暂存"
+                  : "保留当前分工和路径，释放项目占用。可调整项目设置后恢复。"
+              }
+              onClick={() => act("save")}
+            >
+              暂存计划
+            </button>
+          )}
+          {plan && (
+            <button
+              disabled={loading || !!unavailable}
               className="strong"
               onClick={() => act("approve")}
             >
@@ -649,14 +873,36 @@ export function RunPanel({
           )}
           {finished && (
             <>
-              <button className="soft" onClick={() => again(spec.goal)}>
+              <button
+                className="soft"
+                disabled={restoring}
+                onClick={() => again(spec.goal)}
+              >
                 <ArrowsClockwise />
                 带入原目标
               </button>
-              <button className="strong" onClick={() => again("")}>
+              <button
+                className={mode ? "soft" : "strong"}
+                disabled={restoring}
+                onClick={() => again("")}
+              >
                 新项目任务
                 <ArrowRight />
               </button>
+              {mode && (
+                <button
+                  className="strong"
+                  disabled={restoring}
+                  onClick={onRestore}
+                >
+                  <Play weight="fill" />
+                  {restoring
+                    ? "检查项目中…"
+                    : mode === "plan"
+                      ? "恢复原计划"
+                      : "按原计划重跑"}
+                </button>
+              )}
             </>
           )}
         </div>

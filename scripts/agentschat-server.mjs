@@ -42,7 +42,11 @@ const server = http.createServer(async (req, res) => {
         chunks.push(part);
       }
       const input = JSON.parse(Buffer.concat(chunks).toString());
-      return end(200, await chat(input));
+      const controller = new AbortController();
+      res.once("close", () => {
+        if (!res.writableEnded) controller.abort();
+      });
+      return end(200, await chat(input, controller.signal));
     }
     const path = req.url === "/" ? "index.html" : req.url.slice(1);
     if (

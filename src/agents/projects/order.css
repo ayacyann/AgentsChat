@@ -1,5 +1,6 @@
 /* Shared pointer/keyboard order control. CSS custom properties are local
    to the row so that the preview never mutates the persisted member list. */
+.shell .lead-lock,
 .shell .order-grip {
   display: flex;
   flex: none;
@@ -19,6 +20,14 @@
     600 11px/1.2 "Segoe UI",
     sans-serif;
   font-variant-numeric: tabular-nums;
+}
+.shell .lead-lock {
+  color: var(--chip);
+  cursor: default;
+  touch-action: auto;
+}
+:is(.member-stack, .seat-stack) .portrait img {
+  -webkit-user-drag: none;
 }
 .order-grip::after {
   content: attr(data-position);
@@ -74,6 +83,10 @@
   gap: 10px;
   grid-template-columns: minmax(0, 1fr);
 }
+.shell .member-stack .pick-lead:disabled {
+  opacity: 1;
+  cursor: default;
+}
 .shell .member-stack .participant {
   margin: 0;
 }
@@ -97,16 +110,18 @@
 .member-stack .participant .member-details > * {
   min-width: 0;
 }
-.project-aside .project-seat:has(.order-grip) {
+.project-aside .project-seat:has(.order-grip, .lead-lock) {
   padding: 12px;
 }
-.project-aside .project-seat:has(.order-grip) > .inline:first-child {
+.project-aside
+  .project-seat:has(.order-grip, .lead-lock)
+  > .inline:first-child {
   gap: 8px;
 }
 .project-aside .project-seat .portrait + .flex-text {
   margin-left: 4px;
 }
-.project-aside .order-grip {
+.project-aside :is(.order-grip, .lead-lock) {
   width: 20px;
   margin-left: -4px;
   margin-right: -2px;
@@ -163,4 +178,40 @@
     grid-template-columns: minmax(0, 1fr) 126px 68px 98px;
     gap: 7px;
   }
+}
+
+.workflow-order {
+  display: grid;
+  gap: 6px;
+}
+.workflow-order .order-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+  padding: 3px 10px 3px 5px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  border-radius: 11px;
+}
+.order-row b {
+  flex: 1;
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.order-row button:not(.order-grip) {
+  padding: 6px;
+  color: var(--hint);
+}
+.order-row .flow-symbol {
+  width: 29px;
+  height: 29px;
+  border-radius: 8px;
+}
+.sheet-actions .restore-flows {
+  margin-right: auto;
+  color: var(--accent);
 }
