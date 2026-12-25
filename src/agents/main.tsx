@@ -286,6 +286,7 @@ function App() {
 
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("");
+  const [visibleRows, setVisibleRows] = useState(40);
   const [requestId, setRequest] = useState("");
   const probe = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
@@ -588,6 +589,41 @@ function App() {
     visit(next.id);
     pick(null);
   }
+  function continueProject(p: Project, seed = "", selected?: Flow) {
+    const currentJob = thread.job;
+    if (!currentJob) {
+      projectTask(p, seed, selected);
+      return;
+    }
+    const historicalRows: Row[] = currentJob.view.cells.flatMap((cell) => {
+      const member = currentJob.spec.members[cell.model - 1];
+      const route = member?.route;
+      return (cell.responses || []).map((response) => ({
+        text: response.text,
+        kind: response.kind === "runtime" ? "runtime" : "reply",
+        extra: route,
+        stage: currentJob.spec.stages[cell.stage - 1]?.title,
+      }));
+    });
+    const summary = currentJob.view.summary.trim();
+    change((t) => ({
+      ...t,
+      projectId: p.id,
+      workflow: selected ?? workflow,
+      seed,
+      job: undefined,
+      jobHistory: [...(t.jobHistory || []), currentJob],
+      rows: [
+        ...t.rows,
+        ...historicalRows,
+        ...(summary
+          ? [{ text: summary, kind: "reply" as const, extra: currentJob.spec.members[0]?.route }]
+          : []),
+      ],
+    }));
+    setInput("");
+    setError("");
+  }
   function openFolder(path: string, name: string) {
     const old = projects.find(
       (p) => p.path.toLowerCase() === path.toLowerCase(),
@@ -715,24 +751,10 @@ function App() {
     try {
       localStorage.setItem("agentschat.projects.1", JSON.stringify(projects));
       localStorage.setItem("agentschat.workflows.1", JSON.stringify(templates));
-      const reduced = threads.map((t) => {
-        if (!t.job) return t;
-        const { view } = t.job;
-        // History keeps progress, evidence status and the final report. The
-        // run service alone owns file contents, raw responses and test output.
-        return {
-          ...t,
-          job: {
-            ...t.job,
-            view: {
-              ...view,
-              cells: view.cells.map((c) => ({ ...c, output: "" })),
-              tests: view.tests.map((p) => ({ ...p, text: "" })),
-            },
-          },
-        };
-      });
-      localStorage.setItem(storage, JSON.stringify(reduced));
+      // Project jobs are deliberately stored with their public agent replies
+      // and test evidence. Raw prompts, credentials and hidden reasoning are
+      // never part of the View model, so there is no lossy "reduced" copy.
+      localStorage.setItem(storage, JSON.stringify(threads));
       localStorage.setItem(activeRoomKey, JSON.stringify(active));
       setUnsaved(false);
     } catch {
@@ -745,6 +767,9 @@ function App() {
     else bottom.current?.parentElement?.scrollTo({ top: 0 });
     setCopied(-1);
   }, [rows, status, error]);
+  useEffect(() => {
+    setVisibleRows(40);
+  }, [thread.id]);
   function create(
     next: Thread["mode"],
     selected?: Route,
@@ -803,7 +828,11 @@ function App() {
     const control = new AbortController();
     abort.current = control;
     const append = (r: Row) => change((t) => ({ ...t, rows: [...t.rows, r] }));
-    change((t) => ({ ...t, slots, rows: [...t.rows, { text: task }] }));
+    change((t) => ({
+      ...t,
+      slots,
+      rows: [...t.rows, { text: task, kind: "user" }],
+    }));
     setError("");
     setInput("");
     try {
@@ -824,26 +853,40 @@ function App() {
             if (reply)
               append({
                 ...reply,
+                kind: "reply",
                 model: slot ?? reviewer,
                 extra: slot ? undefined : r,
                 stage,
               });
-            else setStatus(title(r) + " 正在" + stage);
+            else {
+              setStatus(title(r) + " 正在" + stage);
+              append({
+                text: title(r) + " 正在" + stage,
+                kind: "runtime",
+                model: slot ?? reviewer,
+                extra: slot ? undefined : r,
+                stage,
+              });
+            }
           },
           control.signal,
         );
       } else {
         setStatus(name(mode) + " 正在回复");
-        const history: Message[] = rows.slice(-20).map((r) => ({
+        const history: Message[] = rows
+          .filter((r) => r.kind !== "runtime")
+          .slice(-20)
+          .map((r) => ({
           role: r.model ? "assistant" : "user",
           content: r.text,
-        }));
+          }));
         const reply = await deliver(
           slots[mode]!,
           [...history, { role: "user", content: task }],
           control.signal,
         );
-        if (!control.signal.aborted) append({ ...reply, model: mode });
+        if (!control.signal.aborted)
+          append({ ...reply, kind: "reply", model: mode });
       }
     } catch (e) {
       if (!control.signal.aborted) setError(String(e) + "。可修改后重新发送。");
@@ -855,6 +898,7 @@ function App() {
       abort.current = null;
     }
   }
+  const shownRows = rows.slice(-visibleRows);
   return (
     <div
       {...appearance}
@@ -995,7 +1039,7 @@ function App() {
           }
           onCustom={setProjectTemplates}
           again={(s, chosen) =>
-            projectTask(project, s, chosen ?? (s ? workflow : undefined))
+            continueProject(project, s, chosen ?? (s ? workflow : undefined))
           }
           remove={() => {
             if (confirm("删除本轮会话记录？项目文件会保留。"))
@@ -1040,7 +1084,22 @@ function App() {
                 <SidebarSimple size={21} />
               </button>
             </header>
-            <section className="feed">
+            <section
+              className="feed"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                if (el.scrollTop < 48 && visibleRows < rows.length)
+                  setVisibleRows((n) => Math.min(rows.length, n + 40));
+              }}
+            >
+              {visibleRows < rows.length && (
+                <button
+                  className="history-more"
+                  onClick={() => setVisibleRows((n) => Math.min(rows.length, n + 40))}
+                >
+                  ↑ 加载更早消息（还剩 {rows.length - visibleRows} 条）
+                </button>
+              )}
               {!rows.length && (
                 <div className="intro">
                   <div>
@@ -1152,10 +1211,17 @@ function App() {
                   )}
                 </div>
               )}
-              {rows.map((r, i) => {
+              {shownRows.map((r, i) => {
+                const rowIndex = rows.length - shownRows.length + i;
+                if (r.kind === "runtime")
+                  return (
+                    <div className="runtime-row" key={rowIndex}>
+                      <span>运行信息</span> {r.text}
+                    </div>
+                  );
                 const speaker = r.extra ?? (r.model && slots[r.model]);
                 return speaker ? (
-                  <article key={i} style={mark(withPref(speaker))}>
+                  <article key={rowIndex} className="agent-reply" style={mark(withPref(speaker))}>
                     <Portrait route={withPref(speaker)} size={46} />
                     <div>
                       <b>{title(speaker)}</b> {r.stage && <em>{r.stage}</em>}{" "}
@@ -1177,19 +1243,19 @@ function App() {
                         onClick={async () => {
                           try {
                             await navigator.clipboard.writeText(r.text);
-                            setCopied(i);
+                            setCopied(rowIndex);
                           } catch {
                             setError("请选中文本手动复制");
                           }
                         }}
                       >
                         <Copy />
-                        {copied === i ? "已复制" : "复制"}
+                        {copied === rowIndex ? "已复制" : "复制"}
                       </button>
                     </div>
                   </article>
                 ) : (
-                  <div className="mine" key={i}>
+                  <div className="mine" key={rowIndex}>
                     {r.text}
                   </div>
                 );

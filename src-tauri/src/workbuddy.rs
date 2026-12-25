@@ -116,6 +116,7 @@ pub fn run() {
             crate::collaboration::project_info,
             crate::collaboration::flow_plan,
             crate::collaboration::flow_restore_plan,
+            crate::collaboration::flow_resume,
             crate::collaboration::flow_status,
             crate::collaboration::flow_live,
             crate::live::monitor_config,

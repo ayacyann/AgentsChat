@@ -74,6 +74,8 @@ export type Config = {
   rules: Rule[];
   test: keyof typeof checks;
   repair: boolean;
+  /** Maximum review/test rollbacks before the remaining work uses the main. */
+  maxRollback: number;
   flowId: string;
   bindings: Record<string, string>;
 };
@@ -110,6 +112,15 @@ export type Cell = Task & {
   attempt: number;
   actual: string;
   output: string;
+  responses?: AgentResponse[];
+};
+export type AgentResponse = {
+  time: number;
+  attempt: number;
+  model: string;
+  kind: "runtime" | "reply" | string;
+  text: string;
+  accepted?: boolean;
 };
 export type Proof = {
   stage: number;
@@ -164,6 +175,9 @@ export type View = {
   calls: number;
   version: number;
   round: number;
+  rollbackCount?: number;
+  maxRollback?: number;
+  mainTakeover?: boolean;
   fileCount: number;
   summary: string;
 };
@@ -586,12 +600,16 @@ export function promoteMember(cfg: Config, index: number): Config {
 // Migrate only editable project defaults. Never renumber an approved job.
 export function restoreProject(project: Project): Project {
   const cfg = project.config;
-  if (cfg.main === 1) return project;
+  const migrated =
+    cfg.maxRollback == null ? { ...cfg, maxRollback: 2 } : cfg;
+  if (cfg.main === 1) {
+    return migrated === cfg ? project : { ...project, config: migrated };
+  }
   return {
     ...project,
-    config: cfg.members[cfg.main - 1]
-      ? promoteMember(cfg, cfg.main - 1)
-      : { ...cfg, main: 1 },
+    config: migrated.members[migrated.main - 1]
+      ? promoteMember(migrated, migrated.main - 1)
+      : { ...migrated, main: 1 },
   };
 }
 export function withoutMember(cfg: Config, id: string): Config {
@@ -631,6 +649,7 @@ export function initialConfig(routes: Route[], flowId: string): Config {
     flowId,
     bindings: {},
     repair: true,
+    maxRollback: 2,
   };
 }
 export function projectRoutes(routes: Route[], reports: Reports = {}) {

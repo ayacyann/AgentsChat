@@ -202,18 +202,21 @@ export function Workspace({
     wait(true);
     lock(true);
     try {
-      const view = await invoke<View>("flow_restore_plan", {
-        spec: recovery.spec,
-        tasks:
-          tasks ??
-          recovery.entries.map(({ task, previous }) => ({
-            ...task,
-            model: previous,
-          })),
-      });
+      const restoredTasks =
+        tasks ??
+        recovery.entries.map(({ task, previous }) => ({
+          ...task,
+          model: previous,
+        }));
+      const view = await invoke<View>(
+        mode === "restart" ? "flow_resume" : "flow_restore_plan",
+        mode === "restart"
+          ? { spec: recovery.spec, tasks: restoredTasks, previous: job.view }
+          : { spec: recovery.spec, tasks: restoredTasks },
+      );
       onJob(
         { spec: recovery.spec, view, restoredFrom: job.view.id },
-        mode === "restart",
+        false,
       );
       close();
     } catch (e) {
@@ -707,7 +710,7 @@ export function Workspace({
               {spec.reportOnFailure
                 ? "测试未通过时仍汇总缺陷，不改文件。"
                 : spec.repair
-                  ? "未通过时最多修订一次。"
+                  ? `未通过时最多回退 ${spec.maxRollback ?? 2} 次，超出后由主控继续。`
                   : "未通过时停止。"}
             </small>
           </div>
@@ -732,7 +735,7 @@ export function Workspace({
         <RecoverySheet
           plan={recovery}
           busy={busy}
-          separate={mode === "restart"}
+          separate={false}
           error={error}
           close={() => {
             report("");
@@ -807,7 +810,10 @@ export function Workspace({
           </p>
           <p className="caption">
             本轮可能消耗供应商额度，每次请求使用已选通道，不自动切换账号。最多
-            16 个任务、64 次请求。{spec.repair ? "允许按原范围修订一次。" : ""}
+            16 个任务、64 次请求。
+            {spec.repair
+              ? `允许回退 ${spec.maxRollback ?? 2} 次，之后由主控接管。`
+              : ""}
           </p>
           {why && <p role="alert">{why}</p>}
         </Sheet>

@@ -40,7 +40,11 @@ export function RecoverySheet({
   return (
     <Sheet
       title={separate ? "按原计划新建一轮" : "核对恢复范围"}
-      hint="只载入计划，批准前不会调用模型、执行测试或改写项目文件。"
+      hint={
+        separate
+          ? "只载入计划，批准前不会调用模型、执行测试或改写项目文件。"
+          : "继续执行会重新检查当前目录和权限，并保留每个 Agent 已返回的公开答复。"
+      }
       onClose={() => {
         if (!busy) close();
       }}
@@ -57,7 +61,7 @@ export function RecoverySheet({
             onClick={() => confirm(tasks)}
             disabled={busy || !!problem || missing}
           >
-            {busy ? "检查项目中…" : "载入计划"}
+            {busy ? "检查项目中…" : separate ? "载入计划" : "从中断点继续"}
           </button>
         </>
       }
@@ -69,6 +73,11 @@ export function RecoverySheet({
       {separate && (
         <p className="recovery-hint">
           旧会话只保留了记录。新一轮会从第一项开始，可能重复请求并消耗额度，请先核对已有文件。
+        </p>
+      )}
+      {!separate && (
+        <p className="recovery-hint">
+          已完成任务会保留为历史记录，未完成任务从中断阶段继续。候选文件不会绕过新的权限检查，继续前请核对项目目录。
         </p>
       )}
       {problem ? (

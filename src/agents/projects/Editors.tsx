@@ -761,14 +761,35 @@ export function Settings({
               此流程只诊断问题，不改文件。测试失败后继续汇总报告，并保留未通过状态。
             </p>
           ) : (
-            <label className="check-field">
-              <input
-                type="checkbox"
-                checked={draft.repair}
-                onChange={(e) => patch({ repair: e.target.checked })}
-              />
-              测试或审查未通过时，允许原成员修订一次并复验
-            </label>
+            <>
+              <label className="check-field">
+                <input
+                  type="checkbox"
+                  checked={draft.repair}
+                  onChange={(e) => patch({ repair: e.target.checked })}
+                />
+                测试或审查未通过时，允许按回退次数修订并复验
+              </label>
+              <label>
+                最大回退次数
+                <input
+                  type="number"
+                  min={0}
+                  max={8}
+                  value={draft.maxRollback ?? 2}
+                  disabled={!draft.repair}
+                  onChange={(e) =>
+                    patch({
+                      maxRollback: Math.max(
+                        0,
+                        Math.min(8, Number(e.target.value) || 0),
+                      ),
+                    })
+                  }
+                />
+                <small>默认 2 次。超过后由主控接管未完成任务并继续产出结果。</small>
+              </label>
+            </>
           )}
           <h3>阶段绑定 · {flow.title}</h3>
           {flow.stages.map((s, i) => {

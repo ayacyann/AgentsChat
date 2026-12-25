@@ -52,6 +52,7 @@ impl Run {
             id: uuid::Uuid::new_v4().to_string(),
             started: now(),
             file_count: index.files.len(),
+            max_rollback: spec.max_rollback,
             ..Default::default()
         };
         if index.limited {
@@ -92,6 +93,42 @@ impl Run {
                 view.set("plan", format!("原计划已载入，请先调整 · {reason}"));
             }
         }
+        drop(view);
+        Ok(run)
+    }
+    /// Recreate an interrupted run while retaining the public task history.
+    /// The execution lease and authorization are always rebuilt from the
+    /// current project, so an old View is only a checkpoint for scheduling and
+    /// display, never a permission grant.
+    fn resume(spec: Spec, tasks: Vec<Task>, previous: View) -> Res<Arc<Self>> {
+        let run = Self::new(spec)?;
+        plan::check_layout(&run.spec, &tasks)?;
+        let mut checked = tasks;
+        {
+            let mut work = run.work.lock().unwrap();
+            plan::validate(&run.spec, &work, &mut checked)?;
+            work.freeze(&checked)?;
+        }
+        let mut view = run.view.lock().unwrap();
+        view.cells = checked.into_iter().map(Cell::from).collect();
+        for (index, cell) in view.cells.iter_mut().enumerate() {
+            let Some(old) = previous.cells.get(index) else { continue };
+            if old.task.stage == cell.task.stage && old.task.title == cell.task.title {
+                cell.output = old.output.clone();
+                cell.responses = old.responses.clone();
+                cell.attempt = old.attempt;
+                cell.actual = old.actual.clone();
+                if old.state == "done" {
+                    cell.state = "done".into();
+                    cell.started = old.started;
+                    cell.ended = old.ended;
+                }
+            }
+        }
+        view.rollback_count = previous.rollback_count;
+        view.round = previous.round;
+        view.main_takeover = previous.main_takeover;
+        view.set("working", "已从中断位置继续，保留历史公开答复");
         drop(view);
         Ok(run)
     }
@@ -266,6 +303,15 @@ pub async fn flow_restore_plan(spec: Spec, tasks: Vec<Task>) -> Res<View> {
         .await
         .map_err(|_| "无法重新检查项目目录，请确认目录仍然可用")??;
     register(&run)
+}
+#[tauri::command]
+pub async fn flow_resume(spec: Spec, tasks: Vec<Task>, previous: View) -> Res<View> {
+    let run = tauri::async_runtime::spawn_blocking(move || Run::resume(spec, tasks, previous))
+        .await
+        .map_err(|_| "无法继续检查项目目录，请确认目录仍然可用")??;
+    let view = register(&run)?;
+    run.start(false);
+    Ok(view)
 }
 #[tauri::command]
 pub async fn flow_live(id: String, known: Vec<u64>) -> Res<Vec<crate::live::Frame>> {

@@ -33,6 +33,7 @@ import {
   type Job,
   type View,
   type Diff,
+  type AgentResponse,
 } from "./schema";
 type ScopeBlock = { blockedFile: string; line: number; reason: string };
 function isScopeBlock(e: unknown): e is ScopeBlock {
@@ -373,6 +374,13 @@ export function RunPanel({
               <Timer />
               {seconds(Math.max(0, (v.ended || now) - v.started))}
             </span>
+            {(v.rollbackCount || v.mainTakeover) && (
+              <span title="回退达到上限后由主控接管未完成任务">
+                <ArrowsClockwise />
+                回退 {v.rollbackCount || 0}/{v.maxRollback ?? spec.maxRollback ?? 2}
+                {v.mainTakeover ? " · 主控接管" : ""}
+              </span>
+            )}
             {!finished && <MonitorButton compact />}
           </div>
           <div
@@ -627,6 +635,33 @@ export function RunPanel({
                           )}
                           {cell.output && (
                             <p className="task-output">{cell.output}</p>
+                          )}
+                          {!!cell.responses?.length && (
+                            <div className="agent-response-history">
+                              <strong>Agent公开记录</strong>
+                              {cell.responses.map((response: AgentResponse, n: number) => (
+                                <div
+                                  key={n}
+                                  className={
+                                    response.kind === "runtime"
+                                      ? "agent-runtime"
+                                      : "agent-public"
+                                  }
+                                >
+                                  <small>
+                                    {response.kind === "runtime"
+                                      ? "运行信息"
+                                      : response.accepted
+                                        ? "交付答复"
+                                        : "审查答复"}
+                                    {response.attempt > 1
+                                      ? ` · 第 ${response.attempt} 次`
+                                      : ""}
+                                  </small>
+                                  <p>{response.text}</p>
+                                </div>
+                              ))}
+                            </div>
                           )}
                         </div>
                       </details>

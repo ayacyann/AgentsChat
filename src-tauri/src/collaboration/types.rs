@@ -110,6 +110,13 @@ pub struct Spec {
     pub test: String,
     #[serde(default)]
     pub repair: bool,
+    /// Maximum number of review/test rollbacks before the remaining work is
+    /// forced through the primary member. Kept bounded so a workflow cannot
+    /// loop forever without producing a result.
+    #[serde(default = "default_max_rollback")]
+    pub max_rollback: usize,
+    #[serde(default)]
+    pub main_takeover: bool,
     #[serde(default)]
     pub report_on_failure: bool,
 }
@@ -142,6 +149,7 @@ impl Spec {
             || !(1..=10).contains(&self.stages.len())
             || !(1..=4).contains(&self.parallel)
             || !(1..=2).contains(&self.account_limit)
+            || self.max_rollback > 8
             || self.rules.len() > 48
             || self.permission == Access::Deny
         {
@@ -221,6 +229,9 @@ impl Spec {
         Ok(())
     }
 }
+fn default_max_rollback() -> usize {
+    2
+}
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub stage: usize,
@@ -240,7 +251,7 @@ pub struct Task {
 pub struct Plan {
     pub tasks: Vec<Task>,
 }
-#[derive(Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Cell {
     #[serde(flatten)]
@@ -252,6 +263,8 @@ pub struct Cell {
     pub attempt: usize,
     pub actual: String,
     pub output: String,
+    #[serde(default)]
+    pub responses: Vec<AgentResponse>,
 }
 impl From<Task> for Cell {
     fn from(task: Task) -> Self {
@@ -262,6 +275,20 @@ impl From<Task> for Cell {
         }
     }
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResponse {
+    pub time: u64,
+    pub attempt: usize,
+    pub model: String,
+    /// `runtime` contains safe execution updates. `reply` is the public
+    /// answer/delivery returned by the agent. Hidden chain-of-thought is never
+    /// stored here.
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub accepted: bool,
+}
 #[derive(Clone, Serialize)]
 pub struct Change {
     pub path: String,
@@ -270,7 +297,7 @@ pub struct Change {
     pub author: usize,
     pub binary: bool,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Proof {
     pub stage: usize,
     pub attempt: usize,
@@ -279,12 +306,12 @@ pub struct Proof {
     pub text: String,
     pub elapsed: u64,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub time: u64,
     pub text: String,
 }
-#[derive(Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
     pub id: String,
@@ -292,6 +319,7 @@ pub struct View {
     pub message: String,
     pub cells: Vec<Cell>,
     pub events: Vec<Entry>,
+    #[serde(default, skip_deserializing)]
     pub changes: Vec<Change>,
     pub tests: Vec<Proof>,
     pub after_test: Vec<String>,
@@ -302,6 +330,10 @@ pub struct View {
     pub calls: usize,
     pub version: u32,
     pub round: usize,
+    #[serde(default)]
+    pub rollback_count: usize,
+    #[serde(default = "default_max_rollback")]
+    pub max_rollback: usize,
     pub file_count: usize,
     pub summary: String,
 }
@@ -342,7 +374,7 @@ impl View {
     pub fn terminal(&self) -> bool {
         matches!(
             self.status.as_str(),
-            "failed" | "cancelled" | "done" | "saved"
+            "failed" | "cancelled" | "done" | "saved" | "interrupted"
         )
     }
 }

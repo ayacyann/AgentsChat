@@ -1471,6 +1471,39 @@ aside.project-aside {
   border-top: 1px solid var(--line);
   padding-top: 10px;
 }
+.agent-response-history {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.agent-response-history > strong {
+  font-size: 12px;
+  color: var(--muted);
+}
+.agent-response-history > div {
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+.agent-response-history small {
+  font-weight: 700;
+}
+.agent-response-history p {
+  margin: 5px 0 0;
+  white-space: pre-wrap;
+}
+.agent-runtime {
+  color: #a4483d;
+  border-left: 3px solid #d98270;
+  background: color-mix(in srgb, #d98270 10%, transparent);
+}
+.agent-public {
+  color: var(--text);
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
 .scope-editor {
   margin-top: 12px;
   border-top: 1px solid var(--line);

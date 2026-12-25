@@ -14,6 +14,7 @@ export type Seat = (typeof seats)[number];
 export type Slots = Partial<Record<Seat, Route>>;
 export type Row = {
   text: string;
+  kind?: "user" | "runtime" | "reply";
   extra?: Route;
   model?: Seat;
   stage?: string;
@@ -25,6 +26,8 @@ export type Thread = {
   // Project drafts keep the full template revision independently of the folder.
   workflow?: Flow;
   job?: Job;
+  /** Completed project runs retained when a user continues in the same room. */
+  jobHistory?: Job[];
   seed?: string;
   // A single chat started on a catalog row need not add it to the shared pool.
   soloOnly?: string;

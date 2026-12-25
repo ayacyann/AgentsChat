@@ -152,6 +152,14 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                 });
                 c.output = product.summary;
                 c.actual = member.route.model.clone();
+                c.responses.push(AgentResponse {
+                    time: now(),
+                    attempt: c.attempt,
+                    model: member.route.model.clone(),
+                    kind: "reply".into(),
+                    text: clip(&c.output, 12000),
+                    accepted: product.accepted,
+                });
                 v.event(format!(
                     "{} · {} {}",
                     member.label,
@@ -280,8 +288,21 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
                     c.state = if run.halted() { "cancelled" } else { "failed" }.into();
                     c.ended = now();
                     c.note = workspace::redact(&e, 400);
+                    let note = c.note.clone();
+                    c.responses.push(AgentResponse {
+                        time: now(),
+                        attempt: c.attempt,
+                        model: run
+                            .spec
+                            .member(c.task.model)
+                            .map(|m| m.route.model.clone())
+                            .unwrap_or_default(),
+                        kind: "runtime".into(),
+                        text: note.clone(),
+                        accepted: false,
+                    });
                     if error.is_none() {
-                        error = Some(format!("{} · {}", c.task.title, c.note))
+                        error = Some(format!("{} · {}", c.task.title, note))
                     }
                 }
             }
@@ -333,7 +354,14 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     Ok(proof)
 }
 pub async fn execute(run: Arc<Run>) -> Res<()> {
-    let mut stage = 1;
+    let mut stage = run
+        .snapshot()
+        .cells
+        .iter()
+        .filter(|c| c.state != "done")
+        .map(|c| c.task.stage)
+        .min()
+        .unwrap_or(1);
     let mut diagnostic_failed = false;
     let mut feedback = String::new();
     while stage <= run.spec.stages.len() {
@@ -372,21 +400,65 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 .filter(|c| c.task.stage < stage && !c.task.writes.is_empty())
                 .map(|c| c.task.stage)
                 .min();
-            if let Some(restart) = first.filter(|_| run.spec.repair && v.round == 0) {
-                feedback=format!("仅有一次修订机会。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}",clip(&issues,1100));
+            if let Some(restart) = first.filter(|_| run.spec.repair && v.rollback_count < run.spec.max_rollback) {
+                feedback=format!("这是第 {} 次修订。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}", v.rollback_count + 1, clip(&issues,1100));
                 v.event(format!(
-                    "验收退回，按原授权修订一次 · {}",
+                    "验收退回，开始第 {} 次修订 · {}",
+                    v.rollback_count + 1,
                     clip(&issues, 500)
                 ));
-                v.round += 1;
+                v.rollback_count += 1;
+                v.round = v.rollback_count;
                 for c in v.cells.iter_mut().filter(|c| c.task.stage >= restart) {
                     c.state = "pending".into();
                     c.note.clear();
-                    c.output.clear();
                     c.started = 0;
                     c.ended = 0;
                 }
                 stage = restart;
+                continue;
+            }
+            // A workflow must still produce a result after the rollback budget
+            // is exhausted. Route all unfinished work to the fixed primary
+            // member and continue from the failed stage instead of silently
+            // ending with an empty delivery.
+            if run.spec.repair && v.rollback_count >= run.spec.max_rollback && !v.main_takeover {
+                v.main_takeover = true;
+                for c in v.cells.iter_mut().filter(|c| c.task.stage >= stage) {
+                    c.task.model = run.spec.main;
+                    if !matches!(c.state.as_str(), "done") {
+                        c.state = "pending".into();
+                        c.note.clear();
+                        c.started = 0;
+                        c.ended = 0;
+                    }
+                }
+                v.event(format!(
+                    "已达到最大回退次数 {}，后续任务交给主控继续执行",
+                    run.spec.max_rollback
+                ));
+                feedback = format!(
+                    "已达到最大回退次数 {}。请由主控直接完成后续任务并给出可交付结果。保留已完成内容，修复当前问题或明确记录限制。{}",
+                    run.spec.max_rollback,
+                    clip(&issues, 1100)
+                );
+                continue;
+            }
+            if v.main_takeover {
+                // The primary has had the final attempt. Keep its public
+                // response and advance the workflow with an explicit partial
+                // delivery instead of looping or returning an empty result.
+                for c in v.cells.iter_mut().filter(|c| c.task.stage == stage) {
+                    if c.state == "rejected" {
+                        c.state = "done".into();
+                    }
+                }
+                v.summary = format!(
+                    "主控已完成最终接管尝试。当前阶段保留公开答复，但仍有验收限制：{}",
+                    clip(&issues, 1100)
+                );
+                v.event("主控最终接管后仍有未通过项，保留结果并继续交付说明");
+                stage += 1;
                 continue;
             }
             return Err(format!("验收未通过，未应用文件 · {issues}"));

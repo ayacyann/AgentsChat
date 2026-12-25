@@ -55,6 +55,7 @@ fn spec(dir: &Path) -> Spec {
         rules: vec![],
         test: "node".into(),
         repair: true,
+        max_rollback: 2,
         report_on_failure: false,
     }
 }

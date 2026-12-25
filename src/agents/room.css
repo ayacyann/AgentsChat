@@ -188,6 +188,33 @@ h1 {
 .wait {
   color: var(--hint);
 }
+.history-more {
+  align-self: center;
+  color: var(--accent);
+  border: 1px solid var(--line);
+  background: transparent;
+  border-radius: 999px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+}
+.runtime-row {
+  align-self: stretch;
+  color: #b34c3d;
+  background: color-mix(in srgb, #d98270 12%, transparent);
+  border-left: 3px solid #d98270;
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.runtime-row span {
+  font-weight: 700;
+  margin-right: 6px;
+}
+.agent-reply {
+  border-left: 3px solid var(--accent);
+  padding-left: 10px;
+}
 .intro button,
 .swap {
   margin: 22px auto 0;
