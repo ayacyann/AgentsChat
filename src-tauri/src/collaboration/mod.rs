@@ -407,7 +407,17 @@ pub async fn flow_message(id: String, message: String) -> Res<View> {
     if text.chars().count() > 4000 {
         return Err("单次追加消息不能超过 4000 字".into());
     }
-    let before = run.snapshot();
+    // A planning run can receive guidance too. Wait for the plan transition
+    // to finish, then apply the message to the resulting plan in this same
+    // run instead of forcing the user to open another conversation.
+    let mut before = run.snapshot();
+    while before.status == "planning" {
+        if run.halted() {
+            return Err("当前任务已停止，无法继续发送指导".into());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        before = run.snapshot();
+    }
     let lead = run.spec.member(run.spec.main)?.route.clone();
     let lead_member = run.spec.member(run.spec.main)?;
     let lead_key = Run::context_key(lead_member);

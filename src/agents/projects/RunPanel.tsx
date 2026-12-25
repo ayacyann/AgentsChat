@@ -460,7 +460,7 @@ export function RunPanel({
   const affected = blocked ? affectedTasks(data, blocked.blockedFile) : [];
   async function sendConversation() {
     const text = conversationInput.trim();
-    if (!text || v.status === "planning") return;
+    if (!text) return;
     const pending: PendingUserMessage = {
       id: crypto.randomUUID(),
       time: Date.now(),
@@ -1104,7 +1104,6 @@ export function RunPanel({
           <textarea
             aria-label="继续与主控对话"
             value={conversationInput}
-            disabled={v.status === "planning"}
             placeholder={
               working
                 ? "告诉主控需要调整的实现、优先级或验收要求。Enter 发送，Shift / Ctrl + Enter 换行"
@@ -1122,8 +1121,7 @@ export function RunPanel({
           <button
             className="strong"
             disabled={
-              !conversationInput.trim() ||
-              v.status === "planning"
+              !conversationInput.trim()
             }
             onClick={() => void sendConversation()}
           >
