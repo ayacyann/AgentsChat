@@ -145,6 +145,7 @@ export type Room = {
   title?: string;
   seed?: string;
   job?: Job;
+  jobHistory?: Job[];
   workflow?: Flow;
 };
 
@@ -225,7 +226,14 @@ export function FolderList({
         {!project.folded && items.map((room) => {
           const activeRoom = room.id === active;
           const roomMenu = menu === `room:${room.id}`;
-          const label = room.title?.trim() || room.job?.spec.goal || (room.seed?.trim() ? `草稿 · ${room.seed.trim()}` : "新项目任务");
+          const goalLine = room.job?.spec.goal.split(/\r?\n/).find((line) => line.trim())?.trim();
+          const label = room.title?.trim() || goalLine || (room.seed?.trim() ? `草稿 · ${room.seed.trim()}` : "新项目任务");
+          const historyTurns = [
+            ...(room.jobHistory || []).flatMap((item) => item.view.conversation || []),
+            ...(room.job?.view.conversation || []),
+          ].filter((turn, index, all) =>
+            all.findIndex((other) => other.time === turn.time && other.role === turn.role && other.text === turn.text) === index,
+          ).sort((a, b) => a.time - b.time);
           const current = activeRoom && room.workflow ? workflowForRoom(room.workflow, workflows, room.id) : room.workflow || defaultFlow;
           const recover = room.job && recoveryMode(room.job.view);
           const caption = (room.job?.spec.title || current.title) + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
@@ -235,6 +243,19 @@ export function FolderList({
               <span>{label}</span>
             </button>
             {activeRoom && !room.job ? <select className="room-flow" disabled={disabled} aria-label={`会话工作流 ${project.name}`} value={current.id} title="仅切换当前会话的工作流" onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onWorkflow(room.id, flow); }}>{current.id.startsWith("saved-") && <option value={current.id}>{current.title} · 会话版本</option>}{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select> : <button disabled={disabled} className="room-flow" title={caption} aria-label={`打开 ${caption} · ${label}`} onClick={() => onVisit(room.id)}>{caption}</button>}
+            {activeRoom && historyTurns.length ? (
+              <details className="room-history">
+                <summary>会话历史 · {historyTurns.length}</summary>
+                <div className="room-history-list">
+                  {historyTurns.map((turn, index) => (
+                    <div key={`${turn.time}-${index}`} className={turn.role === "user" ? "user" : "agent"} title={turn.text}>
+                      <b>{turn.role === "user" ? "你" : turn.agent || "主控"}</b>
+                      <span>{turn.text.replace(/\s+/g, " ").trim().slice(0, 72)}{turn.text.trim().length > 72 ? "…" : ""}</span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            ) : null}
             {roomMenu && <RoomMenu onRename={() => { closeMenu(); onRenameRoom(room); }} onDelete={() => { closeMenu(); onDeleteRoom(room); }} />}
           </div>;
         })}

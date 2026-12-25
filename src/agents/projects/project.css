@@ -1284,6 +1284,23 @@ aside.project-aside {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+.run-goal {
+  font-weight: 600;
+  margin: 10px 0 14px;
+  font-size: 17px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.run-goal > :first-child { margin-top: 0; }
+.run-goal > :last-child { margin-bottom: 0; }
+.run-goal :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0 0 8px;
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: 700;
+}
+.run-goal p { margin: 0 0 8px; }
 .run-metrics,
 .run-metrics span,
 .run-tabs,
@@ -1563,13 +1580,28 @@ aside.project-aside {
   font-size: 12px;
   color: var(--muted);
 }
-.agent-response-history > div {
+.agent-response-history > details {
   border-radius: 8px;
   padding: 8px 10px;
   font-size: 13px;
 }
-.agent-response-history small {
+.agent-response-history summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  min-width: 0;
+}
+.agent-response-history summary small {
   font-weight: 700;
+  flex: none;
+}
+.agent-response-history summary span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--hint);
 }
 .agent-response-history .rendered-markdown p {
   margin: 5px 0 0;
@@ -1760,11 +1792,25 @@ aside.project-aside {
   min-width: 0;
   min-height: 0;
   margin: 0 0 2px;
+  padding: 0;
   line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
   border-bottom: 0;
 }
+.live-chat-toggle {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--accent);
+  background: transparent;
+  font-size: 11px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.live-chat-toggle:hover { background: var(--control); }
 .live-chat-body header b {
   min-width: 0;
   overflow: hidden;
@@ -2506,6 +2552,44 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
   color: var(--text);
   border-color: var(--line2);
   background: var(--raised);
+}
+.shell nav .room-history {
+  margin: 3px 7px 2px 36px;
+  border-top: 1px solid var(--line);
+  padding-top: 3px;
+  min-width: 0;
+}
+.shell nav .room-history summary {
+  color: var(--hint);
+  cursor: pointer;
+  font-size: 10px;
+  line-height: 1.5;
+  list-style-position: outside;
+}
+.shell nav .room-history-list {
+  display: grid;
+  gap: 3px;
+  max-height: 180px;
+  overflow: auto;
+  margin-top: 3px;
+}
+.shell nav .room-history-list > div {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 4px;
+  border-radius: 5px;
+  color: var(--hint);
+  font-size: 10px;
+  line-height: 1.35;
+}
+.shell nav .room-history-list > div.user { color: var(--accent); }
+.shell nav .room-history-list span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .shell nav .project-flow-default {
   display: block;

@@ -64,6 +64,7 @@ fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
     Task {
         stage,
         model,
+        access: None,
         enabled: true,
         title: "开发".into(),
         goal: "按文件说明实施".into(),

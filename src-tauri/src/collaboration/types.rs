@@ -133,10 +133,11 @@ impl Spec {
             .ok_or_else(|| "阶段序号不在工作流中".into())
     }
     pub fn permitted(&self, t: &Task) -> Res<Access> {
-        Ok(self
+        let cap = self
             .permission
             .min(self.member(t.model)?.access)
-            .min(self.stage(t.stage)?.access))
+            .min(self.stage(t.stage)?.access);
+        Ok(t.access.map_or(cap, |task| cap.min(task)))
     }
     pub fn validate(&mut self) -> Res<()> {
         if self.goal.trim().is_empty()
@@ -237,6 +238,10 @@ fn default_max_rollback() -> usize {
 pub struct Task {
     pub stage: usize,
     pub model: usize,
+    /// Optional per-task permission cap selected while reviewing the plan.
+    /// Older saved plans omit this field and continue to use the stage cap.
+    #[serde(default)]
+    pub access: Option<Access>,
     /// A plan can be approved with a task temporarily disabled. This lets the
     /// user run only a subset of the proposed members without deleting the
     /// task from the conversation history.

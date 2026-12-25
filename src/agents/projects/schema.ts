@@ -97,6 +97,8 @@ export type Spec = Omit<Config, "flowId" | "bindings"> & {
 export type Task = {
   stage: number;
   model: number;
+  /** Optional per-task cap chosen during plan review. */
+  access?: Access;
   /** Whether this task participates in the current approval run. */
   enabled?: boolean;
   title: string;
@@ -643,10 +645,11 @@ export function limitedAccess(project: Access, member: Access): Access {
 }
 export function taskAccess(spec: Spec, task: Task, member: Member): Access {
   const phase = spec.stages[task.stage - 1];
-  return limitedAccess(
+  const cap = limitedAccess(
     limitedAccess(spec.permission, phase.access),
     member.access,
   );
+  return task.access ? limitedAccess(cap, task.access) : cap;
 }
 export function initialConfig(routes: Route[], flowId: string): Config {
   return {

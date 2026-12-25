@@ -81,6 +81,11 @@ function compactAgentReply(raw: string) {
     .trim();
   return withoutCode || "已完成本阶段工作，结果已写入任务产物。";
 }
+function shortAgentReply(raw: string, limit = 240) {
+  const text = compactAgentReply(raw);
+  if (text.length <= limit) return text;
+  return text.slice(0, limit).trimEnd() + "…";
+}
 
 function LiveCollaboration({
   job,
@@ -93,6 +98,7 @@ function LiveCollaboration({
 }) {
   const { spec, view: v } = job;
   const lead = spec.members[spec.main - 1];
+  const [expandedReplies, setExpandedReplies] = useState<Set<string>>(() => new Set());
   if (!lead) return null;
   const items: LiveChatItem[] = [];
   const addConversation = (turn: ConversationTurn) => {
@@ -225,36 +231,55 @@ function LiveCollaboration({
         <small>主控与用户在右侧，执行成员在左侧</small>
       </div>
       <div className="live-chat-feed">
-        {sorted.map((item, index) => (
-          <article
-            key={`${item.time}-${index}-${item.label}`}
-            className={`live-chat-message ${item.side} ${item.status ? "status" : ""}`}
-          >
-            {item.user ? (
-              <UserPortrait src={userAvatar} size={42} />
-            ) : item.route ? (
-              <Portrait route={item.route} size={42} />
-            ) : null}
-            <div className={`live-chat-body ${item.user ? "user-message" : ""}`}>
-              {!item.user && (
-                <header>
-                  <b>{item.label}</b>
-                  {item.model && <small>{item.model}</small>}
-                </header>
-              )}
-              <MarkdownBody
-                className="rendered-markdown"
-                components={{
-                  img: () => null,
-                  a: ({ children }) => <span>{children}</span>,
-                  pre: () => null,
-                }}
-              >
-                {item.text}
-              </MarkdownBody>
-            </div>
-          </article>
-        ))}
+        {sorted.map((item, index) => {
+          const key = `${item.time}-${index}-${item.label}`;
+          const collapsible = !item.user && item.text.length > 240;
+          const expanded = expandedReplies.has(key);
+          const text = collapsible && !expanded ? shortAgentReply(item.text) : item.text;
+          return (
+            <article
+              key={key}
+              className={`live-chat-message ${item.side} ${item.status ? "status" : ""}`}
+            >
+              {item.user ? (
+                <UserPortrait src={userAvatar} size={42} />
+              ) : item.route ? (
+                <Portrait route={item.route} size={42} />
+              ) : null}
+              <div className={`live-chat-body ${item.user ? "user-message" : ""}`}>
+                {!item.user && (
+                  <header>
+                    <b>{item.label}</b>
+                    {item.model && <small>{item.model}</small>}
+                    {collapsible && (
+                      <button
+                        type="button"
+                        className="live-chat-toggle"
+                        onClick={() => setExpandedReplies((current) => {
+                          const next = new Set(current);
+                          if (next.has(key)) next.delete(key); else next.add(key);
+                          return next;
+                        })}
+                      >
+                        {expanded ? "收起" : "展开"}
+                      </button>
+                    )}
+                  </header>
+                )}
+                <MarkdownBody
+                  className="rendered-markdown"
+                  components={{
+                    img: () => null,
+                    a: ({ children }) => <span>{children}</span>,
+                    pre: () => null,
+                  }}
+                >
+                  {text}
+                </MarkdownBody>
+              </div>
+            </article>
+          );
+        })}
         {!sorted.length && (
           <p className="caption">主控会在这里解释目标并显示后续派发。</p>
         )}
@@ -614,7 +639,9 @@ export function RunPanel({
               {phases[v.status]}
             </span>
           </div>
-          <h2>{spec.goal}</h2>
+          <MarkdownBody className="run-goal rendered-markdown">
+            {spec.goal}
+          </MarkdownBody>
           <div className="run-metrics">
             <span>
               <GitBranch />
@@ -839,6 +866,30 @@ export function RunPanel({
                                   ))}
                                 </select>
                               </label>
+                              <label>
+                                任务权限
+                                <select
+                                  aria-label={"任务权限 " + (i + 1)}
+                                  disabled={pinned || loading || t.enabled === false}
+                                  value={t.access ?? taskAccess(spec, t, m)}
+                                  onChange={(e) =>
+                                    change(i, {
+                                      access: e.target.value as Task["access"],
+                                      why: "用户手动指定任务权限",
+                                    })
+                                  }
+                                >
+                                  {Object.entries(levels).map(([id, label]) => {
+                                    const candidate = id as Task["access"];
+                                    const allowed = candidate && taskAccess(spec, { ...t, access: candidate }, m) === candidate;
+                                    return (
+                                      <option key={id} value={id} disabled={!allowed}>
+                                        {label}{!allowed ? " · 超出上限" : ""}
+                                      </option>
+                                    );
+                                  })}
+                                </select>
+                              </label>
                             </div>
                           )}
                           <p>{t.goal}</p>
@@ -847,6 +898,8 @@ export function RunPanel({
                             <dd>{t.why}</dd>
                             <dt>验收标准</dt>
                             <dd>{t.accept}</dd>
+                            <dt>权限</dt>
+                            <dd>{levels[taskAccess(spec, t, m)]}</dd>
                             {t.after.length > 0 && (
                               <>
                                 <dt>依赖</dt>
@@ -922,28 +975,31 @@ export function RunPanel({
                             <div className="agent-response-history">
                               <strong>Agent公开记录</strong>
                               {cell.responses.map((response: AgentResponse, n: number) => (
-                                <div
+                                <details
                                   key={n}
-                                  className={
+                                  className={`agent-response-entry ${
                                     response.kind === "runtime"
                                       ? "agent-runtime"
                                       : "agent-public"
-                                  }
+                                  }`}
                                 >
-                                  <small>
-                                    {response.kind === "runtime"
-                                      ? "运行信息"
-                                      : response.accepted
-                                        ? "交付答复"
-                                        : "审查答复"}
-                                    {response.attempt > 1
-                                      ? ` · 第 ${response.attempt} 次`
-                                      : ""}
-                                  </small>
+                                  <summary>
+                                    <small>
+                                      {response.kind === "runtime"
+                                        ? "运行信息"
+                                        : response.accepted
+                                          ? "交付答复"
+                                          : "审查答复"}
+                                      {response.attempt > 1
+                                        ? ` · 第 ${response.attempt} 次`
+                                        : ""}
+                                    </small>
+                                    <span>{shortAgentReply(response.text, 120)}</span>
+                                  </summary>
                                   <MarkdownBody className="rendered-markdown">
                                     {compactAgentReply(response.text)}
                                   </MarkdownBody>
-                                </div>
+                                </details>
                               ))}
                             </div>
                           )}
