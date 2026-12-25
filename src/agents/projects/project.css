@@ -2115,6 +2115,8 @@ aside.project-aside {
 .shell.open {
   grid-template-columns: var(--nav-width, 230px) minmax(0, 1fr) var(--pool-width, 310px);
 }
+.shell nav,
+.shell .project-aside { position: relative; }
 .sidebar-resize {
   position: absolute;
   z-index: 20;
