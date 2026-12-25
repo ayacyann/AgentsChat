@@ -277,10 +277,23 @@ fn powershell_output(alias: &str, script: &str) -> Res<String> {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    ssh_output(
+    let output = ssh_output(
         alias,
         &format!("powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"),
-    )
+    )?;
+    // Windows OpenSSH can append a PowerShell progress stream as CLIXML even
+    // when the command's stdout is plain JSON or text. Keep the command result
+    // and discard that transport envelope before parsing it in the caller.
+    Ok(clean_powershell_output(&output))
+}
+
+fn clean_powershell_output(output: &str) -> String {
+    output
+        .split_once("#< CLIXML")
+        .map(|(body, _)| body)
+        .unwrap_or(output)
+        .trim_end()
+        .to_owned()
 }
 
 fn powershell_path(path: &str) -> String {
@@ -462,5 +475,14 @@ Host 405
     fn rejects_shell_metacharacters_in_alias() {
         assert!(ssh_base("AYA; whoami").is_err());
         assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
+    }
+
+    #[test]
+    fn removes_windows_openssh_powershell_transport_envelope() {
+        assert_eq!(
+            clean_powershell_output("[{\"name\":\"src\"}]#< CLIXML\r\n..."),
+            "[{\"name\":\"src\"}]"
+        );
+        assert_eq!(clean_powershell_output("plain text\r\n"), "plain text");
     }
 }
