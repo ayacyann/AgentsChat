@@ -411,6 +411,26 @@ pub async fn flow_message(id: String, message: String) -> Res<View> {
         view.event("用户追加消息，等待主控回应");
     }
     run.remember_agent_turn(&lead_key, &lead_member.label, "user", &lead.model, &text);
+    if before.status == "plan" {
+        let answer = dispatch::revise_plan(run.clone(), &text).await?;
+        run.remember_agent_turn(
+            &lead_key,
+            &lead_member.label,
+            "assistant",
+            &lead.model,
+            &answer,
+        );
+        let mut view = run.view.lock().unwrap();
+        view.conversation.push(ConversationTurn {
+            time: now(),
+            role: "assistant".into(),
+            text: answer,
+            model: lead.model,
+            agent: lead_member.label.clone(),
+        });
+        view.event("主控已根据追加消息重新生成计划");
+        return Ok(view.clone());
+    }
     let tasks = before
         .cells
         .iter()

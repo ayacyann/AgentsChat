@@ -58,6 +58,49 @@ async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
     reply
 }
 
+/// Re-plan an unapproved workflow in the same room. The user may challenge a
+/// first plan repeatedly. Each revision is still validated locally and remains
+/// in the editable `plan` state until the user approves it.
+pub async fn revise_plan(run: Arc<Run>, request: &str) -> Res<String> {
+    let current = run.snapshot();
+    let existing = current
+        .cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            format!(
+                "#{} {} · 模型 {} · 读取 {} · 写入 {}",
+                i + 1,
+                cell.task.title,
+                cell.task.model,
+                cell.task.reads.join("、"),
+                cell.task.writes.join("、")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = format!(
+        "{}\n\n这是用户对当前未批准计划的追加要求：{}\n当前计划如下：\n{}\n请重新生成完整 JSON 计划，不能只返回差异。保留仍然合理的任务，修正用户指出的问题。不要执行文件，不要声称已经完成。",
+        plan::prompt(&run.spec, &run.work.lock().unwrap()),
+        clip(request, 4000),
+        clip(&existing, 9000)
+    );
+    let raw = ask(&run, 0, run.spec.main, &prompt).await?;
+    let tasks = plan::decode(&run.spec, &run.work.lock().unwrap(), &raw)?;
+    let count = tasks.len();
+    {
+        let mut view = run.view.lock().unwrap();
+        view.cells = tasks.into_iter().map(Cell::from).collect();
+        view.set(
+            "plan",
+            format!("主控已根据追加要求重新生成计划，共 {count} 项任务。请继续核对后批准。"),
+        );
+    }
+    Ok(format!(
+        "已根据你的要求重新生成计划，共 {count} 项任务。计划仍处于待批准状态，请核对后再执行。"
+    ))
+}
+
 pub async fn generate(run: Arc<Run>) -> Res<()> {
     let spec = &run.spec;
     let lead = spec.member(spec.main)?;
@@ -146,11 +189,11 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
             msg.push_str(worker::REVIEW_RESPONSE);
         }
         let raw = ask(&run, idx + 1, task.model, &msg).await?;
-        run.live.slot(idx + 1).note("核对任务交付格式与授权范围");
+        run.live.slot(idx + 1).note("正在整理公开答复");
         let result = worker::decode(&run.spec, task, &run.work.lock().unwrap(), &raw);
         match result {
             Ok(worker::Outcome::Read(text)) => {
-                run.live.slot(idx + 1).note("补读已授权文件");
+                run.live.slot(idx + 1).note("正在补充必要上下文");
                 extra_reads += 1;
                 if extra_reads > 2 {
                     return Err("超过单任务补读次数，请缩小任务范围".into());
@@ -285,7 +328,12 @@ async fn heartbeat_review(run: &Arc<Run>, active: &HashSet<usize>) {
         if let Ok(mut view) = run.view.lock() {
             view.conversation.push(ConversationTurn {
                 time: now(),
-                role: "member".into(),
+                role: if cell.task.model == run.spec.main {
+                    "assistant"
+                } else {
+                    "member"
+                }
+                .into(),
                 text: report.clone(),
                 model: member.route.model.clone(),
                 agent: member.label.clone(),
@@ -569,6 +617,55 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     v.tests.push(proof.clone());
     Ok(proof)
 }
+async fn review_failure(run: &Arc<Run>, stage: usize, failure: &str) -> String {
+    let snapshot = run.snapshot();
+    let failed = snapshot
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| cell.state == "failed")
+        .map(|(i, cell)| format!("#{} {}：{}", i + 1, cell.task.title, clip(&cell.note, 800)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = format!(
+        "子 Agent 在第 {stage} 阶段执行失败。请作为主控分析失败原因，给出可验证的修订方案，明确后续任务需要读取、修改或改派的内容。不要声称已经完成，不要输出隐藏思维过程。失败摘要：{}\n失败任务：{}",
+        clip(failure, 1200),
+        if failed.is_empty() { "未能取得任务详情" } else { &failed }
+    );
+    let Ok(lead) = run.spec.member(run.spec.main) else {
+        return prompt;
+    };
+    match ask(run, 0, run.spec.main, &prompt).await {
+        Ok(answer) if !answer.trim().is_empty() => {
+            if let Ok(mut view) = run.view.lock() {
+                view.conversation.push(ConversationTurn {
+                    time: now(),
+                    role: "assistant".into(),
+                    text: answer.clone(),
+                    model: lead.route.model.clone(),
+                    agent: lead.label.clone(),
+                });
+                view.event("主控已分析子任务失败并生成修订指导");
+            }
+            run.guidance.lock().unwrap().push(answer.clone());
+            answer
+        }
+        Ok(_) => "主控未返回额外指导，请根据失败摘要重新规划。".into(),
+        Err(error) => {
+            if let Ok(mut view) = run.view.lock() {
+                view.event(format!(
+                    "主控失败复核未完成 · {}",
+                    workspace::redact(&error, 240)
+                ));
+            }
+            format!(
+                "主控暂未完成复核，请根据失败摘要继续修订：{}",
+                clip(failure, 800)
+            )
+        }
+    }
+}
+
 pub async fn execute(run: Arc<Run>) -> Res<()> {
     let mut stage = run
         .snapshot()
@@ -590,6 +687,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
             v.event(format!("开始 · {}", phase.title));
         }
         let mut reject = None;
+        let mut failure_requires_repair = false;
         if phase.kind == Kind::Test {
             let proof = test(&run, stage).await?;
             if !proof.ok && run.spec.report_on_failure {
@@ -602,8 +700,29 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 reject = Some(format!("测试未通过。{}", proof.text))
             }
         }
-        if let Some(issues) = one_stage(&run, stage, &feedback).await? {
-            reject = Some(issues)
+        match one_stage(&run, stage, &feedback).await {
+            Ok(Some(issues)) => reject = Some(issues),
+            Ok(None) => {}
+            Err(error) => {
+                failure_requires_repair = true;
+                let summary = format!("子任务执行失败：{}", workspace::redact(&error, 1200));
+                if let Ok(mut v) = run.view.lock() {
+                    v.conversation.push(ConversationTurn {
+                        time: now(),
+                        role: "member".into(),
+                        text: summary.clone(),
+                        model: String::new(),
+                        agent: "执行成员".into(),
+                    });
+                    v.event("子任务失败，已返还主控分析");
+                }
+                let guidance = review_failure(&run, stage, &summary).await;
+                reject = Some(format!(
+                    "{}\n主控修订指导：{}",
+                    summary,
+                    clip(&guidance, 1600)
+                ));
+            }
         }
         run.checkpoint()?;
         let changes = run.work.lock().unwrap().list();
@@ -616,8 +735,9 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 .filter(|c| c.task.stage < stage && !c.task.writes.is_empty())
                 .map(|c| c.task.stage)
                 .min();
+            let repair_enabled = run.spec.repair || failure_requires_repair;
             if let Some(restart) =
-                first.filter(|_| run.spec.repair && v.rollback_count < run.spec.max_rollback)
+                first.filter(|_| repair_enabled && v.rollback_count < run.spec.max_rollback)
             {
                 let next_round = v.rollback_count + 1;
                 feedback=format!("这是第 {} 次修订。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}", next_round, clip(&issues,1100));
@@ -641,7 +761,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
             // is exhausted. Route all unfinished work to the fixed primary
             // member and continue from the failed stage instead of silently
             // ending with an empty delivery.
-            if run.spec.repair && v.rollback_count >= run.spec.max_rollback && !v.main_takeover {
+            if repair_enabled && v.rollback_count >= run.spec.max_rollback && !v.main_takeover {
                 v.main_takeover = true;
                 for c in v.cells.iter_mut().filter(|c| c.task.stage >= stage) {
                     c.task.model = run.spec.main;

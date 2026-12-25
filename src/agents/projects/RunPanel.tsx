@@ -92,9 +92,10 @@ function LiveCollaboration({
     const member = spec.members[cell.model - 1];
     if (!member) continue;
     for (const response of cell.responses || []) {
+      if (response.kind !== "reply") continue;
       items.push({
         time: response.time,
-        side: "left",
+        side: cell.model === spec.main ? "right" : "left",
         label: member.label,
         model: response.model || member.route.model,
         stage: cell.title,
@@ -105,7 +106,7 @@ function LiveCollaboration({
     if (["busy", "queued"].includes(cell.state)) {
       items.push({
         time: cell.started || v.started,
-        side: "left",
+        side: cell.model === spec.main ? "right" : "left",
         label: member.label,
         model: member.route.model,
         stage: cell.title,
@@ -555,7 +556,6 @@ export function RunPanel({
             {v.status === "interrupted" ? offlineMessage(v) : v.message}
           </div>
         </div>
-        <LiveCollaboration job={job} userAvatar={userAvatar} />
         <div className="run-tabs">
           {(
             [
@@ -692,6 +692,7 @@ export function RunPanel({
                               frame={frames[i + 1]}
                               now={now}
                               outcome={cell.state}
+                              publicOnly
                             />
                           )}
                           {cell.state === "busy" && !frames[i + 1] && (
@@ -988,6 +989,7 @@ export function RunPanel({
             ))}
           </section>
         )}
+        <LiveCollaboration job={job} userAvatar={userAvatar} />
       </div>
       <div className="action-wrap">
         {fail && <p role="alert">{fail}</p>}
@@ -1042,16 +1044,24 @@ export function RunPanel({
           <div className="inline spaced">
             <b>继续与主控对话</b>
             <small>
-              {working ? "执行中可插入指导" : finished ? "完成后可继续修改" : "先生成计划"}
+              {working
+                ? "执行中可插入指导"
+                : plan
+                  ? "可以让主控重新生成计划"
+                  : finished
+                    ? "完成后可继续修改"
+                    : "先生成计划"}
             </small>
           </div>
           <textarea
             aria-label="继续与主控对话"
             value={conversationInput}
-            disabled={conversationBusy || v.status === "planning" || plan}
+            disabled={conversationBusy || v.status === "planning"}
             placeholder={
               working
                 ? "告诉主控需要调整的实现、优先级或验收要求。Enter 发送，Shift / Ctrl + Enter 换行"
+                : plan
+                  ? "对当前计划提出修改，主控会重新生成完整计划。Enter 发送，Shift / Ctrl + Enter 换行"
                 : "对当前交付继续提问或提出修改。Enter 发送，Shift / Ctrl + Enter 换行"
             }
             onChange={(e) => setConversationInput(e.target.value)}
@@ -1066,12 +1076,11 @@ export function RunPanel({
             disabled={
               conversationBusy ||
               !conversationInput.trim() ||
-              v.status === "planning" ||
-              plan
+              v.status === "planning"
             }
             onClick={() => void sendConversation()}
           >
-            {conversationBusy ? "主控思考中…" : "发送给主控"}
+            {conversationBusy ? "主控思考中…" : plan ? "重新生成计划" : "发送给主控"}
           </button>
         </div>
         <div className="run-actions">

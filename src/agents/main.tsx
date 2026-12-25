@@ -56,6 +56,7 @@ import {
   type Project,
   type Job,
   type Flow,
+  type Access,
   type View,
   initialConfig,
   projectRoutes,
@@ -653,7 +654,7 @@ function App() {
     setInput("");
     setError("");
   }
-  function openFolder(path: string, name: string) {
+  function openFolder(path: string, name: string, remoteAccess?: Access) {
     const old = projects.find(
       (p) => p.path.toLowerCase() === path.toLowerCase(),
     );
@@ -670,7 +671,10 @@ function App() {
       id: crypto.randomUUID(),
       name,
       path,
-      config: initialConfig(candidates, picker || "develop"),
+      config: {
+        ...initialConfig(candidates, picker || "develop"),
+        permission: remoteAccess || "read",
+      },
     };
     // Choosing a workflow when opening an existing folder applies only to
     // this new conversation. A separate sidebar action changes its default.

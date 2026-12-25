@@ -720,7 +720,7 @@ export function Workspace({
                 ? "测试未通过时仍汇总缺陷，不改文件。"
                 : spec.repair
                   ? `未通过时最多回退 ${spec.maxRollback ?? 2} 次，超出后由主控继续。`
-                  : "未通过时停止。"}
+                  : "子 Agent 运行失败时会先返还主控复核，普通验收失败仍按当前设置处理。"}
             </small>
           </div>
           {inUse && (

@@ -1663,6 +1663,97 @@ aside.project-aside {
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
+
+.remote-ssh-picker {
+  display: grid;
+  gap: 12px;
+}
+.remote-ssh-picker label {
+  display: grid;
+  gap: 6px;
+  font-weight: 650;
+}
+.remote-ssh-picker input,
+.remote-ssh-picker select {
+  min-height: 38px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0 11px;
+  background: var(--panel);
+  color: var(--ink);
+}
+.remote-ssh-summary,
+.remote-ssh-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: center;
+}
+.remote-ssh-summary span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.remote-ready {
+  color: var(--success, #16866b);
+  font-size: 13px;
+}
+.remote-entries {
+  display: grid;
+  gap: 6px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 8px;
+  background: color-mix(in srgb, var(--panel) 86%, var(--raised));
+}
+.remote-entry,
+.remote-parent {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  width: 100%;
+  min-height: 34px;
+  border: 0;
+  border-radius: 8px;
+  padding: 5px 8px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+}
+.remote-entry:hover,
+.remote-parent:hover {
+  background: var(--raised);
+}
+.remote-entry span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.remote-entry small {
+  color: var(--muted);
+}
+.remote-preview {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.remote-preview summary {
+  cursor: pointer;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.remote-preview pre {
+  max-height: 220px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  border-top: 1px solid var(--line);
+  white-space: pre-wrap;
+  font-size: 12px;
+}
 .live-chat-message.left .live-chat-body {
   border-left: 3px solid var(--member, var(--accent));
 }

@@ -10,6 +10,12 @@ import {
   PaperPlaneTilt,
   ArrowCounterClockwise,
   DotsThree,
+  ArrowLeft,
+  ArrowsClockwise,
+  CaretRight,
+  DownloadSimple,
+  FileText,
+  Plug,
 } from "@phosphor-icons/react";
 import { Sheet } from "./Theme";
 import { recoveryMode } from "./recovery";
@@ -19,9 +25,279 @@ import {
   type Project,
   type Job,
   type Flow,
+  type Access,
   projectDefault,
   workflowForRoom,
 } from "./schema";
+
+type SshProfile = {
+  alias: string;
+  hostName: string;
+  user: string;
+  identityFile: string;
+  forwards: string[];
+  serverAliveInterval?: number;
+  serverAliveCountMax?: number;
+  tcpKeepAlive?: string;
+};
+type RemoteEntry = {
+  name: string;
+  path: string;
+  kind: "directory" | "file" | "other" | "unknown";
+  bytes: number;
+};
+
+function RemoteProjectPicker({
+  choose,
+  close,
+}: {
+  choose: (path: string, name: string, access?: Access) => void;
+  close: () => void;
+}) {
+  const [profiles, setProfiles] = useState<SshProfile[]>([]);
+  const [profile, setProfile] = useState("");
+  const [remotePath, setRemotePath] = useState("~");
+  const [localPath, setLocalPath] = useState("");
+  const [access, setAccess] = useState<Access>("read");
+  const [entries, setEntries] = useState<RemoteEntry[]>([]);
+  const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    invoke<SshProfile[]>("ssh_profiles")
+      .then((items) => {
+        if (!live) return;
+        setProfiles(items);
+        setProfile(items[0]?.alias || "");
+      })
+      .catch((e) => live && setMessage(String(e)));
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  async function test() {
+    if (!profile || busy) return;
+    setBusy(true);
+    setMessage("");
+    setReady(false);
+    try {
+      const result = await invoke<{ ready: boolean; elapsedMs: number }>("ssh_test", {
+        profile,
+      });
+      setReady(result.ready);
+      setMessage(result.ready ? `连接成功 · ${result.elapsedMs} ms` : "连接未确认");
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function browse(path = remotePath) {
+    if (!profile || busy) return;
+    setBusy(true);
+    setMessage("");
+    setPreview(null);
+    try {
+      const result = await invoke<RemoteEntry[]>("ssh_list_directory", {
+        profile,
+        path,
+      });
+      setRemotePath(path);
+      setEntries(result);
+      setReady(true);
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function read(entry: RemoteEntry) {
+    if (entry.kind !== "file" || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const text = await invoke<string>("ssh_read_text", {
+        profile,
+        path: entry.path,
+      });
+      setPreview({ path: entry.path, text });
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function importProject() {
+    if (!profile || !remotePath.trim() || !localPath.trim() || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<{ name: string; path: string }>("ssh_download_project", {
+        profile,
+        remotePath: remotePath.trim(),
+        localPath: localPath.trim().replace(/^"|"$/g, ""),
+      });
+      choose(result.path, result.name, access);
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const current = profiles.find((item) => item.alias === profile);
+  return (
+    <Sheet
+      title="连接 SSH 远端项目"
+      hint="默认只读。复制到本地后可以按项目需要改为读写或完全权限。"
+      wide
+      onClose={close}
+      footer={
+        <>
+          <button onClick={close}>取消</button>
+          <button
+            className="strong"
+            disabled={!profile || !remotePath.trim() || !localPath.trim() || busy}
+            onClick={() => void importProject()}
+          >
+            <DownloadSimple />
+            复制到本地并打开
+          </button>
+        </>
+      }
+    >
+      <div className="remote-ssh-picker">
+        <label>
+          SSH Host 别名
+          <select
+            aria-label="SSH Host 别名"
+            value={profile}
+            disabled={busy || !profiles.length}
+            onChange={(e) => {
+              setProfile(e.target.value);
+              setReady(false);
+              setEntries([]);
+              setMessage("");
+            }}
+          >
+            {!profiles.length && <option value="">未找到 ~/.ssh/config</option>}
+            {profiles.map((item) => (
+              <option key={item.alias} value={item.alias}>
+                {item.alias} · {item.user}@{item.hostName}
+              </option>
+            ))}
+          </select>
+        </label>
+        {current && (
+          <div className="remote-ssh-summary">
+            <span>{current.identityFile}</span>
+            <span>
+              保活 {current.serverAliveInterval ?? 30}s × {current.serverAliveCountMax ?? 6}
+            </span>
+            {!!current.forwards.length && <span>转发 {current.forwards.join("，")}</span>}
+          </div>
+        )}
+        <div className="inline remote-ssh-actions">
+          <button className="soft" disabled={!profile || busy} onClick={() => void test()}>
+            <Plug /> 测试连接
+          </button>
+          <span className={ready ? "remote-ready" : "caption"}>
+            {message || "先测试连接，再浏览远端目录"}
+          </span>
+        </div>
+        <label>
+          远端项目路径
+          <div className="inline">
+            <input
+              aria-label="远端项目路径"
+              value={remotePath}
+              placeholder="例如 /home/AYA/project 或 ~/project"
+              disabled={busy}
+              onChange={(e) => setRemotePath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void browse();
+              }}
+            />
+            <button className="soft" disabled={!profile || busy} onClick={() => void browse()}>
+              <ArrowsClockwise /> 浏览
+            </button>
+          </div>
+        </label>
+        <div className="remote-entries" aria-label="远端目录">
+          {!!entries.length && (
+            <button className="remote-parent" disabled={busy} onClick={() => void browse(remotePath + "/..") }>
+              <ArrowLeft /> 返回上级
+            </button>
+          )}
+          {entries.map((entry) => (
+            <button
+              key={entry.path}
+              className="remote-entry"
+              disabled={busy}
+              onClick={() =>
+                entry.kind === "directory" ? void browse(entry.path) : void read(entry)
+              }
+            >
+              {entry.kind === "directory" ? <Folder /> : <FileText />}
+              <span>{entry.name}</span>
+              <small>{entry.kind === "directory" ? "目录" : `${entry.bytes.toLocaleString()} 字节`}</small>
+              {entry.kind === "directory" && <CaretRight />}
+            </button>
+          ))}
+          {!entries.length && <p className="caption">连接后可以在这里查看远端项目文件。</p>}
+        </div>
+        {preview && (
+          <details className="remote-preview" open>
+            <summary>{preview.path}</summary>
+            <pre>{preview.text}</pre>
+          </details>
+        )}
+        <label>
+          本地复制目标目录
+          <div className="inline">
+            <input
+              aria-label="本地复制目标目录"
+              value={localPath}
+              placeholder="选择一个本机目录，远端项目会复制到其中"
+              disabled={busy}
+              onChange={(e) => setLocalPath(e.target.value)}
+            />
+            <button
+              className="soft"
+              disabled={busy}
+              onClick={async () => {
+                try {
+                  const result = await invoke<string | null>("choose_project");
+                  if (result) setLocalPath(result);
+                } catch (e) {
+                  setMessage(String(e));
+                }
+              }}
+            >
+              <FolderOpen /> 选择
+            </button>
+          </div>
+        </label>
+        <label>
+          复制后项目权限
+          <select
+            aria-label="复制后项目权限"
+            value={access}
+            disabled={busy}
+            onChange={(e) => setAccess(e.target.value as Access)}
+          >
+            <option value="read">只读 · 默认更安全</option>
+            <option value="write">读写 · 允许修改项目文件</option>
+            <option value="full">完全权限 · 允许运行已配置测试</option>
+          </select>
+        </label>
+      </div>
+    </Sheet>
+  );
+}
 
 export function FolderPicker({
   projects,
@@ -30,13 +306,17 @@ export function FolderPicker({
   selected,
 }: {
   projects: Project[];
-  choose: (path: string, name: string) => void;
+  choose: (path: string, name: string, access?: Access) => void;
   close: () => void;
   selected?: string;
 }) {
   const [path, set] = useState(""),
     [err, fail] = useState(""),
-    [busy, wait] = useState(false);
+    [busy, wait] = useState(false),
+    [remote, setRemote] = useState(false);
+  if (remote) {
+    return <RemoteProjectPicker choose={choose} close={() => setRemote(false)} />;
+  }
   const openDir = async (p: string) => {
     if (!p.trim() || busy) return;
     wait(true);
@@ -101,6 +381,9 @@ export function FolderPicker({
           >
             <FolderOpen />
             浏览
+          </button>
+          <button className="soft" disabled={busy} onClick={() => setRemote(true)}>
+            SSH 远端
           </button>
         </div>
       </div>

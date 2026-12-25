@@ -336,11 +336,13 @@ export function TaskOutput({
   now,
   chat = false,
   outcome,
+  publicOnly = false,
 }: {
   frame: Frame;
   now: number;
   chat?: boolean;
   outcome?: string;
+  publicOnly?: boolean;
 }) {
   const { options, configure } = useContext(MonitorContext);
   const { active, lagging, quiet, remind, label } = pulse(frame, now, options);
@@ -356,10 +358,13 @@ export function TaskOutput({
   const box = useRef<HTMLPreElement>(null);
   const [follow, setFollow] = useState(true);
   const [log, showLog] = useState(false);
-  const body = useMemo(
-    () => (!frame.text || chat ? frame.text : projectPreview(frame.text)),
-    [frame.text, chat],
-  );
+  const body = useMemo(() => {
+    if (publicOnly) {
+      if (frame.mode === "finished" && frame.text) return frame.text;
+      return frame.summary || frame.steps[frame.steps.length - 1]?.[1] || "";
+    }
+    return !frame.text || chat ? frame.text : projectPreview(frame.text);
+  }, [frame.mode, frame.text, frame.summary, frame.steps, chat, publicOnly]);
   useLayoutEffect(() => {
     const element = box.current;
     if (!element || !follow) return;
