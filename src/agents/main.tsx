@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo } from "react";
+import { useState, useRef, useEffect, useMemo, type CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
@@ -38,7 +38,8 @@ import {
   Sparkle,
   FolderOpen,
 } from "@phosphor-icons/react";
-import { FolderList, FolderPicker } from "./projects/Folders";
+import { FolderList, FolderPicker, RemoteSessionPanel } from "./projects/Folders";
+import { SidebarResize } from "./SidebarResize";
 import { Workspace } from "./projects/Workspace";
 import {
   WorkflowChoices,
@@ -57,6 +58,7 @@ import {
   type Job,
   type Flow,
   type Access,
+  type RemoteProject,
   type View,
   initialConfig,
   projectRoutes,
@@ -295,6 +297,18 @@ function App() {
   const probe = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
   const [pool, setPool] = useState(window.innerWidth >= 1080);
+  const [navWidth, setNavWidth] = useState(() =>
+    Math.max(180, Math.min(420, readStorage<number>("agentschat.nav-width.1", 230))),
+  );
+  const [poolWidth, setPoolWidth] = useState(() =>
+    Math.max(260, Math.min(520, readStorage<number>("agentschat.pool-width.1", 310))),
+  );
+  useEffect(() => {
+    localStorage.setItem("agentschat.nav-width.1", String(navWidth));
+  }, [navWidth]);
+  useEffect(() => {
+    localStorage.setItem("agentschat.pool-width.1", String(poolWidth));
+  }, [poolWidth]);
   const [testing, test] = useState("");
   const [trials, record] = useState<
     Record<string, { ok: boolean; message: string }>
@@ -654,7 +668,12 @@ function App() {
     setInput("");
     setError("");
   }
-  function openFolder(path: string, name: string, remoteAccess?: Access) {
+  function openFolder(
+    path: string,
+    name: string,
+    remoteAccess?: Access,
+    remote?: RemoteProject,
+  ) {
     const old = projects.find(
       (p) => p.path.toLowerCase() === path.toLowerCase(),
     );
@@ -673,13 +692,22 @@ function App() {
       path,
       config: {
         ...initialConfig(candidates, picker || "develop"),
-        permission: remoteAccess || "read",
+        permission: remote?.access || remoteAccess || "read",
       },
+      ...(remote ? { remote } : {}),
     };
+    const selectedProject =
+      remote && old
+        ? {
+            ...old,
+            remote,
+            config: { ...old.config, permission: remote.access },
+          }
+        : project;
     // Choosing a workflow when opening an existing folder applies only to
     // this new conversation. A separate sidebar action changes its default.
     projectTask(
-      project,
+      selectedProject,
       "",
       workflows.find((f) => f.id === picker),
     );
@@ -1021,8 +1049,16 @@ function App() {
   return (
     <div
       {...appearance}
+      style={
+        {
+          "--tone": (appearance.style as Record<string, string> | undefined)?.["--tone"],
+          "--tone2": (appearance.style as Record<string, string> | undefined)?.["--tone2"],
+          "--nav-width": `${navWidth}px`,
+          "--pool-width": `${poolWidth}px`,
+        } as CSSProperties
+      }
       className={
-        "shell" + (pool ? " open" : "") + (project ? " project-mode" : "")
+        "shell" + (pool && !project?.remote ? " open" : "") + (project ? " project-mode" : "")
       }
     >
       <nav>
@@ -1128,13 +1164,27 @@ function App() {
           <br />
           基于 CrewVela · MIT
         </footer>
+        <SidebarResize
+          side="left"
+          width={navWidth}
+          min={180}
+          max={420}
+          onResize={setNavWidth}
+        />
       </nav>
       {native && <MonitorSettings />}
-      {native && project && workflow ? (
+      {native && project?.remote ? (
+        <RemoteSessionPanel
+          project={project}
+          onChange={updateProject}
+          remove={() => forget(project)}
+        />
+      ) : native && project && workflow ? (
         <Workspace
           key={thread.id}
           project={project}
           job={thread.job}
+          history={thread.jobHistory || []}
           seed={thread.seed}
           agentContext={thread.agentContext ?? thread.job?.view.agentContext}
           userAvatar={userAvatar}
@@ -1172,6 +1222,8 @@ function App() {
           checking={checking}
           pool={pool}
           toggle={() => setPool(!pool)}
+          poolWidth={poolWidth}
+          onResizePool={setPoolWidth}
           onProvider={() => show("codex")}
           lock={lock}
           unsaved={unsaved}

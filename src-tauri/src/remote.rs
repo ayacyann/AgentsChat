@@ -385,6 +385,14 @@ fn run(mut command: Command, timeout: Duration) -> Res<Output> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // OpenSSH is a transport for the desktop UI, not an interactive
+        // terminal. CREATE_NO_WINDOW prevents cmd.exe/ssh.exe from flashing
+        // over the project sheet while a directory is being browsed.
+        command.creation_flags(0x0800_0000);
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("无法启动 OpenSSH：{e}"))?;
@@ -761,10 +769,10 @@ pub async fn ssh_read_text(profile: String, path: String) -> Res<String> {
 p=os.path.expanduser(sys.argv[1])
 with open(p,'rb') as f:
     data=f.read(1024*1024+1)
-if len(data)>1024*1024: raise SystemExit('文件超过 1 MiB，请复制项目后在本地分析')
+if len(data)>1024*1024: raise SystemExit('文件超过 1 MiB，请在远端任务控制台使用 head 或 tail 分段读取，或按需下载')
 sys.stdout.buffer.write(data)"#;
         let ps = format!(
-            "$p={}; $bytes=[IO.File]::ReadAllBytes($p); if($bytes.Length -gt 1048576){{ throw '文件超过 1 MiB，请复制项目后在本地分析' }}; [Text.Encoding]::UTF8.GetString($bytes)",
+            "$p={}; $bytes=[IO.File]::ReadAllBytes($p); if($bytes.Length -gt 1048576){{ throw '文件超过 1 MiB，请在远端任务控制台使用 head 或 tail 分段读取，或按需下载' }}; [Text.Encoding]::UTF8.GetString($bytes)",
             powershell_path(&path)
         );
         python_json(&profile, &path, script)

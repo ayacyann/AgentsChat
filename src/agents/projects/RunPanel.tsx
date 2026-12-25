@@ -165,12 +165,14 @@ function LiveCollaboration({
             ) : item.route ? (
               <Portrait route={item.route} size={42} />
             ) : null}
-            <div className="live-chat-body">
-              <header>
-                <b>{item.label}</b>
-                {item.stage && <em>{item.stage}</em>}
-                {item.model && <small>{item.model}</small>}
-              </header>
+            <div className={`live-chat-body ${item.user ? "user-message" : ""}`}>
+              {!item.user && (
+                <header>
+                  <b>{item.label}</b>
+                  {item.stage && <em>{item.stage}</em>}
+                  {item.model && <small>{item.model}</small>}
+                </header>
+              )}
               <MarkdownBody
                 components={{
                   img: () => null,
@@ -1041,18 +1043,6 @@ export function RunPanel({
         )}
         {plan && notice && <p role="status">{notice}</p>}
         <div className="continuation-box">
-          <div className="inline spaced">
-            <b>继续与主控对话</b>
-            <small>
-              {working
-                ? "执行中可插入指导"
-                : plan
-                  ? "可以让主控重新生成计划"
-                  : finished
-                    ? "完成后可继续修改"
-                    : "先生成计划"}
-            </small>
-          </div>
           <textarea
             aria-label="继续与主控对话"
             value={conversationInput}

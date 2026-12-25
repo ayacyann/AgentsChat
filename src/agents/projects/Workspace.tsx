@@ -23,6 +23,7 @@ import { Portrait } from "../Portrait";
 import { Sheet, mark } from "./Theme";
 import { FlowEditor, Settings, Level } from "./Editors";
 import { MemberGrip } from "./OrderGrip";
+import { SidebarResize } from "../SidebarResize";
 import { WorkflowChoices, SortWorkflows } from "./Workflows";
 import { RunPanel } from "./RunPanel";
 import { composerKey } from "../composer";
@@ -73,6 +74,7 @@ const samples: Record<string, string> = {
 type Props = {
   project: Project;
   job?: Job;
+  history?: Job[];
   seed?: string;
   setGoal: (s: string) => void;
   options: Route[];
@@ -93,6 +95,8 @@ type Props = {
   checking: boolean;
   pool: boolean;
   toggle: () => void;
+  poolWidth: number;
+  onResizePool: (width: number) => void;
   onProvider: () => void;
   lock: (v: boolean) => void;
   unsaved: boolean;
@@ -102,6 +106,7 @@ type Props = {
 export function Workspace({
   project,
   job,
+  history = [],
   seed,
   setGoal,
   options,
@@ -122,6 +127,8 @@ export function Workspace({
   checking,
   pool,
   toggle,
+  poolWidth,
+  onResizePool,
   onProvider,
   lock,
   unsaved,
@@ -329,6 +336,38 @@ export function Workspace({
           <>
             <div className="project-scroll start-page">
               <div className="start-inner">
+                {!!history.length && (
+                  <section className="project-history" aria-label="历史项目任务">
+                    <div className="inline spaced">
+                      <h3>历史任务</h3>
+                      <small>验收后保留，可继续修改当前项目</small>
+                    </div>
+                    <div className="project-history-list">
+                      {history
+                        .slice()
+                        .reverse()
+                        .map((item) => (
+                          <details key={item.view.id} className="project-history-item">
+                            <summary>
+                              <span>{item.spec.title || item.spec.goal}</span>
+                              <em>{ended(item.view) ? "已完成" : "未完成"}</em>
+                            </summary>
+                            <p>{item.view.summary || item.spec.goal}</p>
+                            {!!item.view.conversation?.length && (
+                              <div className="project-history-conversation">
+                                {item.view.conversation.slice(-4).map((turn, index) => (
+                                  <p key={`${item.view.id}-${index}`}>
+                                    <b>{turn.role === "user" ? "你" : turn.agent || "主控"}</b>
+                                    {turn.text}
+                                  </p>
+                                ))}
+                              </div>
+                            )}
+                          </details>
+                        ))}
+                    </div>
+                  </section>
+                )}
                 <div className="project-lead">
                   <div className="lead-stack">
                     {spec.members.slice(0, 4).map((m) => (
@@ -494,6 +533,13 @@ export function Workspace({
               关闭
             </button>
           </header>
+          <SidebarResize
+            side="right"
+            width={poolWidth}
+            min={260}
+            max={520}
+            onResize={onResizePool}
+          />
           <div className="aside-workflow">
             <label>
               <b>{old ? "本轮工作流" : "当前工作流"}</b>

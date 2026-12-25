@@ -84,7 +84,15 @@ export type Project = {
   name: string;
   path: string;
   config: Config;
+  /** Optional SSH execution host. Remote projects do not require a local copy. */
+  remote?: RemoteProject;
   folded?: boolean;
+};
+export type RemoteProject = {
+  profile: string;
+  root: string;
+  cwd: string;
+  access: Access;
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
   root: string;

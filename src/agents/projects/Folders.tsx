@@ -26,6 +26,7 @@ import {
   type Job,
   type Flow,
   type Access,
+  type RemoteProject,
   projectDefault,
   workflowForRoom,
 } from "./schema";
@@ -61,7 +62,12 @@ function RemoteProjectPicker({
   choose,
   close,
 }: {
-  choose: (path: string, name: string, access?: Access) => void;
+  choose: (
+    path: string,
+    name: string,
+    access?: Access,
+    remote?: RemoteProject,
+  ) => void;
   close: () => void;
 }) {
   const [profiles, setProfiles] = useState<SshProfile[]>([]);
@@ -163,6 +169,16 @@ function RemoteProjectPicker({
       setBusy(false);
     }
   }
+  function openRemote() {
+    if (!profile || !remotePath.trim() || !rootPath.trim() || !ready || busy) return;
+    const last = remotePath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || profile;
+    choose(
+      `ssh://${profile}/${rootPath.trim().replace(/^[/\\]+/, "")}`,
+      `${profile} · ${last}`,
+      access,
+      { profile, root: rootPath.trim(), cwd: remotePath.trim(), access },
+    );
+  }
   async function executeRemote() {
     if (!profile || !rootPath.trim() || !remotePath.trim() || !command.trim() || busy) return;
     setBusy(true);
@@ -211,19 +227,26 @@ function RemoteProjectPicker({
   return (
     <Sheet
       title="连接 SSH 远端项目"
-      hint="默认只读。远端命令和文件写入都受当前权限控制，复制到本地后仍可单独设置项目权限。"
+      hint="不需要复制到本地即可浏览、读取和执行远端任务。实验结果可只读查看，按需下载；命令和写入都受当前权限控制。"
       wide
       onClose={close}
       footer={
         <>
           <button onClick={close}>取消</button>
           <button
+            className="soft"
+            disabled={!profile || !remotePath.trim() || !rootPath.trim() || !ready || busy}
+            onClick={openRemote}
+          >
+            打开远端会话
+          </button>
+          <button
             className="strong"
             disabled={!profile || !remotePath.trim() || !localPath.trim() || busy}
             onClick={() => void importProject()}
           >
             <DownloadSimple />
-            复制到本地并打开
+            下载副本并打开
           </button>
         </>
       }
@@ -307,6 +330,9 @@ function RemoteProjectPicker({
             使用当前目录
           </button>
         </div>
+        <p className="remote-session-note">
+          远端根目录只用于限制命令与写入范围。打开远端会话后不会创建本地副本，只有点击“下载副本并打开”才会复制文件。
+        </p>
         <div className="remote-entries" aria-label="远端目录">
           {!!entries.length && (
             <button className="remote-parent" disabled={busy} onClick={() => void browse(remotePath + "/..") }>
@@ -395,12 +421,12 @@ function RemoteProjectPicker({
           </section>
         )}
         <label>
-          本地复制目标目录
+          可选的本地下载目标目录
           <div className="inline">
             <input
               aria-label="本地复制目标目录"
               value={localPath}
-              placeholder="选择一个本机目录，远端项目会复制到其中"
+              placeholder="仅在需要本地分析时选择目录"
               disabled={busy}
               onChange={(e) => setLocalPath(e.target.value)}
             />
@@ -438,6 +464,229 @@ function RemoteProjectPicker({
   );
 }
 
+/**
+ * Persistent remote project surface. It deliberately keeps the working tree
+ * on the SSH host. The optional download action is an explicit escape hatch,
+ * not part of opening the project.
+ */
+export function RemoteSessionPanel({
+  project,
+  onChange,
+  remove,
+}: {
+  project: Project;
+  onChange: (project: Project) => void;
+  remove: () => void;
+}) {
+  const remote = project.remote;
+  const [remotePath, setRemotePath] = useState(remote?.cwd || remote?.root || "~");
+  const [rootPath, setRootPath] = useState(remote?.root || "~");
+  const [access, setAccess] = useState<Access>(remote?.access || "read");
+  const [entries, setEntries] = useState<RemoteEntry[]>([]);
+  const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
+  const [command, setCommand] = useState("pwd");
+  const [commandResult, setCommandResult] = useState<RemoteExecResult | null>(null);
+  const [writePath, setWritePath] = useState("");
+  const [writeContent, setWriteContent] = useState("");
+  const [localPath, setLocalPath] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    if (!remote) return;
+    setRemotePath(remote.cwd || remote.root || "~");
+    setRootPath(remote.root || "~");
+    setAccess(remote.access || "read");
+  }, [remote?.profile, remote?.root, remote?.cwd, remote?.access]);
+
+  function persist(next: Partial<RemoteProject>) {
+    if (!remote) return;
+    const updated = { ...remote, ...next };
+    onChange({
+      ...project,
+      remote: updated,
+      config: { ...project.config, permission: updated.access },
+    });
+  }
+  async function test() {
+    if (!remote || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<{ ready: boolean; elapsedMs: number }>("ssh_test", {
+        profile: remote.profile,
+      });
+      setReady(result.ready);
+      setMessage(result.ready ? `连接成功 · ${result.elapsedMs} ms` : "连接未确认");
+    } catch (e) {
+      setMessage(String(e));
+      setReady(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function browse(path = remotePath) {
+    if (!remote || busy) return;
+    setBusy(true);
+    setMessage("");
+    setPreview(null);
+    try {
+      const result = await invoke<RemoteEntry[]>("ssh_list_directory", {
+        profile: remote.profile,
+        path,
+      });
+      setRemotePath(path);
+      setEntries(result);
+      setReady(true);
+      persist({ cwd: path });
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function read(entry: RemoteEntry) {
+    if (!remote || entry.kind !== "file" || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const text = await invoke<string>("ssh_read_text", {
+        profile: remote.profile,
+        path: entry.path,
+      });
+      setPreview({ path: entry.path, text });
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function executeRemote() {
+    if (!remote || !rootPath.trim() || !remotePath.trim() || !command.trim() || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<RemoteExecResult>("ssh_exec", {
+        profile: remote.profile,
+        root: rootPath.trim(),
+        cwd: remotePath.trim(),
+        command: command.trim(),
+        access,
+        timeoutSeconds: 300,
+      });
+      setCommandResult(result);
+      setMessage(result.ok ? `命令完成 · ${result.elapsedMs} ms` : `命令退出码 ${result.exitCode}`);
+    } catch (e) {
+      setCommandResult(null);
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function writeRemoteFile() {
+    if (!remote || access === "read" || !rootPath.trim() || !writePath.trim() || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<{ path: string; bytes: number }>("ssh_write_text", {
+        profile: remote.profile,
+        root: rootPath.trim(),
+        path: writePath.trim(),
+        content: writeContent,
+        access,
+      });
+      setMessage(`已写入远端 ${result.path} · ${result.bytes} 字节`);
+      setWritePath("");
+      setWriteContent("");
+      const refreshed = await invoke<RemoteEntry[]>("ssh_list_directory", {
+        profile: remote.profile,
+        path: remotePath,
+      });
+      setEntries(refreshed);
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function download() {
+    if (!remote || !remotePath.trim() || !localPath.trim() || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<{ name: string; path: string }>("ssh_download_project", {
+        profile: remote.profile,
+        remotePath: remotePath.trim(),
+        localPath: localPath.trim().replace(/^"|"$/g, ""),
+      });
+      setMessage(`已下载副本 ${result.name} · ${result.path}`);
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (!remote) return null;
+  const permissionLabel = access === "read" ? "只读" : access === "write" ? "读写" : "完全";
+  return (
+    <main className="project-main remote-session-main">
+      <header>
+        <div className="project-caption">
+          <b><Plug weight="duotone" size={19} />SSH 远端会话 · {project.name}</b>
+          <small className="mono-path" title={remote.root}>{remote.profile} · {remote.root}</small>
+        </div>
+        <button title="重新测试连接" aria-label="重新测试连接" disabled={busy} onClick={() => void test()}>
+          <ArrowsClockwise size={18} />
+        </button>
+        <button title="删除远端会话" aria-label="删除远端会话" disabled={busy} onClick={remove}>
+          <Trash size={18} />
+        </button>
+      </header>
+      <div className="project-scroll remote-session-scroll">
+        <div className="remote-session-banner">
+          <div>
+            <strong>直接在远端工作区执行</strong>
+            <p>文件仍保留在 {remote.profile}。浏览和读取不会复制到本机，只有明确下载时才创建本地副本。</p>
+          </div>
+          <button className="soft" disabled={busy} onClick={() => void test()}>{ready ? "连接已确认" : "测试连接"}</button>
+        </div>
+        <div className="remote-session-grid">
+          <section className="remote-session-card" aria-label="远端目录浏览">
+            <div className="remote-console-heading">
+              <b>远端项目目录</b>
+              <span className="caption">根目录 {rootPath} · 当前 {remotePath}</span>
+            </div>
+            <div className="remote-root-row">
+              <label>远端根目录<input aria-label="远端根目录" value={rootPath} disabled={busy} onChange={(e) => setRootPath(e.target.value)} onBlur={() => persist({ root: rootPath })} /></label>
+              <button className="soft" disabled={busy || !remotePath.trim()} onClick={() => setRootPath(remotePath)}>使用当前目录</button>
+            </div>
+            <div className="inline remote-ssh-actions">
+              <input aria-label="远端当前目录" value={remotePath} disabled={busy} onChange={(e) => setRemotePath(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void browse(); }} />
+              <button className="soft" disabled={busy} onClick={() => void browse()}><ArrowsClockwise /> 浏览</button>
+            </div>
+            <div className="remote-entries" aria-label="远端目录">
+              {!!entries.length && <button className="remote-parent" disabled={busy} onClick={() => void browse(remotePath + "/..")}><ArrowLeft /> 返回上级</button>}
+              {entries.map((entry) => <button key={entry.path} className="remote-entry" disabled={busy} onClick={() => entry.kind === "directory" ? void browse(entry.path) : void read(entry)}>{entry.kind === "directory" ? <Folder /> : <FileText />}<span>{entry.name}</span><small>{entry.kind === "directory" ? "目录" : `${entry.bytes.toLocaleString()} 字节`}</small>{entry.kind === "directory" && <CaretRight />}</button>)}
+              {!entries.length && <p className="caption">点击“浏览”查看远端文件，读取结果不会写入本机。</p>}
+            </div>
+            {preview && <details className="remote-preview" open><summary>{preview.path}</summary><pre>{preview.text}</pre></details>}
+          </section>
+          <section className="remote-session-card" aria-label="远端任务控制台">
+            <div className="remote-console-heading"><b>远端任务控制台</b><span className="caption">当前目录 {remotePath} · 权限 {permissionLabel}</span></div>
+            <div className="inline"><input aria-label="远端命令" value={command} disabled={busy} onChange={(e) => setCommand(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void executeRemote(); }} /><button className="soft" disabled={busy || !command.trim()} onClick={() => void executeRemote()}>执行命令</button></div>
+            {commandResult && <pre className={commandResult.ok ? "remote-command-output ok" : "remote-command-output error"}>{`退出码 ${commandResult.exitCode} · ${commandResult.elapsedMs} ms\n${commandResult.stdout}${commandResult.stderr ? `\n${commandResult.stderr}` : ""}`}</pre>}
+            <label>执行权限<select aria-label="执行权限" value={access} disabled={busy} onChange={(e) => { const next = e.target.value as Access; setAccess(next); persist({ access: next }); }}>{<><option value="read">只读 · 禁止写入和危险命令</option><option value="write">读写 · 允许项目范围内修改</option><option value="full">完全 · 允许运行配置测试</option></>}</select></label>
+            {access !== "read" && <div className="remote-write-box"><b>写入远端文本文件</b><input aria-label="远端写入路径" value={writePath} placeholder="相对于项目根，例如 src/config.example.json" disabled={busy} onChange={(e) => setWritePath(e.target.value)} /><textarea aria-label="远端写入内容" value={writeContent} placeholder="文件内容，最大 512 KiB" disabled={busy} onChange={(e) => setWriteContent(e.target.value)} /><button className="soft" disabled={busy || !writePath.trim()} onClick={() => void writeRemoteFile()}>写入远端文件</button></div>}
+          </section>
+        </div>
+        <section className="remote-download-card"><div><b>按需下载副本</b><p>大型实验结果可以留在远端。只在需要本地工具分析时选择目标目录。</p></div><div className="inline"><input aria-label="本地下载目标目录" value={localPath} placeholder="可选的本地下载目标目录" disabled={busy} onChange={(e) => setLocalPath(e.target.value)} /><button className="soft" disabled={busy} onClick={async () => { try { const result = await invoke<string | null>("choose_project"); if (result) setLocalPath(result); } catch (e) { setMessage(String(e)); } }}><FolderOpen /> 选择</button><button className="soft" disabled={busy || !localPath.trim()} onClick={() => void download()}><DownloadSimple /> 下载副本</button></div></section>
+        {message && <p className="remote-session-message" role="status">{message}</p>}
+      </div>
+    </main>
+  );
+}
+
 export function FolderPicker({
   projects,
   choose,
@@ -445,7 +694,12 @@ export function FolderPicker({
   selected,
 }: {
   projects: Project[];
-  choose: (path: string, name: string, access?: Access) => void;
+  choose: (
+    path: string,
+    name: string,
+    access?: Access,
+    remote?: RemoteProject,
+  ) => void;
   close: () => void;
   selected?: string;
 }) {
@@ -535,7 +789,11 @@ export function FolderPicker({
               key={p.id}
               disabled={busy}
               className="path-choice"
-              onClick={() => openDir(p.path)}
+              onClick={() =>
+                p.remote
+                  ? choose(p.path, p.name, p.remote.access, p.remote)
+                  : openDir(p.path)
+              }
             >
               <Folder size={21} />
               <span>

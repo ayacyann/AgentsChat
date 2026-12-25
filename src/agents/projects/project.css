@@ -2106,6 +2106,135 @@ aside.project-aside {
     margin-top: 0;
   }
 }
+
+/* User-adjustable application rails. The late declaration intentionally wins
+   over the responsive defaults above while retaining their mobile breakpoints. */
+.shell {
+  grid-template-columns: var(--nav-width, 230px) minmax(0, 1fr);
+}
+.shell.open {
+  grid-template-columns: var(--nav-width, 230px) minmax(0, 1fr) var(--pool-width, 310px);
+}
+.sidebar-resize {
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  bottom: 0;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+}
+.sidebar-resize::after {
+  content: "";
+  position: absolute;
+  top: 18%;
+  bottom: 18%;
+  left: 4px;
+  width: 1px;
+  border-radius: 1px;
+  background: transparent;
+  transition: background .15s, width .15s;
+}
+.sidebar-resize:hover::after,
+.sidebar-resize:focus-visible::after,
+body.resizing-sidebar .sidebar-resize::after {
+  width: 2px;
+  background: var(--accent);
+}
+.sidebar-resize.left { right: -5px; }
+.sidebar-resize.right { left: -5px; }
+body.resizing-sidebar,
+body.resizing-sidebar * { cursor: col-resize !important; user-select: none !important; }
+
+.project-history {
+  display: grid;
+  gap: 9px;
+  margin-bottom: 19px;
+  padding: 12px 14px;
+  border: 1px dashed var(--line2);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--raised) 78%, var(--tint));
+}
+.project-history h3 { margin: 0; font-size: 14px; }
+.project-history-list { display: grid; gap: 7px; }
+.project-history-item {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.project-history-item summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  padding: 8px 10px;
+  font-weight: 650;
+}
+.project-history-item summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-history-item summary em { flex: none; color: var(--ok); font-size: 12px; font-style: normal; }
+.project-history-item > p { margin: 0; padding: 0 10px 9px; color: var(--hint); white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-history-conversation { display: grid; gap: 5px; padding: 0 10px 9px; }
+.project-history-conversation p { margin: 0; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-history-conversation b { margin-right: 6px; color: var(--accent); }
+
+.continuation-box {
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: end;
+  gap: 9px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+.continuation-box textarea { min-height: 48px; }
+.continuation-box > button { margin-bottom: 0; }
+.live-chat-body.user-message { padding: 8px 11px; }
+
+.remote-session-main { min-width: 0; }
+.remote-session-scroll {
+  flex: 1;
+  overflow: auto;
+  border: 0;
+  border-radius: 0;
+  padding: 22px clamp(18px, 4vw, 58px) 38px;
+  background: transparent;
+}
+.remote-session-banner,
+.remote-download-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 15px 17px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--raised));
+}
+.remote-session-banner p,
+.remote-download-card p { margin: 3px 0 0; color: var(--hint); font-size: 12px; }
+.remote-session-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(320px, .9fr); gap: 14px; margin: 14px 0; }
+.remote-session-card { display: grid; align-content: start; gap: 11px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: color-mix(in srgb, var(--panel) 92%, var(--tint)); }
+.remote-session-card .remote-entries { max-height: 420px; }
+.remote-session-card .remote-write-box { margin-top: 3px; }
+.remote-download-card { margin-top: 14px; }
+.remote-download-card .inline { flex: 1; justify-content: flex-end; }
+.remote-download-card input { min-width: 180px; }
+.remote-session-message { margin: 12px 0 0; color: var(--accent); }
+
+@media (max-width: 1079px) {
+  .sidebar-resize { display: none; }
+  .shell.open.project-mode,
+  .shell.project-mode { grid-template-columns: 190px minmax(0, 1fr); }
+  .remote-session-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 680px) {
+  .continuation-box { grid-template-columns: 1fr; }
+  .continuation-box > button { justify-self: stretch; }
+  .remote-session-banner,
+  .remote-download-card { align-items: stretch; flex-direction: column; }
+  .remote-download-card .inline { justify-content: stretch; flex-wrap: wrap; }
+}
 @media (prefers-reduced-motion: reduce) {
   .progress-line.shimmer i {
     animation: none;
