@@ -97,15 +97,47 @@ function LiveCollaboration({
   for (const turn of v.conversation || []) addConversation(turn);
 
   // Render the user's message immediately while the lead processes it. The
-  // persisted conversation will replace this optimistic entry once the
-  // response returns from the current run.
+  // backend also persists the turn, so consume an optimistic entry as soon
+  // as the persisted conversation contains the same message. This keeps a
+  // single send from appearing twice while still preserving queued repeats.
+  const persistedUserTimes = new Map<string, number[]>();
+  for (const turn of v.conversation || []) {
+    if (turn.role === "user") {
+      const times = persistedUserTimes.get(turn.text) || [];
+      times.push(turn.time);
+      persistedUserTimes.set(
+        turn.text,
+        times,
+      );
+    }
+  }
+  for (const times of persistedUserTimes.values()) times.sort((a, b) => a - b);
   for (const pending of pendingUserMessages) {
+    const times = persistedUserTimes.get(pending.text) || [];
+    const matchIndex = times.findIndex((stamp) => stamp >= pending.time);
+    if (matchIndex >= 0) {
+      times.splice(matchIndex, 1);
+    } else {
+      items.push({
+        time: pending.time,
+        side: "right",
+        label: "你",
+        text: pending.text,
+        user: true,
+        status: true,
+      });
+    }
+    const planningText =
+      v.status === "plan" || v.status === "planning"
+        ? "主控正在根据追加要求重新规划当前计划…"
+        : "主控正在接收追加消息并思考下一步…";
     items.push({
-      time: pending.time,
+      time: pending.time + 1,
       side: "right",
-      label: "你",
-      text: pending.text,
-      user: true,
+      label: lead.label || "主控",
+      model: lead.route.model,
+      text: planningText,
+      route: lead.route,
       status: true,
     });
   }
@@ -191,7 +223,6 @@ function LiveCollaboration({
               {!item.user && (
                 <header>
                   <b>{item.label}</b>
-                  {item.stage && <em>{item.stage}</em>}
                   {item.model && <small>{item.model}</small>}
                 </header>
               )}

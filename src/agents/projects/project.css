@@ -319,6 +319,7 @@
   border: 2px solid var(--line2);
 }
 .project-folder {
+  position: relative;
   margin: 4px 0 7px;
 }
 .folder-top {
@@ -368,6 +369,40 @@
   padding: 5px 0;
   color: var(--danger);
   font-size: 12px;
+}
+.shell nav .folder-menu.project-context-menu {
+  position: absolute;
+  z-index: 30;
+  top: 31px;
+  right: 4px;
+  display: grid;
+  min-width: 168px;
+  padding: 5px;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--raised);
+  box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
+}
+.shell nav .folder-menu.project-context-menu small {
+  padding: 3px 7px 6px;
+  color: var(--hint);
+}
+.shell nav .folder-menu.project-context-menu button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 7px;
+  padding: 7px 8px;
+  border-radius: 5px;
+  color: var(--text);
+  text-align: left;
+}
+.shell nav .folder-menu.project-context-menu button:hover {
+  background: var(--tint);
+}
+.shell nav .folder-menu.project-context-menu button:last-child {
+  color: var(--danger);
 }
 .project-entry,
 .standalone-entry {
@@ -1691,12 +1726,16 @@ aside.project-aside {
   flex-direction: row-reverse;
 }
 .live-chat-body {
+  display: block;
+  flex: 0 1 auto;
   min-width: 0;
+  min-height: 0;
+  height: auto;
   padding: 9px 12px;
   border: 1px solid var(--line);
   border-radius: 13px;
   background: var(--tint);
-  line-height: 1.65;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
@@ -1716,11 +1755,18 @@ aside.project-aside {
 .live-chat-body header {
   display: flex;
   align-items: baseline;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
-  margin-bottom: 3px;
+  min-width: 0;
+  margin: 0 0 2px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
 }
 .live-chat-body header b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text);
 }
 .live-chat-body header em {
@@ -1729,8 +1775,24 @@ aside.project-aside {
   font-style: normal;
 }
 .live-chat-body header small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--hint);
   font-size: 11px;
+}
+.live-chat-body .rendered-markdown {
+  display: block;
+  min-height: 0;
+  height: auto;
+  margin: 0;
+  line-height: inherit;
+}
+.live-chat-body .rendered-markdown > :first-child {
+  margin-top: 0;
+}
+.live-chat-body .rendered-markdown > :last-child {
+  margin-bottom: 0;
 }
 .live-chat-body p {
   margin: 0;

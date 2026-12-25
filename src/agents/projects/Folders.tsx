@@ -200,23 +200,27 @@ export function FolderList({
       const items = rooms.filter((room) => room.projectId === project.id);
       const defaultFlow = projectDefault(project, workflows);
       const ongoing = items.some((room) => room.job && !ended(room.job.view));
-      const projectMenu = menu === `project:${project.id}`;
+      const projectContextMenu = menu === `project:${project.id}:context`;
+      const projectOptionsMenu = menu === `project:${project.id}:options`;
+      const projectMenu = projectContextMenu || projectOptionsMenu;
       return <div className="project-folder" key={project.id}>
-        <div className="folder-top" onContextMenu={(event) => { event.preventDefault(); setMenu(`project:${project.id}`); }}>
+        <div className="folder-top" onContextMenu={(event) => { event.preventDefault(); setMenu(`project:${project.id}:context`); }}>
           <button title={project.path} className="fold" aria-expanded={!project.folded} aria-label={`展开或收起 ${project.name}`} onClick={() => onFold(project)}>
             <CaretDown className={project.folded ? "folded" : ""} size={12} />
             {project.folded ? <Folder size={16} /> : <FolderOpen size={16} />}
             <span>{project.name}</span>
           </button>
           <button disabled={disabled} title="新建项目任务" aria-label={`新任务 ${project.name}`} onClick={() => onNew(project)}><Plus /></button>
-          <button title="文件夹选项" aria-label={`文件夹选项 ${project.name}`} onClick={() => setMenu(projectMenu ? "" : `project:${project.id}`)}><DotsThree size={18} weight="bold" /></button>
+          <button title="文件夹选项" aria-label={`文件夹选项 ${project.name}`} onClick={() => setMenu(projectOptionsMenu ? "" : `project:${project.id}:options`)}><DotsThree size={18} weight="bold" /></button>
         </div>
-        {projectMenu && <div className="folder-menu" onMouseLeave={closeMenu}>
-          <small>{project.path}</small>
-          {onConfigureProject && <button disabled={disabled} onClick={() => { closeMenu(); onConfigureProject(project); }}><Gear size={13} />配置项目</button>}
-          {onOpenDirectory && <button disabled={disabled} onClick={() => { closeMenu(); onOpenDirectory(project); }}><FolderOpen size={13} />打开项目目录</button>}
-          <label className="project-flow-default">新任务默认工作流<select aria-label={`默认工作流 ${project.name}`} value={defaultFlow.id} disabled={disabled} onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onDefault(project, flow); }}>{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select></label>
-          <button disabled={disabled || ongoing} onClick={() => { closeMenu(); onForget(project); }}><Trash size={13} />{ongoing ? "请先结束任务" : "移除项目"}</button>
+        {projectMenu && <div className={`folder-menu ${projectContextMenu ? "project-context-menu" : "project-options-menu"}`} onMouseLeave={closeMenu}>
+          {projectContextMenu && <>
+            <small>{project.path}</small>
+            {onConfigureProject && <button disabled={disabled} onClick={() => { closeMenu(); onConfigureProject(project); }}><Gear size={13} />配置项目</button>}
+            {onOpenDirectory && <button disabled={disabled} onClick={() => { closeMenu(); onOpenDirectory(project); }}><FolderOpen size={13} />打开项目目录</button>}
+            <button disabled={disabled || ongoing} onClick={() => { closeMenu(); onForget(project); }}><Trash size={13} />{ongoing ? "请先结束任务" : "移除项目"}</button>
+          </>}
+          {projectOptionsMenu && <label className="project-flow-default">新任务默认工作流<select aria-label={`默认工作流 ${project.name}`} value={defaultFlow.id} disabled={disabled} onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onDefault(project, flow); }}>{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select></label>}
         </div>}
         {!project.folded && items.map((room) => {
           const activeRoom = room.id === active;
