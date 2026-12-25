@@ -140,13 +140,18 @@ function initial(projects: Project[], templates: Flow[]): Thread[] {
     const data = JSON.parse(localStorage.getItem(storage) || "[]");
     if (Array.isArray(data) && data.length) {
       const flows = workflowCatalog(templates);
-      return data.map(restoreThread).map((t) => {
-        const project =
-          t.projectId && projects.find((p) => p.id === t.projectId);
-        return project
-          ? { ...t, workflow: restoreWorkflow(project, flows, t) }
-          : t;
-      });
+      return data
+        .map(restoreThread)
+        .filter(
+          (t) => !t.projectId || projects.some((project) => project.id === t.projectId),
+        )
+        .map((t) => {
+          const project =
+            t.projectId && projects.find((p) => p.id === t.projectId);
+          return project
+            ? { ...t, workflow: restoreWorkflow(project, flows, t) }
+            : t;
+        });
     }
   } catch {}
   return [fresh()];
@@ -158,6 +163,10 @@ function localProjects(): Project[] {
 }
 function App() {
   const [projects, setProjects] = useState<Project[]>(localProjects);
+  useEffect(() => {
+    // Remove configuration left by the retired SSH/remote model pool feature.
+    localStorage.removeItem("agentschat.remote-agent-config.1");
+  }, []);
   const [templates, setTemplates] = useState<Flow[]>(() =>
     readStorage("agentschat.workflows.1", []),
   );
