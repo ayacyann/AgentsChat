@@ -4,7 +4,8 @@
 //! enter the collaboration runner. The runner's existing path, permission,
 //! approval and rollback guards therefore remain the single authority for
 //! file access. This module only exposes SSH config discovery, connectivity,
-//! read-only browsing and an explicit `scp -r` import.
+//! read-only browsing, permission-gated remote commands and an explicit
+//! `scp -r` import.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,27 @@ pub struct RemoteEntry {
     pub kind: String,
     pub bytes: u64,
     pub modified: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteExecResult {
+    pub profile: String,
+    pub cwd: String,
+    pub command: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed_ms: u128,
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWriteResult {
+    pub profile: String,
+    pub path: String,
+    pub bytes: usize,
 }
 
 fn home() -> Res<PathBuf> {
@@ -181,6 +203,162 @@ fn valid_remote_path(path: &str) -> Res<String> {
     Ok(path.to_owned())
 }
 
+fn normalize_remote_path(path: &str) -> Res<String> {
+    let path = valid_remote_path(path)?.replace('\\', "/");
+    let absolute =
+        path.starts_with('/') || path.starts_with('~') || path.chars().nth(1) == Some(':');
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if parts.pop().is_none() {
+                return Err("远端路径不能越出项目根目录".into());
+            }
+        } else {
+            parts.push(part);
+        }
+    }
+    let mut output = parts.join("/");
+    if path.starts_with('/') {
+        output.insert(0, '/');
+    }
+    if path.starts_with('~') && !output.starts_with('~') {
+        output.insert(0, '~');
+    }
+    if output.is_empty() {
+        output = if absolute { "/".into() } else { ".".into() };
+    }
+    Ok(output)
+}
+
+fn remote_absolute(path: &str) -> bool {
+    path.starts_with('/') || path.starts_with('~') || path.chars().nth(1) == Some(':')
+}
+
+fn remote_within(root: &str, candidate: &str) -> bool {
+    let root = root.trim_end_matches('/').to_lowercase();
+    let candidate = candidate.to_lowercase();
+    candidate == root || candidate.starts_with(&(root + "/"))
+}
+
+fn project_path(root: &str, requested: &str) -> Res<String> {
+    let root = normalize_remote_path(root)?;
+    let requested = valid_remote_path(requested)?;
+    let combined = if remote_absolute(&requested) {
+        requested
+    } else {
+        format!("{}/{}", root.trim_end_matches('/'), requested)
+    };
+    let candidate = normalize_remote_path(&combined)?;
+    if !remote_within(&root, &candidate) {
+        return Err("远端路径必须位于项目根目录内".into());
+    }
+    Ok(candidate)
+}
+
+fn remote_access(value: &str) -> Res<u8> {
+    match value.trim().to_lowercase().as_str() {
+        "read" => Ok(0),
+        "write" => Ok(1),
+        "full" => Ok(2),
+        _ => Err("远端权限必须是 read、write 或 full".into()),
+    }
+}
+
+fn command_tokens(input: &str) -> Res<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in input.trim().chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('"') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            '&' | '|' | ';' | '<' | '>' | '`' | '$' | '(' | ')' | '{' | '}' | '!' => {
+                return Err("远端命令不允许 shell 链接、重定向或表达式插值".into())
+            }
+            c if c.is_control() => return Err("远端命令包含控制字符".into()),
+            c => current.push(c),
+        }
+    }
+    if escaped || quote.is_some() {
+        return Err("远端命令的引号或转义不完整".into());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    if tokens.is_empty() || tokens.len() > 64 || tokens.iter().any(|v| v.len() > 2048) {
+        return Err("远端命令为空、过长或参数过多".into());
+    }
+    Ok(tokens)
+}
+
+fn command_allowed(tokens: &[String], access: u8) -> Res<()> {
+    let program = Path::new(&tokens[0])
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or(&tokens[0])
+        .to_lowercase();
+    if access >= 2 {
+        return Ok(());
+    }
+    let read_only = [
+        "pwd", "ls", "dir", "cat", "type", "head", "tail", "wc", "find", "grep", "rg", "echo",
+    ];
+    let write_tools = [
+        "git", "node", "npm", "python", "python3", "pytest", "cargo", "go", "dotnet", "make",
+        "mkdir", "touch", "cp", "mv", "rm", "del", "rmdir",
+    ];
+    if read_only.contains(&program.as_str()) {
+        return Ok(());
+    }
+    if program == "git" {
+        let subcommand = tokens.get(1).map(|v| v.to_lowercase());
+        let allowed = ["status", "diff", "log", "show", "branch"];
+        if subcommand.is_some_and(|v| allowed.contains(&v.as_str())) {
+            return Ok(());
+        }
+    }
+    if access >= 1 && write_tools.contains(&program.as_str()) {
+        if tokens
+            .iter()
+            .skip(1)
+            .any(|arg| arg.split(['/', '\\']).any(|p| p == ".."))
+        {
+            return Err("读写权限下命令参数不能越出项目根目录".into());
+        }
+        return Ok(());
+    }
+    Err(if access == 0 {
+        "只读权限只允许目录查看、文本读取和只读诊断命令".into()
+    } else {
+        "读写权限只允许项目开发工具和项目根内参数，系统级命令需要完全权限".into()
+    })
+}
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
@@ -203,7 +381,10 @@ fn ssh_base(alias: &str) -> Res<Vec<String>> {
 }
 
 fn run(mut command: Command, timeout: Duration) -> Res<Output> {
-    command.stdin(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = command
         .spawn()
         .map_err(|e| format!("无法启动 OpenSSH：{e}"))?;
@@ -252,10 +433,22 @@ fn redact_error(error: &str) -> String {
 }
 
 fn ssh_output(alias: &str, remote_command: &str) -> Res<String> {
+    ssh_output_timeout(alias, remote_command, Duration::from_secs(20))
+}
+
+fn ssh_output_timeout(alias: &str, remote_command: &str, timeout: Duration) -> Res<String> {
     let mut command = Command::new("ssh");
     command.args(ssh_base(alias)?).arg("--").arg(remote_command);
-    let output = run(command, Duration::from_secs(20))?;
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    let output = run(command, timeout)?;
+    // Windows OpenSSH can route a successful PowerShell payload to stderr
+    // when the remote subsystem also emits a transport/progress record. Use
+    // stdout whenever it contains data, and fall back to stderr only when
+    // stdout is empty. Non-zero SSH exits are still rejected by `run`.
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if stdout.trim().is_empty() && !output.stderr.is_empty() {
+        return Ok(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+    Ok(stdout)
 }
 
 fn python_json(alias: &str, path: &str, script: &str) -> Res<String> {
@@ -269,6 +462,10 @@ fn python_json(alias: &str, path: &str, script: &str) -> Res<String> {
 }
 
 fn powershell_output(alias: &str, script: &str) -> Res<String> {
+    powershell_output_timeout(alias, script, Duration::from_secs(20))
+}
+
+fn powershell_output_timeout(alias: &str, script: &str, timeout: Duration) -> Res<String> {
     // Windows OpenSSH starts cmd.exe or PowerShell on the remote host. An
     // encoded command avoids a second shell interpreting user-provided paths.
     let encoded = BASE64.encode(
@@ -277,9 +474,10 @@ fn powershell_output(alias: &str, script: &str) -> Res<String> {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    let output = ssh_output(
+    let output = ssh_output_timeout(
         alias,
         &format!("powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"),
+        timeout,
     )?;
     // Windows OpenSSH can append a PowerShell progress stream as CLIXML even
     // when the command's stdout is plain JSON or text. Keep the command result
@@ -288,16 +486,185 @@ fn powershell_output(alias: &str, script: &str) -> Res<String> {
 }
 
 fn clean_powershell_output(output: &str) -> String {
-    output
-        .split_once("#< CLIXML")
-        .map(|(body, _)| body)
-        .unwrap_or(output)
-        .trim_end()
-        .to_owned()
+    // Depending on the Windows OpenSSH subsystem, the marker can precede the
+    // JSON payload, follow it, or be emitted on a separate stream. Extract a
+    // JSON-shaped section first so all three forms are parsed consistently.
+    if let Some((before, after)) = output.split_once("#< CLIXML") {
+        let before = before.trim_end();
+        if before.starts_with('{') || before.starts_with('[') {
+            return before.to_owned();
+        }
+        if let Some(start) = after.find(['{', '[']) {
+            let tail = &after[start..];
+            let end = tail.find("<Objs").unwrap_or(tail.len());
+            let candidate = tail[..end].trim_end();
+            if candidate.starts_with('{') || candidate.starts_with('[') {
+                return candidate.to_owned();
+            }
+        }
+        return before.to_owned();
+    }
+    if let Some(start) = output.find(['{', '[']) {
+        let tail = &output[start..];
+        let end = tail.find("<Objs").unwrap_or(tail.len());
+        let candidate = tail[..end].trim_end();
+        if candidate.starts_with('{') || candidate.starts_with('[') {
+            return candidate.to_owned();
+        }
+    }
+    output.trim_end().to_owned()
 }
 
 fn powershell_path(path: &str) -> String {
     format!("'{}'", path.replace('\'', "''"))
+}
+
+fn parse_exec_output(
+    profile: &str,
+    cwd: &str,
+    command: &str,
+    raw: &str,
+    elapsed_ms: u128,
+) -> Res<RemoteExecResult> {
+    let value: Value =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("远端命令返回格式错误：{e}"))?;
+    let exit_code = value.get("exitCode").and_then(Value::as_i64).unwrap_or(1) as i32;
+    let stdout = value
+        .get("stdout")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let stderr = value
+        .get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Ok(RemoteExecResult {
+        profile: profile.to_owned(),
+        cwd: cwd.to_owned(),
+        command: command.to_owned(),
+        exit_code,
+        stdout: redact_error(&stdout),
+        stderr: redact_error(&stderr),
+        elapsed_ms,
+        ok: exit_code == 0,
+    })
+}
+
+fn python_exec(
+    alias: &str,
+    cwd: &str,
+    tokens: &[String],
+    timeout_seconds: u64,
+) -> Res<RemoteExecResult> {
+    let payload = json!({
+        "cwd": cwd,
+        "program": tokens[0],
+        "args": &tokens[1..],
+        "timeout": timeout_seconds,
+    });
+    let data = BASE64.encode(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
+    let script = r#"import base64,json,subprocess,sys
+p=json.loads(base64.b64decode(sys.argv[1]))
+try:
+    r=subprocess.run([p['program'],*p['args']],cwd=p['cwd'],capture_output=True,text=True,timeout=p['timeout'])
+    print(json.dumps({'exitCode':r.returncode,'stdout':r.stdout[-65536:],'stderr':r.stderr[-65536:]},ensure_ascii=False))
+except subprocess.TimeoutExpired as e:
+    print(json.dumps({'exitCode':124,'stdout':str(e.stdout or '')[-65536:],'stderr':'远端命令达到时间上限'},ensure_ascii=False))
+except Exception as e:
+    print(json.dumps({'exitCode':127,'stdout':'','stderr':str(e)[:4096]},ensure_ascii=False))"#;
+    let encoded = BASE64.encode(script.as_bytes());
+    let remote = format!(
+        "python3 -c \"import base64;exec(base64.b64decode('{}'))\" -- {}",
+        encoded, data
+    );
+    let started = std::time::Instant::now();
+    let raw = ssh_output_timeout(
+        alias,
+        &remote,
+        Duration::from_secs(timeout_seconds.saturating_add(15)),
+    )?;
+    parse_exec_output(
+        alias,
+        cwd,
+        &tokens.join(" "),
+        &raw,
+        started.elapsed().as_millis(),
+    )
+}
+
+fn powershell_exec(
+    alias: &str,
+    cwd: &str,
+    tokens: &[String],
+    timeout_seconds: u64,
+) -> Res<RemoteExecResult> {
+    let args = tokens
+        .iter()
+        .skip(1)
+        .map(|v| powershell_path(v))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $cwd={}; $program={}; $args=@({}); try {{ Set-Location -LiteralPath $cwd; $out=& $program @args 2>&1 | Out-String; $code=if($LASTEXITCODE -is [int]){{$LASTEXITCODE}}else{{0}}; [pscustomobject]@{{exitCode=$code;stdout=$out;stderr=''}} | ConvertTo-Json -Compress }} catch {{ [pscustomobject]@{{exitCode=1;stdout='';stderr=$_.Exception.Message}} | ConvertTo-Json -Compress }}",
+        powershell_path(cwd),
+        powershell_path(&tokens[0]),
+        args,
+    );
+    let started = std::time::Instant::now();
+    let raw = powershell_output_timeout(
+        alias,
+        &script,
+        Duration::from_secs(timeout_seconds.saturating_add(15)),
+    )?;
+    parse_exec_output(
+        alias,
+        cwd,
+        &tokens.join(" "),
+        &raw,
+        started.elapsed().as_millis(),
+    )
+}
+
+fn execute_remote(
+    profile: &str,
+    root: &str,
+    cwd: &str,
+    command: &str,
+    access: &str,
+    timeout_seconds: u64,
+) -> Res<RemoteExecResult> {
+    let level = remote_access(access)?;
+    let root = normalize_remote_path(root)?;
+    let cwd = project_path(&root, cwd)?;
+    let tokens = command_tokens(command)?;
+    command_allowed(&tokens, level)?;
+    python_exec(profile, &cwd, &tokens, timeout_seconds)
+        .or_else(|_| powershell_exec(profile, &cwd, &tokens, timeout_seconds))
+}
+
+fn python_write(alias: &str, path: &str, content: &str) -> Res<()> {
+    let payload = json!({"path": path, "content": content});
+    let data = BASE64.encode(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
+    let script = r#"import base64,json,os,sys
+p=json.loads(base64.b64decode(sys.argv[1]))
+os.makedirs(os.path.dirname(p['path']) or '.',exist_ok=True)
+with open(p['path'],'w',encoding='utf-8',newline='') as f:f.write(p['content'])"#;
+    let encoded = BASE64.encode(script.as_bytes());
+    let remote = format!(
+        "python3 -c \"import base64;exec(base64.b64decode('{}'))\" -- {}",
+        encoded, data
+    );
+    ssh_output(alias, &remote).map(|_| ())
+}
+
+fn powershell_write(alias: &str, path: &str, content: &str) -> Res<()> {
+    let content = BASE64.encode(content.as_bytes());
+    let script = format!(
+        "$p={}; $b=[Convert]::FromBase64String('{}'); $parent=[IO.Path]::GetDirectoryName($p); if($parent){{[IO.Directory]::CreateDirectory($parent) | Out-Null}}; [IO.File]::WriteAllBytes($p,$b)",
+        powershell_path(path), content
+    );
+    powershell_output(alias, &script).map(|_| ())
 }
 
 fn fallback_entries(alias: &str, path: &str) -> Res<Vec<RemoteEntry>> {
@@ -347,7 +714,12 @@ pub async fn ssh_test(profile: String) -> Res<Value> {
         let mut command = Command::new("ssh");
         command.args(ssh_base(&profile)?).arg("--").arg("echo AgentsChat-SSH-ready");
         let output = run(command, Duration::from_secs(15))?;
-        let body = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let body = if stdout.trim().is_empty() {
+            String::from_utf8_lossy(&output.stderr).trim().to_owned()
+        } else {
+            stdout.trim().to_owned()
+        };
         Ok(json!({"profile": profile, "ready": body == "AgentsChat-SSH-ready", "elapsedMs": started.elapsed().as_millis()}))
     }).await.map_err(|_| String::from("SSH 测试失败"))?
 }
@@ -399,6 +771,52 @@ sys.stdout.buffer.write(data)"#;
             .or_else(|_| powershell_output(&profile, &ps))
             .or_else(|_| ssh_output(&profile, &format!("cat -- {}", shell_quote(&path))))
     }).await.map_err(|_| String::from("远端文件读取失败"))?
+}
+
+#[tauri::command]
+pub async fn ssh_exec(
+    profile: String,
+    root: String,
+    cwd: String,
+    command: String,
+    access: String,
+    timeout_seconds: Option<u64>,
+) -> Res<RemoteExecResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let timeout = timeout_seconds.unwrap_or(300).clamp(1, 1800);
+        execute_remote(&profile, &root, &cwd, &command, &access, timeout)
+    })
+    .await
+    .map_err(|_| String::from("远端命令执行失败"))?
+}
+
+#[tauri::command]
+pub async fn ssh_write_text(
+    profile: String,
+    root: String,
+    path: String,
+    content: String,
+    access: String,
+) -> Res<RemoteWriteResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let level = remote_access(&access)?;
+        if level < 1 {
+            return Err("只读权限不能写入远端文件".into());
+        }
+        if content.len() > 512 * 1024 {
+            return Err("远端写入文件不能超过 512 KiB".into());
+        }
+        let path = project_path(&root, &path)?;
+        python_write(&profile, &path, &content)
+            .or_else(|_| powershell_write(&profile, &path, &content))?;
+        Ok(RemoteWriteResult {
+            profile,
+            path,
+            bytes: content.len(),
+        })
+    })
+    .await
+    .map_err(|_| String::from("远端文件写入失败"))?
 }
 
 #[tauri::command]
@@ -484,5 +902,79 @@ Host 405
             "[{\"name\":\"src\"}]"
         );
         assert_eq!(clean_powershell_output("plain text\r\n"), "plain text");
+        assert!(clean_powershell_output(
+            "python error\r\n#< CLIXML\r\n{\"exitCode\":0,\"stdout\":\"ok\"}\r\n<Objs Version=\"1\">"
+        )
+        .starts_with('{'));
+        assert_eq!(
+            clean_powershell_output(
+                "#< CLIXML\r\n{\"exitCode\":0,\"stdout\":\"probe\",\"stderr\":\"\"}\r\n<Objs Version=\"1\">"
+            ),
+            "{\"exitCode\":0,\"stdout\":\"probe\",\"stderr\":\"\"}"
+        );
+    }
+
+    #[test]
+    fn remote_permissions_gate_commands_and_root_paths() {
+        assert!(command_allowed(&command_tokens("git status").unwrap(), 0).is_ok());
+        assert!(command_allowed(&command_tokens("npm test").unwrap(), 0).is_err());
+        assert!(command_allowed(&command_tokens("npm test").unwrap(), 1).is_ok());
+        assert!(command_tokens("git status && whoami").is_err());
+        assert!(project_path("~/workspace", "src/app.js").is_ok());
+        assert!(project_path("~/workspace", "../secrets.txt").is_err());
+        assert!(project_path("C:/workspace", "C:/workspace/src/app.js").is_ok());
+        assert!(project_path("C:/workspace", "C:/other/app.js").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the user's configured AYA and 405 SSH hosts"]
+    fn live_aya_and_405_can_run_read_only_commands() {
+        if std::env::var("AGENTSCHAT_SSH_LIVE").as_deref() != Ok("1") {
+            return;
+        }
+        let marker = format!(".agentschat-ssh-test-{}.txt", std::process::id());
+        for alias in ["AYA", "405"] {
+            let probe = powershell_output_timeout(
+                alias,
+                "[pscustomobject]@{exitCode=0;stdout='probe';stderr=''} | ConvertTo-Json -Compress",
+                Duration::from_secs(30),
+            )
+            .expect("PowerShell probe should run");
+            println!("{alias} cleaned PowerShell probe: {probe:?}");
+            let result = execute_remote(alias, "~", "~", "pwd", "read", 30)
+                .expect("configured SSH host should run pwd");
+            assert!(result.ok, "{alias} returned {}", result.exit_code);
+            assert!(!result.stdout.trim().is_empty(), "{alias} returned no cwd");
+
+            let echo = execute_remote(
+                alias,
+                "~",
+                "~",
+                "echo AgentsChat-remote-exec-ok",
+                "read",
+                30,
+            )
+            .expect("configured SSH host should execute a read-only command");
+            assert!(echo.ok && echo.stdout.contains("AgentsChat-remote-exec-ok"));
+            assert!(execute_remote(alias, "~", "~", "npm test", "read", 30).is_err());
+
+            let path = format!("~/{marker}");
+            let content = format!("AgentsChat remote write test for {alias}");
+            python_write(alias, &path, &content)
+                .or_else(|_| powershell_write(alias, &path, &content))
+                .expect("configured SSH host should accept an explicit remote write");
+            let read_script = format!(
+                "$p={}; [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($p))",
+                powershell_path(&path)
+            );
+            let read_back =
+                powershell_output(alias, &read_script).expect("remote write should be readable");
+            assert_eq!(read_back.trim(), content);
+            let cleanup = format!(
+                "$p={}; if(Test-Path -LiteralPath $p){{Remove-Item -LiteralPath $p -Force}}",
+                powershell_path(&path)
+            );
+            powershell_output(alias, &cleanup).expect("remote test file should be cleaned up");
+        }
     }
 }

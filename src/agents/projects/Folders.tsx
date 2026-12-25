@@ -46,6 +46,16 @@ type RemoteEntry = {
   kind: "directory" | "file" | "other" | "unknown";
   bytes: number;
 };
+type RemoteExecResult = {
+  profile: string;
+  cwd: string;
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  elapsedMs: number;
+  ok: boolean;
+};
 
 function RemoteProjectPicker({
   choose,
@@ -57,10 +67,15 @@ function RemoteProjectPicker({
   const [profiles, setProfiles] = useState<SshProfile[]>([]);
   const [profile, setProfile] = useState("");
   const [remotePath, setRemotePath] = useState("~");
+  const [rootPath, setRootPath] = useState("~");
   const [localPath, setLocalPath] = useState("");
   const [access, setAccess] = useState<Access>("read");
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
+  const [command, setCommand] = useState("pwd");
+  const [commandResult, setCommandResult] = useState<RemoteExecResult | null>(null);
+  const [writePath, setWritePath] = useState("");
+  const [writeContent, setWriteContent] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
@@ -148,11 +163,55 @@ function RemoteProjectPicker({
       setBusy(false);
     }
   }
+  async function executeRemote() {
+    if (!profile || !rootPath.trim() || !remotePath.trim() || !command.trim() || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<RemoteExecResult>("ssh_exec", {
+        profile,
+        root: rootPath.trim(),
+        cwd: remotePath.trim(),
+        command: command.trim(),
+        access,
+        timeoutSeconds: 300,
+      });
+      setCommandResult(result);
+      setMessage(result.ok ? `命令完成 · ${result.elapsedMs} ms` : `命令退出码 ${result.exitCode}`);
+    } catch (e) {
+      setCommandResult(null);
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function writeRemoteFile() {
+    if (!profile || access === "read" || !rootPath.trim() || !writePath.trim() || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<{ path: string; bytes: number }>("ssh_write_text", {
+        profile,
+        root: rootPath.trim(),
+        path: writePath.trim(),
+        content: writeContent,
+        access,
+      });
+      setMessage(`已写入远端 ${result.path} · ${result.bytes} 字节`);
+      setWritePath("");
+      setWriteContent("");
+      await browse(remotePath);
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   const current = profiles.find((item) => item.alias === profile);
   return (
     <Sheet
       title="连接 SSH 远端项目"
-      hint="默认只读。复制到本地后可以按项目需要改为读写或完全权限。"
+      hint="默认只读。远端命令和文件写入都受当前权限控制，复制到本地后仍可单独设置项目权限。"
       wide
       onClose={close}
       footer={
@@ -178,8 +237,11 @@ function RemoteProjectPicker({
             disabled={busy || !profiles.length}
             onChange={(e) => {
               setProfile(e.target.value);
+              setRemotePath("~");
+              setRootPath("~");
               setReady(false);
               setEntries([]);
+              setCommandResult(null);
               setMessage("");
             }}
           >
@@ -226,6 +288,25 @@ function RemoteProjectPicker({
             </button>
           </div>
         </label>
+        <div className="remote-root-row">
+          <label>
+            远端项目根目录
+            <input
+              aria-label="远端项目根目录"
+              value={rootPath}
+              placeholder="默认使用 ~，命令和写入不能越出此目录"
+              disabled={busy}
+              onChange={(e) => setRootPath(e.target.value)}
+            />
+          </label>
+          <button
+            className="soft"
+            disabled={busy || !remotePath.trim()}
+            onClick={() => setRootPath(remotePath)}
+          >
+            使用当前目录
+          </button>
+        </div>
         <div className="remote-entries" aria-label="远端目录">
           {!!entries.length && (
             <button className="remote-parent" disabled={busy} onClick={() => void browse(remotePath + "/..") }>
@@ -255,6 +336,64 @@ function RemoteProjectPicker({
             <pre>{preview.text}</pre>
           </details>
         )}
+        <section className="remote-console" aria-label="远端任务控制台">
+          <div className="remote-console-heading">
+            <b>远端任务控制台</b>
+            <span className="caption">
+              当前目录 {remotePath} · 权限 {access === "read" ? "只读" : access === "write" ? "读写" : "完全"}
+            </span>
+          </div>
+          <div className="inline">
+            <input
+              aria-label="远端命令"
+              value={command}
+              placeholder="例如 git status、npm test 或 python script.py"
+              disabled={busy}
+              onChange={(e) => setCommand(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void executeRemote();
+              }}
+            />
+            <button
+              className="soft"
+              disabled={busy || !command.trim()}
+              onClick={() => void executeRemote()}
+            >
+              执行命令
+            </button>
+          </div>
+          {commandResult && (
+            <pre className={commandResult.ok ? "remote-command-output ok" : "remote-command-output error"}>
+              {`退出码 ${commandResult.exitCode} · ${commandResult.elapsedMs} ms\n${commandResult.stdout}${commandResult.stderr ? `\n${commandResult.stderr}` : ""}`}
+            </pre>
+          )}
+        </section>
+        {access !== "read" && (
+          <section className="remote-write-box" aria-label="远端文件写入">
+            <b>写入远端文本文件</b>
+            <input
+              aria-label="远端写入路径"
+              value={writePath}
+              placeholder="相对于项目根，例如 src/config.example.json"
+              disabled={busy}
+              onChange={(e) => setWritePath(e.target.value)}
+            />
+            <textarea
+              aria-label="远端写入内容"
+              value={writeContent}
+              placeholder="文件内容，最大 512 KiB"
+              disabled={busy}
+              onChange={(e) => setWriteContent(e.target.value)}
+            />
+            <button
+              className="soft"
+              disabled={busy || !writePath.trim()}
+              onClick={() => void writeRemoteFile()}
+            >
+              写入远端文件
+            </button>
+          </section>
+        )}
         <label>
           本地复制目标目录
           <div className="inline">
@@ -282,9 +421,9 @@ function RemoteProjectPicker({
           </div>
         </label>
         <label>
-          复制后项目权限
+          远端与复制后项目权限
           <select
-            aria-label="复制后项目权限"
+            aria-label="远端与复制后项目权限"
             value={access}
             disabled={busy}
             onChange={(e) => setAccess(e.target.value as Access)}

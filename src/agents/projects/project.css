@@ -1754,6 +1754,58 @@ aside.project-aside {
   white-space: pre-wrap;
   font-size: 12px;
 }
+.remote-root-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: end;
+  gap: 10px;
+}
+.remote-console,
+.remote-write-box {
+  display: grid;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--panel));
+}
+.remote-console-heading {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.remote-console-heading b,
+.remote-write-box b {
+  color: var(--accent);
+}
+.remote-command-output {
+  max-height: 240px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  border-radius: 9px;
+  white-space: pre-wrap;
+  font: 12px/1.5 var(--mono);
+  background: var(--raised);
+}
+.remote-command-output.ok {
+  border-left: 3px solid var(--success, #16866b);
+}
+.remote-command-output.error {
+  border-left: 3px solid var(--danger, #ba4b3d);
+}
+.remote-write-box textarea {
+  min-height: 110px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 9px 11px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 12px/1.5 var(--mono);
+}
 .live-chat-message.left .live-chat-body {
   border-left: 3px solid var(--member, var(--accent));
 }
