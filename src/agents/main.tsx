@@ -597,7 +597,9 @@ function App() {
   function switchWorkflow(id: string, workflow: Flow) {
     setThreads((prev) =>
       prev.map((t) =>
-        t.id === id && t.projectId && !t.job ? { ...t, workflow } : t,
+        // Workflow is a room setting. Keep the current job and its history in
+        // place when it changes, including after an accepted task.
+        t.id === id && t.projectId ? { ...t, workflow } : t,
       ),
     );
   }
@@ -1145,7 +1147,7 @@ function App() {
         "shell" + (pool ? " open" : "") + (project ? " project-mode" : "")
       }
     >
-      <nav>
+      <nav className={dialog ? "has-dialog" : undefined}>
         <div className="logo">
           <img
             className="app-mark"

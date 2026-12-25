@@ -33,13 +33,15 @@ export function SidebarResize({
       const delta = next.clientX - start.current.x;
       onResize(clamp(start.current.width + (side === "left" ? delta : -delta)));
     };
-    const up = () => {
+    const cancel = () => {
       window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointerup", cancel);
+      window.removeEventListener("pointercancel", cancel);
       finish();
     };
     window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
+    window.addEventListener("pointerup", cancel, { once: true });
+    window.addEventListener("pointercancel", cancel, { once: true });
   }
   function key(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;

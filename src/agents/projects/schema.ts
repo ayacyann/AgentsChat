@@ -97,6 +97,12 @@ export type RemoteProject = {
   executionMode?: "local" | "remote";
   /** Optional project-scoped OpenSSH config. Empty means the system default. */
   configFile?: string;
+  /** Optional remote Agent CLI command. `{model}` is replaced for a test. */
+  cliCommand?: string;
+  /** Model identifier understood by the configured remote CLI. */
+  cliModel?: string;
+  /** Optional read-only command used to discover remote model IDs. */
+  modelListCommand?: string;
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
   root: string;

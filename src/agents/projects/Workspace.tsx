@@ -179,7 +179,15 @@ export function Workspace({
   }
   function switchFlow(f: Flow) {
     if (job) {
-      if (ended(job.view)) again("", f);
+      // A completed task remains the current conversation. Changing its
+      // workflow only updates the room preference and keeps the archived
+      // task, replies and follow-up composer visible. The explicit "新任务"
+      // action is still responsible for starting a new run.
+      if (ended(job.view)) {
+        onWorkflow(f);
+        report("");
+        show(null);
+      }
       return;
     }
     onWorkflow(f);
@@ -353,6 +361,17 @@ export function Workspace({
                               <em>{ended(item.view) ? "已完成" : "未完成"}</em>
                             </summary>
                             <p>{item.view.summary || item.spec.goal}</p>
+                            <div className="project-history-actions">
+                              <button
+                                className="soft"
+                                onClick={(event) => {
+                                  event.preventDefault();
+                                  onJob(item, false);
+                                }}
+                              >
+                                打开历史任务
+                              </button>
+                            </div>
                             {!!item.view.conversation?.length && (
                               <div className="project-history-conversation">
                                 {item.view.conversation.slice(-4).map((turn, index) => (

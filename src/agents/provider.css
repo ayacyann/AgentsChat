@@ -369,3 +369,17 @@
     margin: 0;
   }
 }
+.remote-provider-config {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--raised) 78%, var(--tint));
+}
+.remote-provider-config > .inline select { min-width: 160px; }
+.remote-provider-config label { display: grid; gap: 4px; }
+.remote-provider-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.remote-provider-config .remote-ssh-actions { align-items: center; flex-wrap: wrap; }
+.remote-provider-config .remote-ssh-actions small { color: var(--hint); }

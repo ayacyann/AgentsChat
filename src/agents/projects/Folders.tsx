@@ -523,8 +523,12 @@ export function RemoteConfigSheet({
   const [access, setAccess] = useState<Access>(current?.access || "read");
   const [executionMode, setExecutionMode] = useState<"local" | "remote">(current?.executionMode || "local");
   const [configFile, setConfigFile] = useState(current?.configFile || "");
+  const [cliCommand, setCliCommand] = useState(current?.cliCommand || "");
+  const [cliModel, setCliModel] = useState(current?.cliModel || "");
+  const [modelListCommand, setModelListCommand] = useState(current?.modelListCommand || "");
   const [configText, setConfigText] = useState("");
   const [configBusy, setConfigBusy] = useState(false);
+  const [testBusy, setTestBusy] = useState(false);
   const [message, setMessage] = useState("");
   useEffect(() => {
     invoke<SshProfile[]>("ssh_profiles", { configFile: current?.configFile || null }).then((items) => {
@@ -545,13 +549,66 @@ export function RemoteConfigSheet({
       setMessage(`已保存 SSH 配置 · ${result.path}`);
     } catch (e) { setMessage(String(e)); } finally { setConfigBusy(false); }
   }
-  return <Sheet title={`配置远端项目 · ${project.name}`} hint="这里仅保存 SSH、目录、权限和任务执行位置。远端文件仍保留在远端。" onClose={close} footer={<><button onClick={close}>取消</button><button className="strong" disabled={!profile || !root.trim() || !cwd.trim()} onClick={() => { save({ ...project, remote: { profile, root: root.trim(), cwd: cwd.trim(), access, executionMode, configFile: configFile.trim() || undefined }, config: { ...project.config, permission: access } }); close(); }}>保存配置</button></>}>
+  async function testSsh() {
+    if (!profile || testBusy) return;
+    setTestBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<{ ready: boolean; elapsedMs: number }>("ssh_test", { profile });
+      setMessage(result.ready ? `SSH 连接通过 · ${result.elapsedMs} ms` : "SSH 连接未确认");
+    } catch (e) {
+      setMessage(`SSH 连接失败 · ${String(e)}`);
+    } finally {
+      setTestBusy(false);
+    }
+  }
+  async function testCli() {
+    if (!profile || !root.trim() || !cwd.trim() || testBusy) return;
+    setTestBusy(true);
+    setMessage("");
+    const command = cliCommand.trim()
+      ? cliCommand.trim().split("{model}").join(cliModel.trim() || "default")
+      : "echo AgentsChat-CLI-ready";
+    try {
+      const result = await invoke<RemoteExecResult>("ssh_exec", {
+        profile,
+        root: root.trim(),
+        cwd: cwd.trim(),
+        command,
+        access: "read",
+        timeoutSeconds: 30,
+      });
+      setMessage(result.ok ? `CLI 连接通过 · ${result.stdout.trim() || command}` : `CLI 测试失败 · ${result.stderr || `退出码 ${result.exitCode}`}`);
+    } catch (e) {
+      setMessage(`CLI 测试失败 · ${String(e)}`);
+    } finally {
+      setTestBusy(false);
+    }
+  }
+  async function discoverModels() {
+    if (!profile || !root.trim() || !cwd.trim() || !modelListCommand.trim() || testBusy) return;
+    setTestBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke<RemoteExecResult>("ssh_exec", { profile, root: root.trim(), cwd: cwd.trim(), command: modelListCommand.trim(), access: "read", timeoutSeconds: 30 });
+      setMessage(result.ok ? `已读取远端模型目录 · ${result.stdout.trim().split(/\s+/).filter(Boolean).length} 项` : `读取模型目录失败 · ${result.stderr || `退出码 ${result.exitCode}`}`);
+    } catch (e) { setMessage(`读取模型目录失败 · ${String(e)}`); }
+    finally { setTestBusy(false); }
+  }
+  return <Sheet title={`配置远端项目 · ${project.name}`} hint="这里保存 SSH、目录、权限、工作流执行位置和远端 CLI 配置。远端文件仍保留在远端。" onClose={close} footer={<><button onClick={close}>取消</button><button className="strong" disabled={!profile || !root.trim() || !cwd.trim()} onClick={() => { save({ ...project, remote: { profile, root: root.trim(), cwd: cwd.trim(), access, executionMode, configFile: configFile.trim() || undefined, cliCommand: cliCommand.trim() || undefined, cliModel: cliModel.trim() || undefined, modelListCommand: modelListCommand.trim() || undefined }, config: { ...project.config, permission: access } }); close(); }}>保存配置</button></>}>
     <div className="remote-config-sheet">
       <label>SSH Host 别名<select aria-label="SSH Host 别名" value={profile} onChange={(e) => setProfile(e.target.value)}>{!profiles.length && <option value="">未找到 ~/.ssh/config</option>}{profiles.map((item) => <option key={item.alias} value={item.alias}>{item.alias} · {item.user}@{item.hostName}</option>)}</select></label>
       <label>远端项目根目录<input aria-label="远端项目根目录" value={root} onChange={(e) => setRoot(e.target.value)} /></label>
       <label>远端当前目录<input aria-label="远端当前目录" value={cwd} onChange={(e) => setCwd(e.target.value)} /></label>
       <label>远端权限<select aria-label="远端权限" value={access} onChange={(e) => setAccess(e.target.value as Access)}><option value="read">只读</option><option value="write">读写</option><option value="full">完全权限</option></select></label>
       <label>任务执行位置<select aria-label="任务执行位置" value={executionMode} onChange={(e) => setExecutionMode(e.target.value as "local" | "remote")}><option value="local">本地 Agent 执行</option><option value="remote">远端 Agent 执行</option></select></label>
+      <section className="remote-agent-config" aria-label="远端 Agent 配置">
+        <div className="remote-console-heading"><b>远端 Agent / CLI</b><span className="caption">远端执行时使用，留空只测试 SSH Shell</span></div>
+        <label>远端 CLI 命令<input aria-label="远端 CLI 命令" value={cliCommand} placeholder="例如 codex exec --model {model} 或 echo AgentsChat-CLI-ready" onChange={(e) => setCliCommand(e.target.value)} /></label>
+        <label>远端模型 ID<input aria-label="远端模型 ID" value={cliModel} placeholder="例如 gpt-6.3-astra" onChange={(e) => setCliModel(e.target.value)} /></label>
+        <label>远端模型目录命令<input aria-label="远端模型目录命令" value={modelListCommand} placeholder="可选，例如 codex models 或 codebuddy models" onChange={(e) => setModelListCommand(e.target.value)} /></label>
+        <div className="inline remote-ssh-actions"><button className="soft" disabled={!profile || testBusy} onClick={() => void testSsh()}>测试 SSH</button><button className="soft" disabled={!profile || !root.trim() || !cwd.trim() || testBusy} onClick={() => void testCli()}>测试 CLI</button><button className="soft" disabled={!profile || !root.trim() || !cwd.trim() || !modelListCommand.trim() || testBusy} onClick={() => void discoverModels()}>读取远端模型</button></div>
+      </section>
       <details className="remote-advanced"><summary>高级 · 自定义 SSH 配置文件</summary><div className="remote-write-box"><p className="caption">默认读取 ~/.ssh/config。填写其他路径后，可在这里直接维护 Host、HostName、User、IdentityFile 和转发配置。</p><input aria-label="SSH 配置文件路径" value={configFile} placeholder="默认 ~/.ssh/config，也可以填写项目专用文件" onChange={(e) => setConfigFile(e.target.value)} /><textarea aria-label="SSH 配置文件内容" value={configText} onChange={(e) => setConfigText(e.target.value)} placeholder={'Host example\n  HostName 192.0.2.10\n  User user\n  IdentityFile ~/.ssh/id_ed25519'} /><button className="soft" disabled={configBusy} onClick={() => void saveConfigFile()}>保存并重新读取 SSH 配置</button></div></details>
       {message && <p role="alert">{message}</p>}
     </div>
@@ -645,6 +702,27 @@ export function RemoteSessionPanel({
     } catch (e) {
       setMessage(String(e));
       setReady(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function testRemoteCli() {
+    if (!remote || busy || !remote.cliCommand?.trim()) return;
+    setBusy(true);
+    setMessage("");
+    const command = remote.cliCommand.trim().split("{model}").join(remote.cliModel?.trim() || "default");
+    try {
+      const result = await invoke<RemoteExecResult>("ssh_exec", {
+        profile: remote.profile,
+        root: rootPath.trim(),
+        cwd: remotePath.trim(),
+        command,
+        access: "read",
+        timeoutSeconds: 30,
+      });
+      setMessage(result.ok ? `远端 CLI 连接通过 · ${result.stdout.trim() || command}` : `远端 CLI 测试失败 · ${result.stderr || `退出码 ${result.exitCode}`}`);
+    } catch (e) {
+      setMessage(`远端 CLI 测试失败 · ${String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -799,7 +877,8 @@ export function RemoteSessionPanel({
             <p>{executionMode === "remote" ? "任务由远端工作区执行，主控通过 SSH 获取进度和结果。" : "本地 Agent 通过 SSH 读取远端上下文并分析，文件仍保留在远端。"} 浏览和读取不会复制到本机，只有明确下载时才创建本地副本。</p>
           </div>
           <label className="remote-execution-mode">任务执行位置<select aria-label="任务执行位置" value={executionMode} disabled={busy} onChange={(e) => { const next = e.target.value as "local" | "remote"; setExecutionMode(next); persist({ executionMode: next }); }}><option value="local">本地 Agent</option><option value="remote">远端 Agent</option></select></label>
-          <button className="soft" disabled={busy} onClick={() => void test()}>{ready ? "连接已确认" : "测试连接"}</button>
+          <button className="soft" disabled={busy} onClick={() => void test()}>{ready ? "连接已确认" : "测试 SSH"}</button>
+          {remote.cliCommand && <button className="soft" disabled={busy} onClick={() => void testRemoteCli()}>测试 CLI</button>}
         </div>
         <div className="remote-session-grid">
           <section className="remote-session-card" aria-label="远端目录浏览">
@@ -845,6 +924,10 @@ export function RemoteSessionPanel({
       <header><strong>远端会话模型池 · {members.length}</strong><button className="close" onClick={togglePool}>关闭</button></header>
       {onResizePool && <SidebarResize side="right" width={poolWidth} min={260} max={520} onResize={onResizePool} />}
       <div className="aside-controls"><b>本轮可用成员</b><small>每次远端分析可重新选择，不会固定带入下一轮</small></div>
+      <div className="remote-agent-summary">
+        <b>{executionMode === "remote" ? "远端 Agent 配置" : "本地 Agent · SSH 上下文"}</b>
+        <small>{remote.cliCommand ? `${remote.cliCommand}${remote.cliModel ? ` · ${remote.cliModel}` : ""}` : "未配置远端 CLI，当前使用项目模型池"}</small>
+      </div>
       <div className="seat-stack">
         {members.map((member, index) => {
           const main = index === project.config.main - 1;
