@@ -19,6 +19,7 @@ import {
 } from "@phosphor-icons/react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Sheet } from "./projects/Theme";
+import { MarkdownBody } from "../components/MarkdownBody";
 import {
   defaults,
   loadMonitor,
@@ -355,7 +356,7 @@ export function TaskOutput({
     : incomplete
       ? "未采纳的输出"
       : "本次输出";
-  const box = useRef<HTMLPreElement>(null);
+  const box = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
   const [log, showLog] = useState(false);
   const body = useMemo(() => {
@@ -422,14 +423,17 @@ export function TaskOutput({
         </p>
       )}
       {!!frame.summary && (
-        <p className="live-abstract">
+        <div className="live-abstract">
           <b>公开摘要</b>
-          {frame.summary}
-        </p>
+          <MarkdownBody className="rendered-markdown">
+            {frame.summary}
+          </MarkdownBody>
+        </div>
       )}
       {body ? (
         <div className="live-content">
-          <pre
+          <div
+            className="live-content-body rendered-markdown"
             ref={box}
             tabIndex={0}
             onScroll={(e) => {
@@ -440,8 +444,15 @@ export function TaskOutput({
                 );
             }}
           >
-            {body}
-          </pre>
+            <MarkdownBody
+              components={{
+                img: () => null,
+                a: ({ children }) => <span>{children}</span>,
+              }}
+            >
+              {body}
+            </MarkdownBody>
+          </div>
           {!follow && (
             <button className="follow" onClick={() => setFollow(true)}>
               <ArrowDown /> 回到最新

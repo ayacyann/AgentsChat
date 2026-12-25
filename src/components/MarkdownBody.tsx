@@ -1,6 +1,11 @@
 import Markdown, { type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-export function MarkdownBody(props: Omit<Options, "remarkPlugins" | "skipHtml">) {
-  return <Markdown {...props} remarkPlugins={[remarkGfm]} skipHtml />;
+type MarkdownBodyProps = Omit<Options, "remarkPlugins" | "skipHtml"> & {
+  className?: string;
+};
+
+export function MarkdownBody({ className, ...props }: MarkdownBodyProps) {
+  const markdown = <Markdown {...props} remarkPlugins={[remarkGfm]} skipHtml />;
+  return className ? <div className={className}>{markdown}</div> : markdown;
 }

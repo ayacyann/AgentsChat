@@ -26,6 +26,7 @@ import { MemberGrip } from "./OrderGrip";
 import { SidebarResize } from "../SidebarResize";
 import { WorkflowChoices, SortWorkflows } from "./Workflows";
 import { RunPanel } from "./RunPanel";
+import { MarkdownBody } from "../../components/MarkdownBody";
 import { composerKey } from "../composer";
 import { RecoverySheet } from "./RecoverySheet";
 import { recoverAssignments, recoveryMode } from "./recovery";
@@ -360,7 +361,9 @@ export function Workspace({
                               <span>{item.spec.title || item.spec.goal}</span>
                               <em>{ended(item.view) ? "已完成" : "未完成"}</em>
                             </summary>
-                            <p>{item.view.summary || item.spec.goal}</p>
+                            <MarkdownBody className="rendered-markdown">
+                              {item.view.summary || item.spec.goal}
+                            </MarkdownBody>
                             <div className="project-history-actions">
                               <button
                                 className="soft"
@@ -375,10 +378,12 @@ export function Workspace({
                             {!!item.view.conversation?.length && (
                               <div className="project-history-conversation">
                                 {item.view.conversation.slice(-4).map((turn, index) => (
-                                  <p key={`${item.view.id}-${index}`}>
+                                  <div key={`${item.view.id}-${index}`}>
                                     <b>{turn.role === "user" ? "你" : turn.agent || "主控"}</b>
-                                    {turn.text}
-                                  </p>
+                                    <MarkdownBody className="rendered-markdown">
+                                      {turn.text}
+                                    </MarkdownBody>
+                                  </div>
                                 ))}
                               </div>
                             )}

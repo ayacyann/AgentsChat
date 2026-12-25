@@ -184,15 +184,9 @@
 .live-content {
   position: relative;
 }
-.task-live pre {
-  white-space: pre-wrap;
+.task-live .live-content-body {
   overflow-wrap: anywhere;
   user-select: text;
-  font:
-    13px/1.7 "Cascadia Mono",
-    Consolas,
-    "Microsoft YaHei UI",
-    monospace;
   overflow: auto;
   overscroll-behavior: contain;
   margin: 0;
@@ -201,6 +195,26 @@
   background: var(--raised);
   padding: 12px;
   border-block: 1px solid var(--line);
+}
+.task-live .live-content-body > :first-child {
+  margin-top: 0;
+}
+.task-live .live-content-body > :last-child {
+  margin-bottom: 0;
+}
+.task-live .live-content-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font:
+    13px/1.7 "Cascadia Mono",
+    Consolas,
+    "Microsoft YaHei UI",
+    monospace;
+  overflow: auto;
+  margin: 10px 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--control);
   tab-size: 2;
 }
 .live-content .follow {

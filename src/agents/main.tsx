@@ -71,6 +71,7 @@ import {
   restoreProject,
   workflowForRoom,
   ended,
+  getSpec,
 } from "./projects/schema";
 import { composerKey } from "./composer";
 import { interrupt, updateView } from "./projects/recovery";
@@ -918,10 +919,29 @@ function App() {
       message.trim(),
       answer ? "\n主控模型建议：\n" + answer : "",
     ].join("\n");
-    continueProject(project, nextGoal, workflow, {
-      ...current,
-      view: updated,
-    });
+    // Keep the same project thread and replace its active run in place. The
+    // previous run stays in this thread's history, while the new plan remains
+    // visible in the same conversation window instead of opening a new room.
+    if (!workflow) throw Error("当前会话没有可用工作流");
+    const nextSpec = getSpec(
+      project,
+      workflow,
+      nextGoal,
+      updated.agentContext || current.view.agentContext || {},
+    );
+    const nextView = await invoke<View>("flow_plan", { spec: nextSpec });
+    const mergedView: View = {
+      ...nextView,
+      conversation: updated.conversation || [],
+      agentContext: updated.agentContext || nextView.agentContext,
+    };
+    change((t) => ({
+      ...t,
+      seed: undefined,
+      agentContext: mergedView.agentContext,
+      job: { spec: nextSpec, view: mergedView },
+      jobHistory: [...(t.jobHistory || []), current],
+    }));
   }
   useEffect(() => {
     try {

@@ -62,12 +62,20 @@ type LiveChatItem = {
   status?: boolean;
 };
 
+type PendingUserMessage = {
+  id: string;
+  time: number;
+  text: string;
+};
+
 function LiveCollaboration({
   job,
   userAvatar,
+  pendingUserMessages = [],
 }: {
   job: Job;
   userAvatar?: string;
+  pendingUserMessages?: PendingUserMessage[];
 }) {
   const { spec, view: v } = job;
   const lead = spec.members[spec.main - 1];
@@ -87,6 +95,20 @@ function LiveCollaboration({
     });
   };
   for (const turn of v.conversation || []) addConversation(turn);
+
+  // Render the user's message immediately while the lead processes it. The
+  // persisted conversation will replace this optimistic entry once the
+  // response returns from the current run.
+  for (const pending of pendingUserMessages) {
+    items.push({
+      time: pending.time,
+      side: "right",
+      label: "你",
+      text: pending.text,
+      user: true,
+      status: true,
+    });
+  }
 
   for (const cell of v.cells) {
     const member = spec.members[cell.model - 1];
@@ -174,6 +196,7 @@ function LiveCollaboration({
                 </header>
               )}
               <MarkdownBody
+                className="rendered-markdown"
                 components={{
                   img: () => null,
                   a: ({ children }) => <span>{children}</span>,
@@ -332,6 +355,11 @@ export function RunPanel({
   const [notice, setNotice] = useState("");
   const [conversationInput, setConversationInput] = useState("");
   const [conversationBusy, setConversationBusy] = useState(false);
+  const [pendingUserMessages, setPendingUserMessages] = useState<PendingUserMessage[]>([]);
+  const conversationQueue = useRef(Promise.resolve());
+  const conversationDepth = useRef(0);
+  const continueConversationRef = useRef(continueConversation);
+  continueConversationRef.current = continueConversation;
   const finished = ended(v);
   const frames = useFrames(
     v.id,
@@ -432,17 +460,34 @@ export function RunPanel({
   const affected = blocked ? affectedTasks(data, blocked.blockedFile) : [];
   async function sendConversation() {
     const text = conversationInput.trim();
-    if (!text || conversationBusy) return;
+    if (!text || v.status === "planning") return;
+    const pending: PendingUserMessage = {
+      id: crypto.randomUUID(),
+      time: Date.now(),
+      text,
+    };
+    // Clear the composer before dispatching so another instruction can be
+    // entered immediately. Requests are serialized to preserve lead context.
+    setConversationInput("");
+    setPendingUserMessages((items) => [...items, pending]);
+    conversationDepth.current += 1;
     setConversationBusy(true);
-    error("");
-    try {
-      await continueConversation(text);
-      setConversationInput("");
-    } catch (e) {
-      error(String(e));
-    } finally {
-      setConversationBusy(false);
-    }
+    conversationQueue.current = conversationQueue.current
+      .catch(() => undefined)
+      .then(async () => {
+        error("");
+        try {
+          await continueConversationRef.current(text);
+        } catch (e) {
+          error(String(e));
+        } finally {
+          setPendingUserMessages((items) =>
+            items.filter((item) => item.id !== pending.id),
+          );
+          conversationDepth.current -= 1;
+          if (conversationDepth.current === 0) setConversationBusy(false);
+        }
+      });
   }
   const canExclude =
     blocked &&
@@ -619,7 +664,9 @@ export function RunPanel({
                       : "未通过 · 诊断报告"
                     : "交付摘要"}
                 </div>
-                <p>{v.summary}</p>
+                <MarkdownBody className="rendered-markdown">
+                  {v.summary}
+                </MarkdownBody>
               </div>
             )}
             {spec.stages.map((phase, n) => {
@@ -819,7 +866,9 @@ export function RunPanel({
                             </details>
                           )}
                           {cell.output && (
-                            <p className="task-output">{cell.output}</p>
+                            <MarkdownBody className="task-output rendered-markdown">
+                              {cell.output}
+                            </MarkdownBody>
                           )}
                           {!!cell.responses?.length && (
                             <div className="agent-response-history">
@@ -843,7 +892,9 @@ export function RunPanel({
                                       ? ` · 第 ${response.attempt} 次`
                                       : ""}
                                   </small>
-                                  <p>{response.text}</p>
+                                  <MarkdownBody className="rendered-markdown">
+                                    {response.text}
+                                  </MarkdownBody>
                                 </div>
                               ))}
                             </div>
@@ -875,7 +926,9 @@ export function RunPanel({
             {preview && !last && (
               <div className="callout">
                 <Warning />
-                本轮工作流未运行测试，请先核对变更。
+                <MarkdownBody className="rendered-markdown">
+                  本轮工作流未运行测试，请先核对变更。
+                </MarkdownBody>
               </div>
             )}
             {(preview || spec.reportOnFailure) &&
@@ -950,7 +1003,9 @@ export function RunPanel({
             {preview && v.summary && (
               <div className="deliverable">
                 <b>主控验收</b>
-                <p>{v.summary}</p>
+                <MarkdownBody className="rendered-markdown">
+                  {v.summary}
+                </MarkdownBody>
               </div>
             )}
           </>
@@ -966,30 +1021,6 @@ export function RunPanel({
             ))}
           </div>
         )}
-        {!!v.conversation?.length && (
-          <section className="run-conversation" aria-label="主控对话记录">
-            <div className="conversation-heading">
-              <strong>主控对话</strong>
-              <small>
-                {working
-                  ? "追加指导会排入尚未开始的任务"
-                  : "可以继续追问，主控会据此生成下一轮任务"}
-              </small>
-            </div>
-            {v.conversation.map((turn, i) => (
-              <div
-                key={i}
-                className={"conversation-turn " + turn.role}
-              >
-                <small>
-                  {turn.role === "user" ? "你" : turn.agent || "主控"}
-                  {turn.model ? " · " + turn.model : ""}
-                </small>
-                <p>{turn.text}</p>
-              </div>
-            ))}
-          </section>
-        )}
         {!!Object.keys(v.agentContext || {}).length && (
           <section className="agent-context-panel" aria-label="各 Agent 会话记忆">
             <div className="conversation-heading">
@@ -1003,15 +1034,22 @@ export function RunPanel({
                   {turns[0]?.model ? " · " + turns[0].model : ""}
                 </summary>
                 {turns.map((turn, i) => (
-                  <p key={i}>
-                    <b>{turn.role === "user" ? "任务" : "答复"}</b> {turn.text}
-                  </p>
+                  <div key={i}>
+                    <b>{turn.role === "user" ? "任务" : "答复"}</b>
+                    <MarkdownBody className="rendered-markdown">
+                      {turn.text}
+                    </MarkdownBody>
+                  </div>
                 ))}
               </details>
             ))}
           </section>
         )}
-        <LiveCollaboration job={job} userAvatar={userAvatar} />
+        <LiveCollaboration
+          job={job}
+          userAvatar={userAvatar}
+          pendingUserMessages={pendingUserMessages}
+        />
       </div>
       <div className="action-wrap">
         {fail && <p role="alert">{fail}</p>}
@@ -1024,7 +1062,7 @@ export function RunPanel({
                 ? "已保留 " +
                   v.cells.length +
                   " 项分工和文件路径。恢复不调用模型，批准后才执行。"
-                : "可在新会话中复用清单，从头执行。未验收的改动无法从这条记录还原。"}
+                : "可在当前会话中复用清单，从头执行。未验收的改动无法从这条记录还原。"}
             </span>
           </div>
         )}
@@ -1066,7 +1104,7 @@ export function RunPanel({
           <textarea
             aria-label="继续与主控对话"
             value={conversationInput}
-            disabled={conversationBusy || v.status === "planning"}
+            disabled={v.status === "planning"}
             placeholder={
               working
                 ? "告诉主控需要调整的实现、优先级或验收要求。Enter 发送，Shift / Ctrl + Enter 换行"
@@ -1084,13 +1122,12 @@ export function RunPanel({
           <button
             className="strong"
             disabled={
-              conversationBusy ||
               !conversationInput.trim() ||
               v.status === "planning"
             }
             onClick={() => void sendConversation()}
           >
-            {conversationBusy ? "主控思考中…" : plan ? "重新生成计划" : "发送给主控"}
+            {conversationBusy ? "发送追加消息" : plan ? "重新生成计划" : "发送给主控"}
           </button>
         </div>
         <div className="run-actions">
