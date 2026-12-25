@@ -118,7 +118,11 @@ impl Run {
                 cell.responses = old.responses.clone();
                 cell.attempt = old.attempt;
                 cell.actual = old.actual.clone();
-                if old.state == "done" {
+                // Candidate bytes live in the in-memory overlay. After a
+                // process restart, read-only work can safely remain complete,
+                // while every file-writing task must run again to reconstruct
+                // its candidate in the new overlay.
+                if old.state == "done" && old.task.writes.is_empty() {
                     cell.state = "done".into();
                     cell.started = old.started;
                     cell.ended = old.ended;
