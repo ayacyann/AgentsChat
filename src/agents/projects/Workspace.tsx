@@ -72,6 +72,8 @@ const samples: Record<string, string> = {
     "为新成员制作一份 5 页的项目入门演示文稿，讲清目标、典型操作、协作角色和检查清单，保存为 onboarding.pptx。",
   general: "整理一份可交付的工作计划，按独立事项并行分析，再交叉审查。",
 };
+const visibleProjectText = (text: string) =>
+  text.replace(/\r?\n主控模型建议：[\s\S]*$/u, "").trim();
 type Props = {
   project: Project;
   job?: Job;
@@ -345,6 +347,7 @@ export function Workspace({
             report={report}
             continueConversation={continueConversation}
             userAvatar={userAvatar}
+            history={history}
           />
         ) : (
           <>
@@ -367,7 +370,7 @@ export function Workspace({
                               <em>{ended(item.view) ? "已完成" : "未完成"}</em>
                             </summary>
                             <MarkdownBody className="rendered-markdown">
-                              {item.view.summary || item.spec.goal}
+                              {visibleProjectText(item.view.summary || item.spec.goal)}
                             </MarkdownBody>
                             <div className="project-history-actions">
                               <button

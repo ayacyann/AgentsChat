@@ -912,13 +912,9 @@ function App() {
       );
       return;
     }
-    const answer = [...(updated.conversation || [])]
-      .reverse()
-      .find((turn) => turn.role === "assistant")?.text;
     const nextGoal = [
       "用户追加要求：",
       message.trim(),
-      answer ? "\n主控模型建议：\n" + answer : "",
     ].join("\n");
     // Keep the same project thread and replace its active run in place. The
     // previous run stays in this thread's history, while the new plan remains

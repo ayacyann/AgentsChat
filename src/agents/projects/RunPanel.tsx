@@ -91,10 +91,16 @@ function LiveCollaboration({
   job,
   userAvatar,
   pendingUserMessages = [],
+  heading = "实时协作对话",
+  subheading = "主控与用户在右侧，执行成员在左侧",
+  live = true,
 }: {
   job: Job;
   userAvatar?: string;
   pendingUserMessages?: PendingUserMessage[];
+  heading?: string;
+  subheading?: string;
+  live?: boolean;
 }) {
   const { spec, view: v } = job;
   const [expandedReplies, setExpandedReplies] = useState<Set<string>>(() => new Set());
@@ -225,10 +231,14 @@ function LiveCollaboration({
     .sort((a, b) => a.item.time - b.item.time || a.order - b.order)
     .map(({ item }) => item);
   return (
-    <section className="live-collaboration" aria-label="实时协作对话" aria-live="polite">
+    <section
+      className={`live-collaboration ${live ? "" : "historical-live-collaboration"}`}
+      aria-label={heading}
+      aria-live={live ? "polite" : undefined}
+    >
       <div className="conversation-heading">
-        <strong>实时协作对话</strong>
-        <small>主控与用户在右侧，执行成员在左侧</small>
+        <strong>{heading}</strong>
+        <small>{subheading}</small>
       </div>
       <div className="live-chat-feed">
         {sorted.map((item) => {
@@ -286,6 +296,66 @@ function LiveCollaboration({
       </div>
     </section>
   );
+}
+
+function HistoricalRounds({ history }: { history: Job[] }) {
+  if (!history.length) return null;
+  return (
+    <section className="historical-rounds" aria-label="上一轮项目会话">
+      <div className="conversation-heading">
+        <strong>上一轮项目会话</strong>
+        <small>保留规划、执行成员和对应的实时对话</small>
+      </div>
+      <div className="historical-round-list">
+        {history.slice().reverse().map((item, index) => (
+          <details key={item.view.id} className="historical-round">
+            <summary>
+              <span className="historical-round-title">
+                <b>{item.spec.title || `第 ${history.length - index} 轮规划`}</b>
+                <small>
+                  {item.view.cells.length} 项任务 · {ended(item.view) ? phases[item.view.status] : "执行中"}
+                </small>
+              </span>
+              <span className="historical-round-actors">
+                {item.spec.members.slice(0, 5).map((member) => (
+                  <Portrait key={member.route.id} route={member.route} size={27} />
+                ))}
+              </span>
+            </summary>
+            <div className="historical-round-body">
+              <MarkdownBody className="historical-round-goal rendered-markdown">
+                {visibleGoal(item.spec.goal)}
+              </MarkdownBody>
+              <div className="historical-round-plan" aria-label="上一轮任务规划">
+                {item.view.cells.map((cell, taskIndex) => {
+                  const member = item.spec.members[cell.model - 1];
+                  return (
+                    <div className="historical-task" key={`${item.view.id}-${taskIndex}`}>
+                      {member?.route && <Portrait route={member.route} size={28} />}
+                      <span>
+                        <b>#{taskIndex + 1} {cell.title}</b>
+                        <small>{member?.label || "未指定模型"} · {cellStatus[cell.state] || cell.state}</small>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <LiveCollaboration
+                job={item}
+                heading="上一轮实时对话"
+                subheading="按原轮次保留主控、用户和执行成员消息"
+                live={false}
+              />
+            </div>
+          </details>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function visibleGoal(goal: string) {
+  return goal.replace(/\n主控模型建议：[\s\S]*$/u, "").trim();
 }
 const pathKey = (file: string) => file.replace(/\\/g, "/").toLowerCase();
 function affectedTasks(data: Task[], file: string) {
@@ -399,6 +469,7 @@ export function RunPanel({
   report,
   continueConversation,
   userAvatar,
+  history = [],
 }: {
   job: Job;
   onUpdate: (v: View) => void;
@@ -411,6 +482,7 @@ export function RunPanel({
   report: (error: string) => void;
   continueConversation: (message: string, sentAt?: number) => Promise<void>;
   userAvatar?: string;
+  history?: Job[];
 }) {
   const { spec, view: v } = job;
   const draft = job.draft;
@@ -627,6 +699,7 @@ export function RunPanel({
   return (
     <>
       <div ref={board} className="project-scroll board" data-phase={v.status}>
+        <HistoricalRounds history={history} />
         <div className="run-top">
           <div className="inline spaced">
             <small className="eyebrow">
@@ -640,7 +713,7 @@ export function RunPanel({
             </span>
           </div>
           <MarkdownBody className="run-goal rendered-markdown">
-            {spec.goal}
+            {visibleGoal(spec.goal)}
           </MarkdownBody>
           <div className="run-metrics">
             <span>

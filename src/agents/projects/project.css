@@ -1724,6 +1724,100 @@ aside.project-aside {
   font-size: 12px;
   color: var(--hint);
 }
+.historical-rounds {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 18px;
+  padding: 11px 13px;
+  border: 1px dashed var(--line2);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--raised) 72%, var(--tint));
+}
+.historical-round-list { display: grid; gap: 7px; }
+.historical-round {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--panel);
+}
+.historical-round > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+.historical-round-title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.historical-round-title b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.historical-round-title small { color: var(--hint); }
+.historical-round-actors {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding-left: 6px;
+}
+.historical-round-actors > * {
+  margin-left: -6px;
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.historical-round-body {
+  display: grid;
+  gap: 9px;
+  border-top: 1px solid var(--line);
+  padding: 10px;
+}
+.historical-round-goal {
+  margin: 0;
+  max-height: 150px;
+  overflow: auto;
+  color: var(--hint);
+  font-size: 13px;
+}
+.historical-round-goal > :first-child { margin-top: 0; }
+.historical-round-goal > :last-child { margin-bottom: 0; }
+.historical-round-plan {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px;
+}
+.historical-task {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--tint);
+}
+.historical-task > span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.historical-task b,
+.historical-task small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.historical-task small { color: var(--hint); }
+.historical-live-collaboration {
+  margin: 2px 0 0;
+  padding: 9px;
+  border-style: dashed;
+}
+.historical-live-collaboration .live-chat-feed { max-height: 420px; }
 .live-collaboration {
   display: grid;
   gap: 10px;
@@ -2181,9 +2275,13 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
 .live-chat-body.user-message { padding: 8px 11px; }
 
 @media (max-width: 1079px) {
-  .sidebar-resize { display: none; }
-  .shell.open.project-mode,
-  .shell.project-mode { grid-template-columns: 190px minmax(0, 1fr); }
+  /* A high-DPI window can have a narrow CSS viewport while remaining wide on
+     screen. Keep both dividers usable instead of silently removing them. */
+  .sidebar-resize { display: block; }
+  .shell.open.project-mode {
+    grid-template-columns: var(--nav-width, 190px) minmax(0, 1fr) var(--pool-width, 295px);
+  }
+  .shell.project-mode { grid-template-columns: var(--nav-width, 190px) minmax(0, 1fr); }
 }
 @media (max-width: 680px) {
   .continuation-box { grid-template-columns: 1fr; }
@@ -2552,44 +2650,6 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
   color: var(--text);
   border-color: var(--line2);
   background: var(--raised);
-}
-.shell nav .room-history {
-  margin: 3px 7px 2px 36px;
-  border-top: 1px solid var(--line);
-  padding-top: 3px;
-  min-width: 0;
-}
-.shell nav .room-history summary {
-  color: var(--hint);
-  cursor: pointer;
-  font-size: 10px;
-  line-height: 1.5;
-  list-style-position: outside;
-}
-.shell nav .room-history-list {
-  display: grid;
-  gap: 3px;
-  max-height: 180px;
-  overflow: auto;
-  margin-top: 3px;
-}
-.shell nav .room-history-list > div {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 4px;
-  min-width: 0;
-  padding: 2px 4px;
-  border-radius: 5px;
-  color: var(--hint);
-  font-size: 10px;
-  line-height: 1.35;
-}
-.shell nav .room-history-list > div.user { color: var(--accent); }
-.shell nav .room-history-list span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .shell nav .project-flow-default {
   display: block;
