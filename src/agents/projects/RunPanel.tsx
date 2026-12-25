@@ -68,6 +68,20 @@ type PendingUserMessage = {
   text: string;
 };
 
+const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?|css|js|jsx|ts|tsx|json|py|rs|md|mjs|cjs)\s*$/i;
+function compactAgentReply(raw: string) {
+  const text = raw.replace(/\r\n/g, "\n").trim();
+  if (!text) return "已完成本阶段工作，结果已写入任务产物。";
+  const withoutCode = text
+    .replace(/```[\s\S]*?```/g, "")
+    .split("\n")
+    .filter((line) => !sourcePathLine.test(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return withoutCode || "已完成本阶段工作，结果已写入任务产物。";
+}
+
 function LiveCollaboration({
   job,
   userAvatar,
@@ -153,7 +167,7 @@ function LiveCollaboration({
         label: member.label,
         model: response.model || member.route.model,
         stage: cell.title,
-        text: response.text,
+        text: compactAgentReply(response.text),
         route: member.route,
       });
     }
@@ -201,7 +215,9 @@ function LiveCollaboration({
   }
   const sorted = items
     .filter((item) => item.text.trim())
-    .sort((a, b) => a.time - b.time);
+    .map((item, order) => ({ item, order }))
+    .sort((a, b) => a.item.time - b.item.time || a.order - b.order)
+    .map(({ item }) => item);
   return (
     <section className="live-collaboration" aria-label="实时协作对话" aria-live="polite">
       <div className="conversation-heading">
@@ -231,6 +247,7 @@ function LiveCollaboration({
                 components={{
                   img: () => null,
                   a: ({ children }) => <span>{children}</span>,
+                  pre: () => null,
                 }}
               >
                 {item.text}
@@ -367,7 +384,7 @@ export function RunPanel({
   routeProblem: (id: number) => string;
   again: (goal: string) => void;
   report: (error: string) => void;
-  continueConversation: (message: string) => Promise<void>;
+  continueConversation: (message: string, sentAt?: number) => Promise<void>;
   userAvatar?: string;
 }) {
   const { spec, view: v } = job;
@@ -508,7 +525,7 @@ export function RunPanel({
       .then(async () => {
         error("");
         try {
-          await continueConversationRef.current(text);
+          await continueConversationRef.current(text, pending.time);
         } catch (e) {
           error(String(e));
         } finally {
@@ -898,7 +915,7 @@ export function RunPanel({
                           )}
                           {cell.output && (
                             <MarkdownBody className="task-output rendered-markdown">
-                              {cell.output}
+                              {compactAgentReply(cell.output)}
                             </MarkdownBody>
                           )}
                           {!!cell.responses?.length && (
@@ -924,7 +941,7 @@ export function RunPanel({
                                       : ""}
                                   </small>
                                   <MarkdownBody className="rendered-markdown">
-                                    {response.text}
+                                    {compactAgentReply(response.text)}
                                   </MarkdownBody>
                                 </div>
                               ))}
@@ -1068,7 +1085,7 @@ export function RunPanel({
                   <div key={i}>
                     <b>{turn.role === "user" ? "任务" : "答复"}</b>
                     <MarkdownBody className="rendered-markdown">
-                      {turn.text}
+                      {compactAgentReply(turn.text)}
                     </MarkdownBody>
                   </div>
                 ))}

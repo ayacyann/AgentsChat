@@ -89,7 +89,7 @@ type Props = {
   onView: (view: View) => void;
   onCustom: (flows: Flow[]) => void;
   again: (s: string, chosen?: Flow) => void;
-  continueConversation: (message: string) => Promise<void>;
+  continueConversation: (message: string, sentAt?: number) => Promise<void>;
   remove: () => void;
   issue: (r: Route) => string;
   refresh: () => void;
@@ -157,7 +157,12 @@ export function Workspace({
   const archived = !workflows.some((f) => f.id === flow.id);
   const choices = archived ? [...workflows, flow] : workflows;
   const current = getSpec({ ...project, config: cfg }, flow, goal, agentContext);
-  const spec = job?.spec || current;
+  // A completed run is an archived result, not a frozen project settings
+  // screen. Keep its task output in RunPanel, while the pool sidebar follows
+  // the current project configuration so members and permissions remain
+  // editable before the next same-thread follow-up.
+  const inUse = !!job && !ended(job.view);
+  const spec = inUse && job ? job.spec : current;
   const lead = spec.members[spec.main - 1];
   // A pre-0.5.4 job can have a lead other than #1. Reorder only the
   // sidebar indices to keep task assignment, authors and history intact.
@@ -166,8 +171,8 @@ export function Workspace({
     spec.main - 1,
     0,
   );
-  const inUse = job && !ended(job.view);
   const old = !!job;
+  const canEditPool = !inUse;
   function save(patch: Partial<Config>) {
     change({ ...project, config: { ...cfg, ...patch } });
     report("");
@@ -285,7 +290,7 @@ export function Workspace({
               {project.path}
             </small>
           </div>
-          {(!old || mode) && (
+          {(!inUse || mode) && (
             <button
               title="项目设置"
               aria-label="项目设置"
@@ -566,12 +571,12 @@ export function Workspace({
           />
           <div className="aside-workflow">
             <label>
-              <b>{old ? "本轮工作流" : "当前工作流"}</b>
-              {old && <span>{spec.title}</span>}
+              <b>{inUse ? "本轮工作流" : "当前工作流"}</b>
+              {inUse && <span>{spec.title}</span>}
               {!inUse && (
                 <select
-                  aria-label={old ? "选择工作流并新建任务" : "当前任务工作流"}
-                  value={old ? "" : flow.id}
+                  aria-label="当前任务工作流"
+                  value={flow.id}
                   disabled={busy}
                   onChange={(e) => {
                     const f = choices.find(
@@ -580,11 +585,6 @@ export function Workspace({
                     if (f) switchFlow(f);
                   }}
                 >
-                  {old && (
-                    <option value="" disabled>
-                      选择工作流并新建任务…
-                    </option>
-                  )}
                   {choices.map((f) => (
                     <option key={f.id} value={f.id}>
                       {f.title}
@@ -604,7 +604,7 @@ export function Workspace({
           <div className="aside-controls">
             <div className="inline spaced">
               <b>成员与执行通道</b>
-              {!old && (
+              {canEditPool && (
                 <button className="text-action" onClick={() => show("members")}>
                   <SlidersHorizontal />
                   管理
@@ -612,7 +612,7 @@ export function Workspace({
               )}
             </div>
             <small>
-              {old ? "本轮使用的授权快照" : "主控固定首位 · 成员可拖动排序"}
+              {inUse ? "本轮使用的授权快照" : "主控固定首位 · 成员可拖动排序"}
             </small>
           </div>
           <div className="seat-stack" data-order-list>
@@ -629,7 +629,7 @@ export function Workspace({
                   style={mark(m.route)}
                 >
                   <div className="inline">
-                    {!old && !busy && (
+                    {canEditPool && !busy && (
                       <MemberGrip
                         index={i}
                         total={spec.members.length}
@@ -642,7 +642,7 @@ export function Workspace({
                       <b>{m.label}</b>
                       <small>{describeRoute(m.route)}</small>
                     </div>
-                    {!old && !busy && !main ? (
+                    {canEditPool && !busy && !main ? (
                       <button
                         className="seat-tag"
                         aria-label={"将 " + m.label + " 设为主控并置顶"}
@@ -679,11 +679,11 @@ export function Workspace({
                                 {m.group.trim()}
                               </span>
                             )}
-                          {(!old && reason(m.route)) || m.skill}
+                          {(canEditPool && reason(m.route)) || m.skill}
                         </>
                       )}
                     </small>
-                    {old || busy ? (
+                    {!canEditPool || busy ? (
                       <small className="seat-limit">{levels[effective]}</small>
                     ) : (
                       <div
@@ -716,7 +716,7 @@ export function Workspace({
               );
             })}
           </div>
-          {!old && (
+          {canEditPool && (
             <>
               <button className="dash-button" onClick={() => show("add")}>
                 <Plus />
@@ -730,13 +730,13 @@ export function Workspace({
           <div className="policy-block">
             <div className="inline spaced">
               <b>权限与测试</b>
-              {!old && (
+              {canEditPool && (
                 <button className="text-action" onClick={() => show("access")}>
                   设置
                 </button>
               )}
             </div>
-            {!old ? (
+            {canEditPool ? (
               <Level
                 value={cfg.permission}
                 label="项目权限"
@@ -766,7 +766,7 @@ export function Workspace({
           <div className="policy-block">
             <div className="inline spaced">
               <b>调度规则</b>
-              {!old && (
+              {canEditPool && (
                 <button className="text-action" onClick={() => show("routing")}>
                   配置
                 </button>

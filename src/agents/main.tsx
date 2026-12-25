@@ -838,7 +838,7 @@ function App() {
     }
     change((t) => ({ ...t, seed: undefined, job }));
   }
-  async function continueConversation(message: string) {
+  async function continueConversation(message: string, sentAt = Date.now()) {
     const current = thread.job;
     if (!current || !project) throw Error("当前会话还没有项目任务");
     const activeRun = !ended(current.view);
@@ -848,6 +848,7 @@ function App() {
         updated = await invoke<View>("flow_message", {
           id: current.view.id,
           message,
+          sent_at: sentAt,
         });
       } catch (e) {
         if (activeRun) throw e;
@@ -885,9 +886,9 @@ function App() {
         version: current.view.version + 1,
         conversation: [
           ...(current.view.conversation || []),
-          { time: Date.now(), role: "user", text: message },
+          { time: sentAt, role: "user", text: message },
           {
-            time: Date.now(),
+            time: Math.max(Date.now(), sentAt + 1),
             role: "assistant",
             text: response,
             model: lead.model,
@@ -897,8 +898,8 @@ function App() {
           ...(current.view.agentContext || {}),
           [lead.id]: [
             ...(current.view.agentContext?.[lead.id] || []),
-            { time: Date.now(), role: "user", text: message, model: lead.model },
-            { time: Date.now(), role: "assistant", text: response, model: lead.model },
+            { time: sentAt, role: "user", text: message, model: lead.model },
+            { time: Math.max(Date.now(), sentAt + 1), role: "assistant", text: response, model: lead.model },
           ].slice(-12),
         },
       };

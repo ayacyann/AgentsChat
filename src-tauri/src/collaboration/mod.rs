@@ -398,7 +398,7 @@ pub async fn flow_status(id: String) -> Res<View> {
 /// dispatch opportunity. After completion the frontend can use the returned
 /// conversation turn as the seed for the next plan.
 #[tauri::command]
-pub async fn flow_message(id: String, message: String) -> Res<View> {
+pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> Res<View> {
     let run = find(&id)?;
     let text = message.trim().to_owned();
     if text.is_empty() {
@@ -418,6 +418,7 @@ pub async fn flow_message(id: String, message: String) -> Res<View> {
         tokio::time::sleep(Duration::from_millis(250)).await;
         before = run.snapshot();
     }
+    let user_time = sent_at.unwrap_or_else(now);
     let lead = run.spec.member(run.spec.main)?.route.clone();
     let lead_member = run.spec.member(run.spec.main)?;
     let lead_key = Run::context_key(lead_member);
@@ -425,7 +426,10 @@ pub async fn flow_message(id: String, message: String) -> Res<View> {
     {
         let mut view = run.view.lock().unwrap();
         view.conversation.push(ConversationTurn {
-            time: now(),
+            // Keep the original send time instead of the time spent waiting
+            // for a planning or CLI queue. This preserves strict ordering
+            // when a second message is sent before the first one returns.
+            time: user_time,
             role: "user".into(),
             text: text.clone(),
             model: String::new(),
