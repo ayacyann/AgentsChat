@@ -1865,7 +1865,23 @@ aside.project-aside {
   overflow-wrap: anywhere;
 }
 
- .task-assignment-controls { display: grid; grid-template-columns: max-content minmax(220px, 1fr); align-items: end; gap: 10px; }
+.task-assignment-controls {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) minmax(140px, 180px);
+  align-items: end;
+  gap: 10px 12px;
+}
+.task-assignment-controls > label:not(.task-enable) {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--hint);
+}
+.task-assignment-controls select {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+}
 .task-enable { display: inline-flex !important; flex-direction: row; align-items: center; gap: 6px; padding-bottom: 9px; white-space: nowrap; }
 .task-enable input { accent-color: var(--accent); }
 .live-chat-message.left .live-chat-body {
@@ -2284,6 +2300,8 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
   .shell.project-mode { grid-template-columns: var(--nav-width, 190px) minmax(0, 1fr); }
 }
 @media (max-width: 680px) {
+  .task-assignment-controls { grid-template-columns: 1fr; }
+  .task-enable { padding-bottom: 0; }
   .continuation-box { grid-template-columns: 1fr; }
   .continuation-box > button { justify-self: stretch; }
 }
