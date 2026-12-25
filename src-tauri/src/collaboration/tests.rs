@@ -213,6 +213,32 @@ fn agent_sessions_are_isolated_and_capped() {
     );
 }
 #[test]
+fn user_follow_up_is_shared_without_merging_agent_replies() {
+    let (_d, s, _w) = setup();
+    let run = Run::new(s).unwrap();
+    run.remember_agent_turn(
+        "DeepSeek::magpie-0",
+        "DeepSeek",
+        "assistant",
+        "deepseek-v4",
+        "DeepSeek 的上一条公开答复",
+    );
+    run.remember_user_turn_for_members("请继续保留上一轮上下文", 42);
+    let view = run.snapshot();
+    assert_eq!(view.agent_context.len(), 2);
+    assert_eq!(
+        view.agent_context["DeepSeek::magpie-0"]
+            .iter()
+            .map(|turn| turn.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["DeepSeek 的上一条公开答复", "请继续保留上一轮上下文"]
+    );
+    assert_eq!(
+        view.agent_context["GLM::magpie-1"][0].text,
+        "请继续保留上一轮上下文"
+    );
+}
+#[test]
 fn conversation_and_agent_context_survive_resume() {
     let (_d, s, _w) = setup();
     let tasks = vec![task(1, 2, &[])];

@@ -156,11 +156,19 @@ impl Run {
         // context into a later task in the same room.
         format!("{}::{}", member.label, member.route.id)
     }
-    fn remember_agent_turn(&self, key: &str, agent: &str, role: &str, model: &str, text: &str) {
+    fn remember_agent_turn_at(
+        &self,
+        key: &str,
+        agent: &str,
+        role: &str,
+        model: &str,
+        text: &str,
+        time: u64,
+    ) {
         let mut view = self.view.lock().unwrap();
         let history = view.agent_context.entry(key.to_owned()).or_default();
         history.push(ConversationTurn {
-            time: now(),
+            time,
             role: role.into(),
             text: clip(text, 12000),
             model: model.to_owned(),
@@ -169,6 +177,24 @@ impl Run {
         if history.len() > 12 {
             let drop = history.len() - 12;
             history.drain(0..drop);
+        }
+    }
+    fn remember_agent_turn(&self, key: &str, agent: &str, role: &str, model: &str, text: &str) {
+        self.remember_agent_turn_at(key, agent, role, model, text, now());
+    }
+    /// A user follow-up belongs to the whole current project session. Keep one
+    /// copy in every member's private context so the next task receives the
+    /// same request while each agent's replies remain isolated by its key.
+    fn remember_user_turn_for_members(&self, text: &str, time: u64) {
+        for member in self.spec.members.clone() {
+            self.remember_agent_turn_at(
+                &Self::context_key(&member),
+                &member.label,
+                "user",
+                &member.route.model,
+                text,
+                time,
+            );
         }
     }
     fn agent_context(&self, key: &str) -> String {
@@ -437,7 +463,7 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
         });
         view.event("用户追加消息，等待主控回应");
     }
-    run.remember_agent_turn(&lead_key, &lead_member.label, "user", &lead.model, &text);
+    run.remember_user_turn_for_members(&text, user_time);
     if before.status == "plan" {
         let answer = dispatch::revise_plan(run.clone(), &text).await?;
         run.remember_agent_turn(

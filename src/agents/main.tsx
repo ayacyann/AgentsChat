@@ -72,6 +72,9 @@ import {
   workflowForRoom,
   ended,
   getSpec,
+  agentContextKey,
+  appendAgentContextForMembers,
+  mergeAgentContexts,
 } from "./projects/schema";
 import { composerKey } from "./composer";
 import { interrupt, updateView } from "./projects/recovery";
@@ -699,7 +702,10 @@ function App() {
       projectId: p.id,
       workflow: selected ?? workflow,
       seed,
-      agentContext: currentJob.view.agentContext,
+      agentContext: mergeAgentContexts([
+        ...(t.jobHistory || []).map((item) => item.view.agentContext),
+        currentJob.view.agentContext,
+      ]),
       job: undefined,
       jobHistory: [...(t.jobHistory || []), currentJob],
       rows: [...t.rows, ...rowsFromJob(currentJob)],
@@ -860,7 +866,13 @@ function App() {
     if (updated === current.view) {
       const lead = current.spec.members[current.spec.main - 1]?.route;
       if (!lead) throw Error("当前任务没有可用的主控模型");
-      const previous = current.view.agentContext?.[lead.id] || [];
+      const leadMember = current.spec.members[current.spec.main - 1];
+      const sharedContext = appendAgentContextForMembers(
+        current.view.agentContext,
+        current.spec.members,
+        { time: sentAt, role: "user", text: message, agent: "用户" },
+      );
+      const previous = sharedContext[agentContextKey(leadMember)] || [];
       const context = previous
         .slice(-8)
         .map((turn) => `${turn.model || lead.model}：${turn.text}`)
@@ -881,6 +893,17 @@ function App() {
           },
         ],
       });
+      const agentContext = appendAgentContextForMembers(
+        sharedContext,
+        [leadMember],
+        {
+          time: Math.max(Date.now(), sentAt + 1),
+          role: "assistant",
+          text: response,
+          model: lead.model,
+          agent: leadMember.label,
+        },
+      );
       updated = {
         ...current.view,
         version: current.view.version + 1,
@@ -894,14 +917,7 @@ function App() {
             model: lead.model,
           },
         ],
-        agentContext: {
-          ...(current.view.agentContext || {}),
-          [lead.id]: [
-            ...(current.view.agentContext?.[lead.id] || []),
-            { time: sentAt, role: "user", text: message, model: lead.model },
-            { time: Math.max(Date.now(), sentAt + 1), role: "assistant", text: response, model: lead.model },
-          ].slice(-12),
-        },
+        agentContext,
       };
     }
     if (!ended(updated)) {
@@ -920,17 +936,22 @@ function App() {
     // previous run stays in this thread's history, while the new plan remains
     // visible in the same conversation window instead of opening a new room.
     if (!workflow) throw Error("当前会话没有可用工作流");
+    const inheritedContext = mergeAgentContexts([
+      ...(thread.jobHistory || []).map((item) => item.view.agentContext),
+      current.view.agentContext,
+      updated.agentContext,
+    ]);
     const nextSpec = getSpec(
       project,
       workflow,
       nextGoal,
-      updated.agentContext || current.view.agentContext || {},
+      inheritedContext,
     );
     const nextView = await invoke<View>("flow_plan", { spec: nextSpec });
     const mergedView: View = {
       ...nextView,
       conversation: updated.conversation || [],
-      agentContext: updated.agentContext || nextView.agentContext,
+      agentContext: inheritedContext,
     };
     change((t) => ({
       ...t,

@@ -1,0 +1,1013 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="CrewVela · 协帆（AgentsChat 0.5.6）：本地可控的多 Agent 协作工作台，集成 21 种本机 CLI 与 API 直连、起草-审查-定稿三阶段闭环、长任务心跳守护与 SSH 远端项目协同。"
+    />
+    <title>CrewVela · 协帆 — 本地 Agent 工作台 | AgentsChat 0.5.6</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect x='8' y='8' width='496' height='496' rx='140' fill='%23272342'/%3E%3Cpath d='M237 185H362Q450 185 450 285Q450 338 405 365L418 423L349 391H237Z' fill='%2378dfca'/%3E%3Cpath d='M65 205Q65 94 176 94H222Q343 94 343 205Q343 326 220 326H175L90 373L109 302Q65 275 65 205' fill='%23cbc1ff'/%3E%3Cg transform='rotate(18 206 210)' fill='%232e2950'%3E%3Crect x='144' y='166' width='31' height='82' rx='15'/%3E%3Crect x='237' y='166' width='31' height='82' rx='15'/%3E%3C/g%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">跳至主要内容</a>
+
+    <header class="site-header" id="site-nav">
+      <div class="container nav-inner">
+        <a class="brand-link" href="#hero" aria-label="CrewVela · 协帆，返回页面顶部">
+          <svg
+            class="brand-mark"
+            width="32"
+            height="32"
+            viewBox="0 0 512 512"
+            role="img"
+            aria-label="CrewVela 品牌标志"
+          >
+            <title>CrewVela 品牌标志</title>
+            <rect x="8" y="8" width="496" height="496" rx="140" fill="#272342" />
+            <path
+              d="M237 185H362Q450 185 450 285Q450 338 405 365L418 423L349 391H237Z"
+              fill="#78dfca"
+            />
+            <path
+              d="M65 205Q65 94 176 94H222Q343 94 343 205Q343 326 220 326H175L90 373L109 302Q65 275 65 205"
+              fill="#cbc1ff"
+            />
+            <g transform="rotate(18 206 210)" fill="#2e2950">
+              <rect x="144" y="166" width="31" height="82" rx="15" />
+              <rect x="237" y="166" width="31" height="82" rx="15" />
+            </g>
+          </svg>
+          <span class="brand-text">
+            <strong class="brand-name">CrewVela · 协帆</strong>
+            <span class="brand-sub">AgentsChat · 本地 Agent 工作台</span>
+          </span>
+          <span class="version-pill">0.5.6 预览</span>
+        </a>
+
+        <nav class="site-nav-links" aria-label="主导航">
+          <a class="nav-link is-active" href="#hero" data-nav-link data-section-target="hero">概览</a>
+          <a class="nav-link" href="#features" data-nav-link data-section-target="features">核心功能</a>
+          <a class="nav-link" href="#roundtable" data-nav-link data-section-target="roundtable">圆桌演示</a>
+          <a class="nav-link" href="#models" data-nav-link data-section-target="models">角色与模型</a>
+          <a class="nav-link" href="#architecture" data-nav-link data-section-target="architecture">架构优势</a>
+          <a class="nav-link" href="#quickstart" data-nav-link data-section-target="quickstart">快速开始</a>
+          <a class="nav-link" href="#faq" data-nav-link data-section-target="faq">常见问题</a>
+        </nav>
+
+        <div class="nav-actions">
+          <button
+            type="button"
+            class="icon-btn"
+            data-action="toggle-theme"
+            aria-label="切换浅色与深色主题"
+            aria-pressed="false"
+            title="切换深浅主题"
+          >
+            <svg class="icon-svg icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <svg class="icon-svg icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+            <span class="btn-label-sm" data-theme-label>深色</span>
+          </button>
+
+          <button
+            type="button"
+            class="icon-btn"
+            data-action="toggle-motion"
+            aria-label="切换动效减弱与暂停状态"
+            aria-pressed="false"
+            title="减弱或暂停动态效果"
+          >
+            <svg class="icon-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <rect x="6" y="5" width="4" height="14" rx="1" />
+              <rect x="14" y="5" width="4" height="14" rx="1" />
+            </svg>
+            <span class="btn-label-sm" data-motion-label>动效开</span>
+          </button>
+
+          <button
+            type="button"
+            class="icon-btn mobile-toggle-btn"
+            id="mobile-nav-toggle"
+            data-action="toggle-mobile-nav"
+            aria-controls="mobile-nav-drawer"
+            aria-expanded="false"
+            aria-label="打开导航菜单"
+          >
+            <svg class="icon-svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false">
+              <path d="M4 7h16M4 12h16M4 17h16" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <aside
+      class="mobile-nav-drawer"
+      id="mobile-nav-drawer"
+      aria-label="移动端导航抽屉"
+      aria-hidden="true"
+    >
+      <div class="mobile-drawer-backdrop" data-action="close-mobile-nav"></div>
+      <div class="mobile-drawer-panel" role="dialog" aria-modal="true" aria-label="站点导航">
+        <div class="mobile-drawer-header">
+          <span class="mobile-drawer-title">CrewVela · 协帆 0.5.6</span>
+          <button
+            type="button"
+            class="icon-btn"
+            data-action="close-mobile-nav"
+            aria-label="关闭导航菜单"
+          >
+            <svg class="icon-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+        <nav class="mobile-drawer-links" aria-label="移动端区块导航">
+          <a class="mobile-nav-link is-active" href="#hero" data-nav-link data-section-target="hero" data-action="close-mobile-nav">概览与 3D 协作舞台</a>
+          <a class="mobile-nav-link" href="#features" data-nav-link data-section-target="features" data-action="close-mobile-nav">核心功能矩阵</a>
+          <a class="mobile-nav-link" href="#roundtable" data-nav-link data-section-target="roundtable" data-action="close-mobile-nav">多 Agent 圆桌演示</a>
+          <a class="mobile-nav-link" href="#models" data-nav-link data-section-target="models" data-action="close-mobile-nav">角色分工与模型家族</a>
+          <a class="mobile-nav-link" href="#architecture" data-nav-link data-section-target="architecture" data-action="close-mobile-nav">架构优势与状态机</a>
+          <a class="mobile-nav-link" href="#quickstart" data-nav-link data-section-target="quickstart" data-action="close-mobile-nav">快速开始与命令</a>
+          <a class="mobile-nav-link" href="#faq" data-nav-link data-section-target="faq" data-action="close-mobile-nav">常见问题 FAQ</a>
+        </nav>
+        <div class="mobile-drawer-tools">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-theme" aria-pressed="false">
+            切换深浅主题
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-motion" aria-pressed="false">
+            切换动效开关
+          </button>
+        </div>
+        <p class="static-notice-pill">
+          本地静态演示 · 未连接后端服务，展示数据源自仓库真实能力
+        </p>
+      </div>
+    </aside>
+
+    <main id="main-content">
+      <!-- 1. 首屏 Hero 与 3D 物理协作舞台 -->
+      <section class="section hero-section" id="hero" aria-labelledby="hero-title">
+        <div class="hero-ambient" aria-hidden="true"></div>
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <div class="hero-badges">
+              <span class="eyebrow-badge">Windows 开发预览版 0.5.6 · React + Markdown + Tauri</span>
+              <span class="static-notice-pill" data-static-badge>
+                <span class="status-dot" aria-hidden="true"></span>
+                本地静态演示 · 未连接后端服务，展示数据源自仓库真实能力
+              </span>
+            </div>
+
+            <h1 class="hero-title" id="hero-title">
+              本地可控的<span class="text-accent">多 Agent 协作</span>工作台
+            </h1>
+
+            <p class="hero-lead">
+              CrewVela · 协帆（AgentsChat 工程）面向个人开发者与研发团队，在一个本机桌面工作台内统一调度 21 种本机 CLI 与 API 直连。主控拆解目标、作者起草方案、1–5 名独立审查员隔离把关，先核对差异与测试结果，再由你确认写入磁盘。
+            </p>
+
+            <div class="hero-cta-row">
+              <a class="btn btn-primary" href="#quickstart">
+                <span>快速开始 · 复制本地命令</span>
+                <svg class="icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M5 12h14M13 5l7 7-7 7" />
+                </svg>
+              </a>
+              <a class="btn btn-secondary" href="#roundtable">
+                <span>体验圆桌协作分步演示</span>
+              </a>
+            </div>
+
+            <dl class="hero-metrics" aria-label="核心真实能力指标">
+              <div class="metric-item">
+                <dt>21 种引擎</dt>
+                <dd>本机 CLI 与 API 直连，15 种支持 Magpie 或自定义供应商</dd>
+              </div>
+              <div class="metric-item">
+                <dt>3 阶段闭环</dt>
+                <dd>起草 → 1–5 名隔离审查 → 差异核对后人工确认写入</dd>
+              </div>
+              <div class="metric-item">
+                <dt>10s / 180s</dt>
+                <dd>每 10 秒心跳检测、180 秒主动汇报基准、360 秒无输出提醒</dd>
+              </div>
+              <div class="metric-item">
+                <dt>零私钥外传</dt>
+                <dd>SSH 远端仅存配置路径，支持 BatchMode 与 Windows OpenSSH</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="hero-stage-shell">
+            <div class="stage-topbar">
+              <div class="stage-title-group">
+                <span class="stage-dot" aria-hidden="true"></span>
+                <span class="stage-label">多 Agent 物理协作舞台</span>
+              </div>
+              <span class="stage-tag">交互演示 · 拖拽/点击触发脉冲</span>
+            </div>
+
+            <div
+              class="hero-physics-stage"
+              id="hero-physics-stage"
+              data-physics-stage
+              data-scene="roundtable"
+              data-mode="orbit"
+              role="region"
+              aria-label="CrewVela 多 Agent 物理协作演示舞台"
+            >
+              <div class="physics-canvas-host" data-physics-canvas-host></div>
+              <div class="physics-fallback" data-physics-fallback>
+                <svg
+                  class="fallback-topology-svg"
+                  viewBox="0 0 560 380"
+                  role="img"
+                  aria-label="主控协调者、执行作者与多审查员协作拓扑示意"
+                >
+                  <title>CrewVela 多 Agent 协作物理拓扑图</title>
+                  <defs>
+                    <radialGradient id="fallbackCoreGlow" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stop-color="#d97757" stop-opacity="0.38" />
+                      <stop offset="100%" stop-color="#d97757" stop-opacity="0" />
+                    </radialGradient>
+                  </defs>
+                  <circle cx="280" cy="190" r="150" fill="url(#fallbackCoreGlow)" />
+                  <circle cx="280" cy="190" r="118" fill="none" stroke="currentColor" stroke-opacity="0.16" stroke-dasharray="4 6" />
+                  <circle cx="280" cy="190" r="66" fill="none" stroke="currentColor" stroke-opacity="0.22" />
+                  <g stroke="#d97757" stroke-opacity="0.55" stroke-width="1.6">
+                    <line x1="280" y1="190" x2="135" y2="108" />
+                    <line x1="280" y1="190" x2="428" y2="106" />
+                    <line x1="280" y1="190" x2="442" y2="262" />
+                    <line x1="280" y1="190" x2="148" y2="282" />
+                    <line x1="280" y1="190" x2="280" y2="58" />
+                  </g>
+                  <g>
+                    <circle cx="280" cy="190" r="26" fill="#d97757" />
+                    <text x="280" y="195" text-anchor="middle" fill="#1f1209" font-size="12" font-weight="700">主控</text>
+                  </g>
+                  <g>
+                    <circle cx="135" cy="108" r="20" fill="#272342" stroke="#cbc1ff" stroke-width="2" />
+                    <text x="135" y="112" text-anchor="middle" fill="#f3f3f3" font-size="11">作者</text>
+                  </g>
+                  <g>
+                    <circle cx="428" cy="106" r="18" fill="#272342" stroke="#78dfca" stroke-width="2" />
+                    <text x="428" y="110" text-anchor="middle" fill="#f3f3f3" font-size="10">审查 A</text>
+                  </g>
+                  <g>
+                    <circle cx="442" cy="262" r="18" fill="#272342" stroke="#78dfca" stroke-width="2" />
+                    <text x="442" y="266" text-anchor="middle" fill="#f3f3f3" font-size="10">审查 B</text>
+                  </g>
+                  <g>
+                    <circle cx="148" cy="282" r="18" fill="#272342" stroke="#d9a13b" stroke-width="2" />
+                    <text x="148" y="286" text-anchor="middle" fill="#f3f3f3" font-size="10">心跳</text>
+                  </g>
+                  <g>
+                    <circle cx="280" cy="58" r="17" fill="#272342" stroke="#5fbf77" stroke-width="2" />
+                    <text x="280" y="62" text-anchor="middle" fill="#f3f3f3" font-size="10">SSH</text>
+                  </g>
+                </svg>
+              </div>
+            </div>
+
+            <div class="physics-hud" id="physics-hud" role="group" aria-label="3D 协作舞台控制条">
+              <div class="hud-group" role="group" aria-label="切换协作场景">
+                <span class="hud-group-label">场景</span>
+                <button type="button" class="hud-btn is-active" data-physics-scene="roundtable" aria-pressed="true">圆桌分派</button>
+                <button type="button" class="hud-btn" data-physics-scene="review" aria-pressed="false">独立审查</button>
+                <button type="button" class="hud-btn" data-physics-scene="heartbeat" aria-pressed="false">长任务心跳</button>
+              </div>
+              <div class="hud-group" role="group" aria-label="切换交互模式">
+                <span class="hud-group-label">模式</span>
+                <button type="button" class="hud-btn is-active" data-physics-mode="orbit" aria-pressed="true">轨道视角</button>
+                <button type="button" class="hud-btn" data-physics-mode="magnetic" aria-pressed="false">磁吸交互</button>
+                <button type="button" class="hud-btn" data-physics-mode="calm" aria-pressed="false">静谧巡航</button>
+              </div>
+              <div class="hud-group hud-actions" role="group" aria-label="舞台动作">
+                <button type="button" class="hud-btn hud-btn-accent" data-physics-action="pulse">发射脉冲</button>
+                <button type="button" class="hud-btn" data-physics-action="toggle-pause" aria-pressed="false">暂停</button>
+              </div>
+            </div>
+
+            <div
+              class="physics-mode-status"
+              id="physics-mode-status"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              当前场景：圆桌分派 · 模式：轨道视角 · 本地静态演示 · 未连接后端服务，展示数据源自仓库真实能力
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. 核心功能矩阵 -->
+      <section class="section" id="features" aria-labelledby="features-title">
+        <div class="container">
+          <div class="section-header">
+            <span class="section-kicker">核心工程能力</span>
+            <h2 class="section-title" id="features-title">专为真实本地工程打造的多 Agent 功能矩阵</h2>
+            <p class="section-desc">
+              不虚构云端托管或黑盒自动上线，每一项能力均来自 CrewVela / AgentsChat 0.5.6 仓库的真实实现。
+            </p>
+          </div>
+
+          <div class="filter-bar" role="group" aria-label="按类别筛选核心功能" data-feature-filters>
+            <button type="button" class="filter-chip is-active" data-feature-filter="all" aria-pressed="true">全部能力 (6)</button>
+            <button type="button" class="filter-chip" data-feature-filter="orchestration" aria-pressed="false">协作编排</button>
+            <button type="button" class="filter-chip" data-feature-filter="engines" aria-pressed="false">引擎接入</button>
+            <button type="button" class="filter-chip" data-feature-filter="safety" aria-pressed="false">工程安全</button>
+          </div>
+
+          <div class="feature-grid" id="feature-grid">
+            <article class="feature-card" data-feature-card data-category="engines">
+              <div class="feature-card-top">
+                <span class="feature-tag">引擎接入</span>
+                <span class="feature-stat">21 种引擎 / 15 种自定义路由</span>
+              </div>
+              <h3>多 CLI 与 API 统一调度</h3>
+              <p>
+                在统一桌面界面中调度 21 种本机 CLI 与 API 直连能力，其中 15 种支持由应用直接指定 Magpie 或自定义供应商端点，无需反复切换终端窗口。
+              </p>
+              <ul class="feature-points">
+                <li>支持在获准模型池内为主控、作者与审查员分配不同模型</li>
+                <li>配置保存在本机，跨会话与项目复用</li>
+              </ul>
+            </article>
+
+            <article class="feature-card" data-feature-card data-category="orchestration">
+              <div class="feature-card-top">
+                <span class="feature-tag">协作编排</span>
+                <span class="feature-stat">3 阶段 · 1–5 名独立审查员</span>
+              </div>
+              <h3>起草-审查-定稿三阶段闭环</h3>
+              <p>
+                主控按目标拆解任务并指派执行作者起草初稿，随后由 1 至 5 名相互隔离的独立审查员并行把关，避免单一模型自说自话与盲点遗漏。
+              </p>
+              <ul class="feature-points">
+                <li>覆盖事实计算、边界条件、可行性成本、清晰度与未验证项 5 条视角</li>
+                <li>支持核对分工后再推进执行与最终定稿</li>
+              </ul>
+            </article>
+
+            <article class="feature-card" data-feature-card data-category="safety">
+              <div class="feature-card-top">
+                <span class="feature-tag">工程安全</span>
+                <span class="feature-stat">实时预览不写盘</span>
+              </div>
+              <h3>实时协作对话与差异确认写入</h3>
+              <p>
+                项目顶部「实时协作对话」自动将用户与主控置于右侧、成员公开回报与任务状态置于左侧。成员流式输出仅做预览，绝不擅自改动项目文件。
+              </p>
+              <ul class="feature-points">
+                <li>先核对文件差异、测试结果与多方审查意见</li>
+                <li>验收以完整答复校验为准，最后由你手动确认写入</li>
+              </ul>
+            </article>
+
+            <article class="feature-card" data-feature-card data-category="orchestration">
+              <div class="feature-card-top">
+                <span class="feature-tag">协作编排</span>
+                <span class="feature-stat">10s 心跳 · 180s 汇报 · 360s 提醒</span>
+              </div>
+              <h3>长任务心跳守护与主动汇报</h3>
+              <p>
+                默认每 10 秒检查本机进程与请求状态，连续 360 秒无新输出才温和提醒，另有默认 180 秒的成员主动汇报基准（填 0 可关闭），不按耗时强杀任务。
+              </p>
+              <ul class="feature-points">
+                <li>协调器随任务规模自动缩放复核间隔，不因提醒重复发请求</li>
+                <li>主动汇报仅含任务状态、耗时与公开摘要，绝不读取隐藏思考</li>
+              </ul>
+            </article>
+
+            <article class="feature-card" data-feature-card data-category="engines">
+              <div class="feature-card-top">
+                <span class="feature-tag">引擎接入</span>
+                <span class="feature-stat">BatchMode · 8s 超时 · 30s 保活</span>
+              </div>
+              <h3>SSH 远端项目安全协同</h3>
+              <p>
+                「打开项目」内置 SSH 远端入口，默认读取本机 ~/.ssh/config 命名 Host，亦支持项目专用配置与菜单内直接编辑，完整兼容 Windows OpenSSH 主机。
+              </p>
+              <ul class="feature-points">
+                <li>仅保存配置文件路径，绝不将私钥内容发送给任何模型</li>
+                <li>无窗口子进程启动，优先以 Python 或 PowerShell 结构化浏览目录</li>
+              </ul>
+            </article>
+
+            <article class="feature-card" data-feature-card data-category="safety">
+              <div class="feature-card-top">
+                <span class="feature-tag">工程安全</span>
+                <span class="feature-stat">12 态任务机 · 权限可控</span>
+              </div>
+              <h3>圆桌会话、项目记忆与依赖看板</h3>
+              <p>
+                通过圆桌会话组织 @提及 协同、项目记忆沉淀与权限边界控制，并以完备的任务依赖状态机追踪每项子任务的排队、审批、阻塞与完成进展。
+              </p>
+              <ul class="feature-points">
+                <li>精细区分 waiting_approval、waiting_answer、blocked 等挂起状态</li>
+                <li>支持项目恢复与会话视图本地持久化</li>
+              </ul>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 多 Agent 圆桌协作分步演示区 -->
+      <section class="section section-alt" id="roundtable" aria-labelledby="roundtable-title">
+        <div class="container">
+          <div class="section-header">
+            <span class="section-kicker">交互式流程还原</span>
+            <h2 class="section-title" id="roundtable-title">多 Agent 圆桌协作分步演示</h2>
+            <p class="section-desc">
+              还原项目真实「实时协作对话」双栏布局：左侧查看成员公开回报与任务状态，右侧查看用户指令与主控调度，切换步骤时同步联动首屏物理舞台。
+            </p>
+          </div>
+
+          <div class="roundtable-demo" id="roundtable-demo" data-current-step="0">
+            <div class="roundtable-banner">
+              <span class="static-notice-pill">
+                <span class="status-dot" aria-hidden="true"></span>
+                本地静态演示 · 未连接后端服务，展示数据源自仓库真实能力
+              </span>
+              <div class="heartbeat-pill" aria-label="长任务心跳监控参数">
+                <span>心跳 10 秒</span>
+                <span aria-hidden="true">·</span>
+                <span>汇报基准 180 秒</span>
+                <span aria-hidden="true">·</span>
+                <span>实时预览不写盘</span>
+              </div>
+            </div>
+
+            <div class="roundtable-body">
+              <div class="roundtable-sidebar">
+                <div class="step-list" role="tablist" aria-label="圆桌协作四个阶段" data-roundtable-steps>
+                  <button
+                    type="button"
+                    class="step-card is-active"
+                    role="tab"
+                    aria-selected="true"
+                    data-roundtable-step="0"
+                  >
+                    <span class="step-index">00</span>
+                    <span class="step-meta">
+                      <strong>主控拆解与模型池选人</strong>
+                      <span>按项目目标拆分工作，在获准模型池指定作者与审查员</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="step-card"
+                    role="tab"
+                    aria-selected="false"
+                    data-roundtable-step="1"
+                  >
+                    <span class="step-index">01</span>
+                    <span class="step-meta">
+                      <strong>作者起草初稿（预览不写盘）</strong>
+                      <span>实时输出正文与公开摘要，每 10 秒心跳检测执行状态</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="step-card"
+                    role="tab"
+                    aria-selected="false"
+                    data-roundtable-step="2"
+                  >
+                    <span class="step-index">02</span>
+                    <span class="step-meta">
+                      <strong>多审查员隔离并审 5 大维度</strong>
+                      <span>1–5 名独立成员并行检查事实、边界、风险、清晰度与未验证项</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="step-card"
+                    role="tab"
+                    aria-selected="false"
+                    data-roundtable-step="3"
+                  >
+                    <span class="step-index">03</span>
+                    <span class="step-meta">
+                      <strong>差异核对校验与人工确认写入</strong>
+                      <span>比对文件差异与测试结果，由用户最终确认后写入项目</span>
+                    </span>
+                  </button>
+                </div>
+
+                <div class="roundtable-controls" aria-label="演示步进控制">
+                  <button type="button" class="btn btn-secondary btn-sm" data-roundtable-action="prev">上一步</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-roundtable-action="next">下一步</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-roundtable-action="autoplay" aria-pressed="false">自动轮播</button>
+                </div>
+              </div>
+
+              <div class="roundtable-viewport" data-roundtable-stage>
+                <div class="viewport-head">
+                  <div class="viewport-title-wrap">
+                    <span class="viewport-lane-hint">左侧：成员公开回报与任务状态</span>
+                    <span class="viewport-lane-hint viewport-lane-right">右侧：用户与主控调度</span>
+                  </div>
+                  <span class="task-state-chip state-in-progress" data-roundtable-state>in_progress · 步骤 1 / 4</span>
+                </div>
+
+                <div class="roundtable-messages" data-roundtable-messages aria-live="polite">
+                  <article class="chat-msg chat-msg-right">
+                    <header class="chat-msg-head">
+                      <span class="chat-role-badge role-user">用户</span>
+                      <span class="chat-time">步骤 0 · 任务启动</span>
+                    </header>
+                    <p>请为 SSH 远端项目补充连接超时保活与 Windows OpenSSH 兼容校验，先出分工方案再改代码。</p>
+                  </article>
+
+                  <article class="chat-msg chat-msg-right">
+                    <header class="chat-msg-head">
+                      <span class="chat-role-badge role-orchestrator">主控协调者</span>
+                      <span class="chat-time">模型池选人完成</span>
+                    </header>
+                    <p>已从获准模型池分配 1 名执行作者与 2 名独立隔离审查员：作者负责草拟配置与连接测试改动，审查员分别校验安全边界与 Windows 兼容路径。已标记实时预览不写盘。</p>
+                  </article>
+
+                  <article class="chat-msg chat-msg-left">
+                    <header class="chat-msg-head">
+                      <span class="chat-role-badge role-member">成员公开回报 · 执行作者</span>
+                      <span class="chat-time">任务状态：queued → running</span>
+                    </header>
+                    <p>已接收目标与只读上下文，正在读取本机 ~/.ssh/config 解析逻辑与 BatchMode 校验测试，预计将在下一汇报周期返回差异草案（仅公开状态，不暴露隐藏思考）。</p>
+                  </article>
+                </div>
+
+                <div class="roundtable-meta" data-roundtable-meta>
+                  <div class="meta-block">
+                    <span class="meta-label">当前校验重点</span>
+                    <span class="meta-value">确认分工范围、模型池权限、只读基线与不写盘约束</span>
+                  </div>
+                  <div class="meta-block">
+                    <span class="meta-label">任务状态流转</span>
+                    <span class="meta-value">open → queued → in_progress</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 角色分工与模型家族展示 -->
+      <section class="section" id="models" aria-labelledby="models-title">
+        <div class="container">
+          <div class="section-header">
+            <span class="section-kicker">多角色协同与开放模型池</span>
+            <h2 class="section-title" id="models-title">清晰的角色分工与 11 个主流模型家族</h2>
+            <p class="section-desc">
+              每个角色各司其职，按任务特点在获准模型池中自由组合本机 CLI 与 API 直连，全面覆盖 21 种引擎接入与 15 种自定义供应商路由。
+            </p>
+          </div>
+
+          <div class="role-grid" data-role-grid>
+            <article class="role-card">
+              <span class="role-badge">Orchestrator</span>
+              <h3>主控协调者</h3>
+              <p>负责拆分项目目标、从获准模型池中挑选执行者、维护任务依赖状态，并根据任务规模动态缩短或延长 180 秒主动汇报复核间隔。</p>
+            </article>
+
+            <article class="role-card">
+              <span class="role-badge">Author</span>
+              <h3>执行作者</h3>
+              <p>依据项目只读与写入授权起草方案、代码与测试；执行期间流式返回公开摘要与正文，实时预览绝不直接覆盖本地项目文件。</p>
+            </article>
+
+            <article class="role-card">
+              <span class="role-badge">1–5 Reviewers</span>
+              <h3>独立隔离审查员</h3>
+              <p>支持 1 至 5 名审查员在彼此隔离上下文中并行核查，围绕以下 5 条仓库真实审查视角逐项把关：</p>
+              <ol class="review-perspectives">
+                <li>复核事实计算与需求覆盖</li>
+                <li>排查边界条件与错误路径</li>
+                <li>审视可行性、成本与风险</li>
+                <li>核查使用者清晰度与可操作性</li>
+                <li>列出验收未验证结论</li>
+              </ol>
+            </article>
+          </div>
+
+          <div class="models-subhead">
+            <h3>已收录的 11 个模型家族</h3>
+            <span class="models-summary-pill">共 21 种本机 CLI / API 直连 · 15 种支持 Magpie 或自定义供应商</span>
+          </div>
+
+          <div class="model-grid" data-model-grid>
+            <article class="model-card"><h4>DeepSeek</h4><p>本机 CLI / API 直连与自定义供应商路由</p></article>
+            <article class="model-card"><h4>GPT</h4><p>Codex CLI 与 OpenAI 协议直连支持</p></article>
+            <article class="model-card"><h4>Claude</h4><p>Claude Code CLI 与原生 API 协作适配</p></article>
+            <article class="model-card"><h4>Gemini</h4><p>Gemini CLI 与多模态长上下文直连</p></article>
+            <article class="model-card"><h4>千问</h4><p>Qwen CLI 与兼容接口直连调度</p></article>
+            <article class="model-card"><h4>GLM</h4><p>智谱 API 直连与自定义端点配置</p></article>
+            <article class="model-card"><h4>Kimi</h4><p>Kimi CLI / API 长文档检索与起草</p></article>
+            <article class="model-card"><h4>MiniMax</h4><p>MiniMax 协议直连与自定义供应商支持</p></article>
+            <article class="model-card"><h4>Grok</h4><p>xAI 协议直连与审查员多视角编排</p></article>
+            <article class="model-card"><h4>豆包</h4><p>火山引擎 API 直连与中文工程协作</p></article>
+            <article class="model-card"><h4>文心</h4><p>文心接口直连与本地模型池协同</p></article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. 架构优势与任务状态机 -->
+      <section class="section section-alt" id="architecture" aria-labelledby="architecture-title">
+        <div class="container">
+          <div class="section-header">
+            <span class="section-kicker">可验证的本地工程底座</span>
+            <h2 class="section-title" id="architecture-title">为什么选择本地可控架构而非黑盒托管</h2>
+            <p class="section-desc">
+              基于 React、Markdown 与 Tauri 构建，所有会话配置、长任务心跳参数与 SSH 路径均留存在本机，流程透明且可自动化回归验证。
+            </p>
+          </div>
+
+          <div class="arch-grid">
+            <article class="arch-card">
+              <h3>本机原生桌面与双主题体验</h3>
+              <p>基于 Tauri 桌面壳与 React 界面，默认内置 Claude 杏子橙浅色与纯中性灰深色双主题，一键切换并保持高对比度阅读体验。</p>
+            </article>
+            <article class="arch-card">
+              <h3>不强杀、不重发、不偷读思考</h3>
+              <p>长任务绝不按耗时强杀 CLI 或直连请求，提醒不会触发重复发送；成员主动汇报只采集任务状态、耗时与公开摘要，严格隔离隐藏思考。</p>
+            </article>
+            <article class="arch-card">
+              <h3>SSH 零私钥暴露远端工作流</h3>
+              <p>采用 BatchMode、8 秒连接超时与 30 秒保活，无窗口子进程运行，仅保存 ~/.ssh/config 或专用配置路径，私钥始终留在你的主机。</p>
+            </article>
+            <article class="arch-card">
+              <h3>端到端自动化测试覆盖</h3>
+              <p>仓库配套引擎路由、长任务监控、项目 UI、供应商控制、模型选择与项目恢复等多组自动化测试脚本，确保协作链路稳定可复核。</p>
+            </article>
+          </div>
+
+          <div class="state-machine-panel" aria-label="任务依赖状态机全部状态">
+            <div class="state-machine-head">
+              <h3>真实任务依赖状态机</h3>
+              <span>源自 src/botGroupTasks.ts · 明确呈现每一步排队、审批与阻断</span>
+            </div>
+            <div class="state-chip-list">
+              <span class="state-chip">open</span>
+              <span class="state-chip">queued</span>
+              <span class="state-chip state-chip-accent">in_progress</span>
+              <span class="state-chip state-chip-accent">running</span>
+              <span class="state-chip state-chip-warn">waiting_approval</span>
+              <span class="state-chip state-chip-warn">waiting_answer</span>
+              <span class="state-chip state-chip-warn">waiting_action</span>
+              <span class="state-chip state-chip-danger">blocked</span>
+              <span class="state-chip state-chip-success">completed</span>
+              <span class="state-chip state-chip-danger">failed</span>
+              <span class="state-chip">cancelled</span>
+              <span class="state-chip">interrupted</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. 快速开始与一键复制真实命令 -->
+      <section class="section" id="quickstart" aria-labelledby="quickstart-title">
+        <div class="container">
+          <div class="section-header">
+            <span class="section-kicker">快速开始</span>
+            <h2 class="section-title" id="quickstart-title">四步在本地启动 CrewVela · 协帆</h2>
+            <p class="section-desc">
+              以下命令全部取自项目 package.json 与 README.md，可一键复制并在仓库根目录执行。宣传页本身亦可直接通过浏览器离线打开 html/index.html。
+            </p>
+          </div>
+
+          <div class="quickstart-grid" id="quickstart-commands">
+            <article class="command-card" data-command-card>
+              <div class="command-card-head">
+                <span class="command-step">步骤 1</span>
+                <h3>安装项目依赖</h3>
+              </div>
+              <p class="command-desc">在克隆后的 AgentsChat 仓库根目录安装前端与本地服务依赖。</p>
+              <div class="command-box">
+                <code>npm install</code>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-action="copy-command"
+                  data-copy-text="npm install"
+                  aria-label="复制安装依赖命令 npm install"
+                >
+                  复制
+                </button>
+              </div>
+            </article>
+
+            <article class="command-card" data-command-card>
+              <div class="command-card-head">
+                <span class="command-step">步骤 2</span>
+                <h3>启动前端开发视图</h3>
+              </div>
+              <p class="command-desc">通过 Vite 启动开发服务器，预览多 Agent 工作台界面与双主题切换。</p>
+              <div class="command-box">
+                <code>npm run dev</code>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-action="copy-command"
+                  data-copy-text="npm run dev"
+                  aria-label="复制前端开发命令 npm run dev"
+                >
+                  复制
+                </button>
+              </div>
+            </article>
+
+            <article class="command-card" data-command-card>
+              <div class="command-card-head">
+                <span class="command-step">步骤 3</span>
+                <h3>启动本地协作服务端</h3>
+              </div>
+              <p class="command-desc">运行本机 AgentsChat 服务进程，接管多引擎路由、长任务心跳与项目协作。</p>
+              <div class="command-box">
+                <code>npm run start</code>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-action="copy-command"
+                  data-copy-text="npm run start"
+                  aria-label="复制本地启动命令 npm run start"
+                >
+                  复制
+                </button>
+              </div>
+            </article>
+
+            <article class="command-card" data-command-card>
+              <div class="command-card-head">
+                <span class="command-step">步骤 4</span>
+                <h3>运行核心验证套件</h3>
+              </div>
+              <p class="command-desc">按需执行引擎路由、长任务心跳监控与项目 UI 自动化回归测试。</p>
+              <div class="command-box">
+                <code>npm run test:agents</code>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-action="copy-command"
+                  data-copy-text="npm run test:agents"
+                  aria-label="复制引擎测试命令 npm run test:agents"
+                >
+                  复制
+                </button>
+              </div>
+              <div class="command-box command-box-secondary">
+                <code>npm run test:monitor</code>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-action="copy-command"
+                  data-copy-text="npm run test:monitor"
+                  aria-label="复制心跳监控测试命令 npm run test:monitor"
+                >
+                  复制
+                </button>
+              </div>
+              <div class="command-box command-box-secondary">
+                <code>npm run test:project-ui</code>
+                <button
+                  type="button"
+                  class="copy-btn"
+                  data-action="copy-command"
+                  data-copy-text="npm run test:project-ui"
+                  aria-label="复制项目界面测试命令 npm run test:project-ui"
+                >
+                  复制
+                </button>
+              </div>
+            </article>
+          </div>
+          <div class="sr-only" data-copy-status role="status" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- 7. 常见问题 FAQ -->
+      <section class="section section-alt" id="faq" aria-labelledby="faq-title">
+        <div class="container">
+          <div class="section-header">
+            <span class="section-kicker">常见问题</span>
+            <h2 class="section-title" id="faq-title">关于本地运行、安全边界与演示范围的说明</h2>
+          </div>
+
+          <div class="faq-list" id="faq-list">
+            <article class="faq-item is-open" data-faq-item>
+              <h3 class="faq-heading">
+                <button
+                  type="button"
+                  class="faq-trigger"
+                  id="faq-trigger-1"
+                  data-faq-trigger
+                  aria-expanded="true"
+                  aria-controls="faq-panel-1"
+                >
+                  <span>这个宣传页是否连接了真实后端服务或在线大模型？</span>
+                  <svg class="faq-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </h3>
+              <div class="faq-panel" id="faq-panel-1" role="region" aria-labelledby="faq-trigger-1">
+                <p>
+                  没有。本页面是纯前端本地静态演示，不连接后端服务也不调用云端模型接口，可直接通过浏览器离线打开 html/index.html。页面中的所有功能描述、参数指标与命令均来自 AgentsChat 0.5.6 仓库的真实代码与文档。
+                </p>
+              </div>
+            </article>
+
+            <article class="faq-item" data-faq-item>
+              <h3 class="faq-heading">
+                <button
+                  type="button"
+                  class="faq-trigger"
+                  id="faq-trigger-2"
+                  data-faq-trigger
+                  aria-expanded="false"
+                  aria-controls="faq-panel-2"
+                >
+                  <span>长任务执行很久时会被自动强杀吗？主动汇报会读取隐藏思考吗？</span>
+                  <svg class="faq-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </h3>
+              <div class="faq-panel" id="faq-panel-2" role="region" aria-labelledby="faq-trigger-2" hidden>
+                <p>
+                  不会。AgentsChat 不再按对话耗时终止 CLI 或直连生成，也不会因提醒重复发送请求，但你随时可以手动停止。系统每 10 秒检查一次心跳、连续 360 秒无新输出才提醒，并设默认 180 秒成员主动汇报基准（填 0 可关闭）；主动汇报仅包含任务状态、耗时与公开状态，绝不读取模型的隐藏思考。
+                </p>
+              </div>
+            </article>
+
+            <article class="faq-item" data-faq-item>
+              <h3 class="faq-heading">
+                <button
+                  type="button"
+                  class="faq-trigger"
+                  id="faq-trigger-3"
+                  data-faq-trigger
+                  aria-expanded="false"
+                  aria-controls="faq-panel-3"
+                >
+                  <span>多 Agent 修改项目文件时，如何防止误改或破坏工作区？</span>
+                  <svg class="faq-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </h3>
+              <div class="faq-panel" id="faq-panel-3" role="region" aria-labelledby="faq-trigger-3" hidden>
+                <p>
+                  执行过程中的实时预览不会写入项目文件。你可以先核对主控分工，等待作者起草与 1–5 名独立审查员给出多维度意见，再仔细查看文件差异、测试结果和完整答复校验结果，最后由你人工确认写入。
+                </p>
+              </div>
+            </article>
+
+            <article class="faq-item" data-faq-item>
+              <h3 class="faq-heading">
+                <button
+                  type="button"
+                  class="faq-trigger"
+                  id="faq-trigger-4"
+                  data-faq-trigger
+                  aria-expanded="false"
+                  aria-controls="faq-panel-4"
+                >
+                  <span>使用 SSH 远端项目功能时，私钥会被发送给大模型吗？</span>
+                  <svg class="faq-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </h3>
+              <div class="faq-panel" id="faq-panel-4" role="region" aria-labelledby="faq-trigger-4" hidden>
+                <p>
+                  绝不会。程序读取本机 ~/.ssh/config 或你指定的项目专用配置文件，仅在本机保存配置文件路径，不把私钥内容发送给模型。连接测试采用 BatchMode、8 秒连接超时与 30 秒保活，以无窗口子进程运行并兼容 Windows OpenSSH。
+                </p>
+              </div>
+            </article>
+
+            <article class="faq-item" data-faq-item>
+              <h3 class="faq-heading">
+                <button
+                  type="button"
+                  class="faq-trigger"
+                  id="faq-trigger-5"
+                  data-faq-trigger
+                  aria-expanded="false"
+                  aria-controls="faq-panel-5"
+                >
+                  <span>支持多少种本机 CLI、API 直连与自定义供应商？</span>
+                  <svg class="faq-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </h3>
+              <div class="faq-panel" id="faq-panel-5" role="region" aria-labelledby="faq-trigger-5" hidden>
+                <p>
+                  0.5.6 预览版已接入 21 种本机 CLI 与 API 直连，覆盖 DeepSeek、GPT、Claude、Gemini、千问、GLM、Kimi、MiniMax、Grok、豆包、文心共 11 个模型家族，其中 15 种支持由应用指定 Magpie 或自定义供应商。
+                </p>
+              </div>
+            </article>
+
+            <article class="faq-item" data-faq-item>
+              <h3 class="faq-heading">
+                <button
+                  type="button"
+                  class="faq-trigger"
+                  id="faq-trigger-6"
+                  data-faq-trigger
+                  aria-expanded="false"
+                  aria-controls="faq-panel-6"
+                >
+                  <span>离线环境打开本页时，首屏 3D 物理协作舞台还能正常显示吗？</span>
+                  <svg class="faq-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              </h3>
+              <div class="faq-panel" id="faq-panel-6" role="region" aria-labelledby="faq-trigger-6" hidden>
+                <p>
+                  可以。Three.js 仅作为可选视觉增强脚本加载；在离线或断网环境下，物理协作舞台会自动降级为本地 2D 画布物理模拟或静态矢量拓扑图，不会阻塞首屏文字渲染与交互操作。
+                </p>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <div class="footer-brand-row">
+            <svg
+              class="brand-mark"
+              width="28"
+              height="28"
+              viewBox="0 0 512 512"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <rect x="8" y="8" width="496" height="496" rx="140" fill="#272342" />
+              <path
+                d="M237 185H362Q450 185 450 285Q450 338 405 365L418 423L349 391H237Z"
+                fill="#78dfca"
+              />
+              <path
+                d="M65 205Q65 94 176 94H222Q343 94 343 205Q343 326 220 326H175L90 373L109 302Q65 275 65 205"
+                fill="#cbc1ff"
+              />
+              <g transform="rotate(18 206 210)" fill="#2e2950">
+                <rect x="144" y="166" width="31" height="82" rx="15" />
+                <rect x="237" y="166" width="31" height="82" rx="15" />
+              </g>
+            </svg>
+            <div>
+              <strong>CrewVela · 协帆（AgentsChat 0.5.6）</strong>
+              <p>本地 Agent 工作台 · React + Markdown + Tauri</p>
+            </div>
+          </div>
+          <p class="static-notice-pill">
+            <span class="status-dot" aria-hidden="true"></span>
+            本地静态演示 · 未连接后端服务，展示数据源自仓库真实能力
+          </p>
+        </div>
+
+        <nav class="footer-links" aria-label="页脚快捷链接">
+          <a href="#hero">返回顶部</a>
+          <a href="#features">核心功能</a>
+          <a href="#roundtable">圆桌演示</a>
+          <a href="#models">模型家族</a>
+          <a href="#architecture">架构优势</a>
+          <a href="#quickstart">快速开始</a>
+          <a href="#faq">常见问题</a>
+        </nav>
+      </div>
+    </footer>
+
+    <script
+      defer
+      src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"
+      referrerpolicy="no-referrer"
+    ></script>
+    <script defer src="./data.js"></script>
+    <script defer src="./physics-scene.js"></script>
+    <script defer src="./app.js"></script>
+  </body>
+</html>

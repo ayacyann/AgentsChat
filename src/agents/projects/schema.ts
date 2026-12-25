@@ -134,6 +134,67 @@ export type ConversationTurn = {
   model?: string;
   agent?: string;
 };
+const CONTEXT_LIMIT = 12;
+export function agentContextKey(member: Pick<Member, "label" | "route">) {
+  return `${member.label}::${member.route.id}`;
+}
+export function mergeAgentContexts(
+  sources: Array<Record<string, ConversationTurn[]> | undefined>,
+) {
+  const merged: Record<string, ConversationTurn[]> = {};
+  for (const source of sources) {
+    if (!source) continue;
+    for (const [key, turns] of Object.entries(source)) {
+      const target = merged[key] || [];
+      for (const turn of turns) {
+        if (
+          !target.some(
+            (item) =>
+              item.time === turn.time &&
+              item.role === turn.role &&
+              item.text === turn.text &&
+              item.model === turn.model &&
+              item.agent === turn.agent,
+          )
+        ) {
+          target.push(turn);
+        }
+      }
+      target.sort((a, b) => a.time - b.time);
+      merged[key] = target.slice(-CONTEXT_LIMIT);
+    }
+  }
+  return merged;
+}
+export function appendAgentContextForMembers(
+  source: Record<string, ConversationTurn[]> | undefined,
+  members: Member[],
+  turn: ConversationTurn,
+) {
+  const next = mergeAgentContexts([source]);
+  for (const member of members) {
+    const key = agentContextKey(member);
+    const entry: ConversationTurn = {
+      ...turn,
+      model: turn.model || member.route.model,
+      agent: turn.agent || member.label,
+    };
+    const turns = next[key] || [];
+    if (
+      !turns.some(
+        (item) =>
+          item.time === entry.time &&
+          item.role === entry.role &&
+          item.text === entry.text,
+      )
+    ) {
+      turns.push(entry);
+    }
+    turns.sort((a, b) => a.time - b.time);
+    next[key] = turns.slice(-CONTEXT_LIMIT);
+  }
+  return next;
+}
 export type Proof = {
   stage: number;
   attempt: number;

@@ -36,6 +36,7 @@ import {
   type Diff,
   type AgentResponse,
   type ConversationTurn,
+  mergeAgentContexts,
 } from "./schema";
 type ScopeBlock = { blockedFile: string; line: number; reason: string };
 function isScopeBlock(e: unknown): e is ScopeBlock {
@@ -485,6 +486,10 @@ export function RunPanel({
   history?: Job[];
 }) {
   const { spec, view: v } = job;
+  const visibleAgentContext = mergeAgentContexts([
+    ...history.map((item) => item.view.agentContext),
+    v.agentContext,
+  ]);
   const draft = job.draft;
   const edit = (tasks: Task[]) => onDraft(tasks.map(taskOnly));
   const mode = recoveryMode(v);
@@ -1198,13 +1203,13 @@ export function RunPanel({
             ))}
           </div>
         )}
-        {!!Object.keys(v.agentContext || {}).length && (
+        {!!Object.keys(visibleAgentContext).length && (
           <section className="agent-context-panel" aria-label="各 Agent 会话记忆">
             <div className="conversation-heading">
               <strong>各 Agent 会话记忆</strong>
-              <small>每个模型保留自己的公开上下文，返工时继续使用</small>
+              <small>同一会话内每个模型独立继承上下文，追加消息会同步保留</small>
             </div>
-            {Object.entries(v.agentContext || {}).map(([routeId, turns]) => (
+            {Object.entries(visibleAgentContext).map(([routeId, turns]) => (
               <details key={routeId} className="agent-context-item">
                 <summary>
                   {turns[0]?.agent || turns[0]?.model || routeId}

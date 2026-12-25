@@ -51,6 +51,7 @@ import {
   promoteMember,
   reorderMembers,
   orderModes,
+  mergeAgentContexts,
 } from "./schema";
 const samples: Record<string, string> = {
   develop:
@@ -158,7 +159,17 @@ export function Workspace({
   const cfg = pendingSettings ?? project.config;
   const archived = !workflows.some((f) => f.id === flow.id);
   const choices = archived ? [...workflows, flow] : workflows;
-  const current = getSpec({ ...project, config: cfg }, flow, goal, agentContext);
+  const inheritedAgentContext = mergeAgentContexts([
+    ...history.map((item) => item.view.agentContext),
+    agentContext,
+    job?.view.agentContext,
+  ]);
+  const current = getSpec(
+    { ...project, config: cfg },
+    flow,
+    goal,
+    inheritedAgentContext,
+  );
   // A completed run is an archived result, not a frozen project settings
   // screen. Keep its task output in RunPanel, while the pool sidebar follows
   // the current project configuration so members and permissions remain
