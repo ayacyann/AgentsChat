@@ -113,6 +113,15 @@ pub(super) fn check_layout(spec: &Spec, tasks: &[Task]) -> Res<()> {
 }
 pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
     check_layout(spec, tasks)?;
+    let mut ids = HashSet::new();
+    for task in tasks.iter_mut() {
+        if uuid::Uuid::parse_str(&task.task_id).is_err() {
+            task.task_id = uuid::Uuid::new_v4().to_string();
+        }
+        if !ids.insert(task.task_id.clone()) {
+            return Err("任务标识重复，请重新确认分工".into());
+        }
+    }
     let mut created: HashMap<String, (String, usize, bool)> = HashMap::new();
     let mut all_writes = HashSet::new();
     let mut latest: HashMap<String, usize> = HashMap::new();
@@ -207,6 +216,10 @@ pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
 }
 pub fn decode(spec: &Spec, work: &Workspace, text: &str) -> Res<Vec<Task>> {
     let mut p = parse::<Plan>(text)?;
+    // A planner cannot claim another task's identity.
+    for task in &mut p.tasks {
+        task.task_id = uuid::Uuid::new_v4().to_string();
+    }
     validate(spec, work, &mut p.tasks)?;
     Ok(p.tasks)
 }

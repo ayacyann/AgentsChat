@@ -645,7 +645,10 @@ export function RunPanel({
   const mode = recoveryMode(v);
   const [tab, pick] = useState<"tasks" | "files" | "events">("tasks");
   const [loading, set] = useState(false);
-  const [decision, confirmAction] = useState<string | null>(null);
+  const [confirmation, confirmAction] = useState<{
+    action: string; id: string; version: number; snapshotId?: string;
+  } | null>(null);
+  const decision = confirmation?.action;
   const [diff, show] = useState<Diff | null>(null);
   const [now, clock] = useState(Date.now());
   const [fail, error] = useState("");
@@ -720,17 +723,21 @@ export function RunPanel({
     (item) => item.status === "queued" || item.status === "processing",
   );
   const preconditions = v.preconditions || [];
-  const acceptanceState = v.status === "done"
-    ? "已应用并完成验收"
-    : v.status === "applying"
-      ? "正在应用候选文件"
-      : v.previewWritten || v.status === "preview"
-        ? "候选已写入本地预览，等待验收"
-        : v.changes.length
-          ? "候选变更已生成，尚未应用"
-          : "尚未产生候选变更";
+  const acceptanceState = v.filesApplied && v.acceptedSnapshot
+    ? "用户已验收并写入项目目录"
+    : v.previewWritten
+      ? finished ? "预览未完全撤回，请人工核对" : "已写入本地预览，等待验收"
+      : v.status === "applying"
+        ? "正在核对文件"
+        : v.status === "done"
+          ? v.snapshotId ? "报告已完成，无文件写入" : "历史记录缺少写入凭据"
+          : preview ? "待验收，尚未写入项目目录"
+            : v.changes.length ? "候选变更已生成，尚未应用" : "尚未产生候选变更";
   useEffect(() => {
     confirmAction(null);
+    show(null);
+  }, [v.id, v.version, v.snapshotId]);
+  useEffect(() => {
     if (testing || preview) pick("files");
     if (finished || v.status === "failed") pick("tasks");
   }, [v.status]);
@@ -773,7 +780,7 @@ export function RunPanel({
   async function act(action: string) {
     if (loading) return;
     if (["cancel", "test", "apply", "preview_write"].includes(action) && action !== decision) {
-      confirmAction(action);
+      confirmAction({ action, id: v.id, version: v.version, snapshotId: v.snapshotId });
       return;
     }
     confirmAction(null);
@@ -784,8 +791,9 @@ export function RunPanel({
     report("");
     try {
       const updated = await invoke<View>("flow_action", {
-        id: v.id,
-        version: v.version,
+        id: confirmation?.id ?? v.id,
+        version: confirmation?.version ?? v.version,
+        snapshotId: confirmation?.snapshotId ?? v.snapshotId ?? null,
         action,
         tasks: action === "approve" ? (draft ?? null) : null,
       });
@@ -810,7 +818,7 @@ export function RunPanel({
   }
   const done = v.cells.filter((c) => c.state === "done").length;
   const running = v.cells.filter((c) => c.state === "busy").length;
-  const last = v.tests[v.tests.length - 1];
+  const last = v.tests.slice().reverse().find(p => p.current && p.evidence?.runId === v.id);
   const progress = v.cells.length ? (100 * done) / v.cells.length : 0;
   const data = plan || mode === "plan" ? (draft ?? v.cells) : v.cells;
   const unavailable =
@@ -1418,11 +1426,15 @@ export function RunPanel({
                                 >
                                   <summary>
                                     <small>
-                                      {response.kind === "runtime"
+                                      {response.kind === "history" || (response.evidence &&
+                                        response.evidence.evidenceId !== cell.evidence?.evidenceId)
+                                        ? "历史答复"
+                                        : response.kind === "runtime"
                                         ? "运行信息"
                                         : response.accepted
                                           ? "交付答复"
                                           : "审查答复"}
+                                      {response.evidence && " · " + response.evidence.snapshotId.slice(0, 10)}
                                       {response.attempt > 1
                                         ? ` · 第 ${response.attempt} 次`
                                         : ""}
@@ -1532,6 +1544,14 @@ export function RunPanel({
             {!v.changes.length && !spec.reportOnFailure && (
               <p className="caption">当前没有候选修改。</p>
             )}
+            {v.snapshotId && (
+              <p className="caption" title={v.snapshotId}>
+                候选 {v.snapshotId.slice(0, 12)} · 验收条件 {v.specVersion?.slice(0, 10)} · {acceptanceState}
+                {v.sourceRunId && " · 恢复自 " + v.sourceRunId.slice(0, 8)}
+                {v.changes.some(c => c.binary) && " · PPTX 按文件字节核验，审阅内容为文本预览"}
+              </p>
+            )}
+            {!!v.blockers?.length && <p className="notice" role="alert">{v.blockers.join("、")}</p>}
             <h3>本机测试 · {v.tests.length}</h3>
             {v.tests.map((p, i) => (
               <details
@@ -1541,11 +1561,15 @@ export function RunPanel({
               >
                 <summary>
                   <span className={"state " + (p.ok ? "done" : "failed")}>
-                    {p.ok ? "通过" : "失败"}
+                    {!p.current && "历史 · "}{p.ok ? "通过" : "失败"}
                   </span>
                   <span>{p.command}</span>
                   <small>{seconds(p.elapsed)}</small>
                 </summary>
+                {p.evidence && <p className="caption" title={p.materialId}>
+                  {p.environment} · {p.fileCount} 份输入 · 候选 {p.evidence.snapshotId.slice(0, 12)}
+                  {" · 证据 "}{p.evidence.evidenceId.slice(0, 8)} · {p.current ? "当前版本" : "仅供参考"}
+                </p>}
                 <pre>{p.text || "历史记录未保存终端正文"}</pre>
               </details>
             ))}
@@ -1823,7 +1847,7 @@ export function RunPanel({
           )}
           {preview && (
             <button
-              disabled={loading || appendActive}
+              disabled={loading || appendActive || !!v.blockers?.length || !v.snapshotId}
               className="strong"
               onClick={() => act("apply")}
             >
@@ -1898,6 +1922,9 @@ export function RunPanel({
             </>
           }
         >
+          {confirmation?.snapshotId && decision !== "cancel" && (
+            <p className="caption">本次确认仅适用于候选 {confirmation.snapshotId.slice(0, 12)}</p>
+          )}
           {decision === "test" ? (
             <>
               <p>将在临时项目副本中运行以下命令。请只执行你信任的代码。</p>

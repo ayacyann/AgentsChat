@@ -256,6 +256,8 @@ fn default_max_rollback() -> usize {
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Task {
+    #[serde(default, rename = "taskId")]
+    pub task_id: String,
     pub stage: usize,
     pub model: usize,
     /// Optional per-task permission cap selected while reviewing the plan.
@@ -299,9 +301,14 @@ pub struct Cell {
     pub output: String,
     #[serde(default)]
     pub responses: Vec<AgentResponse>,
+    #[serde(default)]
+    pub evidence: Option<Stamp>,
 }
 impl From<Task> for Cell {
-    fn from(task: Task) -> Self {
+    fn from(mut task: Task) -> Self {
+        if uuid::Uuid::parse_str(&task.task_id).is_err() {
+            task.task_id = uuid::Uuid::new_v4().to_string();
+        }
         let state = if task.enabled { "pending" } else { "skipped" };
         Self {
             task,
@@ -313,6 +320,8 @@ impl From<Task> for Cell {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentResponse {
+    #[serde(default)]
+    pub evidence: Option<Stamp>,
     pub time: u64,
     pub attempt: usize,
     pub model: String,
@@ -354,8 +363,35 @@ pub struct Change {
     pub author: usize,
     pub binary: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
+/// Identities only. Snapshots and public history never contain source bytes.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Stamp {
+    pub evidence_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub attempt: usize,
+    pub actor: String,
+    pub spec_version: String,
+    pub snapshot_id: String,
+    pub input_id: String,
+    pub upstream: Vec<String>,
+    pub proof_id: String,
+    pub accepted: bool,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Proof {
+    #[serde(default)]
+    pub evidence: Stamp,
+    #[serde(default)]
+    pub material_id: String,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub current: bool,
     pub stage: usize,
     pub attempt: usize,
     pub command: String,
@@ -381,6 +417,18 @@ pub struct PreconditionEvidence {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
+    #[serde(default)]
+    pub source_run_id: String,
+    #[serde(default)]
+    pub spec_version: String,
+    #[serde(default)]
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    #[serde(default)]
+    pub accepted_snapshot: String,
+    #[serde(default)]
+    pub files_applied: bool,
     pub id: String,
     pub status: String,
     pub message: String,

@@ -1,6 +1,7 @@
 //! No model-selected commands. External tests run only after the user has
 //! inspected the current proposal and approved the selected test recipe.
 use super::{
+    evidence::Manifest,
     types::*,
     workspace::{self, Workspace},
 };
@@ -29,6 +30,8 @@ pub struct Material {
     snapshot: Option<tempfile::TempDir>,
     pub static_result: Res<String>,
     total: usize,
+    pub id: String,
+    environment: String,
 }
 fn check_text(path: &str, text: &str) -> Res<()> {
     if text
@@ -79,22 +82,65 @@ fn validate(w: &Workspace, diagnostic: bool) -> Res<String> {
     ))
 }
 pub fn material(spec: &Spec, w: &Workspace, stop: &AtomicBool) -> Res<Material> {
+    collect(spec, w, stop, true)
+}
+
+/// Use exactly the same enumeration and byte selection for copying and validation.
+/// Excluded (e.g. binary, sensitive) files are never copied or hashed as inputs.
+pub fn verify(spec: &Spec, w: &Workspace, stop: &AtomicBool, expected: &str) -> Res<()> {
+    if collect(spec, w, stop, false)?.id != expected {
+        return Err("测试副本依赖或运行环境已变化，须重新授权并复验".into());
+    }
+    Ok(())
+}
+
+fn collect(spec: &Spec, w: &Workspace, stop: &AtomicBool, copy_files: bool) -> Res<Material> {
     let mut result = Material {
         snapshot: None,
         static_result: validate(w, spec.report_on_failure && spec.test == "static"),
         total: 0,
+        id: String::new(),
+        environment: format!("{} / {} · {}", std::env::consts::OS, std::env::consts::ARCH, spec.test),
     };
+    let mut manifest = Manifest::default();
+    manifest.part(&result.environment);
+    manifest.part(command_label(&spec.test).unwrap_or_default());
     if spec.test == "static" || result.static_result.is_err() {
+        if spec.report_on_failure {
+            for path in w.base.keys().collect::<std::collections::BTreeSet<_>>() {
+                manifest.file(path, w.base[path].as_deref());
+                result.total += 1;
+            }
+        } else {
+            for a in w.changes.values() {
+                manifest.file(&a.path, Some(&a.bytes));
+                result.total += 1;
+            }
+        }
+        result.id = manifest.finish();
         return Ok(result);
     }
     if spec.permission != Access::Full {
         return Err("缺少项目测试授权".into());
     }
-    if w.index.limited {
+    let index = workspace::scan(&w.root, &spec.rules)?;
+    if index.limited || w.index.limited {
         return Err("文件数量过多，无法完整制作测试副本，请选择更小的项目目录。".into());
     }
-    let dir = process::workspace()?;
-    let root = dir.path().join("task");
+    let name = match spec.test.as_str() {
+        "node" | "npm" => "node",
+        "python" => "python",
+        "cargo" => "cargo",
+        _ => return Err("未知测试方式".into()),
+    };
+    if let Ok(exe) = program(name) {
+        manifest.part(exe.to_string_lossy().as_bytes());
+        if let Ok(meta) = exe.metadata() {
+            manifest.part(format!("{}:{:?}", meta.len(), meta.modified().ok()));
+        }
+    }
+    let dir = copy_files.then(process::workspace).transpose()?;
+    let root = dir.as_ref().map(|d| d.path().join("task"));
     let mut size = 0;
     let mut copy = |p: &str, data: &[u8]| -> Res<()> {
         if stop.load(Ordering::Acquire) {
@@ -104,13 +150,15 @@ pub fn material(spec: &Spec, w: &Workspace, stop: &AtomicBool) -> Res<Material> 
         if size > 64 * 1024 * 1024 {
             return Err("允许测试的源文件超出 64 MiB，请选择子目录。".into());
         }
+        manifest.file(p, Some(data));
+        result.total += 1;
+        let Some(root) = &root else { return Ok(()) };
         let file = root.join(workspace::relative(p)?);
         fs::create_dir_all(file.parent().ok_or("无效测试路径")?).map_err(|_| "创建测试目录失败")?;
         fs::write(&file, data).map_err(|_| format!("测试副本写入失败 · {p}"))?;
-        result.total += 1;
         Ok(())
     };
-    for path in w.index.files.values() {
+    for path in index.files.values().collect::<std::collections::BTreeSet<_>>() {
         if w.changes.contains_key(path) {
             continue;
         }
@@ -123,7 +171,8 @@ pub fn material(spec: &Spec, w: &Workspace, stop: &AtomicBool) -> Res<Material> 
     for a in w.changes.values() {
         copy(&a.path, &a.bytes)?
     }
-    result.snapshot = Some(dir);
+    result.id = manifest.finish();
+    result.snapshot = dir;
     Ok(result)
 }
 fn program(name: &str) -> Res<PathBuf> {
@@ -246,13 +295,18 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool) -> Res<String> {
 }
 pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<AtomicBool>) -> Proof {
     let start = Instant::now();
+    let material_id = m.id.clone();
+    let file_count = m.total;
+    let environment = m.environment.clone();
     let res = execute(case, m, &stop);
     Proof {
+        material_id, file_count, environment,
         stage,
         attempt,
         command: command_label(case).unwrap_or("未知检查").into(),
         ok: res.is_ok(),
         text: res.unwrap_or_else(|e| e),
         elapsed: start.elapsed().as_millis() as u64,
+        ..Default::default()
     }
 }

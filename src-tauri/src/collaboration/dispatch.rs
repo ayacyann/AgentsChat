@@ -1,4 +1,4 @@
-use super::{checks, limits, plan, types::*, worker, workspace, Run};
+use super::{checks, evidence, limits, plan, types::*, worker, workspace, Run};
 use crate::{routes, workbuddy::Message};
 use std::{
     collections::HashSet,
@@ -256,7 +256,11 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
     let view = run.snapshot();
     let task = &view.cells[idx].task;
     let member = run.spec.member(task.model)?;
-    let context = worker::context(&run.spec, task, &run.work.lock().unwrap(), &view, &feedback)?;
+    let (context, mut stamp) = {
+        let w = run.work.lock().unwrap();
+        (worker::context(&run.spec, task, &w, &view, &feedback)?,
+         evidence::ticket(&run.spec, &view, &w, idx)?)
+    };
     let context_key = Run::context_key(member);
     run.remember_agent_turn(
         &context_key,
@@ -304,8 +308,19 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                 run.checkpoint()?;
                 let independent = independent_review(review, run.snapshot().main_takeover, task.model, run.spec.main);
                 let accepted = product.accepted && independent;
+                let mut v = run.view.lock().unwrap();
+                let mut ws = run.work.lock().unwrap();
+                run.checkpoint()?;
+                if !evidence::valid(&run.spec, &v, &ws, idx, &stamp) {
+                    v.cells[idx].responses.push(AgentResponse {
+                        time: now(), attempt: stamp.attempt, model: member.route.model.clone(),
+                        kind: "history".into(), text: product.summary, accepted: false,
+                        evidence: Some(stamp),
+                    });
+                    v.event(format!("任务 #{} 的旧版答复仅存入历史", idx+1));
+                    return Ok(true);
+                }
                 let updated = {
-                    let mut ws = run.work.lock().unwrap();
                     let updated = product
                         .artifacts
                         .iter()
@@ -320,11 +335,10 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                     ws.stage(&run.spec, task, product.artifacts)?;
                     updated
                 };
-                let mut v = run.view.lock().unwrap();
-                // Another independent task can finish between staging and taking
-                // the view mutex. Refresh the UI from the canonical overlay.
-                v.changes = run.work.lock().unwrap().list();
-                if !v.tests.is_empty() {
+                stamp.accepted = accepted;
+                evidence::refresh(&mut v, &ws);
+                stamp.snapshot_id = v.snapshot_id.clone();
+                if v.tests.iter().any(|p| p.evidence.run_id == v.id) {
                     for path in updated {
                         if !v.after_test.contains(&path) {
                             v.after_test.push(path);
@@ -352,12 +366,14 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                 } else {
                     "审查退回"
                 });
+                c.evidence = Some(stamp.clone());
                 c.output = product.summary;
                 c.actual = member.route.model.clone();
                 c.responses.push(AgentResponse {
                     time: now(),
                     attempt: c.attempt,
                     model: member.route.model.clone(),
+                    evidence: Some(stamp),
                     kind: "reply".into(),
                     text: c.output.clone(),
                     accepted,
@@ -709,6 +725,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
                             .member(c.task.model)
                             .map(|m| m.route.model.clone())
                             .unwrap_or_default(),
+                        evidence: None,
                         kind: "runtime".into(),
                         text: note.clone(),
                         accepted: false,
@@ -748,9 +765,10 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
         sleep(Duration::from_millis(150)).await;
     }
     run.ready().await?;
-    let round = run.snapshot().round + 1;
+    let sent = run.snapshot();
+    let round = sent.tests.iter().filter(|p| p.stage == stage && p.evidence.run_id == sent.id).count() + 1;
     let r = run.clone();
-    let proof = tokio::task::spawn_blocking(move || -> Res<Proof> {
+    let mut proof = tokio::task::spawn_blocking(move || -> Res<Proof> {
         let m = checks::material(&r.spec, &r.work.lock().unwrap(), &r.stop)?;
         Ok(checks::run(&r.spec.test, stage, round, m, r.stop.clone()))
     })
@@ -758,6 +776,19 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     .map_err(|_| "测试进程异常")??;
     run.checkpoint()?;
     let mut v = run.view.lock().unwrap();
+    proof.evidence = Stamp {
+        evidence_id: uuid::Uuid::new_v4().to_string(), run_id: sent.id.clone(),
+        task_id: format!("host-test-{stage}"), actor: "host".into(), attempt: round,
+        spec_version: sent.spec_version.clone(), snapshot_id: sent.snapshot_id.clone(),
+        input_id: proof.material_id.clone(), accepted: proof.ok, ..Default::default()
+    };
+    proof.current = v.id == sent.id && sent.snapshot_id == v.snapshot_id
+        && sent.spec_version == v.spec_version && v.stage == stage && !v.terminal();
+    if !proof.current {
+        v.tests.push(proof);
+        return Err("测试期间候选已变化，结果仅保留在历史记录中".into());
+    }
+    for old in v.tests.iter_mut().filter(|p| p.stage == stage) { old.current = false; }
     v.event(format!(
         "{} · 第 {} 次检查{}",
         cmd,
@@ -889,6 +920,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         let mut v = run.view.lock().unwrap();
         v.changes = changes;
         if let Some(issues) = reject {
+            for proof in &mut v.tests { proof.current = false; }
             let first = v
                 .cells
                 .iter()
@@ -921,6 +953,8 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                     .filter(|c| c.task.stage >= restart && c.task.enabled)
                 {
                     c.state = "pending".into();
+                    c.evidence = None;
+                    c.output.clear();
                     c.note.clear();
                     c.started = 0;
                     c.ended = 0;
@@ -1015,6 +1049,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         if diagnostic_failed {
             v.set("preview", "检查未通过，已汇总诊断报告，未写入源目录");
         }
+        v.blockers = evidence::blockers(&run.spec, &v);
         if !v.changes.is_empty() {
             v.set("preview", "执行完成，请核对文件差异和验收证据");
             true

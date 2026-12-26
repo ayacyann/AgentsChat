@@ -162,7 +162,7 @@ async function exerciseBoundaries(spec) {
   const file = path.join(root, "draft.md");
   const cfg = { ...spec, goal: "接力更新文稿", test: "static", repair: true };
   const advance = (v, action) =>
-    call("flow_action", { id: v.id, version: v.version, action });
+    call("flow_action", { id: v.id, version: v.version, snapshotId: v.snapshotId, action });
   const waitFor = async (v, status) => {
     const deadline = Date.now() + 30000;
     do {

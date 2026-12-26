@@ -128,6 +128,7 @@ export type Spec = Omit<Config, "flowId" | "bindings"> & {
   agentContext?: Record<string, ConversationTurn[]>;
 };
 export type Task = {
+  taskId?: string;
   stage: number;
   model: number;
   /** Optional per-task cap chosen during plan review. */
@@ -151,8 +152,23 @@ export type Cell = Task & {
   actual: string;
   output: string;
   responses?: AgentResponse[];
+  evidence?: Stamp;
+};
+export type Stamp = {
+  evidenceId: string;
+  runId: string;
+  taskId: string;
+  attempt: number;
+  actor: string;
+  specVersion: string;
+  snapshotId: string;
+  inputId: string;
+  upstream: string[];
+  proofId: string;
+  accepted: boolean;
 };
 export type AgentResponse = {
+  evidence?: Stamp;
   time: number;
   attempt: number;
   model: string;
@@ -255,6 +271,11 @@ export function appendAgentContextForMembers(
   return next;
 }
 export type Proof = {
+  evidence?: Stamp;
+  materialId?: string;
+  fileCount?: number;
+  environment?: string;
+  current?: boolean;
   stage: number;
   attempt: number;
   command: string;
@@ -320,6 +341,12 @@ export type View = {
   maxRollback?: number;
   mainTakeover?: boolean;
   previewWritten?: boolean;
+  sourceRunId?: string;
+  snapshotId?: string;
+  specVersion?: string;
+  blockers?: string[];
+  acceptedSnapshot?: string;
+  filesApplied?: boolean;
   fileCount: number;
   summary: string;
   conversation?: ConversationTurn[];

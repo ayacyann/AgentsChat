@@ -63,6 +63,7 @@ fn spec(dir: &Path) -> Spec {
 }
 fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
     Task {
+        task_id: Default::default(),
         stage,
         model,
         access: None,
@@ -236,7 +237,7 @@ async fn saving_a_pending_plan_releases_the_directory_but_cannot_authorize_work(
     let run = Run::restore_plan(s.clone(), tasks.clone()).unwrap();
     let original = register(&run).unwrap();
     let id = original.id;
-    let save = |version| flow_action(id.clone(), version, "save".into(), None);
+    let save = |version| flow_action(id.clone(), version, "save".into(), None, None);
     assert!(save(original.version + 1).await.is_err());
     assert!(Run::new(s.clone()).is_err());
     let saved = save(original.version).await.unwrap();
@@ -257,7 +258,7 @@ async fn append_queue_blocks_stale_plan_actions_until_finished() {
     let run = Run::restore_plan(s, vec![task(1, 1, &["pending.txt"])]).unwrap();
     let view = register(&run).unwrap();
     run.append_busy.store(true, std::sync::atomic::Ordering::Release);
-    let result = flow_action(view.id.clone(), view.version, "approve".into(), None).await;
+    let result = flow_action(view.id.clone(), view.version, "approve".into(), None, None).await;
     let message = match result {
         Ok(_) => panic!("追加消息期间不应批准旧计划"),
         Err(error) => error.into_message(),
@@ -1044,7 +1045,7 @@ fn diagnostic_tests_check_only_explicit_reads_and_cannot_write() {
     let failed = proof(&w);
     assert!(!failed.ok);
     let view = View {
-        tests: vec![failed],
+        tests: vec![Proof { current: true, ..failed }],
         ..View::default()
     };
     let message = worker::context(&s, &tasks[2], &w, &view, "").unwrap();
@@ -1169,4 +1170,140 @@ fn order_modes_are_backwards_compatible_and_groups_are_local() {
     assert!(msg.contains("\"orderMode\":\"specialty\""));
     spec.members[0].group = "a".repeat(33);
     assert!(spec.validate().is_err());
+}
+
+#[test]
+fn resume_rebuilds_writes_review_and_summary_even_with_identical_titles() {
+    let (_d, mut s, _) = setup();
+    s.stages.extend([stage(Kind::Review, "复核"), stage(Kind::Summary, "汇总")]);
+    let tasks = vec![task(1, 1, &["a.txt"]), task(2, 2, &[]), task(3, 1, &[])];
+    let run = Run::restore_plan(s.clone(), tasks).unwrap();
+    run.decide(None).unwrap();
+    let mut a = run.snapshot();
+    let tasks: Vec<_> = a.cells.iter().map(|c| c.task.clone()).collect();
+    {
+        let mut w = run.work.lock().unwrap();
+        w.stage(&s, &tasks[0], vec![art("a.txt","AAAA")]).unwrap();
+        evidence::refresh(&mut a, &w);
+    }
+    for c in &mut a.cells { c.state = "done".into(); c.output = "旧版已通过".into(); }
+    a.tests.push(Proof { current: true, ok: true, ..Default::default() });
+    drop(run);
+    let resumed = Run::resume(s.clone(), tasks.clone(), a.clone()).unwrap();
+    let mut b = resumed.snapshot();
+    let mut w = resumed.work.lock().unwrap();
+    w.stage(&s, &tasks[0], vec![art("a.txt","BBBB")]).unwrap();
+    evidence::refresh(&mut b, &w);
+    assert_ne!(a.snapshot_id,b.snapshot_id);
+    assert_eq!(b.source_run_id, a.id);
+    assert!(b.cells.iter().all(|c| c.state == "pending" && c.output.is_empty()
+        && c.evidence.is_none() && c.responses[0].text == "旧版已通过"));
+    assert!(!b.tests[0].current);
+    assert!(evidence::confirm(&b,Some(&a.snapshot_id),true).is_err());
+    assert!(!evidence::blockers(&s, &b).is_empty());
+    assert!(!worker::context(&s, &tasks[1], &w, &b, "").unwrap().contains("旧版已通过"));
+    drop(w);
+    drop(resumed);
+    a.preview_written = true;
+    assert!(Run::resume(s, tasks, a).is_err());
+}
+
+#[test]
+fn versions_cover_binary_baseline_criteria_and_only_actual_parallel_inputs() {
+    let (_d, s, mut w) = setup();
+    let mut tasks = [task(1,1,&["a.txt"]),task(1,2,&["b.txt"])];
+    plan::validate(&s,&w,&mut tasks).unwrap();
+    w.freeze(&tasks).unwrap();
+    let mut v = View { id: "r".into(), cells: tasks.clone().map(Cell::from).into(), ..Default::default() };
+    v.cells[0].state = "busy".into();
+    evidence::begin(&s,&mut v,&w);
+    let missing = v.snapshot_id.clone();
+    w.base.insert("b.txt".into(),Some(vec![]));
+    assert_ne!(missing,evidence::snapshot(&v,&w));
+    w.base.insert("b.txt".into(),None);
+    let sent = evidence::ticket(&s,&v,&w,0).unwrap();
+    let mut other = art("b.txt","X");
+    other.author = 2;
+    w.stage(&s,&tasks[1],vec![other]).unwrap();
+    evidence::refresh(&mut v,&w);
+    assert_ne!(missing,v.snapshot_id);
+    assert!(evidence::valid(&s,&v,&w,0,&sent));
+    v.set("paused","暂停");
+    assert_eq!(v.snapshot_id,evidence::snapshot(&v,&w));
+    w.changes.get_mut("b.txt").unwrap().bytes = vec![0xff];
+    assert_ne!(v.snapshot_id,evidence::snapshot(&v,&w));
+    v.cells[0].attempt += 1;
+    assert!(!evidence::valid(&s,&v,&w,0,&sent));
+    v.cells[0].attempt -= 1;
+    w.stage(&s,&tasks[0],vec![art("a.txt","Y")]).unwrap();
+    assert!(!evidence::valid(&s,&v,&w,0,&sent));
+    v.cells[0].task.accept.push_str("复验");
+    assert_ne!(v.spec_version, evidence::spec_version(&s,&v));
+}
+
+#[test]
+fn external_copy_manifest_detects_unlisted_dependency_edits_and_additions() {
+    let (d,s,mut w) = setup();
+    let stop = AtomicBool::new(false);
+    w.freeze(&[task(1,1,&["b.txt"])]).unwrap();
+    let proof = checks::material(&s,&w,&stop).unwrap().id;
+    checks::verify(&s,&w,&stop,&proof).unwrap();
+    fs::write(d.path().join("a.txt"),"Alpha\r\nbeta\r\n").unwrap();
+    assert!(checks::verify(&s,&w,&stop,&proof).is_err());
+    fs::write(d.path().join("a.txt"),"alpha\r\nbeta\r\n").unwrap();
+    fs::write(d.path().join("extra.test.mjs"),"1").unwrap();
+    assert!(checks::verify(&s,&w,&stop,&proof).is_err());
+}
+
+fn preview_fixture(s: Spec) -> Arc<Run> {
+    let t = task(1,1,&["a.txt"]);
+    let run = Run::restore_plan(s,vec![t.clone()]).unwrap();
+    run.decide(None).unwrap();
+    {
+        let mut v = run.view.lock().unwrap();
+        let mut w = run.work.lock().unwrap();
+        v.cells[0].state = "busy".into();
+        let mut proof = evidence::ticket(&run.spec,&v,&w,0).unwrap();
+        w.stage(&run.spec,&t,vec![art("a.txt","candidate")]).unwrap();
+        evidence::refresh(&mut v,&w);
+        proof.accepted = true;
+        proof.snapshot_id = v.snapshot_id.clone();
+        v.cells[0].evidence = Some(proof);
+        v.cells[0].state = "done".into();
+        v.set("preview","确认");
+    }
+    run
+}
+
+#[tokio::test]
+async fn confirmations_are_bound_to_the_run_snapshot_and_preview_is_not_acceptance() {
+    let (d,s,_) = setup();
+    let run = preview_fixture(s);
+    let v = register(&run).unwrap();
+    for id in [None, Some("expired".into())] {
+        assert!(flow_action(v.id.clone(),v.version,"apply".into(),None,id).await.is_err());
+        assert_eq!(run.snapshot().status,"preview");
+    }
+    let p = flow_action(v.id.clone(),v.version,"preview_write".into(),None,Some(v.snapshot_id.clone())).await.unwrap();
+    assert!(p.preview_written && !p.files_applied && p.accepted_snapshot.is_empty());
+    assert!(flow_action(v.id.clone(),v.version,"apply".into(),None,Some(v.snapshot_id.clone())).await.is_err());
+    fs::write(d.path().join("a.txt"),"external").unwrap();
+    assert!(flow_action(v.id.clone(),p.version,"apply".into(),None,Some(v.snapshot_id.clone())).await.is_err());
+    let cancelled = flow_action(v.id,0,"cancel".into(),None,None).await.unwrap();
+    assert!(cancelled.message.contains("人工核对") && cancelled.preview_written);
+    assert_eq!(fs::read_to_string(d.path().join("a.txt")).unwrap(),"external");
+}
+
+#[test]
+fn required_receipt_is_checked_at_commit_even_without_ui_and_no_test_is_optional() {
+    let (d,s,_) = setup();
+    let run = preview_fixture(s);
+    run.view.lock().unwrap().cells[0].evidence.as_mut().unwrap().accepted = false;
+    assert!(run.commit().is_err());
+    run.view.lock().unwrap().cells[0].evidence.as_mut().unwrap().accepted = true;
+    run.commit().unwrap();
+    let view = run.snapshot();
+    assert!(view.files_applied && !view.preview_written);
+    assert_eq!(view.accepted_snapshot,view.snapshot_id);
+    assert_eq!(fs::read_to_string(d.path().join("a.txt")).unwrap(),"candidate");
 }

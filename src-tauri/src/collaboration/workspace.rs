@@ -599,7 +599,7 @@ impl Workspace {
     pub fn freeze(&mut self, tasks: &[Task]) -> Result<(), ActionError> {
         let mut base = HashMap::new();
         let mut size = 0;
-        for task in tasks {
+        for task in tasks.iter().filter(|t| t.enabled) {
             for path in task.reads.iter().chain(&task.writes) {
                 if base.contains_key(path) {
                     continue;
@@ -653,7 +653,14 @@ impl Workspace {
                     if !seen.insert(key) {
                         continue;
                     }
-                    let (status, evidence) = match original(&self.root, path) {
+                    let read = if self.preview_backup.contains_key(path) {
+                        check_path(&self.root, path).and_then(|file| fs::read(file)
+                            .map(Some).map_err(|_| format!("预览文件无法读取 · {path}")))
+                            .map_err(ActionError::from)
+                    } else {
+                        original(&self.root, path)
+                    };
+                    let (status, evidence) = match read {
                         Err(error) => ("unknown", error.into_message()),
                         Ok(current) => {
                             let candidate = self.changes.get(path);
@@ -665,7 +672,7 @@ impl Workspace {
                             let baseline_matches = expected.map_or(current.is_none(), |base| {
                                 current.as_ref() == base.as_ref()
                             });
-                            if candidate_matches {
+                            if self.preview_backup.contains_key(path) && candidate_matches {
                                 ("passed", "候选文件仍与本地预览一致".to_owned())
                             } else if has_baseline && !baseline_matches && expected.is_some() {
                                 ("failed", "文件在核对后发生外部修改，已阻止覆盖".to_owned())
@@ -812,7 +819,7 @@ impl Workspace {
         let mut prepared = Vec::new();
         for (name, a) in &self.changes {
             if !tasks.iter().any(|t| {
-                t.model == a.author
+                t.enabled && t.model == a.author
                     && t.writes.contains(name)
                     && spec
                         .permitted(t)
@@ -886,7 +893,7 @@ impl Workspace {
         let mut prepared = Vec::new();
         for (name, a) in &self.changes {
             if !tasks.iter().any(|t| {
-                t.model == a.author
+                t.enabled && t.model == a.author
                     && t.writes.contains(name)
                     && spec
                         .permitted(t)
@@ -922,22 +929,21 @@ impl Workspace {
             }
             prepared.push((name.clone(), path, temp));
         }
-        let mut written: Vec<String> = Vec::new();
         for (name, path, temp) in prepared {
-            let result = if self.base[&name].is_some() {
-                temp.persist(&path).map(|_| ())
-            } else {
-                temp.persist_noclobber(&path).map(|_| ())
-            };
-            if let Err(_) = result {
-                for path in written.iter().rev() {
-                    let _ = self.restore_preview(path);
-                }
-                return Err(format!("无法写入本地预览 · {name}"));
+            let result = self.unchanged(&name).and_then(|_| {
+                let written = if self.base[&name].is_some() {
+                    temp.persist(&path)
+                } else {
+                    temp.persist_noclobber(&path)
+                };
+                written.map(|_| ()).map_err(|_| format!("无法写入本地预览 · {name}"))
+            });
+            if let Err(error) = result {
+                self.rollback_preview()?;
+                return Err(error);
             }
             self.preview_backup
                 .insert(name.clone(), self.base[&name].clone());
-            written.push(name);
         }
         Ok(())
     }
@@ -962,10 +968,19 @@ impl Workspace {
     }
     pub fn rollback_preview(&mut self) -> Res<()> {
         let names = self.preview_backup.keys().cloned().collect::<Vec<_>>();
+        // Preflight the whole set first: on a conflict preserve the scene.
+        for name in &names {
+            let path = check_path(&self.root, name)?;
+            if self.changes.get(name).is_none_or(|a| fs::read(&path).ok().as_ref() != Some(&a.bytes)) {
+                return Err(format!("预览文件已被外部修改，需手动核对 · {name}"));
+            }
+        }
         let mut errors = Vec::new();
         for name in names.iter().rev() {
             if let Err(err) = self.restore_preview(name) {
                 errors.push(format!("{name}：{err}"));
+            } else {
+                self.preview_backup.remove(name);
             }
         }
         if errors.is_empty() {

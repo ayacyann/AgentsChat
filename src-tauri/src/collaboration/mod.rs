@@ -2,6 +2,7 @@
 //! Only this module can authorize transitions, tests and final file writes.
 mod checks;
 mod dispatch;
+mod evidence;
 pub(crate) mod limits;
 mod order;
 mod plan;
@@ -129,6 +130,9 @@ impl Run {
     /// current project, so an old View is only a checkpoint for scheduling and
     /// display, never a permission grant.
     fn resume(spec: Spec, tasks: Vec<Task>, previous: View) -> Res<Arc<Self>> {
+        if previous.preview_written && !previous.files_applied {
+            return Err("原预览备份已离线，请人工核对项目文件后重新规划。不会自动覆盖或回滚。".into());
+        }
         let run = Self::new(spec)?;
         plan::check_layout(&run.spec, &tasks)?;
         let mut checked = tasks;
@@ -141,33 +145,37 @@ impl Run {
         }
         let mut view = run.view.lock().unwrap();
         view.cells = checked.into_iter().map(Cell::from).collect();
+        view.source_run_id = previous.id.clone();
+        // Only public history crosses the process boundary. In particular, a
+        // similar title/index is not proof of any prior acceptance or permission.
         for (index, cell) in view.cells.iter_mut().enumerate() {
-            let Some(old) = previous.cells.get(index) else {
-                continue;
-            };
-            if old.task.stage == cell.task.stage && old.task.title == cell.task.title {
-                cell.output = old.output.clone();
+            let old = previous.cells.iter().find(|old| old.task.task_id == cell.task.task_id)
+                .or_else(|| previous.cells.get(index).filter(|old|
+                    old.task.task_id.is_empty() && old.task.title == cell.task.title
+                        && old.task.stage == cell.task.stage));
+            if let Some(old) = old {
                 cell.responses = old.responses.clone();
-                cell.attempt = old.attempt;
-                cell.actual = old.actual.clone();
-                // Candidate bytes live in the in-memory overlay. After a
-                // process restart, read-only work can safely remain complete,
-                // while every file-writing task must run again to reconstruct
-                // its candidate in the new overlay.
-                if old.state == "done" && old.task.writes.is_empty() {
-                    cell.state = "done".into();
-                    cell.started = old.started;
-                    cell.ended = old.ended;
+                for response in &mut cell.responses {
+                    response.accepted = false;
+                }
+                if !old.output.is_empty() && !cell.responses.iter().any(|r| r.text == old.output) {
+                    cell.responses.push(AgentResponse {
+                        time: old.ended, attempt: old.attempt, model: old.actual.clone(),
+                        kind: "history".into(), text: old.output.clone(), accepted: false,
+                        evidence: None,
+                    });
                 }
             }
         }
-        view.rollback_count = previous.rollback_count;
-        view.round = previous.round;
-        view.main_takeover = previous.main_takeover;
+        view.tests = previous.tests;
+        for proof in &mut view.tests { proof.current = false; }
+        view.rollback_count = previous.rollback_count.min(run.spec.max_rollback);
+        view.round = view.rollback_count;
+        evidence::begin(&run.spec, &mut view, &run.work.lock().unwrap());
         view.preconditions = preconditions;
         view.conversation = previous.conversation;
         view.agent_context = previous.agent_context;
-        view.set("working", "已从中断位置继续，保留历史公开答复");
+        view.set("working", "已恢复原计划，历史答复仅供参考，重新生成候选并核验全部启用任务");
         drop(view);
         Ok(run)
     }
@@ -332,12 +340,22 @@ impl Run {
                 }
             }
         }
-        {
+        let rollback = {
             let mut work = self.work.lock().unwrap();
             if matches!(status, "cancelled" | "failed" | "interrupted") {
-                let _ = work.rollback_preview();
-            } else if status == "done" {
+                work.rollback_preview()
+            } else {
                 work.keep_preview();
+                Ok(())
+            }
+        };
+        {
+            let mut v = self.view.lock().unwrap();
+            if let Err(error) = rollback {
+                v.preview_written = true;
+                v.set(status, format!("预览未完全撤回，请人工核对，已保留外部修改 · {error}"));
+            } else {
+                v.preview_written = false;
             }
         }
         self.release_workspace();
@@ -405,65 +423,60 @@ impl Run {
         }
         view.preconditions = preconditions;
         view.cells = tasks.into_iter().map(Cell::from).collect();
+        evidence::begin(&self.spec, &mut view, &work);
         view.set("working", "计划已确认，按依赖准备执行");
         Ok(())
     }
     fn commit(&self) -> Res<()> {
-        let tasks = self
-            .snapshot()
-            .cells
-            .into_iter()
-            .map(|c| c.task)
-            .collect::<Vec<_>>();
-        let result = {
-            let work = self.work.lock().unwrap();
-            let preconditions = work.preflight(&tasks);
-            let problem = preconditions
-                .iter()
-                .find(|item| item.status != "passed")
-                .map(|item| item.evidence.clone());
-            if let Some(problem) = problem {
-                self.view.lock().unwrap().preconditions = preconditions;
-                return Err(format!("关键前置检查未通过，未应用文件 · {problem}"));
-            }
-            self.view.lock().unwrap().preconditions = preconditions;
-            work.apply(&self.spec, &tasks)
-        };
-        match result {
-            Ok(()) => {
-                self.finish("done", "已验收并写入项目目录");
-                Ok(())
-            }
-            Err(e) => {
-                self.view.lock().unwrap().set("preview", e.clone());
-                Err(e)
-            }
-        }
+        self.write_candidate(false)
     }
     fn preview_write(&self) -> Res<()> {
-        let tasks = self
-            .snapshot()
-            .cells
-            .into_iter()
-            .filter(|cell| cell.task.enabled)
-            .map(|cell| cell.task)
-            .collect::<Vec<_>>();
-        let mut work = self.work.lock().unwrap();
-        let preconditions = work.preflight(&tasks);
-        let problem = preconditions.iter().find(|item| item.status != "passed").map(|item| item.evidence.clone());
-        if let Some(problem) = problem {
-            self.view.lock().unwrap().preconditions = preconditions;
-            return Err(format!("关键前置检查未通过，未写入本地预览 · {problem}"));
+        self.write_candidate(true)
+    }
+    fn write_candidate(&self, preview: bool) -> Res<()> {
+        // Always take the view before the workspace, including failed writes.
+        let mut v = self.view.lock().unwrap();
+        let mut w = self.work.lock().unwrap();
+        let result = (|| -> Res<()> {
+            self.checkpoint()?;
+            if v.spec_version != evidence::spec_version(&self.spec, &v)
+                || v.snapshot_id != evidence::snapshot(&v, &w) || w.changes.is_empty() {
+                return Err("候选内容或验收条件已变化，请重新核验".into());
+            }
+            let tasks: Vec<_> = v.cells.iter().map(|c| c.task.clone()).collect();
+            let states: Vec<_> = v.cells.iter().map(|c| c.state.clone()).collect();
+            v.preconditions = w.preflight_stage(&tasks, None, Some(&states));
+            if let Some(problem) = v.preconditions.iter().find(|item| item.status != "passed") {
+                return Err(format!("关键前置检查未通过，未写入文件 · {}", problem.evidence));
+            }
+            if preview {
+                w.preview_apply(&self.spec, &tasks)?;
+                v.preview_written = true;
+                v.set("preview", "已写入本地预览。仍需验收，放弃或失败会尝试回滚。");
+            } else {
+                v.blockers = evidence::blockers(&self.spec, &v);
+                if !v.blockers.is_empty() {
+                    return Err(v.blockers.join("、"));
+                }
+                for p in v.tests.iter().filter(|p| p.current) {
+                    checks::verify(&self.spec, &w, &self.stop, &p.material_id)?;
+                }
+                w.apply(&self.spec, &tasks)?;
+                v.accepted_snapshot = v.snapshot_id.clone();
+                v.files_applied = true;
+            }
+            Ok(())
+        })();
+        if let Err(e) = &result {
+            v.preview_written = !w.preview_backup.is_empty();
+            v.set("preview", e.clone());
         }
-        self.view.lock().unwrap().preconditions = preconditions;
-        work.preview_apply(&self.spec, &tasks)?;
-        let mut view = self.view.lock().unwrap();
-        view.preview_written = true;
-        view.set(
-            "preview",
-            "已写入本地预览，可直接查看实现效果。仍需验收后才会完成本轮，放弃或失败会尝试回滚。",
-        );
-        Ok(())
+        drop(w);
+        drop(v);
+        if result.is_ok() && !preview {
+            self.finish("done", "已验收并写入项目目录");
+        }
+        result
     }
 }
 
@@ -802,6 +815,7 @@ pub async fn flow_action(
     version: u32,
     action: String,
     tasks: Option<Vec<Task>>,
+    snapshot_id: Option<String>,
 ) -> Result<View, ActionError> {
     let run = find(&id)?;
     if run.append_busy.load(Ordering::Acquire)
@@ -820,6 +834,9 @@ pub async fn flow_action(
         }
         if view.version != version && action != "cancel" {
             return Err("任务状态已变化，请刷新后重试".into());
+        }
+        if matches!(action.as_str(), "apply" | "preview_write" | "test") {
+            evidence::confirm(&view, snapshot_id.as_deref(), action == "apply")?;
         }
         let old = view.status.clone();
         match (old.as_str(), action.as_str()) {
@@ -843,7 +860,7 @@ pub async fn flow_action(
             }
             ("testApproval", "test") => view.set("working", "已授权本轮副本测试"),
             ("preview", "apply") => view.set("applying", "正在重新核对源文件并应用修改"),
-            ("preview", "preview_write") => view.set("preview", "正在写入本地预览，完成后仍需验收"),
+            ("preview", "preview_write") => view.set("applying", "正在写入本地预览，完成后仍需验收"),
             ("plan" | "preview", "cancel") => {
                 run.stop.store(true, Ordering::Release);
                 close = true;

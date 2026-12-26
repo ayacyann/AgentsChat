@@ -146,7 +146,7 @@ pub fn context(
     if prompt.chars().count() > 18800 {
         return Err("Agent 间完整消息超过单次上下文上限，已阻断本阶段，未发送截断片段。请拆分任务或减少上游输出后重试。".into());
     }
-    if let Some(proof) = view.tests.last() {
+    if let Some(proof) = view.tests.iter().rev().find(|p| p.current) {
         prompt.push_str(&format!(
             "最近一次宿主检查 {} · {} · {}\n",
             proof.command,
