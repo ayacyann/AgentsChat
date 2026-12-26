@@ -73,7 +73,7 @@ pub fn queue(spec: &Spec, cells: &[Cell], stage: usize) -> Vec<Dispatch> {
             return;
         }
         visited[id] = true;
-        let mut parents: Vec<_> = t.after.iter().map(|n| n - 1).collect();
+        let mut parents: Vec<_> = t.dependencies().map(|n| n - 1).collect();
         parents.sort_by_key(|i| (cells[*i].task.model, *i));
         for prev in parents {
             visit(cells, prev, stage, visited, result);

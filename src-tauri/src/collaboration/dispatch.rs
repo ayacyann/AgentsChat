@@ -68,10 +68,15 @@ async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, text: &str) -
     let targets: Vec<_> = slot.checked_sub(1).into_iter().collect();
     // A review starts with the approved criteria, complete current handoff
     // and host evidence. An author's trial history is not a review input.
-    let isolated = slot > 0 && run.view.lock().unwrap().cells.get(slot-1)
-        .is_some_and(|c|run.spec.stage(c.task.stage).is_ok_and(|s|s.kind==Kind::Review));
+    let (isolated, module) = {
+        let view = run.view.lock().unwrap();
+        targets.first().and_then(|i| view.cells.get(*i)).map(|c| (
+            run.spec.stage(c.task.stage).is_ok_and(|s|s.kind==Kind::Review),
+            c.task.module.as_ref().map(|m|m.name.clone())
+        )).unwrap_or_default()
+    };
     let prior = if isolated { String::new() } else {
-        run.agent_context_for_request(&context_key, &constrained_text)
+        run.agent_context_for_request(&context_key, &constrained_text, module.as_deref())
     };
     if legacy_incomplete_context(&prior) {
         run.rejected(member, &targets, purpose);
@@ -123,12 +128,14 @@ async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, text: &str) -
         // Preserve the complete public turn while removing credential-like
         // lines. Redaction is a privacy boundary, not a length-based clip.
         let safe_answer = workspace::redact_full(answer);
-        run.remember_agent_turn(
+        run.remember_agent_turn_at(
             &context_key,
             &agent_label,
             "assistant",
             &route_model,
             &safe_answer,
+            now(),
+            module.as_deref(),
         );
     }
     reply
@@ -176,6 +183,8 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) ->
         if view.version != expected_version || run.halted() || view.status != "plan" {
             return Err("计划已在追加消息处理期间发生变化，请刷新后重试".into());
         }
+        view.paused_modules.clear();
+        view.paused_tasks.clear();
         view.cells = tasks.into_iter().map(Cell::from).collect();
         view.set(
             "plan",
@@ -253,7 +262,7 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
     unreachable!()
 }
 enum Delivery {
-    Done, Rejected, Checkpoint(pulse::Event),
+    Done, Rejected, Integration(Failure), Checkpoint(pulse::Event),
 }
 
 async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
@@ -274,12 +283,14 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
     };
     let (context, mut stamp) = prepared.inspect_err(|_|run.rejected(task.model, &[idx], purpose))?;
     let context_key = Run::context_key(member);
-    run.remember_agent_turn(
+    run.remember_agent_turn_at(
         &context_key,
         &member.label,
         "user",
         &member.route.model,
         &format!("任务 #{} {} · {}", idx + 1, task.title, task.goal),
+        now(),
+        task.module.as_ref().map(|m|m.name.as_str()),
     );
     let mut note = String::new();
     let review = run.spec.stage(task.stage)?.kind == Kind::Review;
@@ -361,7 +372,8 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                 let report = product.review.map(|r|review::assess(&run.spec,&v,task,r)).transpose()?;
                 let independent = report.as_ref().is_none_or(|r|r.independent);
                 let blocked = report.as_ref().is_some_and(|r|r.blocker.is_some());
-                let accepted = product.accepted && !blocked;
+                let integration = super::modules::mismatch(&v, &ws, task);
+                let accepted = product.accepted && !blocked && integration.is_none();
                 let updated = {
                     let updated = product
                         .artifacts
@@ -397,7 +409,9 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                 } else {
                     "rejected"
                 }.into();
-                c.note = if blocked {
+                c.note = if let Some(issue) = &integration {
+                    issue.detail.clone()
+                } else if blocked {
                     "审查条件或证据尚未满足".into()
                 } else if review && !independent {
                     "仅自检，作者参与了当前交付".into()
@@ -440,6 +454,10 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                         "已退回"
                     }
                 ));
+                if let Some(issue) = integration {
+                    v.event(issue.detail.clone());
+                    return Ok(Delivery::Integration(issue));
+                }
                 return Ok(if accepted {Delivery::Done} else {Delivery::Rejected});
             }
             Err(e) if e.to_string().contains("无法完整保存和传递") => {
@@ -531,17 +549,22 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
                 .map(|c| matches!(c.state.as_str(), "done" | "skipped"))
                 .collect::<Vec<_>>();
             for item in &order {
+                if run.pause.load(std::sync::atomic::Ordering::Acquire) { waited = true; break; }
                 let idx = item.index;
+                let paused = super::modules::paused(&v, &v.cells[idx].task);
                 let c = &mut v.cells[idx];
                 if !matches!(c.state.as_str(), "pending" | "queued") {
                     continue;
                 }
                 c.state = "queued".into();
                 waited = true;
+                if paused {
+                    c.note = "模块或子任务已暂停，未占用执行名额".into();
+                    continue;
+                }
                 let wait_for = c
                     .task
-                    .after
-                    .iter()
+                    .dependencies()
                     .filter(|n| !finished[**n - 1])
                     .map(|n| format!("#{n}"))
                     .collect::<Vec<_>>();
@@ -614,6 +637,15 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
             active.remove(&idx);
             match result {
                 Ok(Delivery::Done) => (),
+                Ok(Delivery::Integration(issue)) => {
+                    let v = run.snapshot();
+                    issues.push(issue);
+                    // A host-detected defect cannot mask an independent escalation,
+                    // missing evidence or other defects in the same review.
+                    if v.cells[idx].review.as_ref().is_some_and(|r| r.decision != "pass" || r.blocker.is_some()) {
+                        issues.push(Failure::review(&v,idx));
+                    }
+                }
                 Ok(Delivery::Rejected) => issues.push(Failure::review(&run.snapshot(),idx)),
                 Ok(Delivery::Checkpoint(event)) => checkpoints.push(event),
                 Err(e) => {

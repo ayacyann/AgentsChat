@@ -102,6 +102,7 @@ export type Flow = {
 export type Config = {
   members: Member[];
   orderMode?: keyof typeof orderModes;
+  moduleMode?: boolean;
   main: number;
   parallel: number;
   accountLimit: number;
@@ -152,6 +153,8 @@ export type ReviewReport = {
   blocker?: Failure["kind"];
 };
 export type Task = {
+  module?: { name: string; owner: boolean };
+  integration?: { criterion: string; index?: { path: string; exportModule: string } | null };
   highRisk?: boolean;
   independentRequired?: boolean;
   criteria?: Counterexample[];
@@ -382,6 +385,9 @@ export type Failure = {
   next: string;
 };
 export type View = {
+  pausedModules?: string[];
+  pausedTasks?: string[];
+  modules?: { name:string; owner:number; taskIds:string[]; state:string; completed:number; version?:string }[];
   failures?: Failure[];
   resolved?: Failure[];
   resolutionActions?: string[];

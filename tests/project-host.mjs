@@ -100,6 +100,16 @@ export async function projectHost() {
         ).workflow;
         const tasks = workflow.flatMap((s, index) => {
           const n = index + 1;
+          if (state.mode === "modules" && s.kind === "build")
+            return [
+              {...entry(n,1,"导出 A",[],["export/a.txt"]),module:{name:"导出",owner:false}},
+              {...entry(n,1,"导出 B",[],["export/b.txt"]),module:{name:"导出",owner:true}},
+              {...entry(n,1,"生成索引",[],["index.json"]),module:{name:"索引",owner:true}},
+            ];
+          if (state.mode === "modules" && s.kind === "review")
+            return [{...entry(n,3,"独立集成审查"),integration:{
+              criterion:"逐项核对导出结果",index:{path:"index.json",exportModule:"导出"},
+            }}];
           if (state.mode === "recovery" && s.kind === "analysis")
             return [
               entry(n, 1, "梳理展示内容与页面结构", [
@@ -183,6 +193,13 @@ export async function projectHost() {
           "view.mjs": "export const size=20;",
           "logic.mjs": "export const step=x=>x+1;",
         };
+        if (state.mode === "modules") {
+          if (task.writes.includes("index.json"))
+            samples["index.json"]=JSON.stringify(["export/a.txt","export/b.txt",...(state.round++===0?["missing.txt"]:[])]);
+          if (task.module?.name === "导出" && messages.some(m=>m.content.includes("missing.txt"))) state.leaked=true;
+          if (task.module?.name === "导出" && task.module.owner)
+            state.ownerChecked=prompt.includes("你是模块「导出」的负责人") && prompt.includes("已核对 导出 A");
+        }
         const files = task.writes.map((path) => ({
           path,
           content:
@@ -217,6 +234,14 @@ export async function projectHost() {
             out = { summary: "文字表示通过，但缺少正式决定" };
           }
           if (state.mode === "undecided") out = { summary: "没有提供布尔值" };
+          if (state.mode === "modules") {
+            const prefix="本轮已确认标准与证据 ";
+            const details=JSON.parse(prompt.split("\n").find(s=>s.startsWith(prefix)).slice(prefix.length));
+            // Deliberately accept the invalid first version even though the extra entry is visible.
+            (state.auditInputs??=[]).push(prompt.includes("missing.txt"));
+            out={decision:state.escalate?"escalate":"pass",summary:state.escalate?"还需人工核对":"各项交付通过",taskIds:[],paths:[],repro:"",
+              evidenceRefs:details.tasks.map(t=>t.evidenceId),unverified:[]};
+          }
           if (state.mode === "independent") {
             const prefix="本轮已确认标准与证据 ";
             const details=JSON.parse(prompt.split("\n").find(s=>s.startsWith(prefix)).slice(prefix.length));

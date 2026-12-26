@@ -277,6 +277,111 @@ async function exerciseRepairs(base) {
     console.log("PASS repair",mode);
   }
 }
+async function exerciseModules(base) {
+  const routes = [...models, "mocktext/model-alpha"].map((model,i) => fromMagpie("direct",model,"fixture-"+i,base));
+  const workflow = presets.find(f=>f.id==="develop");
+  const config = {...initialConfig(routes,workflow.id),permission:"full",orderMode:"parallel",
+    accountLimit:2,repair:true,maxRollback:1,rules:[{path:"private",access:"deny"}]};
+  const project = {id:randomUUID(),name:"模块验收",path:root,config};
+  const room = {id:randomUUID(),mode:"team",lead:"primary",slots:{},rows:[],projectId:project.id,workflow};
+  await p.evaluate(({project,room,routes})=>{
+    for(const [key,data] of Object.entries({
+      "agentschat.projects.1":[project],"agentschat.routes":routes,"agentschat.rooms.2":[room],
+      "agentschat.active-room.1":room.id,
+    }))localStorage.setItem(key,JSON.stringify(data));
+  },{project,room,routes});
+  await p.reload();
+  await click("项目设置");
+  await click("阶段与调度");
+  const option=p.getByLabel("允许一层模块负责人和独立集成审查");
+  assert(!(await option.isChecked()));
+  await option.check();
+  await click("保存设置");
+  fixture.state.mode="modules";
+  await p.getByLabel("项目目标").fill("导出两份清单并核对索引");
+  await click("生成计划");
+  await state("plan");
+  const panel=p.locator(".module-panel");
+  await panel.waitFor();
+  assert.equal(await panel.locator(".module-group").count(),2);
+  const {view:plan,spec}=await record();
+  assert(spec.moduleMode);
+  assert.deepEqual(plan.cells[1].moduleAfter,[1]);
+  assert.deepEqual(plan.cells[1].after,[]);
+  assert.deepEqual(plan.cells[4].moduleAfter,[1,2,3]);
+  const id=plan.id;
+  async function until(matches, id=plan.id) {
+    for (let i=0;i<200;i++) {
+      const v=await call("flow_status",{id});
+      if(matches(v))return v;
+      if(["failed","needsAction","done","cancelled"].includes(v.status))
+        throw Error(v.status+" "+v.message+" "+JSON.stringify(v.failures));
+      await pause(100);
+    }
+    const v=await call("flow_status",{id});
+    throw Error(v.status+" "+v.message+" "+JSON.stringify(v.cells.map(c=>[c.title,c.state,c.note])));
+  }
+  async function hold(scope,paused) {
+    await click((paused?"暂停":"恢复")+scope);
+    await p.getByRole("button",{name:(paused?"恢复":"暂停")+scope,exact:true}).waitFor();
+  }
+  await hold("子任务 1",true);
+  await hold("模块 导出",true);
+  const held=await until(v=>v.pausedModules.length===1 && v.pausedTasks.length===1);
+  assert.deepEqual(held.pausedTasks,[plan.cells[0].taskId]);
+  await assert.rejects(call("flow_scope",{id,version:plan.version,snapshotId:plan.snapshotId,
+    kind:"module",key:"导出",paused:false}),/版本变化/);
+  await panel.locator("summary").click();
+  assert(await panel.getByLabel("模块名 1").isDisabled());
+  await panel.getByLabel("集成判据").fill("完整匹配两份交付");
+  await panel.locator("summary").click();
+  await p.getByRole("button",{name:/批准并执行/}).click();
+  const first=await until(v=>v.cells[2].state==="done");
+  assert.equal(first.cells[4].integration.criterion,"完整匹配两份交付");
+  assert.deepEqual(first.cells.slice(0,3).map(c=>c.attempt),[0,0,1]);
+  await hold("模块 导出",false);
+  const one=await until(v=>!v.pausedModules.length && v.pausedTasks.length===1);
+  assert.deepEqual(one.cells.slice(0,3).map(c=>c.attempt),[0,0,1]);
+  await hold("子任务 1",false);
+  const v=await until(v=>v.status==="preview");
+  await state("preview");
+  assert(fixture.state.ownerChecked && !fixture.state.leaked);
+  assert.deepEqual(fixture.state.auditInputs,[true,false]);
+  assert.equal(v.rollbackCount,1);
+  assert.deepEqual(v.cells.map(c=>c.attempt),[1,1,2,2,2,1]);
+  assert.deepEqual(v.resolved[0].paths,["index.json"]);
+  assert.match(v.resolved[0].detail,/索引多出 1 项/);
+  assert.equal(v.modules.length,2);
+  assert(v.modules.every(m=>m.state==="integrated" && m.version));
+  assert.equal(v.tests.length,2);
+  assert(v.tests[1].current && !v.tests[0].current);
+  assert.equal(await panel.getByText(/集成已核验/).count(),2);
+  assert(!existsSync(path.join(root,"index.json")));
+  await snap("modules");
+  await call("flow_action",{id,version:v.version,snapshotId:v.snapshotId,action:"apply"});
+  await until(v=>v.status==="done" && v.filesApplied);
+  const index=JSON.parse(await readFile(path.join(root,"index.json"),"utf8"));
+  assert.deepEqual(index,["export/a.txt","export/b.txt"]);
+  assert(index.every(file=>existsSync(path.join(root,file))));
+  assert(!existsSync(path.join(root,"missing.txt")));
+  console.log("PASS module opt-in, independent holds, owner handoff, false review, index-only repair, fresh integration and explicit apply");
+
+  const other=path.join(root,"escalated");
+  await mkdir(other);
+  fixture.state.escalate=true;
+  fixture.state.round=0;
+  const second=await call("flow_plan",{spec:{...spec,root:other,projectId:randomUUID(),roomId:randomUUID()}});
+  const proposed=await until(v=>v.status==="plan",second.id);
+  const approve=(view,action)=>call("flow_action",{id:view.id,version:view.version,snapshotId:view.snapshotId,action});
+  await approve(proposed,"approve");
+  const blocked=await until(v=>v.status==="needsAction",second.id);
+  assert.equal(blocked.rollbackCount,0);
+  assert.deepEqual(blocked.failures.map(f=>f.kind).sort(),["clarify","defect"]);
+  assert(!blocked.modules.some(m=>m.state==="integrated"));
+  assert(!existsSync(path.join(other,"index.json")));
+  await approve(blocked,"cancel");
+  console.log("PASS simultaneous reviewer escalation and index defect remain blocked without automatic repair");
+}
 async function exerciseBrief(base) {
   const routes = models.slice(0,2).map((model,i) => fromMagpie("direct",model,"fixture-"+i,base));
   const workflow = presets.find(f=>f.id==="general");
@@ -1042,6 +1147,8 @@ try {
   console.log("project", path.basename(root), live ? "Magpie" : "loopback");
   if (fixture && ["--repair","--review","--pulse"].some(arg => process.argv.includes(arg))) {
     await exerciseRepairs(gateway.base);
+  } else if (fixture && process.argv.includes("--modules")) {
+    await exerciseModules(gateway.base);
   } else if (fixture && process.argv.includes("--brief")) {
     await exerciseBrief(gateway.base);
   } else if (fixture && process.argv.includes("--receipts")) {

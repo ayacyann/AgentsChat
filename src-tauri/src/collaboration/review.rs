@@ -198,6 +198,7 @@ pub fn contributed(v: &mut View, t: &Task, stamp: &Stamp, paths: &[String]) {
 
 pub fn requirements(v: &View, task: &Task) -> bool {
     task.independent_required
+        || task.integration.is_some()
         || v.main_takeover
         || v.cells.iter().any(|c| {
             c.task.enabled
@@ -278,6 +279,9 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
             report.blocker = Some(FailureKind::Counterexample);
         } else if required && !report.independent {
             report.blocker = Some(FailureKind::IndependentReview);
+        } else if task.integration.is_some() && !super::modules::covers(v,&report) {
+            report.unverified.push("集成结论缺少当前子交付的证据编号".into());
+            report.blocker = Some(FailureKind::Clarify);
         } else if required
             && (report.legacy
                 || report.evidence_refs.is_empty()

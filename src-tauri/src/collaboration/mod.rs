@@ -6,6 +6,7 @@ mod checks;
 mod dispatch;
 mod evidence;
 mod ledger;
+pub(crate) mod modules;
 pub(crate) mod limits;
 mod order;
 mod plan;
@@ -206,7 +207,9 @@ impl Run {
         Ok(run)
     }
     fn snapshot(&self) -> View {
-        self.view.lock().unwrap().clone()
+        let mut v = self.view.lock().unwrap().clone();
+        if self.spec.module_mode { v.modules = modules::status(&v); }
+        v
     }
     fn publish(view: &mut View, item: AppendMessage) {
         if let Some(old) = view.append_messages.iter_mut().find(|r| r.id == item.id) {
@@ -267,10 +270,12 @@ impl Run {
         model: &str,
         text: &str,
         time: u64,
+        module: Option<&str>,
     ) {
         let mut view = self.view.lock().unwrap();
         let history = view.agent_context.entry(key.to_owned()).or_default();
         history.push(ConversationTurn {
+            run_module: module.map(str::to_owned),
             message_id: String::new(),
             time,
             role: role.into(),
@@ -282,7 +287,7 @@ impl Run {
         });
     }
     fn remember_agent_turn(&self, key: &str, agent: &str, role: &str, model: &str, text: &str) {
-        self.remember_agent_turn_at(key, agent, role, model, text, now());
+        self.remember_agent_turn_at(key, agent, role, model, text, now(), None);
     }
     /// A user follow-up belongs to the whole current project session. Keep one
     /// copy in every member's private context so the next task receives the
@@ -296,6 +301,7 @@ impl Run {
                 &member.route.model,
                 text,
                 time,
+                None,
             );
         }
     }
@@ -325,7 +331,7 @@ impl Run {
     /// already present verbatim in the current complete handoff. This is a
     /// lossless deduplication. If the current request does not contain the
     /// exact text, the historical turn remains in the request.
-    fn agent_context_for_request(&self, key: &str, current: &str) -> String {
+    fn agent_context_for_request(&self, key: &str, current: &str, module: Option<&str>) -> String {
         self.view
             .lock()
             .unwrap()
@@ -334,6 +340,9 @@ impl Run {
             .map(|turns| {
                 turns
                     .iter()
+                    // Cross-module dependencies are delivered by worker::context,
+                    // never as another module's private drafts for this member.
+                    .filter(|turn| module.is_none() || turn.run_module.is_none() || turn.run_module.as_deref() == module)
                     .filter(|turn| turn.text.is_empty() || !verbatim_turn_present(current, &turn.text))
                     .map(|turn| {
                         let who = if turn.agent.is_empty() {
@@ -450,6 +459,7 @@ impl Run {
             tasks.unwrap_or_else(|| view.cells.iter().map(|c| c.task.clone()).collect());
         let mut work = self.work.lock().unwrap();
         plan::validate(&self.spec, &work, &mut tasks)?;
+        modules::check_holds(&view, &tasks)?;
         review::validate(&self.spec,&mut tasks)?;
         work.freeze(&tasks)?;
         let preconditions = work.preflight(&tasks);
@@ -488,6 +498,11 @@ impl Run {
         let result = (|| -> Res<()> {
             self.checkpoint()?;
             brief::check(&self.spec)?;
+            for cell in v.cells.iter().filter(|c|c.task.integration.is_some()) {
+                if let Some(issue) = modules::mismatch(&v,&w,&cell.task) {
+                    return Err(issue.detail);
+                }
+            }
             if v.spec_version != evidence::spec_version(&self.spec, &v)
                 || v.snapshot_id != evidence::snapshot(&v, &w) || w.changes.is_empty() {
                 return Err("候选内容或验收条件已变化，请重新核验".into());
@@ -623,6 +638,7 @@ pub async fn flow_plan(spec: Spec, origin: Option<ledger::Origin>) -> Res<View> 
         v.source_run_id = source.run_id.clone();
         v.conversation = prior.map(|p| p.conversation).unwrap_or_default();
         v.conversation.push(ConversationTurn {
+            run_module: None,
             message_id: source.message_id, time: record.sent_at, role: "user".into(),
             text: source.message, model: String::new(), agent: "用户".into(),
         });
@@ -716,6 +732,7 @@ pub async fn flow_message(
             return Err(error.into());
         }
         view.conversation.push(ConversationTurn {
+            run_module: None,
             message_id: append_id.clone(),
             // Keep the original send time instead of the time spent waiting
             // for a planning or CLI queue. This preserves strict ordering
@@ -768,6 +785,7 @@ pub async fn flow_message(
             return Err(error.into());
         }
         view.conversation.push(ConversationTurn {
+            run_module: None,
             message_id: String::new(),
             time: now(),
             role: "assistant".into(),
@@ -872,6 +890,7 @@ pub async fn flow_message(
         return Err("主控答复超出限制，未采用".into());
     }
     let turn = ConversationTurn {
+        run_module: None,
         message_id: append_id.clone(), time: now(), role: "assistant".into(), text: answer.clone(),
         model: lead.model.clone(), agent: lead_member.label.clone(),
     };

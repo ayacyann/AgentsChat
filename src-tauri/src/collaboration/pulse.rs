@@ -79,19 +79,34 @@ impl Queue {
         }
         self.pending() && (interval == 0 || drained || tick)
     }
-    fn drain(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.pending).into_values().collect()
+    fn ready(&self, v: &View) -> Vec<usize> {
+        self.pending
+            .keys()
+            .copied()
+            .filter(|&i| {
+                v.cells
+                    .get(i)
+                    .is_none_or(|cell| !super::modules::paused(v, &cell.task))
+            })
+            .collect()
+    }
+    fn drain(&mut self, ready: &[usize]) -> Vec<Event> {
+        ready
+            .iter()
+            .filter_map(|i| self.pending.remove(i))
+            .collect()
     }
 
     pub async fn review(&mut self, run: &Run, active: &HashSet<usize>) -> Res<Vec<Failure>> {
         let before = run.snapshot();
         let lead = run.spec.member(run.spec.main)?;
-        if !can_review(run, &before) {
+        let ready = self.ready(&before);
+        if !can_review(run, &before) || ready.is_empty() {
             return Ok(vec![]);
         }
         if crate::live::report_interval().is_none() {
             return Ok(self
-                .drain()
+                .drain(&ready)
                 .iter()
                 .map(|e| {
                     Failure::worker(
@@ -120,7 +135,7 @@ impl Queue {
         ) else {
             return Ok(vec![]);
         };
-        let events = self.drain();
+        let events = self.drain(&ready);
         let prompt = format!("这是一次协作事件复核。仅根据已批准的目标与成员公开阻塞，给出可验证的后续建议。不能扩大权限、修改文件或代替正式审查。仅返回公开指导。\n目标 {}\n{}",
             run.spec.goal,events.iter().map(|e|format!("任务 #{} · {} · {} · {}",
                 e.index+1,before.cells[e.index].task.title,e.kind,e.detail)).collect::<Vec<_>>().join("\n"));
@@ -130,7 +145,7 @@ impl Queue {
                 .map(|e| Failure::worker(&before, e.index, FailureKind::Clarify, reason))
                 .collect::<Vec<_>>()
         };
-        let targets: Vec<_> = events.iter().map(|e|e.index).collect();
+        let targets: Vec<_> = events.iter().map(|e| e.index).collect();
         if prompt.chars().count() > 18_800 {
             run.rejected(run.spec.main, &targets, "checkpoint");
             return Ok(fail("事件证据超出单次上下文上限，请拆分任务"));
@@ -145,15 +160,18 @@ impl Queue {
             }
             v.event(format!("主控正在合并复核 {} 项明确阻塞", events.len()));
         }
-        let reply = run.infer(
-            run.spec.main, &targets, "checkpoint",
-            vec![Message {
-                role: "user".into(),
-                content: prompt,
-            }],
-            crate::live::Live::default(),
-        )
-        .await;
+        let reply = run
+            .infer(
+                run.spec.main,
+                &targets,
+                "checkpoint",
+                vec![Message {
+                    role: "user".into(),
+                    content: prompt,
+                }],
+                crate::live::Live::default(),
+            )
+            .await;
         run.checkpoint()?;
         let mut v = run.view.lock().unwrap();
         if !can_review(run, &v)
@@ -184,6 +202,7 @@ impl Queue {
             c.ended = 0;
         }
         v.conversation.push(ConversationTurn {
+            run_module: None,
             message_id: String::new(),
             time: now(),
             role: "assistant".into(),
@@ -243,12 +262,35 @@ mod tests {
         assert!(q.due(720_000, 180_000, false));
         // Busy lead keeps the event pending.
         q.push(event(1));
-        assert_eq!(q.drain().len(), 1);
+        assert_eq!(q.drain(&[0]).len(), 1);
         q.push(event(1));
         assert!(!q.due(900_000, 180_000, true));
         q.push(event(2));
         assert!(q.due(900_001, 180_000, true));
-        assert_eq!(q.drain().len(), 1);
+        assert_eq!(q.drain(&[0]).len(), 1);
+    }
+    #[test]
+    fn a_paused_module_keeps_its_event_without_holding_another_module() {
+        let mut q = Queue::default();
+        let mut v = View::default();
+        for i in 0..2 {
+            let mut ev = event(1);
+            ev.index = i;
+            ev.stamp.task_id = i.to_string();
+            let mut t = Task::default();
+            t.module = Some(super::super::modules::Assignment {
+                name: i.to_string(),
+                owner: true,
+            });
+            v.cells.push(Cell::from(t));
+            q.push(ev);
+        }
+        v.paused_modules.push("1".into());
+        assert_eq!(q.ready(&v), [0]);
+        assert_eq!(q.drain(&q.ready(&v))[0].index, 0);
+        assert!(q.pending() && q.ready(&v).is_empty());
+        v.paused_modules.clear();
+        assert_eq!(q.ready(&v), [1]);
     }
     #[test]
     fn late_guidance_cannot_cross_a_pause_receipt_or_completion() {

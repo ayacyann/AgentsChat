@@ -146,7 +146,7 @@ fn closure(spec: &Spec, v: &View, mut affected: BTreeSet<usize>) -> BTreeSet<usi
             let writer = t.writes.iter().any(|p| paths.contains(p));
             let consumer = t.stage >= start
                 && (t.reads.iter().any(|p| paths.contains(p))
-                    || t.after.iter().any(|n| affected.contains(&(n - 1)))
+                    || t.dependencies().any(|n| affected.contains(&(n - 1)))
                     || c.evidence
                         .as_ref()
                         .is_some_and(|e| e.upstream.iter().any(|id| evidence.contains(id)))

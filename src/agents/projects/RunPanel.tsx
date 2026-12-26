@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { UsagePanel } from "./UsagePanel";
+import { ModulePanel } from "./ModulePanel";
+import { prerequisites } from "./modules";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CaretRight,
@@ -792,6 +794,16 @@ export function RunPanel({
       }));
     } catch (e) { error(String(e)); } finally { set(false); }
   }
+  async function holdScope(kind: "module" | "task", key: string, paused: boolean) {
+    if (loading || appendActive) return;
+    set(true);
+    error("");
+    try {
+      onUpdate(await invoke<View>("flow_scope", {
+        id: v.id, version: v.version, snapshotId: v.snapshotId ?? "", kind, key, paused,
+      }));
+    } catch (e) { error(String(e)); } finally { set(false); }
+  }
   async function inspect(path: string) {
     try {
       show(await invoke<Diff>("flow_diff", { id: v.id, path }));
@@ -1019,6 +1031,8 @@ export function RunPanel({
             {!finished && <MonitorButton compact />}
           </div>
           <UsagePanel view={v} />
+          <ModulePanel spec={spec} view={v} tasks={data} edit={edit} hold={holdScope}
+            disabled={loading || appendActive} />
           <div
             className={
               "progress-line " + (v.status === "planning" ? "shimmer" : "")
@@ -1145,6 +1159,7 @@ export function RunPanel({
                     const m = spec.members[t.model - 1];
                     const plannedAccess = taskAccess(spec, { ...t, access: undefined }, m);
                     const reviewedAccess = taskAccess(spec, t, m);
+                    const dependencies = prerequisites(data, i);
                     const pinned = phase.pinned > 0 || phase.kind === "summary";
                     const dur = cell.started
                       ? seconds(
@@ -1297,11 +1312,11 @@ export function RunPanel({
                                 </small>
                               )}
                             </dd>
-                            {t.after.length > 0 && (
+                            {dependencies.length > 0 && (
                               <>
                                 <dt>依赖</dt>
                                 <dd>
-                                  {t.after.map((x) => "#" + x).join("、")}
+                                  {dependencies.map((x) => "#" + x).join("、")}
                                 </dd>
                               </>
                             )}

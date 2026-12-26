@@ -817,6 +817,18 @@ export function Settings({
                 : "按成员顺序派发已就绪的任务，有空位就并行，不等待同组成员完成。"}{" "}
             阶段约束、任务依赖和文件锁始终优先。排序不会更换主控或指定的执行者。
           </p>
+          {!isDiagnostic(flow) && <>
+            <h3>多模块交付</h3>
+            <label className="check-field">
+              <input type="checkbox" checked={!!draft.moduleMode}
+                onChange={e=>patch({moduleMode:e.target.checked})} />
+              允许一层模块负责人和独立集成审查
+            </label>
+            <p className="caption">
+              适用于多份交付需要核对接口的任务。单项任务仍可直派，分组和集成范围在批准前确认。
+              负责人核对、子任务和审查共享 16 项任务上限，仍受现有顺序、并发和权限限制。
+            </p>
+          </>}
           <h3>并发与修订</h3>
           <div className="form-row">
             <label>

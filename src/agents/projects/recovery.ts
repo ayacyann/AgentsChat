@@ -11,8 +11,8 @@ import {
 
 // A plan never contains model replies, terminal output, file data or grants.
 export function taskOnly(t: Task): Task {
-  const { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria } = t;
-  return { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria };
+  const { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria, module, integration } = t;
+  return { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria, module, integration };
 }
 
 export function interrupt(view: View): View {
@@ -153,6 +153,7 @@ export function recoverAssignments(project: Project, flow: Flow, job: Job,
         ? "当前项目模型池为空，请先添加成员。"
         : "";
   const changed =
+    !!old.moduleMode !== !!spec.moduleMode ||
     JSON.stringify(old.brief) !== JSON.stringify(spec.brief) ||
     old.members.length !== spec.members.length ||
     old.members.some((m,i) => !positions[i] ||

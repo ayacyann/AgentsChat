@@ -95,8 +95,7 @@ pub fn ticket(spec: &Spec, v: &View, w: &Workspace, index: usize) -> Res<Stamp> 
         actor: actor(spec.member(t.model)?),
         spec_version: v.spec_version.clone(),
         snapshot_id: v.snapshot_id.clone(),
-        upstream: v.cells.iter()
-            .filter(|p| p.state == "done" && p.task.stage <= t.stage)
+        upstream: super::modules::upstream(v, t)
             .filter_map(|p| p.evidence.as_ref().map(|e| e.evidence_id.clone())).collect(),
         proof_id: v.tests.iter().rev().find(|p| p.current)
             .map(|p| p.evidence.evidence_id.clone()).unwrap_or_default(),
@@ -130,6 +129,9 @@ pub fn valid(spec: &Spec, v: &View, w: &Workspace, index: usize, sent: &Stamp) -
 
 pub fn blockers(spec: &Spec, v: &View) -> Vec<String> {
     let mut issues = super::review::missing(v).into_iter().map(|name|format!("反例未核验 · {name}")).collect::<Vec<_>>();
+    if super::modules::status(v).iter().any(|m| !m.integrated()) {
+        issues.push("模块交付版本已变化，需重新完成独立集成审查".into());
+    }
     let last_write = v.cells.iter().filter(|c| c.task.enabled && !c.task.writes.is_empty())
         .map(|c| c.task.stage).max().unwrap_or_default();
     for (i, c) in v.cells.iter().enumerate().filter(|(_, c)| c.task.enabled) {

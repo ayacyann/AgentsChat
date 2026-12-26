@@ -39,6 +39,7 @@ fn stage(kind: Kind, title: &str) -> Stage {
 }
 pub(super) fn spec(dir: &Path) -> Spec {
     Spec {
+        module_mode: false,
         brief: Default::default(),
         brief_text: String::new(),
         project_id: uuid::Uuid::new_v4().to_string(),
@@ -68,6 +69,7 @@ pub(super) fn spec(dir: &Path) -> Spec {
 }
 pub(super) fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
     Task {
+        module: None, integration: None, module_after: vec![],
         independent_required: false, high_risk: false, criteria: vec![],
         task_id: Default::default(),
         stage,
@@ -338,7 +340,7 @@ fn provider_history_deduplicates_only_verbatim_handoffs() {
     run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "完整交接文本");
     run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "旧的独立补充");
     let current = "本次上游工作\n完整交接文本\n全文结束";
-    let history = run.agent_context_for_request("成员甲::shared-route", current);
+    let history = run.agent_context_for_request("成员甲::shared-route", current, None);
     assert!(!history.contains("完整交接文本"));
     assert!(history.contains("旧的独立补充"));
 }
@@ -347,7 +349,7 @@ fn provider_history_keeps_a_turn_that_is_only_a_substring() {
     let (_d, s, _w) = setup();
     let run = Run::new(s).unwrap();
     run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "交接");
-    let history = run.agent_context_for_request("成员甲::shared-route", "新的交接内容");
+    let history = run.agent_context_for_request("成员甲::shared-route", "新的交接内容", None);
     assert!(history.contains("交接"));
 }
 #[test]
@@ -357,12 +359,12 @@ fn different_model_handoff_keeps_recipient_history_only_when_not_repeated() {
     run.remember_agent_turn("Sol::sol", "Sol", "assistant", "sol-model", "Sol 的完整交接");
     run.remember_agent_turn("Astra::astra", "Astra", "assistant", "astra-model", "Astra 的独立历史");
     let handoff = "上游 Sol 全文开始\nSol 的完整交接\n上游 Sol 全文结束";
-    let history = run.agent_context_for_request("Astra::astra", handoff);
+    let history = run.agent_context_for_request("Astra::astra", handoff, None);
     assert!(history.contains("Astra 的独立历史"));
     assert!(!history.contains("Sol 的完整交接"));
     let repeated = format!("{handoff}\nAstra 的独立历史");
     assert!(!run
-        .agent_context_for_request("Astra::astra", &repeated)
+        .agent_context_for_request("Astra::astra", &repeated, None)
         .contains("Astra 的独立历史"));
 }
 #[test]
@@ -398,6 +400,7 @@ fn conversation_and_agent_context_survive_resume() {
     let original = Run::restore_plan(s.clone(), tasks.clone()).unwrap();
     let mut previous = original.snapshot();
     previous.conversation.push(ConversationTurn {
+        run_module: None,
         message_id: String::new(),
         time: 1,
         role: "user".into(),
@@ -408,6 +411,7 @@ fn conversation_and_agent_context_survive_resume() {
     previous.agent_context.insert(
         "主控::lead".into(),
         vec![ConversationTurn {
+            run_module: None,
             message_id: String::new(),
             time: 2,
             role: "assistant".into(),

@@ -129,16 +129,13 @@ pub fn context(
         && crate::live::report_interval().is_some() {
         prompt.push_str("\n仅当已确认需求仍有实质阻塞，无法继续交付时，可单独返回 {\"checkpoint\":\"blocked\",\"summary\":\"新证据、阻塞及待裁决问题\"}。定时汇报、进度、可留给正式测试或审查的问题均不使用它。\n");
     }
+    prompt.push_str(&super::modules::context(view,t));
     if !feedback.is_empty() {
         prompt.push_str(&format!("\n修订要求 {}\n", workspace::redact_full(feedback)))
     }
     let mut outcomes = String::new();
     let mut upstream_index = 0usize;
-    let mut upstream = view
-        .cells
-        .iter()
-        .filter(|c| c.state == "done" && c.task.stage <= t.stage)
-        .collect::<Vec<_>>();
+    let mut upstream = super::modules::upstream(view, t).collect::<Vec<_>>();
     // Plan edits may rebuild the cell vector. Sort by declared stage so the
     // handoff order remains deterministic, while preserving the original
     // vector order for parallel tasks within one stage.

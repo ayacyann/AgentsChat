@@ -111,6 +111,8 @@ pub struct Stage {
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
     #[serde(default)]
+    pub module_mode: bool,
+    #[serde(default)]
     pub brief: super::brief::Selection,
     #[serde(skip)]
     pub brief_text: String,
@@ -299,6 +301,14 @@ pub struct Contribution {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Task {
+    /// Derived only from current membership. Never turn these into permanent
+    /// user-specified edges on an edit, repair or restoration.
+    #[serde(default, skip_deserializing, rename = "moduleAfter", skip_serializing_if = "Vec::is_empty")]
+    pub module_after: Vec<usize>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub module: Option<super::modules::Assignment>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub integration: Option<super::modules::Integration>,
     #[serde(default, rename = "independentRequired")]
     pub independent_required: bool,
     #[serde(default)]
@@ -328,6 +338,11 @@ pub struct Task {
     pub writes: Vec<String>,
     #[serde(default)]
     pub after: Vec<usize>,
+}
+impl Task {
+    pub fn dependencies(&self) -> impl Iterator<Item = &usize> {
+        self.after.iter().chain(&self.module_after)
+    }
 }
 fn default_task_enabled() -> bool {
     true
@@ -397,6 +412,10 @@ pub struct AgentResponse {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationTurn {
+    // Only scopes private trial history while two modules of this run are
+    // active. Persisted room history stays complete and cannot inject a scope.
+    #[serde(skip)]
+    pub run_module: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message_id: String,
     pub time: u64,
@@ -513,6 +532,12 @@ pub struct Failure {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
+    #[serde(default,skip_deserializing)]
+    pub modules: Vec<super::modules::Status>,
+    #[serde(default,skip_deserializing)]
+    pub paused_modules: Vec<String>,
+    #[serde(default,skip_deserializing)]
+    pub paused_tasks: Vec<String>,
     #[serde(default)]
     pub failures: Vec<Failure>,
     #[serde(default)]
