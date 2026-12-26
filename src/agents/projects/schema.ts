@@ -120,6 +120,8 @@ export type Project = {
   folded?: boolean;
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
+  projectId?: string;
+  roomId?: string;
   root: string;
   reportOnFailure?: boolean;
   goal: string;
@@ -177,13 +179,27 @@ export type AgentResponse = {
   accepted?: boolean;
 };
 export type ConversationTurn = {
+  messageId?: string;
   time: number;
   role: "user" | "assistant" | string;
   text: string;
   model?: string;
   agent?: string;
 };
+export type DeliveryTarget = {
+  runId: string;
+  projectId: string;
+  roomId: string;
+  retryOf?: string;
+  nextPlan: boolean;
+};
 export type AppendMessage = {
+  runId?: string;
+  sentAt?: number;
+  retryOf?: string;
+  guidance?: "queued" | "adopted" | "unused" | "";
+  successor?: string;
+  needsPlan?: boolean;
   id: string;
   time: number;
   updated?: number;
@@ -202,7 +218,9 @@ export function mergeAppendMessages(...sources: Array<readonly AppendMessage[] |
     const oldRank = appendStatusRank(old.status);
     const nextRank = appendStatusRank(record.status);
     if (nextRank < oldRank) continue;
-    if (oldRank === 2 && nextRank === 2) continue;
+    if (oldRank === 2 && nextRank === 2 && (record.status !== old.status ||
+      (!(record.guidance === "adopted" && old.guidance === "queued") &&
+       !(record.successor && !old.successor)))) continue;
     if (nextRank === oldRank && Number(record.updated ?? record.time) < Number(old.updated ?? old.time)) continue;
     merged.set(record.id, record);
   }
@@ -320,6 +338,8 @@ export const phases = {
   saved: "已暂存",
 };
 export type View = {
+  projectId?: string;
+  roomId?: string;
   id: string;
   status: keyof typeof phases;
   offlineFrom?: keyof typeof phases;
@@ -880,10 +900,12 @@ export function getSpec(
   f: Flow,
   goal: string,
   agentContext: Record<string, ConversationTurn[]> = {},
+  roomId?: string,
 ): Spec {
   const { flowId, bindings, ...c } = p.config;
   return {
     ...c,
+    ...(roomId ? { projectId: p.id, roomId } : {}),
     goal: goal.trim(),
     ...(isDiagnostic(f) ? { reportOnFailure: true, repair: false } : {}),
     title: f.title,

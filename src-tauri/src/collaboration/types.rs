@@ -108,6 +108,10 @@ pub struct Stage {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub room_id: String,
     pub goal: String,
     pub root: String,
     pub title: String,
@@ -336,6 +340,8 @@ pub struct AgentResponse {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationTurn {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message_id: String,
     pub time: u64,
     pub role: String,
     pub text: String,
@@ -344,9 +350,15 @@ pub struct ConversationTurn {
     #[serde(default)]
     pub agent: String,
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppendMessage {
+    pub run_id: String,
+    pub sent_at: u64,
+    pub retry_of: Option<String>,
+    pub guidance: String,
+    pub successor: Option<String>,
+    pub needs_plan: bool,
     pub id: String,
     pub time: u64,
     pub updated: u64,
@@ -417,6 +429,10 @@ pub struct PreconditionEvidence {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub room_id: String,
     #[serde(default)]
     pub source_run_id: String,
     #[serde(default)]

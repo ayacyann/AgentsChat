@@ -38,6 +38,8 @@ fn stage(kind: Kind, title: &str) -> Stage {
 }
 fn spec(dir: &Path) -> Spec {
     Spec {
+        project_id: uuid::Uuid::new_v4().to_string(),
+        room_id: uuid::Uuid::new_v4().to_string(),
         root: dir.display().to_string(),
         title: "程序开发".into(),
         goal: "修复两个独立函数".into(),
@@ -392,6 +394,7 @@ fn conversation_and_agent_context_survive_resume() {
     let original = Run::restore_plan(s.clone(), tasks.clone()).unwrap();
     let mut previous = original.snapshot();
     previous.conversation.push(ConversationTurn {
+        message_id: String::new(),
         time: 1,
         role: "user".into(),
         text: "继续检查边界条件".into(),
@@ -401,6 +404,7 @@ fn conversation_and_agent_context_survive_resume() {
     previous.agent_context.insert(
         "主控::lead".into(),
         vec![ConversationTurn {
+            message_id: String::new(),
             time: 2,
             role: "assistant".into(),
             text: "公开建议".into(),

@@ -92,7 +92,7 @@ type Props = {
   onView: (view: View) => void;
   onCustom: (flows: Flow[]) => void;
   again: (s: string, chosen?: Flow) => void;
-  continueConversation: (message: string, sentAt?: number, messageId?: string) => Promise<View | void>;
+  continueConversation: (message: string, sentAt?: number, messageId?: string, target?: import("./schema").DeliveryTarget) => Promise<View | void>;
   queueKey?: string;
   remove: () => void;
   issue: (r: Route) => string;
@@ -172,6 +172,7 @@ export function Workspace({
     flow,
     goal,
     inheritedAgentContext,
+    queueKey,
   );
   // A completed run is an archived result, not a frozen project settings
   // screen. Keep its task output in RunPanel, while the pool sidebar follows
@@ -252,14 +253,15 @@ export function Workspace({
           ...task,
           model: previous,
         }));
+      const boundSpec = { ...recovery.spec, projectId: project.id, roomId: queueKey };
       const view = await invoke<View>(
         mode === "restart" ? "flow_resume" : "flow_restore_plan",
         mode === "restart"
-          ? { spec: recovery.spec, tasks: restoredTasks, previous: job.view }
-          : { spec: recovery.spec, tasks: restoredTasks },
+          ? { spec: boundSpec, tasks: restoredTasks, previous: job.view }
+          : { spec: boundSpec, tasks: restoredTasks },
       );
       onJob(
-        { spec: recovery.spec, view, restoredFrom: job.view.id },
+        { spec: boundSpec, view, restoredFrom: job.view.id },
         false,
       );
       close();

@@ -158,6 +158,53 @@ async function state(wanted, wait = live ? 360000 : 40000) {
   }
   throw Error("timeout: " + wanted);
 }
+async function exerciseReceipts(base) {
+  const spec = {
+    projectId: randomUUID(), roomId: randomUUID(), root, goal: "检查回执", title: "回执测试",
+    main: 1, parallel: 2, accountLimit: 1, permission: "full",
+    rules: [{path:"private",access:"deny"}], test: "static",
+    stages: [{kind:"analysis",title:"分析",access:"read"}],
+    members: models.slice(0,2).map((model,i) => ({
+      label:"成员" + i, skill:"核对", access:"full",
+      route:{ id:"fixture-" + i, engine:"direct", viaMagpie:true, base, model, auth:"none" },
+    })),
+  };
+  async function plan(v) {
+    for (let i=0; i<100; i++) {
+      const current = await call("flow_status",{id:v.id});
+      if (current.status === "plan") return current;
+      if (current.status === "failed") throw Error(current.message);
+      await pause(100);
+    }
+    throw Error("plan timeout");
+  }
+  const first = await plan(await call("flow_plan",{spec}));
+  const fixed = { id:first.id, projectId:spec.projectId, roomId:spec.roomId,
+    messageId:"receipt-0001", sentAt:1701234567123, message:"核对计划" };
+  const before = fixture.state.requests.length;
+  await Promise.all([call("flow_message",fixed),call("flow_message",fixed)]);
+  const after = await call("flow_message",fixed);
+  assert.equal(after.version,first.version + 1);
+  assert.equal(after.calls,first.calls + 1);
+  assert.equal(fixture.state.requests.length,before + 1);
+  const users = after.conversation.filter(t => t.role==="user");
+  assert.equal(users.length,1);
+  assert.equal(users[0].time,fixed.sentAt);
+  assert.equal(users[0].messageId,fixed.messageId);
+  assert.equal((await call("flow_receipt",fixed)).status,"applied");
+  await assert.rejects(call("flow_message",{...fixed,message:"不同正文"}),/冲突/);
+  await assert.rejects(call("flow_message",{...fixed,roomId:"other"}),/会话/);
+  await call("flow_action",{id:first.id,version:after.version,action:"cancel"});
+  const origin = {runId:first.id,messageId:"receipt-0002",sentAt:fixed.sentAt+1,message:"继续检查"};
+  const next = {spec:{...spec,goal:"用户追加要求：\n继续检查"},origin};
+  const created = await plan(await call("flow_plan",next));
+  assert.equal((await call("flow_plan",next)).id,created.id);
+  assert.equal(fixture.state.requests.length,before+2);
+  const receipt = await call("flow_receipt",{...fixed,messageId:origin.messageId});
+  assert.equal(receipt.successor,created.id);
+  await call("flow_action",{id:created.id,version:created.version,action:"cancel"});
+  console.log("PASS WebView fixed sentAt/messageId, concurrent and sequential replay, original target and unique successor");
+}
 async function exerciseBoundaries(spec) {
   const file = path.join(root, "draft.md");
   const cfg = { ...spec, goal: "接力更新文稿", test: "static", repair: true };
@@ -779,6 +826,9 @@ try {
   );
   if (fixture) assert.equal(gateway.base, fixture.url + "/v1");
   console.log("project", path.basename(root), live ? "Magpie" : "loopback");
+  if (fixture && process.argv.includes("--receipts")) {
+    await exerciseReceipts(gateway.base);
+  } else {
   // Configure this project's providers through the same UI used in a new profile.
   await click("添加模型");
   const sources = p.locator(".agent-settings");
@@ -1016,6 +1066,7 @@ try {
     console.log(
       "PASS archived lead displayed first, assignment labels, snapshot, authors and original indices preserved",
     );
+  }
   }
   assert.deepEqual(errors, []);
 } catch (err) {

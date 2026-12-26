@@ -3,6 +3,7 @@
 mod checks;
 mod dispatch;
 mod evidence;
+mod ledger;
 pub(crate) mod limits;
 mod order;
 mod plan;
@@ -53,7 +54,7 @@ struct Run {
     stop: Arc<AtomicBool>,
     pause: AtomicBool,
     append_busy: Arc<AtomicBool>,
-    guidance: Mutex<Vec<String>>,
+    guidance: Mutex<Vec<(String, String)>>,
 }
 struct AppendGuard(Arc<AtomicBool>);
 impl Drop for AppendGuard {
@@ -72,10 +73,18 @@ impl Run {
     fn new(mut spec: Spec) -> Res<Arc<Self>> {
         spec.validate()?;
         let dir = workspace::root(&spec.root)?;
+        spec.root = workspace::display_root(&dir);
+        if spec.project_id.is_empty() && spec.room_id.is_empty() {
+            // Old desktop callers without a room get a private one for this run.
+            spec.project_id = evidence::digest(&spec.root);
+            spec.room_id = uuid::Uuid::new_v4().to_string();
+        }
         let locks = workspace::lock_root(&dir)?;
         let index = workspace::scan(&dir, &spec.rules)?;
         let mut view = View {
             id: uuid::Uuid::new_v4().to_string(),
+            project_id: spec.project_id.clone(),
+            room_id: spec.room_id.clone(),
             started: now(),
             file_count: index.files.len(),
             max_rollback: spec.max_rollback,
@@ -182,38 +191,50 @@ impl Run {
     fn snapshot(&self) -> View {
         self.view.lock().unwrap().clone()
     }
+    fn publish(view: &mut View, item: AppendMessage) {
+        if let Some(old) = view.append_messages.iter_mut().find(|r| r.id == item.id) {
+            if !matches!(old.status.as_str(), "applied"|"failed"|"stopped"|"cancelled"|"unknown")
+                || (old.guidance == "queued" && item.guidance == "adopted") {
+                *old = item;
+            }
+            return;
+        }
+        if view.append_messages.len() >= 50 { view.append_messages.remove(0); }
+        view.append_messages.push(item);
+    }
     fn append_status(&self, id: &str, status: &str, version: u32, error: impl Into<String>) {
         let mut view = self.view.lock().unwrap();
-        let now = now();
-        let message = error.into();
-        if let Some(record) = view.append_messages.iter_mut().find(|record| record.id == id) {
-            // An append receipt is a monotonic state machine. A late poll or
-            // cancellation callback must never turn an applied/failed/stopped
-            // message back into processing, or turn a cancellation into success.
-            if matches!(record.status.as_str(), "applied" | "failed" | "stopped" | "cancelled") {
-                return;
-            }
-            record.status = status.to_owned();
-            record.updated = now;
-            record.version = version;
-            record.error = message;
-        } else {
-            view.append_messages.push(AppendMessage {
-                id: id.to_owned(),
-                time: now,
-                updated: now,
-                status: status.to_owned(),
-                version,
-                error: message,
+        let mut record = view.append_messages.iter().find(|r| r.id == id).cloned()
+            .unwrap_or_else(|| AppendMessage {
+                id: id.into(), run_id: view.id.clone(), time: now(), ..Default::default()
             });
-            if view.append_messages.len() > 50 {
-                let drop = view.append_messages.len() - 50;
-                view.append_messages.drain(0..drop);
+        record.updated = now();
+        record.status = status.into();
+        record.version = version;
+        record.error = error.into();
+        Self::settle(&mut view, record);
+    }
+    fn settle(view: &mut View, mut record: AppendMessage) {
+        if record.sent_at > 0 {
+            match ledger::update(&record) {
+                Ok(canonical) => record = canonical,
+                Err(error) => {
+                    record.status = "unknown".into();
+                    record.error = error;
+                }
             }
         }
+        Self::publish(view, record);
     }
-    fn take_guidance(&self) -> Vec<String> {
-        std::mem::take(&mut *self.guidance.lock().unwrap())
+    fn adopt(view: &mut View, ids: &[String]) {
+        for id in ids {
+            let Ok(mut record) = ledger::receipt(&view.id,&view.project_id,&view.room_id,id) else {continue};
+            if record.status == "applied" && record.guidance == "queued" {
+                record.guidance = "adopted".into();
+                Self::settle(view,record);
+                view.event("主控追加指导已交给新派发的任务");
+            }
+        }
     }
     fn context_key(member: &Member) -> String {
         // A route may intentionally be assigned to two different members.
@@ -233,6 +254,7 @@ impl Run {
         let mut view = self.view.lock().unwrap();
         let history = view.agent_context.entry(key.to_owned()).or_default();
         history.push(ConversationTurn {
+            message_id: String::new(),
             time,
             role: role.into(),
             // Keep the complete public turn. The dispatch layer rejects an
@@ -359,6 +381,11 @@ impl Run {
             }
         }
         self.release_workspace();
+        self.mark_ended();
+    }
+    fn mark_ended(&self) {
+        let mut v = self.view.lock().unwrap();
+        if let Err(error) = ledger::end(&v.id) { v.event(error); }
     }
     fn release_workspace(&self) {
         let mut w = self.work.lock().unwrap();
@@ -537,20 +564,43 @@ fn register(run: &Arc<Run>) -> Res<View> {
         {
             return Err("请先结束部分项目任务".into());
         }
+        ledger::register(&view, &run.spec.root)?;
         map.insert(view.id.clone(), run.clone());
     }
     Ok(view)
 }
 #[tauri::command]
-pub async fn flow_plan(spec: Spec) -> Res<View> {
+pub async fn flow_plan(spec: Spec, origin: Option<ledger::Origin>) -> Res<View> {
+    if let Some(source) = &origin {
+        let root = workspace::display_root(&workspace::root(&spec.root)?);
+        let record = ledger::successor(&spec, &root, source, None)?;
+        if let Some(id) = record.successor {
+            return Ok(find(&id)?.snapshot());
+        }
+    }
     let run = tauri::async_runtime::spawn_blocking(move || Run::new(spec))
-        .await
-        .map_err(|_| "项目读取失败")??;
-    run.view
-        .lock()
-        .unwrap()
-        .set("planning", "主控正在根据目录和模型池拆分目标");
+        .await.map_err(|_| "项目读取失败")??;
+    run.view.lock().unwrap().set("planning", "主控正在根据目录和模型池拆分目标");
     let view = register(&run)?;
+    if let Some(source) = origin {
+        let record = match ledger::successor(&run.spec,&run.spec.root,&source,Some(&view.id)) {
+            Ok(record) => record,
+            Err(e) => {
+                RUNS.lock().unwrap().remove(&view.id);
+                return Err(e);
+            }
+        };
+        let prior = find(&source.run_id).ok().map(|r| r.snapshot());
+        let mut v = run.view.lock().unwrap();
+        v.source_run_id = source.run_id.clone();
+        v.conversation = prior.map(|p| p.conversation).unwrap_or_default();
+        v.conversation.push(ConversationTurn {
+            message_id: source.message_id, time: record.sent_at, role: "user".into(),
+            text: source.message, model: String::new(), agent: "用户".into(),
+        });
+        Run::publish(&mut v,record);
+    }
+    let view = run.snapshot();
     run.start(true);
     Ok(view)
 }
@@ -579,35 +629,35 @@ pub async fn flow_live(id: String, known: Vec<u64>) -> Res<Vec<crate::live::Fram
 pub async fn flow_status(id: String) -> Res<View> {
     Ok(find(&id)?.snapshot())
 }
-/// Continue the lead conversation without creating a second project room.
-/// During execution the lead's public guidance is queued for the next
-/// dispatch opportunity. After completion the frontend can use the returned
-/// conversation turn as the seed for the next plan.
+#[tauri::command]
+pub async fn flow_receipt(id: String, project_id: String, room_id: String, message_id: String) -> Res<AppendMessage> {
+    ledger::receipt(&id,&project_id,&room_id,&message_id)
+}
+
+/// Register the intent before adding a user turn, revising a plan or asking a model.
 #[tauri::command]
 pub async fn flow_message(
-    id: String,
-    message: String,
-    sent_at: Option<u64>,
-    message_id: Option<String>,
+    id: String, message: String, sent_at: u64, message_id: String,
+    project_id: String, room_id: String, retry_of: Option<String>,
 ) -> Res<View> {
     let run = find(&id)?;
-    let append_id = message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let append_id = message_id.clone();
     let text = message.trim().to_owned();
-    if text.is_empty() {
-        return Err("请输入要补充给主控的内容".into());
+    let origin = ledger::Origin { run_id: id, message_id, sent_at, message, retry_of };
+    let before = run.snapshot();
+    let (receipt, first) = ledger::claim(&origin,&project_id,&room_id,before.version)?;
+    if !first {
+        let mut v = run.snapshot();
+        Run::publish(&mut v,receipt);
+        return Ok(v);
     }
-    if text.chars().count() > 4000 {
-        return Err("单次追加消息不能超过 4000 字".into());
-    }
-    if run
-        .append_busy
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("追加消息正在处理，请等待当前消息完成或取消后再发送".into());
+    Run::publish(&mut run.view.lock().unwrap(),receipt);
+    if run.append_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
+        let reason = "另一条追加消息正在处理，本条未发送";
+        run.append_status(&append_id,"failed",before.version,reason);
+        return Err(reason.into());
     }
     let _append_guard = AppendGuard(run.append_busy.clone());
-    run.append_status(&append_id, "queued", run.snapshot().version, "");
     // A planning run can receive guidance too. Wait for the plan transition
     // to finish, then apply the message to the resulting plan in this same
     // run instead of forcing the user to open another conversation.
@@ -620,7 +670,11 @@ pub async fn flow_message(
         tokio::time::sleep(Duration::from_millis(250)).await;
         before = run.snapshot();
     }
-    let user_time = sent_at.unwrap_or_else(now);
+    if before.terminal() || matches!(before.status.as_str(),"stopping"|"applying") {
+        run.append_status(&append_id,"stopped",before.version,"原轮已停止，未投递");
+        return Err("原轮已停止，未投递".into());
+    }
+    let user_time = sent_at;
     let lead = run.spec.member(run.spec.main)?.route.clone();
     let lead_member = run.spec.member(run.spec.main)?;
     let lead_key = Run::context_key(lead_member);
@@ -634,6 +688,7 @@ pub async fn flow_message(
             return Err(error.into());
         }
         view.conversation.push(ConversationTurn {
+            message_id: append_id.clone(),
             // Keep the original send time instead of the time spent waiting
             // for a planning or CLI queue. This preserves strict ordering
             // when a second message is sent before the first one returns.
@@ -661,7 +716,7 @@ pub async fn flow_message(
         let answer = match dispatch::revise_plan(run.clone(), &text, before.version).await {
             Ok(answer) => answer,
             Err(error) => {
-                let status = if run.halted() { "stopped" } else { "failed" };
+                let status = delivery_failure(&run,&error);
                 run.append_status(&append_id, status, before.version, &error);
                 run.view
                     .lock()
@@ -685,6 +740,7 @@ pub async fn flow_message(
             return Err(error.into());
         }
         view.conversation.push(ConversationTurn {
+            message_id: String::new(),
             time: now(),
             role: "assistant".into(),
             text: answer,
@@ -721,8 +777,13 @@ pub async fn flow_message(
         "你是当前项目的主控模型。用户正在同一会话中追加指导。请先理解用户意图，再给出可以交给尚未完成任务执行者的具体、可验证指导。不要声称已经修改文件，不要输出隐藏思维过程。当前工作流状态：{}。当前目标：{}。任务状态：\n{}\n\n这个主控模型此前的公开会话记录：\n{}\n\n用户追加消息：\n{}\n\n只返回公开答复和后续执行建议。",
         before.status, run.spec.goal, tasks, previous_context, text
     );
+    if prompt.chars().count() > 18_700 {
+        let reason = "追加消息与完整上下文超出限制，未发送";
+        run.append_status(&append_id,"failed",before.version,reason);
+        return Err(reason.into());
+    }
     let _lease = loop {
-        match limits::chat(&limits::account(&lead), &lead.model) {
+        match limits::job(&lead,run.spec.account_limit,&run.spec.root,&Task::default()) {
             Ok(lease) => break lease,
             Err(reason) if reason.contains("等待") => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -739,6 +800,12 @@ pub async fn flow_message(
     };
     {
         let mut view = run.view.lock().unwrap();
+        if view.calls >= 64 || view.terminal() || run.halted() {
+            drop(view);
+            run.append_status(&append_id,"stopped",before.version,"原任务已结束或达到调用上限");
+            return Err("原任务已结束或达到调用上限".into());
+        }
+        view.calls += 1;
         view.event("追加消息处理中 · 主控正在分析未完成任务");
     }
     let answer = routes::infer(
@@ -758,50 +825,57 @@ pub async fn flow_message(
     )
     .await
     .map_err(|error| {
-        let status = if run.halted() { "stopped" } else { "failed" };
+        let status = delivery_failure(&run,&error);
         run.append_status(&append_id, status, before.version, &error);
         if let Ok(mut view) = run.view.lock() {
             view.event(&format!("追加消息处理失败 · {}", error));
         }
         error
     })?;
-    run.remember_agent_turn(
-        &lead_key,
-        &lead_member.label,
-        "assistant",
-        &lead.model,
-        &answer,
-    );
-    // Keep the guidance lock and view lock in a single direction. The stage
-    // loop drains guidance first and then records its event in the view.
-    let queue_guidance = {
-        let view = run.view.lock().unwrap();
-        !view.terminal()
-    };
-    if run.halted() {
-        let error = "当前任务已停止，追加消息未应用";
-        run.append_status(&append_id, "stopped", before.version, error);
-        return Err(error.into());
-    }
-    if queue_guidance {
-        run.guidance.lock().unwrap().push(answer.clone());
-    }
+    let answer = workspace::redact_full(&answer);
     let mut view = run.view.lock().unwrap();
-    view.conversation.push(ConversationTurn {
-        time: now(),
-        role: "assistant".into(),
-        text: answer,
-        model: lead.model.clone(),
-        agent: lead_member.label.clone(),
-    });
-    view.event("追加消息已处理 · 主控已回复");
-    if queue_guidance {
-        view.event("追加消息已应用 · 主控指导已排入后续任务");
+    if run.halted() || view.terminal() || view.status == "stopping" {
+        drop(view);
+        run.append_status(&append_id,"stopped",before.version,"原轮已结束，迟到的指导未投递");
+        return Err("原轮已结束，迟到的指导未投递".into());
     }
-    let version = view.version;
-    drop(view);
-    run.append_status(&append_id, "applied", version, "");
-    Ok(run.snapshot())
+    if answer.chars().count() > lead_member.response_limit {
+        drop(view);
+        run.append_status(&append_id,"failed",before.version,"主控答复超出限制，未采用");
+        return Err("主控答复超出限制，未采用".into());
+    }
+    let turn = ConversationTurn {
+        message_id: append_id.clone(), time: now(), role: "assistant".into(), text: answer.clone(),
+        model: lead.model.clone(), agent: lead_member.label.clone(),
+    };
+    view.agent_context.entry(lead_key).or_default().push(turn.clone());
+    view.conversation.push(turn);
+    let mut record = ledger::receipt(&view.id,&view.project_id,&view.room_id,&append_id)?;
+    record.status = "applied".into();
+    record.version = view.version;
+    record.updated = now();
+    if view.cells.iter().any(|c| matches!(c.state.as_str(),"pending"|"queued")) {
+        record.guidance = "queued".into();
+        view.event("主控已回复，指导等待后续任务采用");
+    } else {
+        record.guidance = "unused".into();
+        view.event("主控已回复，没有尚待派发的任务，指导未采用");
+    }
+    let record = ledger::update(&record)?;
+    if record.status == "applied" && record.guidance == "queued" {
+        run.guidance.lock().unwrap().push((append_id,answer));
+    }
+    Run::publish(&mut view, record);
+    Ok(view.clone())
+}
+
+// An unconfirmed transport error can follow a successful provider request.
+// Only local rejections with positive evidence qualify for a fresh retry.
+fn delivery_failure(run: &Run, error: &str) -> &'static str {
+    if run.halted() { "stopped" }
+    else if ["未发送","超过配置","未通过宿主","JSON","未批准","任务序号","阶段数"]
+        .iter().any(|kind| error.contains(kind)) { "failed" }
+    else { "unknown" }
 }
 #[tauri::command]
 pub async fn flow_diff(id: String, path: String) -> Res<Diff> {
@@ -874,6 +948,7 @@ pub async fn flow_action(
             _ => return Err("当前状态不能执行此操作".into()),
         }
     }
+    if action == "save" { run.mark_ended(); }
     if action == "cancel" {
         let snapshot = run.snapshot();
         for record in snapshot.append_messages.iter().filter(|record| {

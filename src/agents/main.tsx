@@ -72,7 +72,7 @@ import {
   workflowForRoom,
   ended,
   getSpec,
-  agentContextKey,
+  type DeliveryTarget,
   appendAgentContextForMembers,
   mergeAgentContexts,
   mergeAppendMessages,
@@ -931,103 +931,25 @@ function App() {
     }
     change((t) => ({ ...t, seed: undefined, job }));
   }
-  async function continueConversation(message: string, sentAt = Date.now(), messageId?: string): Promise<View | void> {
+  async function continueConversation(message: string, sentAt = Date.now(), messageId?: string, target?: DeliveryTarget): Promise<View | void> {
     const current = thread.job;
-    if (!current || !project) throw Error("当前会话还没有项目任务");
-    const activeRun = !ended(current.view);
-    let updated: View;
-    if (native) {
-      try {
-        updated = await invoke<View>("flow_message", {
-          id: current.view.id,
-          message,
-          sent_at: sentAt,
-          message_id: messageId,
-        });
-      } catch (e) {
-        let latest: View | undefined;
-        try {
-          latest = await invoke<View>("flow_status", { id: current.view.id });
-          change((t) => t.job && t.job.view.id === latest?.id ? { ...t, job: updateView(t.job, latest) } : t);
-        } catch { /* preserve the original error when the backend is offline */ }
-        const receipt = messageId && latest?.appendMessages?.find((entry) => entry.id === messageId);
-        if (messageId && (!receipt || ["failed", "stopped", "cancelled"].includes(receipt.status))) throw e;
-        if (activeRun) {
-          throw e;
-        }
-        updated = current.view;
-      }
-    } else {
-      updated = current.view;
-    }
-    if (updated === current.view) {
-      const lead = current.spec.members[current.spec.main - 1]?.route;
-      if (!lead) throw Error("当前任务没有可用的主控模型");
-      const leadMember = current.spec.members[current.spec.main - 1];
-      const sharedContext = appendAgentContextForMembers(
-        current.view.agentContext,
-        current.spec.members,
-        { time: sentAt, role: "user", text: message, agent: "用户" },
-      );
-      const previous = sharedContext[agentContextKey(leadMember)] || [];
-      const context = previous
-        .map((turn) => `${turn.model || lead.model}：${turn.text}`)
-        .join("\n");
-      const routeContext =
-        `项目目标：${current.spec.goal}\n当前状态：${current.view.status}\n` +
-        `已有主控公开上下文：\n${context}\n\n用户追加要求：\n${message}`;
-      if (Array.from(routeContext).length > 18_800) {
-        throw Error("Agent 历史公开消息超过单次上下文上限，已阻断发送，未截断或摘要替代。请拆分消息后重试。");
-      }
-      const response = await invoke<string>("route_chat", {
-        route: lead,
-        requestId: crypto.randomUUID(),
-        messages: [
-          {
-            role: "system",
-            content: "你是当前项目主控，只输出公开答复和下一轮执行建议。",
-          },
-          {
-            role: "user",
-            content: routeContext,
-          },
-        ],
+    if (!current || !project || !target || !messageId || target.runId !== current.view.id ||
+        target.roomId !== thread.id || target.projectId !== project.id)
+      throw Error("追加消息目标已变化，请核对原轮记录");
+    const origin = { runId: target.runId, message, sentAt, messageId, retryOf: target.retryOf };
+    if (!target.nextPlan) {
+      // A lost IPC reply can follow a completed provider call. Only query the
+      // receipt from here on. Never resubmit through another transport.
+      const result = await invoke<View>("flow_message", {
+        id: target.runId, projectId: target.projectId, roomId: target.roomId,
+        message, sentAt, messageId, retryOf: target.retryOf,
       });
-      const agentContext = appendAgentContextForMembers(
-        sharedContext,
-        [leadMember],
-        {
-          time: Math.max(Date.now(), sentAt + 1),
-          role: "assistant",
-          text: response,
-          model: lead.model,
-          agent: leadMember.label,
-        },
-      );
-      updated = {
-        ...current.view,
-        version: current.view.version + 1,
-        conversation: [
-          ...(current.view.conversation || []),
-          { time: sentAt, role: "user", text: message },
-          {
-            time: Math.max(Date.now(), sentAt + 1),
-            role: "assistant",
-            text: response,
-            model: lead.model,
-          },
-        ],
-        agentContext,
-      };
+      change((t) => t.job?.view.id === result.id && t.job.view.version <= result.version
+        ? { ...t, job: updateView(t.job, result) } : t, target.roomId);
+      return result;
     }
-    if (!ended(updated)) {
-      change((t) =>
-        t.job && t.job.view.id === updated.id
-          ? { ...t, job: updateView(t.job, updated) }
-          : t,
-      );
-      return updated;
-    }
+    if (!ended(current.view)) throw Error("原轮尚未结束，请核对状态");
+    const updated = current.view;
     const nextGoal = [
       "用户追加要求：",
       message.trim(),
@@ -1045,22 +967,27 @@ function App() {
       project,
       workflow,
       nextGoal,
-      inheritedContext,
+      appendAgentContextForMembers(inheritedContext, project.config.members,
+        { time: sentAt, role: "user", text: message, agent: "用户", messageId }),
+      thread.id,
     );
-    const nextView = await invoke<View>("flow_plan", { spec: nextSpec });
+    const nextView = await invoke<View>("flow_plan", { spec: nextSpec, origin });
     const mergedView: View = {
       ...nextView,
-      conversation: updated.conversation || [],
-      agentContext: inheritedContext,
+      conversation: [
+        ...(updated.conversation || []),
+        ...(nextView.conversation || []).filter(turn => turn.messageId === messageId),
+      ],
+      agentContext: nextView.agentContext ?? nextSpec.agentContext,
       appendMessages: mergeAppendMessages(current.view.appendMessages, updated.appendMessages, nextView.appendMessages),
     };
-    change((t) => ({
+    change((t) => t.job?.view.id !== target.runId ? t : ({
       ...t,
       seed: undefined,
       agentContext: mergedView.agentContext,
       job: { spec: nextSpec, view: mergedView },
       jobHistory: [...(t.jobHistory || []), current],
-    }));
+    }), target.roomId);
     return mergedView;
   }
   useEffect(() => {

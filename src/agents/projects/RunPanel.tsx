@@ -65,13 +65,8 @@ type LiveChatItem = {
   final?: boolean;
 };
 
-type PendingUserMessage = {
-  id: string;
-  time: number;
-  text: string;
-  status?: "queued" | "processing" | "applied" | "failed" | "stopped" | "cancelled";
-  error?: string;
-};
+import { reconcileMessage, restoreMessages, sameTarget, type PendingUserMessage } from "./delivery";
+import type { DeliveryTarget } from "./schema";
 
 const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?|css|js|jsx|ts|tsx|json|py|rs|md|mjs|cjs)\s*$/i;
 const structuredLabels: Record<string, string> = {
@@ -241,24 +236,9 @@ function LiveCollaboration({
   // backend also persists the turn, so consume an optimistic entry as soon
   // as the persisted conversation contains the same message. This keeps a
   // single send from appearing twice while still preserving queued repeats.
-  const persistedUserTimes = new Map<string, number[]>();
-  for (const turn of v.conversation || []) {
-    if (turn.role === "user") {
-      const times = persistedUserTimes.get(turn.text) || [];
-      times.push(turn.time);
-      persistedUserTimes.set(
-        turn.text,
-        times,
-      );
-    }
-  }
-  for (const times of persistedUserTimes.values()) times.sort((a, b) => a - b);
+  const persisted = new Set((v.conversation || []).map(t => t.messageId).filter(Boolean));
   for (const pending of pendingUserMessages) {
-    const times = persistedUserTimes.get(pending.text) || [];
-    const matchIndex = times.findIndex((stamp) => stamp >= pending.time);
-    if (matchIndex >= 0) {
-      times.splice(matchIndex, 1);
-    } else {
+    if (!persisted.has(pending.id)) {
       items.push({
         time: pending.time,
         side: "right",
@@ -268,6 +248,7 @@ function LiveCollaboration({
         status: true,
       });
     }
+    if (!["queued", "processing"].includes(pending.status)) continue;
     const planningText =
       v.status === "plan" || v.status === "planning"
         ? "主控正在根据追加要求重新规划当前计划…"
@@ -629,7 +610,7 @@ export function RunPanel({
   routeProblem: (id: number) => string;
   again: (goal: string) => void;
   report: (error: string) => void;
-  continueConversation: (message: string, sentAt?: number, messageId?: string) => Promise<View | void>;
+  continueConversation: (message: string, sentAt?: number, messageId?: string, target?: DeliveryTarget) => Promise<View | void>;
   queueKey?: string;
   userAvatar?: string;
   userName?: string;
@@ -659,22 +640,14 @@ export function RunPanel({
   const [conversationInput, setConversationInput] = useState("");
   const [conversationBusy, setConversationBusy] = useState(false);
   const pendingStorageKey = `agentschat.pending-project-messages.${queueKey ?? v.id}`;
+  const deliveryTarget: DeliveryTarget = {
+    runId: v.id, projectId: spec.projectId ?? v.projectId ?? "",
+    roomId: queueKey ?? spec.roomId ?? v.roomId ?? "", nextPlan: ended(v),
+  };
   const [pendingUserMessages, setPendingUserMessages] = useState<PendingUserMessage[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(pendingStorageKey) || "[]");
-      return Array.isArray(saved)
-        ? saved
-            .filter((item) => item && typeof item.id === "string" && typeof item.text === "string")
-            .map((item) => ({
-              ...item,
-              status:
-                ["failed", "stopped", "cancelled", "applied"].includes(item.status)
-                  ? item.status
-                  : item.status === "processing" && Date.now() - Number(item.time || 0) < 120000
-                    ? "processing"
-                    : "queued",
-            }))
-        : [];
+      return restoreMessages(saved, deliveryTarget);
     } catch {
       return [];
     }
@@ -687,12 +660,7 @@ export function RunPanel({
       const next = current.flatMap((item) => {
         const record = records.find((entry) => entry.id === item.id);
         if (!record) return [item];
-        if (record.status === "applied" || record.status === "cancelled") return [];
-        return [{
-          ...item,
-          status: record.status as PendingUserMessage["status"],
-          error: record.error || item.error,
-        }];
+        return reconcileMessage(item, record, v.id);
       });
       pendingUserMessagesRef.current = next;
       return next;
@@ -832,7 +800,26 @@ export function RunPanel({
     const next = update(pendingUserMessagesRef.current);
     pendingUserMessagesRef.current = next;
     setPendingUserMessages(next);
+    // Record "processing" synchronously before IPC, including an abrupt reload.
+    try { localStorage.setItem(pendingStorageKey, JSON.stringify(next)); } catch { /* keep in memory */ }
     return next;
+  }
+  async function checkDelivery(item: PendingUserMessage, cause?: string) {
+    const target = item.target;
+    let receipt: AppendMessage | undefined;
+    try {
+      if (!target) throw Error("旧版队列缺少原轮标识，不能自动重发");
+      receipt = await invoke<AppendMessage>("flow_receipt", {
+        id: target.runId, projectId: target.projectId, roomId: target.roomId, messageId: item.id,
+      });
+      if (target.runId === v.id) {
+        const latest = await invoke<View>("flow_status", { id: target.runId }).catch(() => undefined);
+        if (latest) onUpdate(latest);
+      }
+    } catch (e) { cause = String(e); }
+    updatePendingMessages(items => items.flatMap(entry => entry.id === item.id
+      ? reconcileMessage(entry, receipt, v.id, cause) : [entry]));
+    return receipt;
   }
   async function drainConversationQueue() {
     if (conversationDraining.current) return;
@@ -840,57 +827,26 @@ export function RunPanel({
     setConversationBusy(true);
     try {
       while (true) {
-        const next = pendingUserMessagesRef.current.find(
-          (item) => item.status === "queued",
-        );
+        const next = pendingUserMessagesRef.current.find(item => item.status === "queued");
         if (!next) break;
-        updatePendingMessages((items) =>
-          items.map((item) =>
-            item.id === next.id ? { ...item, status: "processing" } : item,
-          ),
-        );
+        if (!sameTarget(next.target, deliveryTarget)) {
+          await checkDelivery(next);
+          continue;
+        }
+        updatePendingMessages(items => items.map(item => item.id === next.id
+          ? { ...item, status: "processing" } : item));
         error("");
         try {
-          const updated = await continueConversationRef.current(next.text, next.time, next.id);
-          if (updated) onUpdate(updated);
-          let record = updated?.appendMessages?.find((entry) => entry.id === next.id);
-          if (!record) {
-            try {
-              const latest = await invoke<View>("flow_status", { id: v.id });
-              record = latest.appendMessages?.find((entry) => entry.id === next.id);
-              if (record) onUpdate(latest);
-            } catch { /* keep the item visible until a later snapshot confirms it */ }
-          }
-          if (record?.status === "applied" || record?.status === "cancelled") {
-            updatePendingMessages((items) => items.filter((item) => item.id !== next.id));
-          } else if (record?.status === "stopped" || record?.status === "failed") {
-            updatePendingMessages((items) => items.map((item) => item.id === next.id
-              ? { ...item, status: record.status as PendingUserMessage["status"], error: record.error }
-              : item));
-          } else if (!record) {
-            updatePendingMessages((items) => items.map((item) => item.id === next.id
-              ? { ...item, status: "processing", error: "追加消息已发送，等待后端确认最终状态" }
-              : item));
-          }
+          const updated = await continueConversationRef.current(next.text, next.time, next.id, next.target);
+          const record = updated?.appendMessages?.find(entry => entry.id === next.id);
+          if (updated && record) {
+            updatePendingMessages(items => items.flatMap(entry => entry.id === next.id
+              ? reconcileMessage(entry, record, updated.id) : [entry]));
+          } else await checkDelivery(next);
+          if (updated && updated.id !== v.id) break;
         } catch (e) {
-          const message = String(e);
-          let record: AppendMessage | undefined;
-          try {
-            const latest = await invoke<View>("flow_status", { id: v.id });
-            record = latest.appendMessages?.find((entry) => entry.id === next.id);
-            if (record) onUpdate(latest);
-          } catch { /* report the original transport error below */ }
-          if (record?.status === "applied" || record?.status === "cancelled") {
-            updatePendingMessages((items) => items.filter((item) => item.id !== next.id));
-            error(`追加消息已${record.status === "applied" ? "应用" : "取消"}，后续计划未能开始：${message}`);
-          } else {
-            error(message);
-            updatePendingMessages((items) => items.map((item) =>
-              item.id === next.id
-                ? { ...item, status: record?.status === "stopped" ? "stopped" : "failed", error: record?.error || message }
-                : item,
-            ));
-          }
+          const receipt = await checkDelivery(next, String(e));
+          if (receipt?.status !== "applied" || receipt.needsPlan) error(String(e));
         }
       }
     } finally {
@@ -899,37 +855,30 @@ export function RunPanel({
     }
   }
   function cancelQueuedConversation(id: string) {
-    const item = pendingUserMessagesRef.current.find((entry) => entry.id === id);
-    if (!item || item.status === "processing") return;
-    updatePendingMessages((items) => items.filter((entry) => entry.id !== id));
-    setNotice("已取消排队中的追加消息，当前正在执行的任务未受影响。");
+    updatePendingMessages(items => items.filter(item => item.id !== id || item.status === "processing"));
   }
-  function retryQueuedConversation(id: string) {
-    const item = pendingUserMessagesRef.current.find((entry) => entry.id === id);
-    if (!item || !["failed", "stopped"].includes(item.status || "")) return;
-    updatePendingMessages((items) => items.map((entry) =>
-      entry.id === id ? { ...entry, status: "queued", error: undefined } : entry,
-    ));
+  async function retryQueuedConversation(item: PendingUserMessage) {
+    if (!sameTarget(item.target, deliveryTarget)) return;
+    const receipt = await checkDelivery(item);
+    if (receipt?.status === "applied" && receipt.needsPlan && item.target?.nextPlan) {
+      updatePendingMessages(items => items.map(p => p.id === item.id
+        ? { ...p, status: "queued", error: undefined } : p));
+    } else if (receipt && ["failed","stopped"].includes(receipt.status)) {
+      updatePendingMessages(items => [...items.filter(p => p.id !== item.id), {
+        ...item, id: crypto.randomUUID(), time: Date.now(), status: "queued",
+        target: { ...deliveryTarget, retryOf: item.id }, error: undefined,
+      }]);
+    } else return;
     void drainConversationQueue();
   }
   async function sendConversation() {
     const text = conversationInput.trim();
     if (!text) return;
-    if (pendingUserMessagesRef.current.some((item) => item.text === text)) {
-      setNotice("相同内容已在追加消息队列中，未重复发送。");
-      return;
-    }
-    const lastUser = [...(v.conversation || [])]
-      .reverse()
-      .find((turn) => turn.role === "user");
-    if (lastUser && lastUser.text === text && Date.now() - lastUser.time < 3000) {
-      setNotice("相同内容刚刚已经发送，未重复排队。");
-      return;
-    }
     const pending: PendingUserMessage = {
       id: crypto.randomUUID(),
       time: Date.now(),
       text,
+      target: deliveryTarget,
       status: "queued",
     };
     // Clear the composer before dispatching so another instruction can be
@@ -939,7 +888,7 @@ export function RunPanel({
     void drainConversationQueue();
   }
   useEffect(() => {
-    if (!finished && pendingUserMessagesRef.current.some((item) => item.status === "queued")) {
+    if (pendingUserMessagesRef.current.some((item) => item.status === "queued")) {
       void drainConversationQueue();
     }
     // A queue is scoped to this run id. It is intentionally resumed when the
@@ -1706,10 +1655,18 @@ export function RunPanel({
         )}
         {plan && notice && <p role="status">{notice}</p>}
         <div className="continuation-box">
+          {v.appendMessages?.filter(r => r.runId === v.id && r.guidance).slice(-3).map(r => (
+            <p key={r.id} className="caption">
+              {time(r.sentAt || r.time)} · 主控已回复 · {r.guidance === "adopted" ? "已交给后续任务" :
+                r.guidance === "unused" || finished ? "指导未采用" : "等待后续任务采用"}
+            </p>
+          ))}
           {pendingUserMessages.length > 0 && (
             <div className="conversation-queue" role="status" aria-live="polite">
               <strong>
-                {pendingUserMessages.some((item) => item.status === "failed")
+                {pendingUserMessages.some(item => ["unknown","nextPlan"].includes(item.status))
+                  ? "追加消息待核对，未自动重发"
+                  : pendingUserMessages.some((item) => item.status === "failed")
                   ? "追加消息处理失败"
                   : pendingUserMessages.some((item) => item.status === "stopped")
                   ? "追加消息已停止，可重试"
@@ -1722,15 +1679,16 @@ export function RunPanel({
               </span>
               {pendingUserMessages.map((item) => (
                 <span className="conversation-queue-item" key={item.id}>
-                  {time(item.time)} · {item.status === "processing" ? "处理中" : item.status === "failed" ? "失败" : item.status === "stopped" ? "已停止" : "已入队，等待主控"} · {shortAgentReply(item.text, 80)}
+                  {time(item.time)} · {item.status === "unknown" ? "待核" : item.status === "nextPlan" ? "待接续计划" : item.status === "processing" ? "处理中" : item.status === "failed" ? "失败" : item.status === "stopped" ? "已停止" : "已入队，等待主控"} · {shortAgentReply(item.text, 80)}
                   {item.error && <small title={item.error}> · {shortAgentReply(item.error, 90)}</small>}
-                  {(item.status === "failed" || item.status === "stopped") && (
-                    <button
-                      type="button"
-                      className="soft compact-copy"
-                      onClick={() => retryQueuedConversation(item.id)}
-                    >
-                      重试
+                  {item.status !== "queued" && (
+                    <button className="soft compact-copy" type="button" onClick={() => void checkDelivery(item)}>
+                      核对状态
+                    </button>
+                  )}
+                  {sameTarget(item.target, deliveryTarget) && ["failed","stopped","nextPlan"].includes(item.status) && (
+                    <button className="soft compact-copy" type="button" onClick={() => void retryQueuedConversation(item)}>
+                      {item.status === "nextPlan" ? "接续原计划" : "新建尝试"}
                     </button>
                   )}
                   {item.status === "queued" && (

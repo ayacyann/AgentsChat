@@ -175,7 +175,7 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) ->
     let count = tasks.len();
     {
         let mut view = run.view.lock().unwrap();
-        if view.version != expected_version {
+        if view.version != expected_version || run.halted() || view.status != "plan" {
             return Err("计划已在追加消息处理期间发生变化，请刷新后重试".into());
         }
         view.cells = tasks.into_iter().map(Cell::from).collect();
@@ -461,6 +461,7 @@ async fn heartbeat_review(run: &Arc<Run>, active: &HashSet<usize>) {
         );
         if let Ok(mut view) = run.view.lock() {
             view.conversation.push(ConversationTurn {
+                message_id: String::new(),
                 time: now(),
                 role: if cell.task.model == run.spec.main {
                     "assistant"
@@ -513,6 +514,7 @@ async fn heartbeat_review(run: &Arc<Run>, active: &HashSet<usize>) {
                 Err(_) => return,
             };
             view.conversation.push(ConversationTurn {
+                message_id: String::new(),
                 time: now(),
                 role: "assistant".into(),
                 text: answer.clone(),
@@ -521,7 +523,7 @@ async fn heartbeat_review(run: &Arc<Run>, active: &HashSet<usize>) {
             });
             view.event("主控已完成心跳复核，指导将用于后续派发");
             drop(view);
-            run.guidance.lock().unwrap().push(answer);
+            run.guidance.lock().unwrap().push((String::new(), answer));
         }
         Ok(_) => {}
         Err(error) => {
@@ -603,23 +605,6 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
         if run.halted() {
             error = Some("已取消".to_owned());
         }
-        let injected = run.take_guidance();
-        if !injected.is_empty() {
-            let addition = injected
-                .into_iter()
-                .map(|text| text)
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            guidance = if guidance.trim().is_empty() {
-                addition
-            } else {
-                format!("{guidance}\n\n用户在执行中追加的主控指导：\n{addition}")
-            };
-            run.view
-                .lock()
-                .unwrap()
-                .event("主控追加指导已应用到后续派发");
-        }
         let mut waited = false;
         if error.is_none()
             && rejected.is_empty()
@@ -667,6 +652,16 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
                         c.note.clear();
                         c.attempt += 1;
                         let number = c.task.model;
+                        let injected = std::mem::take(&mut *run.guidance.lock().unwrap());
+                        if !injected.is_empty() {
+                            let mut ids = Vec::new();
+                            for (id, text) in injected {
+                                if !id.is_empty() { ids.push(id); }
+                                guidance.push_str("\n\n主控追加指导：\n");
+                                guidance.push_str(&text);
+                            }
+                            Run::adopt(&mut v, &ids);
+                        }
                         v.event(format!(
                             "派发 #{} · 第 {} 位 · {}",
                             idx + 1,
@@ -821,6 +816,7 @@ async fn review_failure(run: &Arc<Run>, stage: usize, failure: &str) -> String {
         Ok(answer) if !answer.trim().is_empty() => {
             if let Ok(mut view) = run.view.lock() {
                 view.conversation.push(ConversationTurn {
+                    message_id: String::new(),
                     time: now(),
                     role: "assistant".into(),
                     text: answer.clone(),
@@ -829,7 +825,7 @@ async fn review_failure(run: &Arc<Run>, stage: usize, failure: &str) -> String {
                 });
                 view.event("主控已分析子任务失败并生成修订指导");
             }
-            run.guidance.lock().unwrap().push(answer.clone());
+            run.guidance.lock().unwrap().push((String::new(), answer.clone()));
             answer
         }
         Ok(_) => "主控未返回额外指导，请根据失败摘要重新规划。".into(),
@@ -899,6 +895,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 let summary = format!("子任务执行失败：{}", workspace::redact_full(&error));
                 if let Ok(mut v) = run.view.lock() {
                     v.conversation.push(ConversationTurn {
+                        message_id: String::new(),
                         time: now(),
                         role: "member".into(),
                         text: summary.clone(),
