@@ -56,6 +56,35 @@ impl Failure {
     }
     pub fn review(v: &View, index: usize) -> Self {
         let c = &v.cells[index];
+        if let Some(r) = &c.review {
+            if let Some(kind) = r.blocker {
+                let mut issue = Self::worker(
+                    v,
+                    index,
+                    kind,
+                    &format!("{} · {}", c.output, r.unverified.join("、")),
+                );
+                if kind != FailureKind::IndependentReview {
+                    issue.tasks.clear();
+                }
+                return issue;
+            }
+            if !r.legacy {
+                let mut ids = writers(v, &r.paths);
+                ids.extend(r.task_ids.clone());
+                ids.sort();
+                ids.dedup();
+                let mut issue = Self::worker(
+                    v,
+                    index,
+                    FailureKind::Defect,
+                    &format!("{} · 复现 {}", c.output, r.repro),
+                );
+                issue.tasks = ids;
+                issue.paths = r.paths.clone();
+                return issue;
+            }
+        }
         if c.state == "unverified" {
             return Self::worker(v, index, FailureKind::IndependentReview, &c.note);
         }
@@ -154,6 +183,31 @@ pub fn automatic(spec: &Spec, v: &View) -> bool {
 
 fn actions(spec: &Spec, v: &View) -> Vec<String> {
     let mut result = vec![];
+    if !v.failures.is_empty()
+        && v.failures
+            .iter()
+            .all(|f| f.kind == FailureKind::IndependentReview)
+    {
+        for model in 1..=spec.members.len() {
+            if v.failures.iter().flat_map(|f| &f.tasks).all(|id| {
+                v.cells
+                    .iter()
+                    .find(|c| c.task.task_id == *id)
+                    .is_some_and(|c| {
+                        let t = Task {
+                            model,
+                            ..c.task.clone()
+                        };
+                        spec.stage(t.stage)
+                            .is_ok_and(|s| s.kind == Kind::Review && s.pinned == 0)
+                            && spec.permitted(&t).is_ok_and(|level| level >= Access::Read)
+                            && super::review::identity(spec, v, &t).is_ok_and(|r| r.0)
+                    })
+            }) {
+                result.push(format!("reviewer-{model}"));
+            }
+        }
+    }
     if v.failures.iter().all(|e| {
         matches!(
             e.kind,
@@ -240,7 +294,19 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
         return Err("该问题不能通过本操作继续，请检查处理条件".into());
     }
     let mut seeds = BTreeSet::new();
-    if action == "retest" {
+    let reviewer = action
+        .strip_prefix("reviewer-")
+        .and_then(|s| s.parse::<usize>().ok());
+    if reviewer.is_some() {
+        for id in v.failures.iter().flat_map(|f| &f.tasks) {
+            seeds.insert(
+                v.cells
+                    .iter()
+                    .position(|c| c.task.task_id == *id)
+                    .ok_or("原审查任务已变化")?,
+            );
+        }
+    } else if action == "retest" {
         let stage = v
             .cells
             .iter()
@@ -288,6 +354,14 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
         .min()
         .unwrap();
     let mut tasks: Vec<_> = v.cells.iter().map(|c| c.task.clone()).collect();
+    if let Some(model) = reviewer {
+        for i in &seeds {
+            tasks[*i].model = model;
+            if !super::review::identity(spec, v, &tasks[*i])?.0 {
+                return Err("审查者参与过实现".into());
+            }
+        }
+    }
     if action == "takeover" {
         for i in &seeds {
             tasks[*i].model = spec.main;
@@ -307,6 +381,7 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
     }
     let mut w = run.work.lock().unwrap();
     plan::validate(spec, &w, &mut tasks)?;
+    super::review::validate(spec, &mut tasks)?;
     if v.snapshot_id != evidence::snapshot(v, &w)
         || v.spec_version != evidence::spec_version(spec, v)
     {
@@ -321,7 +396,7 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
             return Err(format!("基线已变化，请核对并重新规划 · {p}"));
         }
     }
-    v.repair_feedback = if action == "retest" {
+    v.repair_feedback = if action == "retest" || reviewer.is_some() {
         String::new()
     } else {
         format!(
@@ -346,6 +421,12 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
         c.started = 0;
         c.ended = 0;
         c.evidence = None;
+        c.review = None;
+        for a in &mut v.contributions {
+            if a.task_id == c.task.task_id {
+                a.current = false;
+            }
+        }
     }
     v.resolved.append(&mut v.failures);
     v.resolution_actions.clear();

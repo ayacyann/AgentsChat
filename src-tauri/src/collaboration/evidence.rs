@@ -128,7 +128,7 @@ pub fn valid(spec: &Spec, v: &View, w: &Workspace, index: usize, sent: &Stamp) -
 }
 
 pub fn blockers(spec: &Spec, v: &View) -> Vec<String> {
-    let mut issues = Vec::new();
+    let mut issues = super::review::missing(v).into_iter().map(|name|format!("反例未核验 · {name}")).collect::<Vec<_>>();
     let last_write = v.cells.iter().filter(|c| c.task.enabled && !c.task.writes.is_empty())
         .map(|c| c.task.stage).max().unwrap_or_default();
     for (i, c) in v.cells.iter().enumerate().filter(|(_, c)| c.task.enabled) {
@@ -149,6 +149,11 @@ pub fn blockers(spec: &Spec, v: &View) -> Vec<String> {
                     up.evidence.as_ref().is_some_and(|a| a.accepted && &a.evidence_id == id)))
         }) {
             issues.push(format!("任务 #{}「{}」缺少当前有效交付", i + 1, t.title));
+        }
+        if stage.kind == Kind::Review && (!c.review.as_ref().is_some_and(|r|
+            r.decision=="pass" && r.blocker.is_none() && (!super::review::requirements(v,t) ||
+                (r.independent && !r.legacy && super::review::identity(spec,v,t).is_ok_and(|pair|pair.0))))) {
+            issues.push(format!("第 {} 阶段尚未满足审查条件",t.stage));
         }
         if stage.kind == Kind::Test {
             let proof = v.tests.iter().rev().find(|p| p.stage == t.stage && p.evidence.run_id == v.id);

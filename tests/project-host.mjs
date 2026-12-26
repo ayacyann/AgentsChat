@@ -140,6 +140,8 @@ export async function projectHost() {
               entry(n, 2, "后位", [], ["second.md"]),
               entry(n, 1, "前位", [], ["first.md"]),
             ];
+          if (s.kind === "build" && state.mode === "independent")
+            return [entry(n,2,"作者",["addition.md"],["src/add.mjs"])];
           if (s.kind === "build" && ["code","partial"].includes(state.mode))
             return [
               entry(n, 1, "实现加法", ["addition.md"], ["src/add.mjs"]),
@@ -208,6 +210,13 @@ export async function projectHost() {
             out = { summary: "文字表示通过，但缺少正式决定" };
           }
           if (state.mode === "undecided") out = { summary: "没有提供布尔值" };
+          if (state.mode === "independent") {
+            const prefix="本轮已确认标准与证据 ";
+            const details=JSON.parse(prompt.split("\n").find(s=>s.startsWith(prefix)).slice(prefix.length));
+            if (messages.some(m=>m.content.includes("TRIAL_DIALOG"))) state.leaked=true;
+            out={decision:"pass",summary:"公开核验意见",taskIds:[],paths:[],repro:"",
+              evidenceRefs:[details.tests[0].evidenceId],unverified:[]};
+          }
         } else if (files.length) out.files = files;
       }
       await sleep(planner ? 180 : out.files ? 1050 : 280);

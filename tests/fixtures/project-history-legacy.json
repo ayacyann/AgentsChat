@@ -1,0 +1,9 @@
+{
+  "id":"legacy-room-sample","status":"done","message":"工作流已完成",
+  "cells":[{"stage":1,"model":1,"title":"核对兼容性","goal":"检查旧数据","why":"只读","accept":"旧数据可打开",
+    "reads":[],"writes":[],"after":[],"state":"done","note":"","started":1,"ended":2,"attempt":1,
+    "actual":"demo","output":"历史答复"}],
+  "events":[],"tests":[{"stage":1,"attempt":1,"command":"静态检查","ok":true,"text":"通过","elapsed":1}],
+  "afterTest":[],"started":1,"ended":2,"stage":1,"peak":1,"calls":1,"version":2,"round":0,
+  "fileCount":1,"summary":"历史答复"
+}

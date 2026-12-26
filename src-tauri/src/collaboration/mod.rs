@@ -8,6 +8,7 @@ pub(crate) mod limits;
 mod order;
 mod plan;
 mod repair;
+mod review;
 mod slides;
 mod types;
 mod worker;
@@ -150,6 +151,7 @@ impl Run {
         {
             let mut work = run.work.lock().unwrap();
             plan::validate(&run.spec, &work, &mut checked)?;
+            review::validate(&run.spec,&mut checked)?;
             work.freeze(&checked).map_err(ActionError::into_message)?;
             preconditions = work.preflight(&checked);
         }
@@ -435,6 +437,7 @@ impl Run {
             tasks.unwrap_or_else(|| view.cells.iter().map(|c| c.task.clone()).collect());
         let mut work = self.work.lock().unwrap();
         plan::validate(&self.spec, &work, &mut tasks)?;
+        review::validate(&self.spec,&mut tasks)?;
         work.freeze(&tasks)?;
         let preconditions = work.preflight(&tasks);
         // A `candidate` is an explicitly declared output of an earlier task.

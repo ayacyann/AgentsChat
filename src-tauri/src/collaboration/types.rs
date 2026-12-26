@@ -257,7 +257,48 @@ fn default_max_rollback() -> usize {
     2
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Counterexample {
+    pub input: String,
+    pub expected: String,
+    pub source: String,
+    pub case_name: String,
+    pub required: bool,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReviewReport {
+    pub decision: String,
+    pub task_ids: Vec<String>,
+    pub paths: Vec<String>,
+    pub repro: String,
+    pub evidence_refs: Vec<String>,
+    pub unverified: Vec<String>,
+    pub independent: bool,
+    pub correlated: bool,
+    pub legacy: bool,
+    pub blocker: Option<FailureKind>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contribution {
+    pub path: String,
+    pub member: usize,
+    pub actor: String,
+    pub task_id: String,
+    pub evidence_id: String,
+    pub snapshot_id: String,
+    pub current: bool,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Task {
+    #[serde(default, rename = "independentRequired")]
+    pub independent_required: bool,
+    #[serde(default)]
+    pub criteria: Vec<Counterexample>,
+    #[serde(default, rename = "highRisk")]
+    pub high_risk: bool,
     #[serde(default, rename = "taskId")]
     pub task_id: String,
     pub stage: usize,
@@ -305,6 +346,8 @@ pub struct Cell {
     pub corrections: usize,
     #[serde(skip)]
     pub repairing: bool,
+    #[serde(default)]
+    pub review: Option<ReviewReport>,
     pub actual: String,
     pub output: String,
     #[serde(default)]
@@ -412,6 +455,10 @@ pub struct Proof {
     pub failure: Option<FailureKind>,
     #[serde(default)]
     pub failed_path: Option<String>,
+    #[serde(default)]
+    pub cases: Vec<String>,
+    #[serde(default)]
+    pub verified_cases: Vec<String>,
     pub stage: usize,
     pub attempt: usize,
     pub command: String,
@@ -458,6 +505,8 @@ pub struct Failure {
 pub struct View {
     #[serde(default)]
     pub failures: Vec<Failure>,
+    #[serde(default)]
+    pub contributions: Vec<Contribution>,
     #[serde(default)]
     pub resolved: Vec<Failure>,
     #[serde(default)]

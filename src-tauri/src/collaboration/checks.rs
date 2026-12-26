@@ -33,6 +33,7 @@ pub struct Material {
     pub id: String,
     environment: String,
     failed_path: Option<String>,
+    pub requested: Vec<Counterexample>,
 }
 fn check_text(path: &str, text: &str) -> Res<()> {
     if text
@@ -101,6 +102,7 @@ fn collect(spec: &Spec, w: &Workspace, stop: &AtomicBool, copy_files: bool) -> R
         static_result: validate(w, spec.report_on_failure && spec.test == "static"),
         total: 0,
         failed_path: None,
+        requested: Vec::new(),
         id: String::new(),
         environment: format!("{} / {} · {}", std::env::consts::OS, std::env::consts::ARCH, spec.test),
     };
@@ -192,7 +194,7 @@ fn program(name: &str) -> Res<PathBuf> {
     }
     Ok(path)
 }
-fn execute(case: &str, proof: Material, stop: &AtomicBool) -> Res<String> {
+fn execute(case: &str, proof: Material, stop: &AtomicBool, cases: &mut Vec<String>) -> Res<String> {
     let preflight = proof.static_result?;
     let Some(dir) = proof.snapshot else {
         return Ok(preflight);
@@ -293,6 +295,8 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool) -> Res<String> {
         workspace::redact(&output, 3600)
     );
     if out.success && !no_tests {
+        cases.extend(proof.requested.iter().filter(|c| super::review::passed(case,&output,c))
+            .map(super::review::key));
         Ok(text)
     } else {
         Err(text)
@@ -304,7 +308,9 @@ pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<Atom
     let material_id = m.id.clone();
     let file_count = m.total;
     let environment = m.environment.clone();
-    let res = execute(case, m, &stop);
+    let names = m.requested.iter().map(|c|(super::review::key(c),c.case_name.clone())).collect::<Vec<_>>();
+    let mut cases = Vec::new();
+    let res = execute(case, m, &stop, &mut cases);
     // A process error or a stack frame does not establish which writer
     // introduced a defect. Only host checks can name a path directly.
     let failure = res.as_ref().err().map(|error| {
@@ -312,8 +318,9 @@ pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<Atom
         else if error.contains("测试进程失败") { FailureKind::Clarify }
         else { FailureKind::TestEvidence }
     });
+    let verified_cases = names.into_iter().filter_map(|(key,name)| cases.contains(&key).then_some(name)).collect();
     Proof {
-        failure, failed_path, material_id, file_count, environment,
+        verified_cases, cases, failure, failed_path, material_id, file_count, environment,
         stage,
         attempt,
         command: command_label(case).unwrap_or("未知检查").into(),

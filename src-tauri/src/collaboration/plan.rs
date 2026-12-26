@@ -208,6 +208,7 @@ pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
         t.after.dedup();
         t.reads.sort();
         t.reads.dedup();
+        t.high_risk = super::review::high_risk(spec,t);
     }
     if spec.report_on_failure && tasks.iter().all(|t| t.reads.is_empty()) {
         return Err("测试工作流需要在读取清单中列出至少一份已有的源文件或测试文件".into());

@@ -1,4 +1,4 @@
-use super::{checks, evidence, limits, plan, repair, types::*, worker, workspace, Run};
+use super::{checks, evidence, limits, plan, repair, review, types::*, worker, workspace, Run};
 use crate::{routes, workbuddy::Message};
 use std::{
     collections::HashSet,
@@ -51,10 +51,6 @@ fn legacy_incomplete_context(text: &str) -> bool {
     .any(|marker| text.contains(marker))
 }
 
-fn independent_review(review: bool, main_takeover: bool, task_model: usize, main: usize) -> bool {
-    !review || !main_takeover || task_model != main
-}
-
 pub(crate) fn constrained_agent_request(text: &str, response_limit: usize) -> String {
     format!(
         "{text}\n\n【答复字符约束】公开答复最多 {response_limit} 个 Unicode 字符，不是 token。请在此上限内完整回答，无法完整表达时明确说明，不得截断或用摘要冒充全文。"
@@ -76,7 +72,13 @@ async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
         }
         view.calls += 1;
     }
-    let prior = run.agent_context_for_request(&context_key, &constrained_text);
+    // A review starts with the approved criteria, complete current handoff
+    // and host evidence. An author's trial history is not a review input.
+    let isolated = slot > 0 && run.view.lock().unwrap().cells.get(slot-1)
+        .is_some_and(|c|run.spec.stage(c.task.stage).is_ok_and(|s|s.kind==Kind::Review));
+    let prior = if isolated { String::new() } else {
+        run.agent_context_for_request(&context_key, &constrained_text)
+    };
     if legacy_incomplete_context(&prior) {
         return Err("历史 Agent 公开消息含旧截断标记，无法核验全文，已阻断发送。请从原始消息重新交接。".into());
     }
@@ -271,6 +273,12 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
     );
     let mut note = String::new();
     let review = run.spec.stage(task.stage)?.kind == Kind::Review;
+    if review {
+        let (independent,_) = review::identity(&run.spec,&view,task)?;
+        if !independent {
+            run.view.lock().unwrap().event(format!("{} 参与过交付，本次仅为自检", member.label));
+        }
+    }
     let retries = if review { 2 } else { 1 };
     let mut corrections = 0;
     let mut extra_reads = 0;
@@ -306,8 +314,6 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
             }
             Ok(worker::Outcome::Done(product)) => {
                 run.checkpoint()?;
-                let independent = independent_review(review, run.snapshot().main_takeover, task.model, run.spec.main);
-                let accepted = product.accepted && independent;
                 let mut v = run.view.lock().unwrap();
                 let mut ws = run.work.lock().unwrap();
                 run.checkpoint()?;
@@ -320,6 +326,10 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                     v.event(format!("任务 #{} 的旧版答复仅存入历史", idx+1));
                     return Ok(true);
                 }
+                let report = product.review.map(|r|review::assess(&run.spec,&v,task,r)).transpose()?;
+                let independent = report.as_ref().is_none_or(|r|r.independent);
+                let blocked = report.as_ref().is_some_and(|r|r.blocker.is_some());
+                let accepted = product.accepted && !blocked;
                 let updated = {
                     let updated = product
                         .artifacts
@@ -338,6 +348,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                 stamp.accepted = accepted;
                 evidence::refresh(&mut v, &ws);
                 stamp.snapshot_id = v.snapshot_id.clone();
+                review::contributed(&mut v,task,&stamp,&updated);
                 if v.tests.iter().any(|p| p.evidence.run_id == v.id) {
                     for path in updated {
                         if !v.after_test.contains(&path) {
@@ -346,20 +357,25 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                     }
                 }
                 let c = &mut v.cells[idx];
+                c.review = report;
                 c.state = if accepted {
                     "done"
-                } else if review && !independent {
+                } else if blocked {
                     "unverified"
                 } else {
                     "rejected"
                 }.into();
-                c.note = if review && !independent {
-                    "主控接管后未满足独立审查条件".into()
+                c.note = if blocked {
+                    "审查条件或证据尚未满足".into()
+                } else if review && !independent {
+                    "仅自检，作者参与了当前交付".into()
                 } else {
                     String::new()
                 };
                 c.ended = now();
-                run.live.slot(idx + 1).note(if accepted {
+                run.live.slot(idx + 1).note(if accepted && !independent {
+                    "仅自检"
+                } else if accepted {
                     "已核对任务结果"
                 } else if review && !independent {
                     "独立审查未验证"
@@ -382,7 +398,9 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                     "{} · {} {}",
                     member.label,
                     task.title,
-                    if accepted {
+                    if accepted && !independent {
+                        "已自检，未独立通过"
+                    } else if accepted {
                         "已完成"
                     } else if review && !independent {
                         "已记录，但独立审查未验证"
@@ -403,7 +421,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                 run.view.lock().unwrap().cells[idx].corrections += 1;
                 corrections += 1;
                 note = if review {
-                    format!("宿主未接受上轮回复（{e}）。请根据上述证据重新做决定。不能省略 approved，不能只在 summary 文本内写通过或退回。")
+                    format!("宿主未接受上轮回复（{e}）。请根据上述证据重新做决定。按末尾协议填写 decision，旧版可用 approved。不能只在 summary 文本内写通过或退回。")
                 } else {
                     format!("前一份输出未通过宿主校验 · {e}。请严格遵循协议重新输出完整 JSON，不要添加其它字段。")
                 };
@@ -770,8 +788,10 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     let sent = run.snapshot();
     let round = sent.tests.iter().filter(|p| p.stage == stage && p.evidence.run_id == sent.id).count() + 1;
     let r = run.clone();
+    let requested = review::requested_cases(&sent,&r.work.lock().unwrap(),stage);
     let mut proof = tokio::task::spawn_blocking(move || -> Res<Proof> {
-        let m = checks::material(&r.spec, &r.work.lock().unwrap(), &r.stop)?;
+        let mut m = checks::material(&r.spec, &r.work.lock().unwrap(), &r.stop)?;
+        m.requested = requested;
         Ok(checks::run(&r.spec.test, stage, round, m, r.stop.clone()))
     })
     .await
@@ -860,6 +880,15 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
     run.checkpoint()?;
     v.summary = v.cells.iter().rev().find(|c| c.task.enabled)
         .map(|c|c.output.clone()).unwrap_or_default();
+    if v.cells.iter().any(|c|c.review.as_ref().is_some_and(|r|!r.independent)) {
+        v.summary = format!("本轮包含作者自检，未计作独立审查。\n{}",v.summary);
+    }
+    let missing = review::missing(&v);
+    if !missing.is_empty() {
+        let issue = Failure::new(&v,FailureKind::Counterexample,&format!("缺少必测反例 · {}",missing.join("、")));
+        repair::hold(&run.spec,&mut v,vec![issue]);
+        return Ok(());
+    }
     v.blockers = evidence::blockers(&run.spec,&v);
     let diagnostic_failed = run.spec.report_on_failure && v.tests.iter().any(|p|p.current && !p.ok);
     if !v.blockers.is_empty() && !diagnostic_failed {
@@ -878,7 +907,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{incomplete_handoff_error, independent_review, legacy_incomplete_context};
+    use super::{incomplete_handoff_error, legacy_incomplete_context};
 
     #[test]
     fn incomplete_handoff_markers_stop_retry_and_takeover() {
@@ -902,11 +931,4 @@ mod tests {
         assert!(!legacy_incomplete_context("完整公开记录"));
     }
 
-    #[test]
-    fn main_takeover_cannot_be_recorded_as_an_independent_review() {
-        assert!(independent_review(true, false, 1, 1));
-        assert!(independent_review(true, true, 2, 1));
-        assert!(!independent_review(true, true, 1, 1));
-        assert!(independent_review(false, true, 1, 1));
-    }
 }

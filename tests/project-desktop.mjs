@@ -182,6 +182,37 @@ async function exerciseRepairs(base) {
     }
     throw Error("timeout " + wanted);
   }
+  if (process.argv.includes("--review")) {
+    fixture.state.mode="independent";
+    spec.agentContext={"成员1::fixture-1":[{time:123,role:"user",text:"TRIAL_DIALOG"}]};
+    for(const pinned of [false,true]) {
+      spec.stages[2].pinned=pinned?2:0;
+      const plan = await until(await call("flow_plan",{spec}),"plan");
+      const tasks=plan.cells.map((t,i)=>({...t,independentRequired:i===2}));
+      const held=await until(await call("flow_action",{id:plan.id,version:plan.version,action:"approve",tasks}),"needsAction");
+      assert.equal(held.failures[0].kind,"independentReview");
+      assert.equal(held.cells[2].review.independent,false);
+      assert.equal(held.resolutionActions.includes("reviewer-1"),!pinned);
+      const reassign={id:held.id,version:held.version,snapshotId:held.snapshotId,action:"reviewer-1",taskIds:[]};
+      if(pinned) {
+        await assert.rejects(call("flow_resolve",reassign),/不能/);
+        await action(held,"cancel");
+      } else {
+        const result=await until(await call("flow_resolve",reassign),"preview");
+        assert(result.cells[2].review.independent);
+        assert.equal(result.cells[2].model,1);
+        assert.equal(result.cells[0].attempt,1);
+        assert.equal(result.cells[2].attempt,2);
+        assert.equal(result.tests.length,1);
+        assert.equal(result.snapshotId,held.snapshotId);
+        assert.deepEqual(result.blockers,[]);
+        await action(result,"cancel");
+      }
+    }
+    assert(!fixture.state.leaked);
+    console.log("PASS self-review held, isolated context, different reviewer, stable candidate, pin enforced");
+    return;
+  }
   for (const mode of ["partial","disabled","zero","shared"]) {
     fixture.state.mode = mode === "shared" ? "shared" : "partial";
     fixture.state.round = 0;
@@ -887,7 +918,7 @@ try {
   );
   if (fixture) assert.equal(gateway.base, fixture.url + "/v1");
   console.log("project", path.basename(root), live ? "Magpie" : "loopback");
-  if (fixture && process.argv.includes("--repair")) {
+  if (fixture && (process.argv.includes("--repair") || process.argv.includes("--review"))) {
     await exerciseRepairs(gateway.base);
   } else if (fixture && process.argv.includes("--receipts")) {
     await exerciseReceipts(gateway.base);

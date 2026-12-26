@@ -65,6 +65,7 @@ pub(super) fn spec(dir: &Path) -> Spec {
 }
 pub(super) fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
     Task {
+        independent_required: false, high_risk: false, criteria: vec![],
         task_id: Default::default(),
         stage,
         model,
@@ -1331,5 +1332,114 @@ fn explicit_takeover_never_grants_write_access_or_breaks_a_pin() {
         assert_eq!(v.cells[0].task.model,2);
         assert_eq!(v.status,"needsAction");
         assert_eq!(v.rollback_count,0);
+    }
+}
+
+#[test]
+fn missing_legacy_fields_are_different_from_a_renumbered_modern_sample() {
+    let legacy:View=serde_json::from_str(include_str!("../../../tests/fixtures/project-history-legacy.json")).unwrap();
+    let renumbered:View=serde_json::from_str(include_str!("../../../tests/fixtures/project-history-renumbered.json")).unwrap();
+    assert_eq!(legacy.version,renumbered.version);
+    assert!(legacy.cells[0].task.task_id.is_empty() && legacy.snapshot_id.is_empty());
+    assert!(!renumbered.cells[0].task.task_id.is_empty() && !renumbered.snapshot_id.is_empty());
+    assert!(!legacy.tests[0].current);
+    assert!(legacy.cells[0].evidence.is_none() && legacy.cells[0].review.is_none());
+    assert_eq!(legacy.cells[0].output,"历史答复");
+}
+
+#[test]
+fn reviewer_identity_covers_all_actual_contributors_aliases_and_takeover() {
+    let (_d,mut s,mut w)=setup();
+    s.stages.push(stage(Kind::Review,"复核"));
+    let write=task(1,1,&["a.txt"]);
+    let mut audit=task(2,2,&[]);
+    w.freeze(&[write.clone()]).unwrap();
+    w.stage(&s,&write,vec![art("a.txt","change")]).unwrap();
+    let mut v=View {changes:w.list(),..Default::default()};
+    let mut stamp=Stamp { actor:evidence::actor(&s.members[0]),..Default::default() };
+    review::contributed(&mut v,&write,&stamp,&write.writes);
+    assert!(review::identity(&s,&v,&audit).unwrap().0);
+    s.members[0].label="现在叫其他名字".into();
+    audit.model=1;
+    assert!(!review::identity(&s,&v,&audit).unwrap().0);
+    let mut next=write.clone();
+    next.model=2;
+    stamp.actor=evidence::actor(&s.members[1]);
+    review::contributed(&mut v,&next,&stamp,&next.writes);
+    for m in [1,2] {
+        audit.model=m;
+        assert!(!review::identity(&s,&v,&audit).unwrap().0);
+    }
+    v.contributions.clear();
+    v.main_takeover=true;
+    audit.model=s.main;
+    assert!(!review::identity(&s,&v,&audit).unwrap().0);
+    s.members.swap(0,1);
+    v.main_takeover=false;
+    stamp.actor=evidence::actor(&s.members[1]);
+    review::contributed(&mut v,&next,&stamp,&next.writes);
+    audit.model=2;
+    assert!(!review::identity(&s,&v,&audit).unwrap().0);
+}
+
+#[test]
+fn review_protocol_refuses_mixed_decisions_stale_refs_and_unsourced_commands() {
+    let (_d,mut s,w)=setup();
+    s.stages.push(stage(Kind::Review,"复核"));
+    let mut t=task(2,2,&[]);
+    let decode=|raw| match worker::decode(&s,&t,&w,raw) {
+        Ok(worker::Outcome::Done(p))=>p.review,
+        _=>None,
+    };
+    assert!(decode(r#"{"summary":"x","decision":"pass","approved":true}"#).is_none());
+    assert!(decode(r#"{"summary":"x","decision":"rework","paths":["a.txt"]}"#).is_none());
+    assert!(decode(r#"{"summary":"x","decision":"pass","command":"anything"}"#).is_none());
+    let stale=decode(r#"{"summary":"x","decision":"pass","evidenceRefs":["old"]}"#).unwrap();
+    let legacy=decode(r#"{"summary":"x","approved":true}"#).unwrap();
+    let escalating=decode(r#"{"summary":"x","decision":"escalate","unverified":["缺少输入"]}"#).unwrap();
+    let v=View::default();
+    for report in [stale,escalating] {
+        assert_eq!(review::assess(&s,&v,&t,report).unwrap().blocker,Some(FailureKind::Clarify));
+    }
+    assert!(review::assess(&s,&v,&t,legacy.clone()).unwrap().blocker.is_none());
+    t.independent_required=true;
+    assert!(review::assess(&s,&v,&t,legacy).unwrap().blocker.is_some());
+}
+
+#[test]
+fn counterexample_must_exist_in_frozen_source_and_named_runner_success() {
+    let d=tempfile::tempdir().unwrap();
+    let s=spec(d.path());
+    let path="compat.test.mjs";
+    fs::write(d.path().join(path),"import test from 'node:test'; import assert from 'node:assert/strict';test('legacy-zero',()=>assert.equal(Number('000'),0));").unwrap();
+    let root=workspace::root(&s.root).unwrap();
+    let mut w=Workspace::new(root.clone(),workspace::scan(&root,&[]).unwrap());
+    let mut tasks=vec![task(1,1,&["schema.ts"]),task(2,2,&[]),task(3,2,&[]),task(4,1,&[])];
+    tasks[0].reads.push(path.into());
+    plan::validate(&s,&w,&mut tasks).unwrap();
+    tasks[0].high_risk=false;
+    assert!(review::validate(&s,&mut tasks).is_err());
+    tasks[0].criteria.push(Counterexample { case_name:"legacy-zero".into(),input:"000".into(),
+        expected:",0".into(),source:path.into(),required:false });
+    review::validate(&s,&mut tasks).unwrap();
+    assert!(tasks[0].criteria[0].required);
+    w.freeze(&tasks).unwrap();
+    let mut v=View { cells:tasks.into_iter().map(Cell::from).collect(), ..Default::default() };
+    let stop=Arc::new(AtomicBool::new(false));
+    let mut material=checks::material(&s,&w,&stop).unwrap();
+    material.requested=review::requested_cases(&v,&w,2);
+    assert_eq!(material.requested.len(),1);
+    let mut proof=checks::run("node",2,1,material,stop);
+    assert!(proof.ok,"{}",proof.text);
+    assert_eq!(proof.verified_cases,vec!["legacy-zero"],"{}",proof.text);
+    proof.current=true;
+    v.tests.push(proof);
+    assert!(review::missing(&v).is_empty());
+    v.cells[0].task.criteria[0].input="not-in-file".into();
+    assert!(review::requested_cases(&v,&w,2).is_empty());
+    assert_eq!(review::missing(&v),vec!["legacy-zero"]);
+    let c=&v.cells[0].task.criteria[0];
+    for row in ["legacy-zero","not ok 1 - legacy-zero","ok 1 - legacy-zero-fake","ok 1 - legacy-zero # SKIP"] {
+        assert!(!review::passed("node",row,c));
     }
 }

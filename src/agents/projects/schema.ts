@@ -129,7 +129,29 @@ export type Spec = Omit<Config, "flowId" | "bindings"> & {
   stages: Stage[];
   agentContext?: Record<string, ConversationTurn[]>;
 };
+export type Counterexample = {
+  input: string;
+  expected: string;
+  caseName: string;
+  source: string;
+  required: boolean;
+};
+export type ReviewReport = {
+  decision: "pass" | "rework" | "escalate";
+  taskIds: string[];
+  paths: string[];
+  repro: string;
+  evidenceRefs: string[];
+  unverified: string[];
+  independent: boolean;
+  correlated: boolean;
+  legacy: boolean;
+  blocker?: Failure["kind"];
+};
 export type Task = {
+  highRisk?: boolean;
+  independentRequired?: boolean;
+  criteria?: Counterexample[];
   taskId?: string;
   stage: number;
   model: number;
@@ -151,6 +173,7 @@ export type Cell = Task & {
   started: number;
   ended: number;
   attempt: number;
+  review?: ReviewReport;
   repairs?: number;
   corrections?: number;
   actual: string;
@@ -293,6 +316,8 @@ export function appendAgentContextForMembers(
 export type Proof = {
   evidence?: Stamp;
   materialId?: string;
+  cases?: string[];
+  verifiedCases?: string[];
   fileCount?: number;
   environment?: string;
   current?: boolean;
@@ -380,6 +405,8 @@ export type View = {
   mainTakeover?: boolean;
   previewWritten?: boolean;
   sourceRunId?: string;
+  contributions?: {path: string; member: number; actor: string; current: boolean;
+    taskId: string; evidenceId: string; snapshotId: string}[];
   snapshotId?: string;
   specVersion?: string;
   blockers?: string[];

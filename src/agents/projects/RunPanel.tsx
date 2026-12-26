@@ -68,6 +68,7 @@ type LiveChatItem = {
 import { reconcileMessage, restoreMessages, sameTarget, type PendingUserMessage } from "./delivery";
 import type { DeliveryTarget } from "./schema";
 import { Issues, Resolution } from "./Resolution";
+import { Acceptance, reviewWarning } from "./Acceptance";
 
 const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?|css|js|jsx|ts|tsx|json|py|rs|md|mjs|cjs)\s*$/i;
 const structuredLabels: Record<string, string> = {
@@ -801,6 +802,7 @@ export function RunPanel({
   const last = v.tests.slice().reverse().find(p => p.current && p.evidence?.runId === v.id);
   const progress = v.cells.length ? (100 * done) / v.cells.length : 0;
   const data = plan || mode === "plan" ? (draft ?? v.cells) : v.cells;
+  const reviewNote = plan ? reviewWarning(spec, data) : "";
   const unavailable =
     plan && job.restoredFrom
       ? data.map((t) => routeProblem(t.model)).find(Boolean)
@@ -1024,8 +1026,9 @@ export function RunPanel({
           <div className="phase-msg">
             {v.status === "interrupted" ? offlineMessage(v) : v.message}
           </div>
+          {reviewNote && <p role="status" className="caption">{reviewNote}</p>}
           {v.status === "needsAction" && <Resolution key={v.id + v.version}
-            view={v} disabled={loading || appendActive} resolve={resolveIssue} />}
+            view={v} spec={spec} disabled={loading || appendActive} resolve={resolveIssue} />}
           {preconditions.length > 0 && (
             <section className="precondition-panel" aria-label="关键前置检查">
               <div className="inline spaced">
@@ -1275,6 +1278,7 @@ export function RunPanel({
                             </div>
                           )}
                           <p>{t.goal}</p>
+                          <Acceptance task={t} cell={cell} plan={plan} kind={phase.kind} change={patch => change(i,patch)} />
                           <dl>
                             <dt>选择依据</dt>
                             <dd>{t.why}</dd>
@@ -1492,7 +1496,8 @@ export function RunPanel({
                 <div className="flex-text">
                   <strong>{c.path}</strong>
                   <small>
-                    {spec.members[c.author - 1].label} ·{" "}
+                    {Array.from(new Set((v.contributions ?? []).filter(a => a.current && a.path === c.path)
+                      .map(a => spec.members[a.member - 1]?.label))).join("、") || spec.members[c.author - 1].label} ·{" "}
                     {c.bytes.toLocaleString()} 字节 {c.binary ? "· 幻灯片" : ""}
                   </small>
                 </div>
@@ -1533,6 +1538,10 @@ export function RunPanel({
                   {p.environment} · {p.fileCount} 份输入 · 候选 {p.evidence.snapshotId.slice(0, 12)}
                   {" · 证据 "}{p.evidence.evidenceId.slice(0, 8)} · {p.current ? "当前版本" : "仅供参考"}
                 </p>}
+                {!!p.verifiedCases?.length && <p>已核验反例 · {p.verifiedCases.join("、")}</p>}
+                {p.current && v.cells.flatMap(c => c.criteria ?? []).filter(c =>
+                  !p.verifiedCases?.includes(c.caseName)).map(c =>
+                    <p className="caption" key={c.caseName}>{c.required ? "必测" : "可选"}未验 · {c.caseName}</p>)}
                 <pre>{p.text || "历史记录未保存终端正文"}</pre>
               </details>
             ))}

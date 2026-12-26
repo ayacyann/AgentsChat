@@ -13,6 +13,8 @@ description: Plan a project run in AgentsChat when given its numbered workflow, 
 - 仅 build 和 slides 阶段能写。每项只写必要的相对文件路径。已有文件应先读。只读项目的 build 改为在回复中交付文本建议，不能虚称已写入。slides 只生成一个 .pptx。test 由宿主执行获准检查，模型只解读证据。review 只读并核对具体改动。summary 由主控汇总。
 - 先前阶段会自动完成后再进入下一阶段。同阶段需要依赖时在 after 中填更早任务的序号，从 1 开始。reads 只能列出项目已有文件或更早任务计划生成的文件。省去无关资料。不可编造测试、引用、数据、路径或执行结果。
 
+对权限、旧数据兼容、并发写入或跨模块契约变更，列出可运行的必测反例，并安排写入后的测试与独立审查。任务可加 independentRequired 和 criteria。每个反例填写 input、expected、source（清单内的测试文件）、caseName（唯一用例名）及 required。缺少真实用例时明确告知，不能虚构证据或命令。审查阶段使用宿主给出的 decision（pass、rework 或 escalate）、summary、taskIds、paths、repro、evidenceRefs、unverified 协议。
+
 只返回一个 JSON 对象。tasks 最多 16 项，必须覆盖所有阶段。每项 title 是精简标题，goal 是含接口细节的可执行说明，why 记录选择原因，accept 是可核对的验收条件。格式示意（仅示例一项）如下。
 
 ```json

@@ -1,0 +1,9 @@
+{
+  "id":"new-room-sample","status":"done","message":"工作流已完成",
+  "cells":[{"taskId":"f95868dd-5edc-45ee-8911-7b50529dfeff","stage":1,"model":1,
+    "title":"核对兼容性","goal":"检查旧数据","why":"只读","accept":"旧数据可打开","criteria":[],
+    "independentRequired":false,"highRisk":false,"reads":[],"writes":[],"after":[],"state":"done","note":"",
+    "started":1,"ended":2,"attempt":1,"actual":"demo","output":"历史答复","responses":[],"evidence":null}],
+  "events":[],"tests":[],"afterTest":[],"started":1,"ended":2,"stage":1,"peak":1,"calls":1,
+  "version":2,"round":0,"fileCount":1,"summary":"历史答复","specVersion":"new","snapshotId":"new"
+}
