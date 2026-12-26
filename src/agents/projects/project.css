@@ -2481,6 +2481,8 @@ body.resizing-sidebar .sidebar-resize::after {
 body.resizing-sidebar,
 body.resizing-sidebar * { cursor: col-resize !important; user-select: none !important; }
 .shell nav.has-dialog .sidebar-resize { pointer-events: none; }
+/* A split handle must not intercept pointer or keyboard input through a modal. */
+.shell:has([aria-modal="true"]) .sidebar-resize { visibility: hidden; }
 
 .project-history {
   display: grid;

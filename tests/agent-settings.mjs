@@ -300,7 +300,13 @@ try {
         .isEnabled(),
       true,
     );
+    const handles = page.locator(".sidebar-resize");
+    assert.equal(await handles.filter({ visible: true }).count(), 0);
     await byName("保存并关闭").click();
+    if (width >= 1080) {
+      await page.locator(".sidebar-resize.right").waitFor({ state:"visible" });
+      await page.locator(".sidebar-resize.left").waitFor({ state:"visible" });
+    }
     if (width < 1080) await page.getByLabel("切换模型池").click();
     const seats = page.locator("aside .card select");
     await seats.nth(0).selectOption(routes[0].id);
