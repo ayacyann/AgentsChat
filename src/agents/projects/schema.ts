@@ -251,6 +251,7 @@ export type View = {
   rollbackCount?: number;
   maxRollback?: number;
   mainTakeover?: boolean;
+  previewWritten?: boolean;
   fileCount: number;
   summary: string;
   conversation?: ConversationTurn[];
@@ -710,7 +711,14 @@ export function taskAccess(spec: Spec, task: Task, member: Member): Access {
     limitedAccess(spec.permission, phase.access),
     member.access,
   );
-  return task.access ? limitedAccess(cap, task.access) : cap;
+  // A task with no declared write path should default to the least privilege
+  // that can satisfy its plan. An explicit reviewer choice still wins, subject
+  // to the project, phase and member caps.
+  return task.access
+    ? limitedAccess(cap, task.access)
+    : task.writes.length
+      ? cap
+      : "read";
 }
 export function initialConfig(routes: Route[], flowId: string): Config {
   return {

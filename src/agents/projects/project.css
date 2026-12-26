@@ -874,6 +874,9 @@
   position: relative;
   background: radial-gradient(80% 48% at 45% -16%, var(--tint), transparent);
   min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 .project-main > header {
   flex: none;
@@ -906,11 +909,20 @@
 }
 .project-scroll {
   min-height: 0;
-  flex: 1;
+  flex: 1 1 auto;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 24px max(4.4%, (100% - 860px)/2);
-  scrollbar-gutter: stable both-edges;
+  /* Keep the project board aligned with the shell rails. The old centered
+     860px gutter left a quarter of a wide window empty on each side. */
+  padding: 24px clamp(18px, 2.2%, 34px);
+  padding-bottom: 30px;
+  scroll-padding-bottom: 30px;
+  scrollbar-gutter: stable;
+}
+.project-mode .project-scroll {
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
 }
 .project-scroll.start-page {
   display: flex;
@@ -1616,6 +1628,17 @@ aside.project-aside {
   border-left: 3px solid var(--accent);
   background: color-mix(in srgb, var(--accent) 9%, transparent);
 }
+.raw-agent-response {
+  margin-top: 8px;
+  border-top: 1px dashed var(--line);
+  padding-top: 6px;
+}
+.raw-agent-response > summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 12px;
+}
+.compact-copy { padding: 4px 8px; font-size: 11px; margin-top: 7px; }
 .scope-editor {
   margin-top: 12px;
   border-top: 1px solid var(--line);
@@ -1663,6 +1686,19 @@ aside.project-aside {
   font-size: 12px;
   color: var(--accent);
 }
+.preview-write-callout {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--raised));
+  font-size: 12px;
+}
+.preview-write-callout b { color: var(--accent); }
+.preview-write-callout span { color: var(--hint); line-height: 1.5; }
+.preview-write-callout button { justify-self: start; }
 .file-line .status-icon {
   display: inline-grid;
   place-items: center;
@@ -1921,6 +1957,16 @@ aside.project-aside {
   cursor: pointer;
 }
 .live-chat-toggle:hover { background: var(--control); }
+.live-chat-state {
+  flex: none;
+  color: var(--hint);
+  font-size: 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 5px;
+}
+.live-chat-state.active { color: var(--accent); }
+.live-chat-state.complete { color: var(--ok, #4f826b); }
 .live-chat-body header b {
   min-width: 0;
   overflow: hidden;
@@ -2028,6 +2074,11 @@ aside.project-aside {
   flex-direction: column;
   align-items: stretch;
   border-top: 1px solid var(--line);
+  flex: none;
+  position: relative;
+  z-index: 2;
+  background: var(--paper);
+  box-shadow: 0 -8px 18px color-mix(in srgb, var(--paper) 72%, transparent);
 }
 .continuation-box {
   display: grid;
@@ -2037,6 +2088,31 @@ aside.project-aside {
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--tint);
+}
+.conversation-queue {
+  display: grid;
+  gap: 4px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--raised));
+  color: var(--hint);
+  font-size: 12px;
+}
+.conversation-queue strong { color: var(--accent); }
+.conversation-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.conversation-queue-item::first-line { color: var(--text); }
+.conversation-next-round {
+  margin: 0;
+  padding: 6px 8px;
+  color: var(--hint);
+  font-size: 12px;
+  line-height: 1.45;
 }
 .continuation-box > small,
 .continuation-box .inline small {
@@ -2055,6 +2131,20 @@ aside.project-aside {
 }
 .continuation-box > button {
   justify-self: end;
+}
+.permission-warning,
+.permission-history {
+  display: block;
+  margin-top: 5px;
+  color: var(--warning);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.permission-history { color: var(--hint); }
+.task-raw-output {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--line);
 }
 .action-wrap > p {
   text-align: right;
@@ -2206,19 +2296,30 @@ aside.project-aside {
 .shell.open {
   grid-template-columns: var(--nav-width, 230px) minmax(0, 1fr) var(--pool-width, 310px);
 }
+/* The wide-screen project rule above is more specific than .shell.open. Keep
+   the user-controlled values authoritative at every desktop breakpoint. */
+.shell.project-mode {
+  grid-template-columns: var(--nav-width, 230px) minmax(0, 1fr);
+}
+.shell.open.project-mode {
+  grid-template-columns: var(--nav-width, 230px) minmax(0, 1fr) var(--pool-width, 310px);
+}
 .shell nav,
+.shell > aside,
 .shell .project-aside {
   position: relative;
   overflow-x: hidden;
 }
 .sidebar-resize {
   position: absolute;
-  z-index: 20;
+  z-index: 50;
   top: 0;
   bottom: 0;
-  width: 9px;
-  cursor: col-resize;
+  width: 14px;
+  cursor: ew-resize;
   touch-action: none;
+  user-select: none;
+  pointer-events: auto;
   background: transparent;
 }
 .sidebar-resize::after {
@@ -2226,16 +2327,16 @@ aside.project-aside {
   position: absolute;
   top: 18%;
   bottom: 18%;
-  left: 4px;
-  width: 1px;
+  left: 6px;
+  width: 2px;
   border-radius: 1px;
-  background: transparent;
+  background: color-mix(in srgb, var(--line2) 70%, transparent);
   transition: background .15s, width .15s;
 }
 .sidebar-resize:hover::after,
 .sidebar-resize:focus-visible::after,
 body.resizing-sidebar .sidebar-resize::after {
-  width: 2px;
+  width: 3px;
   background: var(--accent);
 }
 .sidebar-resize.left { right: 0; }
@@ -2286,6 +2387,19 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
   padding: 8px 10px;
   margin-bottom: 8px;
 }
+.continuation-box > .conversation-queue,
+.continuation-box > .conversation-next-round {
+  grid-column: 1 / -1;
+}
+.continuation-box textarea {
+  grid-column: 1;
+  width: 100%;
+  min-width: 0;
+}
+.continuation-box > button {
+  grid-column: 2;
+  align-self: end;
+}
 .continuation-box textarea { min-height: 48px; }
 .continuation-box > button { margin-bottom: 0; }
 .live-chat-body.user-message { padding: 8px 11px; }
@@ -2304,6 +2418,21 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
   .task-enable { padding-bottom: 0; }
   .continuation-box { grid-template-columns: 1fr; }
   .continuation-box > button { justify-self: stretch; }
+  .continuation-box textarea,
+  .continuation-box > button { grid-column: auto; }
+}
+@media (min-width: 681px) and (max-width: 900px) {
+  .start-project .flow-grid { gap: 3px 6px; }
+  .start-project .flow-choice {
+    min-height: 28px;
+    height: 28px;
+    padding: 4px 7px;
+    gap: 6px;
+    border-radius: 9px;
+  }
+  .start-project .flow-choice strong { font-size: 12px; }
+  .start-project .flow-choice small { display: none; }
+  .start-project .flow-choice .flow-symbol { width: 22px; height: 22px; border-radius: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .progress-line.shimmer i {

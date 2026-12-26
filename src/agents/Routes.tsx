@@ -101,6 +101,15 @@ export function Routes({
   testing: string;
   trials: Record<string, { ok: boolean; message: string }>;
 }) {
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      close();
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [close]);
   const {
     reports,
     checking,

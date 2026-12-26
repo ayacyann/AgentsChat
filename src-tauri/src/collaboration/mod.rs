@@ -250,12 +250,21 @@ impl Run {
                 }
             }
         }
+        {
+            let mut work = self.work.lock().unwrap();
+            if matches!(status, "cancelled" | "failed" | "interrupted") {
+                let _ = work.rollback_preview();
+            } else if status == "done" {
+                work.keep_preview();
+            }
+        }
         self.release_workspace();
     }
     fn release_workspace(&self) {
         let mut w = self.work.lock().unwrap();
         w.base.clear();
         w.changes.clear();
+        w.preview_backup.clear();
         w.index.files.clear();
         self.locks.lock().unwrap().clear();
     }
@@ -317,6 +326,26 @@ impl Run {
                 Err(e)
             }
         }
+    }
+    fn preview_write(&self) -> Res<()> {
+        let tasks = self
+            .snapshot()
+            .cells
+            .into_iter()
+            .filter(|cell| cell.task.enabled)
+            .map(|cell| cell.task)
+            .collect::<Vec<_>>();
+        self.work
+            .lock()
+            .unwrap()
+            .preview_apply(&self.spec, &tasks)?;
+        let mut view = self.view.lock().unwrap();
+        view.preview_written = true;
+        view.set(
+            "preview",
+            "已写入本地预览，可直接查看实现效果。仍需验收后才会完成本轮，放弃或失败会尝试回滚。",
+        );
+        Ok(())
     }
 }
 
@@ -461,11 +490,24 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
             model: String::new(),
             agent: "用户".into(),
         });
-        view.event("用户追加消息，等待主控回应");
+        view.event("追加消息已入队 · 等待主控回应");
     }
     run.remember_user_turn_for_members(&text, user_time);
     if before.status == "plan" {
-        let answer = dispatch::revise_plan(run.clone(), &text).await?;
+        {
+            let mut view = run.view.lock().unwrap();
+            view.event("追加消息处理中 · 主控正在分析当前计划");
+        }
+        let answer = match dispatch::revise_plan(run.clone(), &text).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                run.view
+                    .lock()
+                    .unwrap()
+                    .event(&format!("追加消息处理失败 · {}", error));
+                return Err(error);
+            }
+        };
         run.remember_agent_turn(
             &lead_key,
             &lead_member.label,
@@ -481,7 +523,7 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
             model: lead.model,
             agent: lead_member.label.clone(),
         });
-        view.event("主控已根据追加消息重新生成计划");
+        view.event("追加消息已应用 · 主控已根据要求重新生成计划");
         return Ok(view.clone());
     }
     let tasks = before
@@ -519,6 +561,10 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
             Err(reason) => return Err(reason),
         }
     };
+    {
+        let mut view = run.view.lock().unwrap();
+        view.event("追加消息处理中 · 主控正在分析未完成任务");
+    }
     let answer = routes::infer(
         lead.clone(),
         vec![
@@ -534,7 +580,13 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
         run.stop.clone(),
         crate::live::Live::default(),
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if let Ok(mut view) = run.view.lock() {
+            view.event(&format!("追加消息处理失败 · {}", error));
+        }
+        error
+    })?;
     run.remember_agent_turn(
         &lead_key,
         &lead_member.label,
@@ -559,9 +611,9 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
         model: lead.model.clone(),
         agent: lead_member.label.clone(),
     });
-    view.event("主控已回复追加消息");
+    view.event("追加消息已处理 · 主控已回复");
     if queue_guidance {
-        view.event("主控指导已排入后续任务");
+        view.event("追加消息已应用 · 主控指导已排入后续任务");
     }
     Ok(view.clone())
 }
@@ -610,6 +662,7 @@ pub async fn flow_action(
             }
             ("testApproval", "test") => view.set("working", "已授权本轮副本测试"),
             ("preview", "apply") => view.set("applying", "正在重新核对源文件并应用修改"),
+            ("preview", "preview_write") => view.set("preview", "正在写入本地预览，完成后仍需验收"),
             ("plan" | "preview", "cancel") => {
                 run.stop.store(true, Ordering::Release);
                 close = true;
@@ -637,6 +690,11 @@ pub async fn flow_action(
         tauri::async_runtime::spawn_blocking(move || r.commit())
             .await
             .map_err(|_| "应用文件时发生错误，请核对目录")??;
+    } else if action == "preview_write" {
+        let r = run.clone();
+        tauri::async_runtime::spawn_blocking(move || r.preview_write())
+            .await
+            .map_err(|_| "写入本地预览时发生错误，请核对目录")??;
     }
     Ok(run.snapshot())
 }

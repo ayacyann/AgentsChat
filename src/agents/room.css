@@ -164,10 +164,34 @@ nav footer {
 .feed {
   overflow: auto;
   flex: 1;
-  padding: 20px max(5%, (100% - 780px)/2);
+  width: 100%;
+  padding: 20px clamp(24px, 5vw, 72px);
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+.shell:not(.open) .feed { padding-inline: clamp(30px, 8vw, 120px); }
+.role-setup {
+  width: min(680px, 100%);
+  margin: 18px auto 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  text-align: left;
+  background: color-mix(in srgb, #fff 4%, transparent);
+}
+.role-setup-heading { display: flex; justify-content: space-between; gap: 14px; align-items: baseline; margin-bottom: 10px; }
+.role-setup-heading small { margin: 0; font-size: 11px; }
+.role-setup > input { width: 100%; margin-bottom: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; outline: 0; }
+.role-slot { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
+.role-slot > span { display: grid; gap: 1px; }
+.role-slot > span small { margin: 0; font-size: 11px; }
+.role-slot select { width: 100%; min-height: 34px; border: 1px solid var(--line); border-radius: 8px; background: transparent; padding: 5px 8px; }
+.role-setup-summary { margin-top: 8px; font-size: 11px; }
+@media (max-width: 900px) {
+  /* Keep the compact start page readable. The same role selectors remain in
+     the model panel, which is the better fit for narrow windows. */
+  .role-setup { display: none; }
 }
 .intro {
   margin: auto;
@@ -211,10 +235,61 @@ h1 {
   font-weight: 700;
   margin-right: 6px;
 }
+.runtime-row.phase-completed { color: #4f826b; border-left-color: #6fb494; }
+.runtime-row.phase-failed { color: #b34c3d; border-left-color: #c75d4e; }
+.runtime-row.phase-stopped { color: #826d49; border-left-color: #b99a64; }
+.runtime-row small { display: inline; color: inherit; font-size: 11px; }
 .agent-reply {
   border-left: 3px solid var(--accent);
   padding-left: 10px;
 }
+.agent-reply.final-reply {
+  border-left-color: #d88967;
+  background: color-mix(in srgb, #d88967 7%, transparent);
+  border-radius: 0 12px 12px 0;
+  padding: 10px 12px 10px 10px;
+}
+.agent-reply-details > summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+}
+.agent-reply-details > summary::-webkit-details-marker { display: none; }
+.agent-reply-details > summary::before { content: "▸"; color: var(--hint); font-size: 11px; }
+.agent-reply-details[open] > summary::before { content: "▾"; }
+.agent-reply-details > summary small { flex: 1 1 auto; min-width: 180px; }
+.reply-toggle-label { flex: none; color: var(--accent); font-size: 11px; }
+.reply-toggle-expanded { display: none; }
+.agent-reply-details[open] .reply-toggle-collapsed { display: none; }
+.agent-reply-details[open] .reply-toggle-expanded { display: inline; }
+.send-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: color-mix(in srgb, #16171b 42%, transparent);
+}
+.send-confirm {
+  width: min(520px, 100%);
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--raised, #262833);
+  box-shadow: 0 18px 46px #0006;
+}
+.send-confirm h2 { margin: 0 0 7px; font-size: 18px; }
+.send-confirm p { color: var(--hint); font-size: 13px; }
+.send-confirm ul { display: grid; gap: 8px; margin: 16px 0 20px; padding: 0; list-style: none; }
+.send-confirm li { display: grid; gap: 2px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, #fff 5%, transparent); }
+.send-confirm li span { font-size: 13px; }
+.send-confirm li small { font-size: 11px; }
+.send-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.send-confirm-actions .strong { background: var(--accent); color: #272337; font-weight: 650; }
 .intro button,
 .swap {
   margin: 22px auto 0;
@@ -257,6 +332,9 @@ textarea {
   padding: 12px 17px;
   max-width: 85%;
 }
+.mine.rendered-markdown { white-space: normal; }
+.mine.rendered-markdown > :first-child { margin-top: 0; }
+.mine.rendered-markdown > :last-child { margin-bottom: 0; }
 article {
   display: flex;
   align-items: flex-start;

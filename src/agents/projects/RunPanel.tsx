@@ -61,22 +61,87 @@ type LiveChatItem = {
   route?: Job["spec"]["members"][number]["route"];
   user?: boolean;
   status?: boolean;
+  final?: boolean;
 };
 
 type PendingUserMessage = {
   id: string;
   time: number;
   text: string;
+  status?: "queued" | "processing" | "failed";
+  error?: string;
 };
 
 const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?|css|js|jsx|ts|tsx|json|py|rs|md|mjs|cjs)\s*$/i;
+const structuredLabels: Record<string, string> = {
+  summary: "摘要",
+  message: "说明",
+  result: "结果",
+  actual: "实际完成",
+  tests: "检查",
+  files: "文件",
+  changes: "变更",
+  status: "状态",
+  tasks: "任务",
+  plan: "计划",
+  steps: "步骤",
+  artifacts: "产物",
+  responses: "答复",
+  reads: "读取",
+  writes: "写入",
+  permissions: "权限",
+};
+function readableStructuredValue(label: string, value: unknown): string[] {
+  if (value == null || value === "") return [];
+  if (!Array.isArray(value) && typeof value === "object") {
+    return Object.entries(value as Record<string, unknown>)
+      .slice(0, 12)
+      .flatMap(([key, entry]) => readableStructuredValue(key, entry).map((line) => `- ${key}：${line}`));
+  }
+  if (Array.isArray(value)) {
+    if (value.every((entry) => ["string", "number", "boolean"].includes(typeof entry))) {
+      return [`${label}：${value.map(String).join("、")}`];
+    }
+    return value.slice(0, 20).flatMap((entry, index) => {
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const fields = Object.entries(entry as Record<string, unknown>)
+          .filter(([, field]) => field != null && field !== "")
+          .slice(0, 6)
+          .map(([key, field]) => `${key}：${Array.isArray(field) ? field.map(String).join("、") : String(field)}`)
+          .join(" · ");
+        return [`${label} ${index + 1}：${fields}`];
+      }
+      return [`${label} ${index + 1}：${String(entry)}`];
+    });
+  }
+  return [`${label}：${String(value)}`];
+}
 function compactAgentReply(raw: string) {
   const text = raw.replace(/\r\n/g, "\n").trim();
   if (!text) return "已完成本阶段工作，结果已写入任务产物。";
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim();
+  for (const candidate of [text, fenced || ""]) {
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const fields = Object.keys(parsed).filter((key) => key in structuredLabels);
+        const lines = fields.flatMap((key) =>
+          readableStructuredValue(structuredLabels[key] || key, parsed[key]),
+        );
+        if (lines.length) return lines.join("\n");
+      }
+    } catch {
+      // Public agent replies are often Markdown rather than JSON.
+    }
+  }
   const withoutCode = text
     .replace(/```[\s\S]*?```/g, "")
     .split("\n")
     .filter((line) => !sourcePathLine.test(line))
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .filter((line, index, all) => all.indexOf(line) === index)
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -104,7 +169,38 @@ function LiveCollaboration({
   live?: boolean;
 }) {
   const { spec, view: v } = job;
-  const [expandedReplies, setExpandedReplies] = useState<Set<string>>(() => new Set());
+  const expansionKey = `agentschat.live-expanded.${v.id}`;
+  const collapseKey = `agentschat.live-collapsed.${v.id}`;
+  const [expandedReplies, setExpandedReplies] = useState<Set<string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(expansionKey) || "[]");
+      return new Set(Array.isArray(saved) ? saved.filter((item) => typeof item === "string") : []);
+    } catch {
+      return new Set();
+    }
+  });
+  const [collapsedReplies, setCollapsedReplies] = useState<Set<string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(collapseKey) || "[]");
+      return new Set(Array.isArray(saved) ? saved.filter((item) => typeof item === "string") : []);
+    } catch {
+      return new Set();
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(expansionKey, JSON.stringify([...expandedReplies]));
+    } catch {
+      // A private browsing context may disable storage. The control still works in memory.
+    }
+  }, [expandedReplies, expansionKey]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(collapseKey, JSON.stringify([...collapsedReplies]));
+    } catch {
+      // A private browsing context may disable storage. The control still works in memory.
+    }
+  }, [collapsedReplies, collapseKey]);
   const lead = spec.members[spec.main - 1];
   if (!lead) return null;
   const items: LiveChatItem[] = [];
@@ -180,8 +276,9 @@ function LiveCollaboration({
         label: member.label,
         model: response.model || member.route.model,
         stage: cell.title,
-        text: compactAgentReply(response.text),
+        text: response.text,
         route: member.route,
+        final: /定稿|交付/.test(cell.title),
       });
     }
     if (["busy", "queued"].includes(cell.state)) {
@@ -203,7 +300,7 @@ function LiveCollaboration({
     .find((event) => /规划|派发|阶段|检查|回退|完成|修订/.test(event.text));
   const statusText = [v.message, latestEvent?.text]
     .filter((text, i, all) => text && all.indexOf(text) === i)
-    .join("\n");
+    .join("\n\n");
   if (statusText) {
     items.push({
       time: latestEvent?.time || v.ended || v.started,
@@ -224,6 +321,7 @@ function LiveCollaboration({
       text: v.summary,
       route: lead.route,
       status: true,
+      final: true,
     });
   }
   const sorted = items
@@ -245,8 +343,11 @@ function LiveCollaboration({
         {sorted.map((item) => {
           const key = `${item.time}-${item.label}-${item.model || ""}-${item.text}`;
           const collapsible = !item.user && item.text.length > 240;
-          const expanded = expandedReplies.has(key);
+          const expanded = item.final
+            ? !collapsedReplies.has(key)
+            : expandedReplies.has(key);
           const text = collapsible && !expanded ? shortAgentReply(item.text) : item.text;
+          const contentId = `live-reply-${Math.abs(key.split("").reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) | 0, 7))}`;
           return (
             <article
               key={key}
@@ -262,27 +363,44 @@ function LiveCollaboration({
                   <header>
                     <b>{item.label}</b>
                     {item.model && <small>{item.model}</small>}
+                    {!item.user && (
+                      <span className={`live-chat-state ${item.status ? "active" : "complete"}`}>
+                        {item.status ? "进行中" : collapsible && !expanded ? "已收起" : "已完成"}
+                      </span>
+                    )}
                     {collapsible && (
                       <button
                         type="button"
                         className="live-chat-toggle"
-                        onClick={() => setExpandedReplies((current) => {
-                          const next = new Set(current);
-                          if (next.has(key)) next.delete(key); else next.add(key);
-                          return next;
-                        })}
+                        aria-expanded={expanded}
+                        aria-controls={contentId}
+                        onClick={() => {
+                          if (item.final) {
+                            setCollapsedReplies((current) => {
+                              const next = new Set(current);
+                              if (next.has(key)) next.delete(key); else next.add(key);
+                              return next;
+                            });
+                          } else {
+                            setExpandedReplies((current) => {
+                              const next = new Set(current);
+                              if (next.has(key)) next.delete(key); else next.add(key);
+                              return next;
+                            });
+                          }
+                        }}
                       >
-                        {expanded ? "收起" : "展开"}
+                        {expanded ? "收起" : "展开答复"}
                       </button>
                     )}
                   </header>
                 )}
                 <MarkdownBody
+                  id={contentId}
                   className="rendered-markdown"
                   components={{
                     img: () => null,
                     a: ({ children }) => <span>{children}</span>,
-                    pre: () => null,
                   }}
                 >
                   {text}
@@ -506,8 +624,8 @@ export function RunPanel({
   const [conversationInput, setConversationInput] = useState("");
   const [conversationBusy, setConversationBusy] = useState(false);
   const [pendingUserMessages, setPendingUserMessages] = useState<PendingUserMessage[]>([]);
-  const conversationQueue = useRef(Promise.resolve());
-  const conversationDepth = useRef(0);
+  const pendingUserMessagesRef = useRef<PendingUserMessage[]>([]);
+  const conversationDraining = useRef(false);
   const continueConversationRef = useRef(continueConversation);
   continueConversationRef.current = continueConversation;
   const finished = ended(v);
@@ -562,7 +680,7 @@ export function RunPanel({
   }, [v.id, finished, loading, v.version]);
   async function act(action: string) {
     if (loading) return;
-    if (["cancel", "test", "apply"].includes(action) && action !== decision) {
+    if (["cancel", "test", "apply", "preview_write"].includes(action) && action !== decision) {
       confirmAction(action);
       return;
     }
@@ -608,36 +726,85 @@ export function RunPanel({
       ? data.map((t) => routeProblem(t.model)).find(Boolean)
       : "";
   const affected = blocked ? affectedTasks(data, blocked.blockedFile) : [];
+  function updatePendingMessages(
+    update: (items: PendingUserMessage[]) => PendingUserMessage[],
+  ) {
+    const next = update(pendingUserMessagesRef.current);
+    pendingUserMessagesRef.current = next;
+    setPendingUserMessages(next);
+    return next;
+  }
+  async function drainConversationQueue() {
+    if (conversationDraining.current) return;
+    conversationDraining.current = true;
+    setConversationBusy(true);
+    try {
+      while (true) {
+        const next = pendingUserMessagesRef.current.find(
+          (item) => item.status === "queued",
+        );
+        if (!next) break;
+        updatePendingMessages((items) =>
+          items.map((item) =>
+            item.id === next.id ? { ...item, status: "processing" } : item,
+          ),
+        );
+        error("");
+        try {
+          await continueConversationRef.current(next.text, next.time);
+          updatePendingMessages((items) => items.filter((item) => item.id !== next.id));
+        } catch (e) {
+          const message = String(e);
+          error(message);
+          updatePendingMessages((items) => items.map((item) =>
+            item.id === next.id ? { ...item, status: "failed", error: message } : item,
+          ));
+        }
+      }
+    } finally {
+      conversationDraining.current = false;
+      setConversationBusy(false);
+    }
+  }
+  function cancelQueuedConversation(id: string) {
+    const item = pendingUserMessagesRef.current.find((entry) => entry.id === id);
+    if (!item || item.status === "processing") return;
+    updatePendingMessages((items) => items.filter((entry) => entry.id !== id));
+    setNotice("已取消排队中的追加消息，当前正在执行的任务未受影响。");
+  }
+  function retryQueuedConversation(id: string) {
+    const item = pendingUserMessagesRef.current.find((entry) => entry.id === id);
+    if (!item || item.status !== "failed") return;
+    updatePendingMessages((items) => items.map((entry) =>
+      entry.id === id ? { ...entry, status: "queued", error: undefined } : entry,
+    ));
+    void drainConversationQueue();
+  }
   async function sendConversation() {
     const text = conversationInput.trim();
     if (!text) return;
+    if (pendingUserMessagesRef.current.some((item) => item.text === text)) {
+      setNotice("相同内容已在追加消息队列中，未重复发送。");
+      return;
+    }
+    const lastUser = [...(v.conversation || [])]
+      .reverse()
+      .find((turn) => turn.role === "user");
+    if (lastUser && lastUser.text === text && Date.now() - lastUser.time < 3000) {
+      setNotice("相同内容刚刚已经发送，未重复排队。");
+      return;
+    }
     const pending: PendingUserMessage = {
       id: crypto.randomUUID(),
       time: Date.now(),
       text,
+      status: "queued",
     };
     // Clear the composer before dispatching so another instruction can be
     // entered immediately. Requests are serialized to preserve lead context.
     setConversationInput("");
-    setPendingUserMessages((items) => [...items, pending]);
-    conversationDepth.current += 1;
-    setConversationBusy(true);
-    conversationQueue.current = conversationQueue.current
-      .catch(() => undefined)
-      .then(async () => {
-        error("");
-        try {
-          await continueConversationRef.current(text, pending.time);
-        } catch (e) {
-          error(String(e));
-        } finally {
-          setPendingUserMessages((items) =>
-            items.filter((item) => item.id !== pending.id),
-          );
-          conversationDepth.current -= 1;
-          if (conversationDepth.current === 0) setConversationBusy(false);
-        }
-      });
+    updatePendingMessages((items) => [...items, pending]);
+    void drainConversationQueue();
   }
   const canExclude =
     blocked &&
@@ -840,6 +1007,8 @@ export function RunPanel({
                   {group.map(({ t, i }) => {
                     const cell = v.cells[i];
                     const m = spec.members[t.model - 1];
+                    const plannedAccess = taskAccess(spec, { ...t, access: undefined }, m);
+                    const reviewedAccess = taskAccess(spec, t, m);
                     const pinned = phase.pinned > 0 || phase.kind === "summary";
                     const dur = cell.started
                       ? seconds(
@@ -967,6 +1136,11 @@ export function RunPanel({
                                     );
                                   })}
                                 </select>
+                                {!t.writes.length && reviewedAccess !== "read" && (
+                                  <small className="permission-warning" role="note">
+                                    无写入路径，当前审核权限为“{levels[reviewedAccess]}”。原计划建议“{levels[plannedAccess]}”，请确认确有命令或文件写入需求。
+                                  </small>
+                                )}
                               </label>
                             </div>
                           )}
@@ -977,7 +1151,14 @@ export function RunPanel({
                             <dt>验收标准</dt>
                             <dd>{t.accept}</dd>
                             <dt>权限</dt>
-                            <dd>{levels[taskAccess(spec, t, m)]}</dd>
+                            <dd>
+                              {levels[reviewedAccess]}
+                              {t.access && t.access !== plannedAccess && (
+                                <small className="permission-history">
+                                  原计划建议：{levels[plannedAccess]} · 审核后：{levels[reviewedAccess]}
+                                </small>
+                              )}
+                            </dd>
                             {t.after.length > 0 && (
                               <>
                                 <dt>依赖</dt>
@@ -1049,6 +1230,21 @@ export function RunPanel({
                               {compactAgentReply(cell.output)}
                             </MarkdownBody>
                           )}
+                          {cell.output && cell.output !== compactAgentReply(cell.output) && (
+                            <details className="raw-agent-response task-raw-output">
+                              <summary>查看任务原文</summary>
+                              <MarkdownBody className="rendered-markdown">
+                                {cell.output}
+                              </MarkdownBody>
+                              <button
+                                type="button"
+                                className="soft compact-copy"
+                                onClick={() => void navigator.clipboard?.writeText(cell.output)}
+                              >
+                                复制原文
+                              </button>
+                            </details>
+                          )}
                           {!!cell.responses?.length && (
                             <div className="agent-response-history">
                               <strong>Agent公开记录</strong>
@@ -1077,6 +1273,19 @@ export function RunPanel({
                                   <MarkdownBody className="rendered-markdown">
                                     {compactAgentReply(response.text)}
                                   </MarkdownBody>
+                                  <details className="raw-agent-response">
+                                    <summary>查看原文</summary>
+                                    <MarkdownBody className="rendered-markdown">
+                                      {response.text}
+                                    </MarkdownBody>
+                                    <button
+                                      type="button"
+                                      className="soft compact-copy"
+                                      onClick={() => void navigator.clipboard?.writeText(response.text)}
+                                    >
+                                      复制原文
+                                    </button>
+                                  </details>
                                 </details>
                               ))}
                             </div>
@@ -1190,6 +1399,21 @@ export function RunPanel({
                 </MarkdownBody>
               </div>
             )}
+            {preview && v.changes.length > 0 && (
+              <div className="preview-write-callout">
+                <b>{v.previewWritten ? "已写入本地预览" : "希望先查看实现效果？"}</b>
+                <span>
+                  {v.previewWritten
+                    ? "当前文件已按候选内容写入项目目录，仍需验收。放弃或失败会尝试恢复原文件。"
+                    : "读写权限任务可以先把候选文件写入项目目录查看效果，最终验收仍会重新核对冲突。"}
+                </span>
+                {!v.previewWritten && (
+                  <button className="soft" disabled={loading} onClick={() => act("preview_write")}>
+                    立即写入本地预览
+                  </button>
+                )}
+              </div>
+            )}
           </>
         )}
         {tab === "events" && (
@@ -1221,6 +1445,21 @@ export function RunPanel({
                     <MarkdownBody className="rendered-markdown">
                       {compactAgentReply(turn.text)}
                     </MarkdownBody>
+                    {turn.role !== "user" && turn.text !== compactAgentReply(turn.text) && (
+                      <details className="raw-agent-response">
+                        <summary>查看原文</summary>
+                        <MarkdownBody className="rendered-markdown">
+                          {turn.text}
+                        </MarkdownBody>
+                        <button
+                          type="button"
+                          className="soft compact-copy"
+                          onClick={() => void navigator.clipboard?.writeText(turn.text)}
+                        >
+                          复制原文
+                        </button>
+                      </details>
+                    )}
                   </div>
                 ))}
               </details>
@@ -1283,6 +1522,49 @@ export function RunPanel({
         )}
         {plan && notice && <p role="status">{notice}</p>}
         <div className="continuation-box">
+          {pendingUserMessages.length > 0 && (
+            <div className="conversation-queue" role="status" aria-live="polite">
+              <strong>
+                {pendingUserMessages.some((item) => item.status === "failed")
+                  ? "追加消息处理失败"
+                  : pendingUserMessages.some((item) => item.status === "processing")
+                  ? "主控正在处理追加消息"
+                  : "追加消息已排队"}
+              </strong>
+              <span>
+                {pendingUserMessages.length} 条 · 当前消息会继续留在本会话，不会新建项目或会话
+              </span>
+              {pendingUserMessages.map((item) => (
+                <span className="conversation-queue-item" key={item.id}>
+                  {time(item.time)} · {item.status === "processing" ? "处理中" : item.status === "failed" ? "失败" : "已入队，等待主控"} · {shortAgentReply(item.text, 80)}
+                  {item.error && <small title={item.error}> · {shortAgentReply(item.error, 90)}</small>}
+                  {item.status === "failed" && (
+                    <button
+                      type="button"
+                      className="soft compact-copy"
+                      onClick={() => retryQueuedConversation(item.id)}
+                    >
+                      重试
+                    </button>
+                  )}
+                  {item.status === "queued" && (
+                    <button
+                      type="button"
+                      className="soft compact-copy"
+                      onClick={() => cancelQueuedConversation(item.id)}
+                    >
+                      取消排队
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+          {finished && (
+            <p className="conversation-next-round" role="status">
+              当前轮已结束，发送后会在同一会话创建下一轮计划，预计至少调用主控模型 1 次。历史规划和答复会保留。
+            </p>
+          )}
           <textarea
             aria-label="继续与主控对话"
             value={conversationInput}
@@ -1307,7 +1589,7 @@ export function RunPanel({
             }
             onClick={() => void sendConversation()}
           >
-            {conversationBusy ? "发送追加消息" : plan ? "重新生成计划" : "发送给主控"}
+            {conversationBusy ? "处理中…" : finished ? "发送并生成下一轮计划" : plan ? "重新生成计划" : "发送给主控"}
           </button>
         </div>
         <div className="run-actions">
@@ -1424,7 +1706,9 @@ export function RunPanel({
       {decision && (
         <Sheet
           title={
-            decision === "apply"
+            decision === "preview_write"
+              ? "确认写入本地预览"
+              : decision === "apply"
               ? "确认写入项目"
               : decision === "test"
                 ? "确认运行本机测试"
@@ -1439,7 +1723,9 @@ export function RunPanel({
                 disabled={loading}
                 onClick={() => act(decision)}
               >
-                {decision === "apply"
+                {decision === "preview_write"
+                  ? "确认写入预览"
+                  : decision === "apply"
                   ? "确认写入"
                   : decision === "test"
                     ? "确认运行"
@@ -1455,6 +1741,18 @@ export function RunPanel({
               <p className="caption">
                 副本无法阻止不可信程序访问系统或网络。脱敏后会将测试摘要提供给本轮获准的模型。
               </p>
+            </>
+          ) : decision === "preview_write" ? (
+            <>
+              <p>
+                将把以下 {v.changes.length} 个已授权候选改动写入项目目录，方便你直接查看效果。任务仍保持待验收状态，放弃或失败时会尝试回滚。
+              </p>
+              <code className="cmd">{spec.root}</code>
+              {v.changes.map((c) => (
+                <p className="mono-path" key={c.path}>
+                  {c.nature === "add" ? "新增" : "修改"}　{c.path}
+                </p>
+              ))}
             </>
           ) : decision === "apply" ? (
             <>

@@ -377,7 +377,7 @@ export function Workspace({
                         .map((item) => (
                           <details key={item.view.id} className="project-history-item">
                             <summary>
-                              <span>{item.spec.title || item.spec.goal}</span>
+                              <span title={item.spec.title || item.spec.goal}>{item.spec.title || item.spec.goal}</span>
                               <em>{ended(item.view) ? "已完成" : "未完成"}</em>
                             </summary>
                             <MarkdownBody className="rendered-markdown">

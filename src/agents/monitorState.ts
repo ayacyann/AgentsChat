@@ -78,18 +78,54 @@ const fields: Record<string, string> = {
   content: "正文",
   replace: "替换内容",
   find: "定位原文",
+  tasks: "任务",
+  steps: "步骤",
+  artifacts: "产物",
+  files: "文件",
+  changes: "变更",
+  tests: "检查",
+  status: "状态",
 };
+function structuredPreview(value: unknown, label: string): string[] {
+  if (value == null || value === "") return [];
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((entry, index) => {
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const fields = Object.entries(entry as Record<string, unknown>)
+          .filter(([, field]) => field != null && field !== "")
+          .slice(0, 6)
+          .map(([key, field]) => `${key}：${Array.isArray(field) ? field.map(String).join("、") : String(field)}`)
+          .join(" · ");
+        return `${label} ${index + 1}：${fields}`;
+      }
+      return `${label} ${index + 1}：${String(entry)}`;
+    });
+  }
+  if (typeof value === "object") {
+    return Object.entries(value as Record<string, unknown>)
+      .slice(0, 10)
+      .flatMap(([key, entry]) => structuredPreview(entry, key));
+  }
+  return [`【${label}】${String(value)}`];
+}
 // Show a partially received workflow JSON object as readable fields. Capture
 // complete string tokens (including escapes) to avoid parsing keys inside code.
 // This view is never used to validate or apply a model proposal.
 export function projectPreview(text: string) {
-  if (
-    !text
-      .trimStart()
-      .replace(/^```(?:json)?\s*/i, "")
-      .startsWith("{")
-  )
+  const cleaned = text.trimStart().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "");
+  if (!cleaned.startsWith("{"))
     return text;
+  if (cleaned.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+      const rows = Object.entries(parsed)
+        .filter(([key, value]) => key in fields && value != null && value !== "")
+        .flatMap(([key, value]) => structuredPreview(value, fields[key]));
+      if (rows.length) return rows.join("\n\n");
+    } catch {
+      // Continue with the streaming token view below for incomplete JSON.
+    }
+  }
   const chunks: string[] = [];
   const strings = /"((?:[^"\\]|\\.)*)("|\\?$)/gs;
   let token: RegExpExecArray | null;

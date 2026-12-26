@@ -1,0 +1,78 @@
+.markdown-code-block {
+  margin: 10px 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--line, #d8d0c8) 85%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, #111827 8%, var(--raised, #fff));
+}
+.markdown-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 30px;
+  padding: 3px 8px 3px 12px;
+  color: var(--hint, #69707c);
+  background: color-mix(in srgb, #111827 8%, transparent);
+  font-size: 11px;
+  letter-spacing: .02em;
+}
+.markdown-code-head button {
+  padding: 3px 7px;
+  border-radius: 6px;
+  color: inherit;
+  font-size: 11px;
+}
+.markdown-code-head button:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+.markdown-code-block pre,
+.rendered-markdown .markdown-code-block pre,
+article .markdown-code-block pre {
+  margin: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 12px 14px;
+  white-space: pre;
+  overflow-wrap: normal;
+  background: transparent;
+}
+.markdown-code-block pre code {
+  display: block;
+  min-width: max-content;
+  font: 12px/1.65 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+}
+
+/* GitHub-flavoured task lists should read like a single list item.  The
+   default browser marker and the checkbox's inline baseline otherwise leave
+   the box detached from long or wrapped text. */
+:is(.rendered-markdown, .agent-reply-details) ul.contains-task-list,
+:is(.rendered-markdown, .agent-reply-details) ol.contains-task-list,
+ul.contains-task-list,
+ol.contains-task-list {
+  list-style: none;
+  padding-left: 0;
+}
+:is(.rendered-markdown, .agent-reply-details) li.task-list-item,
+li.task-list-item {
+  position: relative;
+  list-style: none;
+  padding-left: 1.7em;
+  min-height: 1.55em;
+}
+:is(.rendered-markdown, .agent-reply-details) li.task-list-item > input[type="checkbox"],
+li.task-list-item > input[type="checkbox"] {
+  position: absolute;
+  left: 0;
+  top: .34em;
+  inline-size: 1em;
+  block-size: 1em;
+  margin: 0;
+  accent-color: var(--accent, #b0522d);
+}
+:is(.rendered-markdown, .agent-reply-details) li.task-list-item > p,
+li.task-list-item > p { margin: 0; }
+:is(.rendered-markdown, .agent-reply-details) li.task-list-item > ul,
+:is(.rendered-markdown, .agent-reply-details) li.task-list-item > ol,
+li.task-list-item > ul,
+li.task-list-item > ol {
+  margin-top: 5px;
+  margin-bottom: 3px;
+}

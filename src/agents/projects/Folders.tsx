@@ -194,6 +194,20 @@ export function FolderList({
     setMenu("");
     selectedRoom.current?.scrollIntoView({ block: "nearest" });
   }, [active]);
+  useEffect(() => {
+    if (!menu) return;
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest(".folder-menu, .room-menu, .folder-top")
+      )
+        return;
+      setMenu("");
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
+  }, [menu]);
   const closeMenu = () => setMenu("");
   return <>
     {projects.map((project) => {
@@ -231,11 +245,11 @@ export function FolderList({
           const recover = room.job && recoveryMode(room.job.view);
           const caption = (room.job?.spec.title || current.title) + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
           return <div className={`project-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id} ref={activeRoom ? selectedRoom : undefined} onContextMenu={(event) => { event.preventDefault(); setMenu(`room:${room.id}`); }}>
-            <button disabled={disabled} className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} aria-label={label} title={`${label} · ${caption}`}>
+          <button disabled={disabled} className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} aria-label={label} title={disabled ? "当前任务运行中，切换会话已暂时禁用。请先停止或暂停任务。" : `${label} · ${caption}`}>
               {room.job && !ended(room.job.view) ? <span className="activity-dot" title={phases[room.job.view.status]} /> : recover ? <ArrowCounterClockwise size={15} aria-label={recover === "plan" ? "可恢复计划" : "可复用任务清单"} /> : room.job ? <Files size={14} /> : <PaperPlaneTilt size={14} />}
               <span>{label}</span>
             </button>
-            {activeRoom && !room.job ? <select className="room-flow" disabled={disabled} aria-label={`会话工作流 ${project.name}`} value={current.id} title="仅切换当前会话的工作流" onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onWorkflow(room.id, flow); }}>{current.id.startsWith("saved-") && <option value={current.id}>{current.title} · 会话版本</option>}{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select> : <button disabled={disabled} className="room-flow" title={caption} aria-label={`打开 ${caption} · ${label}`} onClick={() => onVisit(room.id)}>{caption}</button>}
+            {activeRoom && !room.job ? <select className="room-flow" disabled={disabled} aria-label={`会话工作流 ${project.name}`} value={current.id} title={disabled ? "当前任务运行中，暂不能更换工作流" : "仅切换当前会话的工作流"} onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onWorkflow(room.id, flow); }}>{current.id.startsWith("saved-") && <option value={current.id}>{current.title} · 会话版本</option>}{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select> : <button disabled={disabled} className="room-flow" title={disabled ? "当前任务运行中，切换会话已暂时禁用。请先停止或暂停任务。" : caption} aria-label={`打开 ${caption} · ${label}`} onClick={() => onVisit(room.id)}>{caption}</button>}
             {roomMenu && <RoomMenu onRename={() => { closeMenu(); onRenameRoom(room); }} onDelete={() => { closeMenu(); onDeleteRoom(room); }} />}
           </div>;
         })}

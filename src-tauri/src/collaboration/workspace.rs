@@ -555,6 +555,9 @@ pub struct Workspace {
     pub index: Index,
     pub base: HashMap<String, Option<Vec<u8>>>,
     pub changes: BTreeMap<String, Artifact>,
+    /// Files materialized for the optional local preview. The original bytes
+    /// stay in memory until the run is accepted or rolled back.
+    pub preview_backup: BTreeMap<String, Option<Vec<u8>>>,
 }
 #[derive(Serialize)]
 pub struct Diff {
@@ -570,6 +573,7 @@ impl Workspace {
             index,
             base: Default::default(),
             changes: Default::default(),
+            preview_backup: Default::default(),
         }
     }
     pub fn freeze(&mut self, tasks: &[Task]) -> Result<(), ActionError> {
@@ -676,7 +680,16 @@ impl Workspace {
             return Err("项目位置已改变，请重新选择。".into());
         }
         for p in self.base.keys() {
-            self.unchanged(p)?;
+            if self.preview_backup.contains_key(p) {
+                let path = check_path(&self.root, p)?;
+                if self.changes.contains_key(p)
+                    && fs::read(&path).ok().as_ref() != Some(&self.changes[p].bytes)
+                {
+                    return Err(format!("预览文件已有外部改动，已阻止验收 · {p}"));
+                }
+            } else {
+                self.unchanged(p)?;
+            }
         }
         let mut prepared = Vec::new();
         for (name, a) in &self.changes {
@@ -710,6 +723,15 @@ impl Workspace {
         }
         let mut applied: Vec<String> = Vec::new();
         for (name, path, temp) in prepared {
+            // A preview has already written this exact candidate. Verify it
+            // and keep it in place rather than replacing it a second time.
+            if self.preview_backup.contains_key(name) {
+                if fs::read(&path).ok().as_ref() != Some(&self.changes[name].bytes) {
+                    return Err(format!("预览文件已有外部改动，已阻止验收 · {name}"));
+                }
+                applied.push(name.clone());
+                continue;
+            }
             let result = self.unchanged(name).and_then(|_| {
                 let result = if self.base[name].is_some() {
                     temp.persist(&path)
@@ -734,6 +756,109 @@ impl Workspace {
             applied.push(name.clone())
         }
         Ok(())
+    }
+    /// Materialize the current candidate overlay into the project so a user
+    /// can inspect the real result before final acceptance. This is only
+    /// callable for already-authorized write tasks and keeps an in-memory
+    /// backup for cancel/failure rollback.
+    pub fn preview_apply(&mut self, spec: &Spec, tasks: &[Task]) -> Res<()> {
+        if root(&spec.root)? != self.root {
+            return Err("项目位置已改变，请重新选择。".into());
+        }
+        let mut prepared = Vec::new();
+        for (name, a) in &self.changes {
+            if !tasks.iter().any(|t| {
+                t.model == a.author
+                    && t.writes.contains(name)
+                    && spec
+                        .permitted(t)
+                        .is_ok_and(|p| p.min(access(&spec.rules, name)) >= Access::Write)
+            }) {
+                return Err(format!("授权已失效 · {name}"));
+            }
+            let current = original(&self.root, name).map_err(ActionError::into_message)?;
+            if self.preview_backup.contains_key(name) {
+                if current.as_ref() != Some(&a.bytes) {
+                    return Err(format!("预览文件已有外部改动，已停止写入 · {name}"));
+                }
+                continue;
+            }
+            if current != self.base[name] {
+                return Err(format!("文件已有外部改动，已阻止预览写入 · {name}"));
+            }
+            let path = check_path(&self.root, name)?;
+            let parent = path.parent().ok_or("目录不存在")?;
+            fs::create_dir_all(parent).map_err(|_| format!("无法创建父目录 · {name}"))?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)
+                .map_err(|_| format!("目录不可写 · {name}"))?;
+            temp.write_all(&a.bytes)
+                .and_then(|_| temp.as_file().sync_all())
+                .map_err(|_| format!("无法暂存文件 · {name}"))?;
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.permissions().readonly() {
+                    return Err(format!("磁盘文件为只读 · {name}"));
+                }
+                temp.as_file()
+                    .set_permissions(meta.permissions())
+                    .map_err(|_| "无法保留文件属性")?;
+            }
+            prepared.push((name.clone(), path, temp));
+        }
+        let mut written: Vec<String> = Vec::new();
+        for (name, path, temp) in prepared {
+            let result = if self.base[&name].is_some() {
+                temp.persist(&path).map(|_| ())
+            } else {
+                temp.persist_noclobber(&path).map(|_| ())
+            };
+            if let Err(_) = result {
+                for path in written.iter().rev() {
+                    let _ = self.restore_preview(path);
+                }
+                return Err(format!("无法写入本地预览 · {name}"));
+            }
+            self.preview_backup
+                .insert(name.clone(), self.base[&name].clone());
+            written.push(name);
+        }
+        Ok(())
+    }
+    fn restore_preview(&self, name: &str) -> Res<()> {
+        let path = check_path(&self.root, name)?;
+        let Some(candidate) = self.changes.get(name) else {
+            return Ok(());
+        };
+        if fs::read(&path).ok().as_ref() != Some(&candidate.bytes) {
+            return Err("预览文件已被外部修改".into());
+        }
+        match self.preview_backup.get(name).cloned().flatten() {
+            None => fs::remove_file(path).map_err(|_| "回退本地预览新增文件失败".to_owned()),
+            Some(old) => {
+                let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or("无父目录")?)
+                    .map_err(|_| "备份失败")?;
+                f.write_all(&old).map_err(|_| "回退本地预览失败")?;
+                f.persist(path).map_err(|_| "还原本地预览失败")?;
+                Ok(())
+            }
+        }
+    }
+    pub fn rollback_preview(&mut self) -> Res<()> {
+        let names = self.preview_backup.keys().cloned().collect::<Vec<_>>();
+        let mut errors = Vec::new();
+        for name in names.iter().rev() {
+            if let Err(err) = self.restore_preview(name) {
+                errors.push(format!("{name}：{err}"));
+            }
+        }
+        if errors.is_empty() {
+            self.preview_backup.clear();
+            Ok(())
+        } else {
+            Err(format!("部分预览文件未能回滚 · {}", errors.join("、")))
+        }
+    }
+    pub fn keep_preview(&mut self) {
+        self.preview_backup.clear();
     }
     fn undo_one(&self, name: &str) -> Res<()> {
         let path = check_path(&self.root, name)?;

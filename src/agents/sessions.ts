@@ -20,6 +20,10 @@ export type Row = {
   stage?: string;
   elapsed?: number;
   usage?: number;
+  /** Runtime stage state. Optional so older persisted rows remain valid. */
+  phaseStatus?: "running" | "completed" | "failed" | "stopped";
+  /** Links a runtime status row and its reply without changing old history. */
+  runKey?: string;
 };
 export type Thread = {
   projectId?: string;

@@ -43,6 +43,20 @@ const sendOptions = async ({ interval, stream, report }: MonitorOptions) => {
   if (isTauri())
     await invoke("monitor_config", { interval, stream, report: report ?? 180 });
 };
+const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?|css|js|jsx|ts|tsx|json|py|rs|md|mjs|cjs)\s*$/i;
+function publicFramePreview(value: string) {
+  const structured = projectPreview(value);
+  if (structured !== value) return structured;
+  const withoutCode = value
+    .replace(/```[\s\S]*?```/g, "")
+    .split("\n")
+    .filter((line) => !sourcePathLine.test(line))
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .filter((line, index, all) => all.indexOf(line) === index)
+    .join("\n");
+  return withoutCode || "执行成员正在整理公开摘要…";
+}
 export function MonitorProvider({ children }: { children: ReactNode }) {
   const [options, setOptions] = useState(loadMonitor);
   const [editing, edit] = useState(false);
@@ -361,8 +375,8 @@ export function TaskOutput({
   const [log, showLog] = useState(false);
   const body = useMemo(() => {
     if (publicOnly) {
-      if (frame.mode === "finished" && frame.text) return frame.text;
-      return frame.summary || frame.steps[frame.steps.length - 1]?.[1] || "";
+      if (frame.mode === "finished" && frame.text) return publicFramePreview(frame.text);
+      return publicFramePreview(frame.summary || frame.steps[frame.steps.length - 1]?.[1] || "");
     }
     return !frame.text || chat ? frame.text : projectPreview(frame.text);
   }, [frame.mode, frame.text, frame.summary, frame.steps, chat, publicOnly]);

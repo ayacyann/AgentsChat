@@ -492,6 +492,38 @@ fn overlay_then_explicit_apply() {
     assert!(w.apply(&s, &[t]).is_err())
 }
 #[test]
+fn preview_write_is_visible_and_rolls_back_before_acceptance() {
+    let (d, s, mut w) = setup();
+    let t = task(1, 1, &["a.txt"]);
+    w.freeze(&[t.clone()]).unwrap();
+    w.stage(&s, &t, vec![art("a.txt", "preview")]).unwrap();
+    w.preview_apply(&s, &[t.clone()]).unwrap();
+    assert_eq!(
+        fs::read_to_string(d.path().join("a.txt")).unwrap(),
+        "preview"
+    );
+    assert!(w.preview_backup.contains_key("a.txt"));
+    w.rollback_preview().unwrap();
+    assert_eq!(
+        fs::read_to_string(d.path().join("a.txt")).unwrap(),
+        "alpha\r\nbeta\r\n"
+    );
+    assert!(w.preview_backup.is_empty());
+}
+#[test]
+fn preview_write_then_accept_keeps_candidate() {
+    let (d, s, mut w) = setup();
+    let t = task(1, 1, &["a.txt"]);
+    w.freeze(&[t.clone()]).unwrap();
+    w.stage(&s, &t, vec![art("a.txt", "accepted")]).unwrap();
+    w.preview_apply(&s, &[t.clone()]).unwrap();
+    w.apply(&s, &[t]).unwrap();
+    assert_eq!(
+        fs::read_to_string(d.path().join("a.txt")).unwrap(),
+        "accepted"
+    );
+}
+#[test]
 fn blocks_links_and_key_material() {
     let (d, _, w) = setup();
     let dest = tempfile::tempdir().unwrap();

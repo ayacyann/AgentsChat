@@ -362,6 +362,11 @@ pub struct View {
     pub max_rollback: usize,
     #[serde(default)]
     pub main_takeover: bool,
+    /// Candidate files may be materialized for local inspection before the
+    /// final acceptance. This flag is informational and never replaces the
+    /// acceptance transition.
+    #[serde(default)]
+    pub preview_written: bool,
     pub file_count: usize,
     pub summary: String,
     #[serde(default)]

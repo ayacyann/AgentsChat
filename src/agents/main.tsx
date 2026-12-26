@@ -215,6 +215,7 @@ function App() {
   const { reports, checking, detected, proxy, refresh, routeIssue, markLogin } =
     inventory;
   const [dialog, show] = useState<Engine | null>(null);
+  const [sendConfirm, setSendConfirm] = useState<{ participants: Route[] } | null>(null);
   const hidden = new Set(excluded);
   const visible = (r: Route) => !hidden.has(discoveryKey(r));
   const knownRoutes = useMemo(
@@ -306,6 +307,7 @@ function App() {
   const reviewer = lead === firstSeat ? secondSeat : firstSeat;
 
   const [input, setInput] = useState("");
+  const [channelSearch, setChannelSearch] = useState("");
   const [status, setStatus] = useState("");
   const [visibleRows, setVisibleRows] = useState(40);
   const [requestId, setRequest] = useState("");
@@ -332,6 +334,7 @@ function App() {
     record({});
   }, [inventory.tick]);
   const [copied, setCopied] = useState(-1);
+  const [expandedReplies, setExpandedReplies] = useState<Record<number, boolean>>({});
   const [unsaved, setUnsaved] = useState(false);
   const abort = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
@@ -362,6 +365,29 @@ function App() {
   const [picker, pick] = useState<string | null>(null);
   const [projectConfig, setProjectConfig] = useState<Project | null>(null);
   const [roomMenu, setRoomMenu] = useState("");
+  const sendConfirmRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!sendConfirm) return;
+    sendConfirmRef.current?.focus();
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSendConfirm(null);
+      }
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [sendConfirm]);
+  useEffect(() => {
+    if (!roomMenu) return;
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest(".room-menu")) return;
+      setRoomMenu("");
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
+  }, [roomMenu]);
   const [starting, lock] = useState(false);
   const project = projects.find((p) => p.id === thread.projectId);
   const workflow = project
@@ -1010,35 +1036,13 @@ function App() {
   function change(update: (t: Thread) => Thread) {
     setThreads((prev) => prev.map((t) => (t.id === thread.id ? update(t) : t)));
   }
-  async function run() {
+  async function run(authorized = false) {
     const task = input.trim();
     if (!task || !ready || busy || abort.current) return;
-    if (
-      !rows.length &&
-      native &&
-      !confirm(
-        "本会话将把消息" +
-          (team ? "及成员回复" : "") +
-          "发送到以下通道，可能消耗额度。确认授权？\n" +
-          participating
-            .map((r) => {
-              return (
-                r.provider +
-                " · " +
-                labels[r.engine] +
-                " · " +
-                r.model +
-                "\n" +
-                (r.base ||
-                  (r.engine === "perplexity"
-                    ? "Perplexity Computer 云端临时会话"
-                    : "使用客户端当前账号与配置"))
-              );
-            })
-            .join("\n"),
-      )
-    )
+    if (!authorized && !rows.length && native) {
+      setSendConfirm({ participants: participating });
       return;
+    }
     const control = new AbortController();
     abort.current = control;
     const append = (r: Row) => change((t) => ({ ...t, rows: [...t.rows, r] }));
@@ -1049,6 +1053,7 @@ function App() {
     }));
     setError("");
     setInput("");
+    let activeRunKey = "";
     try {
       if (team) {
         const past = rows
@@ -1057,13 +1062,42 @@ function App() {
           .map((r) => (r.model ? "定稿" : "用户") + "：" + r.text)
           .join("\n")
           .slice(-4000);
+        const runId = crypto.randomUUID();
+        const started = new Map<string, number>();
         await runTeam(
           past ? "本会话最近记录：\n" + past + "\n本轮请求：" + task : task,
           slots[lead]!,
           [slots[reviewer]!, ...extra],
           deliver,
-          (stage, r, reply) => {
+          (stage, r, reply, phaseStatus = reply ? "completed" : "running", detail) => {
             const slot = seats.find((m) => slots[m]?.id === r.id);
+            const runKey = `${runId}:${stage}:${r.id}`;
+            const now = Date.now();
+            if (phaseStatus === "running") started.set(runKey, now);
+            const elapsed = started.has(runKey) ? now - started.get(runKey)! : reply?.elapsed;
+            if (phaseStatus !== "running") {
+              change((t) => ({
+                ...t,
+                rows: t.rows.map((row) =>
+                  row.runKey === runKey
+                    ? {
+                        ...row,
+                        phaseStatus,
+                        elapsed,
+                        text:
+                          title(r) +
+                          " " +
+                          (phaseStatus === "completed"
+                            ? "已完成"
+                            : phaseStatus === "stopped"
+                              ? "已停止"
+                              : "失败") +
+                          (detail && phaseStatus === "failed" ? " · " + detail : ""),
+                      }
+                    : row,
+                ),
+              }));
+            }
             if (reply)
               append({
                 ...reply,
@@ -1071,8 +1105,10 @@ function App() {
                 model: slot ?? reviewer,
                 extra: slot ? undefined : r,
                 stage,
+                phaseStatus: "completed",
+                runKey,
               });
-            else {
+            else if (phaseStatus === "running") {
               setStatus(title(r) + " 正在" + stage);
               append({
                 text: title(r) + " 正在" + stage,
@@ -1080,6 +1116,8 @@ function App() {
                 model: slot ?? reviewer,
                 extra: slot ? undefined : r,
                 stage,
+                phaseStatus,
+                runKey,
               });
             }
           },
@@ -1087,6 +1125,16 @@ function App() {
         );
       } else {
         setStatus(name(mode) + " 正在回复");
+        const runKey = `${crypto.randomUUID()}:单聊:${mode}`;
+        activeRunKey = runKey;
+        const startedAt = Date.now();
+        append({
+          text: name(mode) + " 正在回复",
+          kind: "runtime",
+          model: mode,
+          phaseStatus: "running",
+          runKey,
+        });
         const history: Message[] = rows
           .filter((r) => r.kind !== "runtime")
           .slice(-20)
@@ -1099,14 +1147,44 @@ function App() {
           [...history, { role: "user", content: task }],
           control.signal,
         );
-        if (!control.signal.aborted)
+        if (!control.signal.aborted) {
+          change((t) => ({
+            ...t,
+            rows: t.rows.map((row) =>
+              row.runKey === runKey
+                ? { ...row, text: name(mode) + " 已完成", phaseStatus: "completed", elapsed: Date.now() - startedAt }
+                : row,
+            ),
+          }));
           append({ ...reply, kind: "reply", model: mode });
+        }
       }
     } catch (e) {
-      if (!control.signal.aborted) setError(String(e) + "。可修改后重新发送。");
+      if (!control.signal.aborted) {
+        if (activeRunKey)
+          change((t) => ({
+            ...t,
+            rows: t.rows.map((row) =>
+              row.runKey === activeRunKey
+                ? { ...row, text: row.text.replace("正在回复", "失败"), phaseStatus: "failed" }
+                : row,
+            ),
+          }));
+        setError(String(e) + "。可修改后重新发送。");
+      }
     } finally {
-      if (control.signal.aborted)
+      if (control.signal.aborted) {
+        if (activeRunKey)
+          change((t) => ({
+            ...t,
+            rows: t.rows.map((row) =>
+              row.runKey === activeRunKey
+                ? { ...row, text: row.text.replace("正在回复", "已停止"), phaseStatus: "stopped" }
+                : row,
+            ),
+          }));
         setError("已停止后续派发，当前请求可能已计费。");
+      }
       setStatus("");
       setRequest("");
       abort.current = null;
@@ -1164,6 +1242,7 @@ function App() {
           <button
             className="open-folder"
             disabled={busy}
+            title={busy ? "当前任务运行中，先停止或暂停任务后再打开项目" : "打开项目"}
             onClick={() => pick("")}
           >
             <FolderPlus size={18} />
@@ -1203,6 +1282,7 @@ function App() {
                 <button
                   className={thread.id === t.id ? "chosen" : ""}
                   disabled={busy}
+                  title={busy ? "当前任务运行中，切换会话已暂时禁用。请先停止或暂停任务。" : "打开会话"}
                   onClick={() => visit(t.id)}
                 >
                   {t.mode === "team" || !t.slots[t.mode] ? <UsersThree size={18} /> : <Portrait route={withPref(t.slots[t.mode]!)} size={20} />}
@@ -1383,6 +1463,45 @@ function App() {
                         : "当前对话只发送给 " + name(mode)}
                   </p>
                   {incomplete ? (
+                    <>
+                    {projectOptions.length > 0 && (
+                      <div className="role-setup" aria-label="选择协作角色通道">
+                        <div className="role-setup-heading">
+                          <strong>选择本轮通道</strong>
+                          <small>从已配置通道中分别指定角色，连接状态会同步显示</small>
+                        </div>
+                        <input
+                          aria-label="搜索已配置通道"
+                          placeholder="搜索已配置通道或模型"
+                          value={channelSearch}
+                          onChange={(event) => setChannelSearch(event.target.value)}
+                        />
+                        {required.map((seat) => {
+                          const selected = slots[seat];
+                          const filtered = projectOptions.filter((route) => {
+                            const query = channelSearch.trim().toLowerCase();
+                            return route.id === selected?.id || !query || `${title(route)} ${route.provider} ${labels[route.engine]} ${route.model}`.toLowerCase().includes(query);
+                          });
+                          return (
+                            <label className="role-slot" key={seat}>
+                              <span><b>{team ? (seat === lead ? "起草与定稿" : "独立审查") : "当前对话"}</b><small>{selected && !emptySeat(seat) ? (routeReady(selected) ? "已连接" : reason(selected)) : "未选择"}</small></span>
+                              <select
+                                aria-label={team ? (seat === lead ? "起草与定稿通道" : "独立审查通道") : "单聊通道"}
+                                value={inPool(selected) ? selected!.id : ""}
+                                onChange={(event) => {
+                                  const route = projectOptions.find((item) => item.id === event.target.value);
+                                  if (route) change((t) => ({ ...t, slots: { ...t.slots, [seat]: route } }));
+                                }}
+                              >
+                                <option value="">请选择已配置通道</option>
+                                {filtered.map((route) => <option key={route.id} value={route.id}>{labels[route.engine]} · {title(route)} · {route.auth === "client" ? "本机" : route.provider}{routeReady(route) ? "" : `（${reason(route)}）`}</option>)}
+                              </select>
+                            </label>
+                          );
+                        })}
+                        <small className="role-setup-summary">选择后将显示 {team ? "起草、审查、定稿" : "单聊"} 角色和本轮调用次数。成员可以在模型面板继续添加或交换。</small>
+                      </div>
+                    )}
                     <div className="setup-actions">
                       {native && (
                         <button
@@ -1390,7 +1509,7 @@ function App() {
                           className="strong"
                         >
                           <Plus size={16} />
-                          添加模型
+                          配置/添加供应商
                         </button>
                       )}
                       {projectOptions.length > 0 && (
@@ -1419,6 +1538,7 @@ function App() {
                         </button>
                       )}
                     </div>
+                    </>
                   ) : (
                     <button
                       onClick={() =>
@@ -1449,51 +1569,85 @@ function App() {
               )}
               {shownRows.map((r, i) => {
                 const rowIndex = rows.length - shownRows.length + i;
-                if (r.kind === "runtime")
+                // Older local sessions did not persist a phase status. Infer
+                // completion from the following public reply without mutating
+                // the saved row, so legacy history is readable and intact.
+                const legacyCompleted =
+                  r.kind === "runtime" &&
+                  !r.phaseStatus &&
+                  rows.some(
+                    (candidate, candidateIndex) =>
+                      candidateIndex > rowIndex &&
+                      candidate.kind === "reply" &&
+                      candidate.stage === r.stage &&
+                      (!r.model || candidate.model === r.model),
+                  );
+                if (r.kind === "runtime") {
+                  const phaseStatus = r.phaseStatus || (legacyCompleted ? "completed" : "running");
+                  const statusLabel = phaseStatus === "failed" ? "异常" : phaseStatus === "stopped" ? "已停止" : phaseStatus === "completed" ? "已完成" : "进行中";
+                  const displayText = legacyCompleted
+                    ? r.text.replace(/正在(起草|评审|定稿|回复)/, "已完成")
+                    : r.text;
                   return (
-                    <div className="runtime-row" key={rowIndex}>
-                      <span>运行信息</span> {r.text}
+                    <div className={`runtime-row phase-${phaseStatus}`} key={rowIndex} role="status" aria-live="polite">
+                      <span>{statusLabel}</span> {displayText}
+                      {r.elapsed ? <small> · {(r.elapsed / 1000).toFixed(1)} 秒</small> : null}
                     </div>
                   );
+                }
                 const speaker = r.extra ?? (r.model && slots[r.model]);
                 return speaker ? (
-                  <article key={rowIndex} className="agent-reply" style={mark(withPref(speaker))}>
+                  <article key={rowIndex} className={`agent-reply${r.stage === "定稿" ? " final-reply" : ""}`} style={mark(withPref(speaker))}>
                     <Portrait route={withPref(speaker)} size={46} />
                     <div>
-                      <b>{title(speaker)}</b> {r.stage && <em>{r.stage}</em>}{" "}
-                      <small>
-                        {describeRoute(speaker)} ·{" "}
-                        {((r.elapsed || 0) / 1000).toFixed(1)} s{" "}
-                        {r.usage ? " · " + r.usage + " tokens" : ""}
-                      </small>
-                      <MarkdownBody
-                        components={{
-                          img: () => null,
-                          a: ({ children }) => <span>{children}</span>,
+                      <details
+                        className="agent-reply-details"
+                        open={expandedReplies[rowIndex] ?? (r.stage === "定稿" || !r.stage)}
+                        onToggle={(event) => {
+                          const open = (event.currentTarget as HTMLDetailsElement).open;
+                          setExpandedReplies((current) => ({ ...current, [rowIndex]: open }));
                         }}
                       >
-                        {r.text}
-                      </MarkdownBody>
-                      <button
-                        className="copy"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(r.text);
-                            setCopied(rowIndex);
-                          } catch {
-                            setError("请选中文本手动复制");
-                          }
-                        }}
-                      >
-                        <Copy />
-                        {copied === rowIndex ? "已复制" : "复制"}
-                      </button>
+                        <summary>
+                          <b>{title(speaker)}</b> {r.stage && <em>{r.stage}</em>}{" "}
+                          <small title={describeRoute(speaker)}>
+                            {describeRoute(speaker)} · {((r.elapsed || 0) / 1000).toFixed(1)} s{" "}
+                            {r.usage ? " · " + r.usage + " tokens" : ""}
+                          </small>
+                          <span className="reply-toggle-label" aria-hidden="true">
+                            <span className="reply-toggle-collapsed">展开答复</span>
+                            <span className="reply-toggle-expanded">收起答复</span>
+                          </span>
+                        </summary>
+                        <MarkdownBody
+                          components={{
+                            img: () => null,
+                            a: ({ children }) => <span>{children}</span>,
+                          }}
+                        >
+                          {r.text}
+                        </MarkdownBody>
+                        <button
+                          className="copy"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(r.text);
+                              setCopied(rowIndex);
+                            } catch {
+                              setError("请选中文本手动复制");
+                            }
+                          }}
+                        >
+                          <Copy />
+                          {copied === rowIndex ? "已复制" : "复制整条回复"}
+                        </button>
+                      </details>
                     </div>
                   </article>
                 ) : (
-                  <div className="mine" key={rowIndex}>
+                  <MarkdownBody className="mine rendered-markdown" key={rowIndex}>
                     {r.text}
-                  </div>
+                  </MarkdownBody>
                 );
               })}
               {status &&
@@ -1551,7 +1705,7 @@ function App() {
                     aria-label="发送"
                     className="send"
                     disabled={busy || !input.trim() || !ready}
-                    onClick={run}
+                    onClick={() => void run()}
                   >
                     <ArrowUp weight="bold" size={21} />
                   </button>
@@ -1593,6 +1747,13 @@ function App() {
                   关闭
                 </button>
               </header>
+              <SidebarResize
+                side="right"
+                width={poolWidth}
+                min={260}
+                max={520}
+                onResize={setPoolWidth}
+              />
               {native && (
                 <button
                   className="pool-clients"
@@ -1826,6 +1987,33 @@ function App() {
             setProjectConfig(null);
           }}
         />
+      )}
+      {sendConfirm && (
+        <div
+          className="send-confirm-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setSendConfirm(null);
+          }}
+        >
+          <section className="send-confirm" role="dialog" aria-modal="true" aria-labelledby="send-confirm-title">
+            <h2 id="send-confirm-title">确认发送本轮消息</h2>
+            <p>消息会发送到当前会话的已选通道，可能消耗额度。请确认角色、通道和权限。</p>
+            <ul>
+              {sendConfirm.participants.map((route, index) => (
+                <li key={`${route.id}-${index}`}>
+                  <strong>{team && index === 0 ? "起草与定稿" : team ? `审查 ${index}` : "当前对话"}</strong>
+                  <span>{title(route)} · {describeRoute(route)}</span>
+                  <small>{route.auth === "client" ? "使用客户端当前账号与配置" : route.base || route.provider} · 仅文本 · 本轮 {team && index === 0 ? 2 : 1} 次调用 · 项目权限按当前会话设置</small>
+                </li>
+              ))}
+            </ul>
+            <div className="send-confirm-actions">
+              <button type="button" onClick={() => setSendConfirm(null)}>取消</button>
+              <button ref={sendConfirmRef} type="button" className="strong" onClick={() => { setSendConfirm(null); void run(true); }}>确认发送</button>
+            </div>
+          </section>
+        </div>
       )}
       {dialog && (
         <Routes
