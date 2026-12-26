@@ -296,7 +296,12 @@ function App() {
     }
     if (signal?.aborted) throw new Error("已取消本轮对话");
     const requestId = crypto.randomUUID();
-    if (signal === abort.current?.signal) setRequest(requestId);
+    for (const [threadId, control] of abortByThread.current) {
+      if (signal === control.signal) {
+        updateRuntime(threadId, { requestId });
+        break;
+      }
+    }
     return through(r, messages, requestId, signal).catch((err) => {
       if (r.auth === "client" && /要求登录|请重新登录/.test(String(err)))
         markLogin(r.engine);
@@ -308,9 +313,13 @@ function App() {
 
   const [input, setInput] = useState("");
   const [channelSearch, setChannelSearch] = useState("");
-  const [status, setStatus] = useState("");
+  type ThreadRuntime = {
+    status?: string;
+    requestId?: string;
+    starting?: boolean;
+  };
+  const [runtimes, setRuntimes] = useState<Record<string, ThreadRuntime>>({});
   const [visibleRows, setVisibleRows] = useState(40);
-  const [requestId, setRequest] = useState("");
   const probe = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
   const [pool, setPool] = useState(window.innerWidth >= 1080);
@@ -336,7 +345,16 @@ function App() {
   const [copied, setCopied] = useState(-1);
   const [expandedReplies, setExpandedReplies] = useState<Record<number, boolean>>({});
   const [unsaved, setUnsaved] = useState(false);
-  const abort = useRef<AbortController | null>(null);
+  const abortByThread = useRef(new Map<string, AbortController>());
+  const updateRuntime = (id: string, patch: ThreadRuntime) => {
+    setRuntimes((current) => ({
+      ...current,
+      [id]: { ...current[id], ...patch },
+    }));
+  };
+  const runtime = runtimes[thread.id] || {};
+  const status = runtime.status || "";
+  const requestId = runtime.requestId || "";
   const bottom = useRef<HTMLDivElement>(null);
   const emptySelect = useRef<HTMLSelectElement>(null);
   const [theme, setTheme] = useState(loadTheme);
@@ -388,7 +406,6 @@ function App() {
     document.addEventListener("pointerdown", closeOnOutsidePointer);
     return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
   }, [roomMenu]);
-  const [starting, lock] = useState(false);
   const project = projects.find((p) => p.id === thread.projectId);
   const workflow = project
     ? workflowForRoom(
@@ -402,7 +419,9 @@ function App() {
     ? projectMembers.members[projectMembers.main - 1]?.route
     : slots[team ? lead : mode];
   const appearance = usePalette(theme, focusRoute);
-  const busy = !!status || !!testing || starting;
+  // Runtime state belongs to the selected conversation. A busy conversation
+  // must not disable navigation or execution in other projects.
+  const busy = !!status || !!runtime.starting;
   const required = team ? [lead, reviewer] : [mode];
   const total = required.length + (team ? extra.length : 0);
   const participating = [
@@ -634,7 +653,7 @@ function App() {
     setThreads((prev) => prev.map((item) => item.id === room.id ? { ...item, title } : item));
   }
   function deleteRoom(room: { id: string }) {
-    if (busy && room.id === thread.id) return;
+    if (runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
     if (!confirm("删除这个会话？历史答复和任务记录会一并从本机列表移除。")) return;
     const next = threads.filter((item) => item.id !== room.id);
     const kept = next.length ? next : [fresh()];
@@ -1015,7 +1034,6 @@ function App() {
     selected?: Route,
     onlyThisChat = false,
   ) {
-    if (busy) return;
     const t = fresh(next, lead);
     if (next === "team" && team && !project)
       for (const seat of seats)
@@ -1033,24 +1051,26 @@ function App() {
     setInput("");
     setError("");
   }
-  function change(update: (t: Thread) => Thread) {
-    setThreads((prev) => prev.map((t) => (t.id === thread.id ? update(t) : t)));
+  function change(update: (t: Thread) => Thread, id = thread.id) {
+    setThreads((prev) => prev.map((t) => (t.id === id ? update(t) : t)));
   }
   async function run(authorized = false) {
     const task = input.trim();
-    if (!task || !ready || busy || abort.current) return;
+    const threadId = thread.id;
+    if (!task || !ready || busy || abortByThread.current.has(threadId)) return;
     if (!authorized && !rows.length && native) {
       setSendConfirm({ participants: participating });
       return;
     }
     const control = new AbortController();
-    abort.current = control;
-    const append = (r: Row) => change((t) => ({ ...t, rows: [...t.rows, r] }));
+    abortByThread.current.set(threadId, control);
+    updateRuntime(threadId, { status: "正在准备", requestId: "" });
+    const append = (r: Row) => change((t) => ({ ...t, rows: [...t.rows, r] }), threadId);
     change((t) => ({
       ...t,
       slots,
       rows: [...t.rows, { text: task, kind: "user" }],
-    }));
+    }), threadId);
     setError("");
     setInput("");
     let activeRunKey = "";
@@ -1096,7 +1116,7 @@ function App() {
                       }
                     : row,
                 ),
-              }));
+              }), threadId);
             }
             if (reply)
               append({
@@ -1109,7 +1129,7 @@ function App() {
                 runKey,
               });
             else if (phaseStatus === "running") {
-              setStatus(title(r) + " 正在" + stage);
+              updateRuntime(threadId, { status: title(r) + " 正在" + stage });
               append({
                 text: title(r) + " 正在" + stage,
                 kind: "runtime",
@@ -1124,7 +1144,7 @@ function App() {
           control.signal,
         );
       } else {
-        setStatus(name(mode) + " 正在回复");
+        updateRuntime(threadId, { status: name(mode) + " 正在回复" });
         const runKey = `${crypto.randomUUID()}:单聊:${mode}`;
         activeRunKey = runKey;
         const startedAt = Date.now();
@@ -1155,7 +1175,7 @@ function App() {
                 ? { ...row, text: name(mode) + " 已完成", phaseStatus: "completed", elapsed: Date.now() - startedAt }
                 : row,
             ),
-          }));
+          }), threadId);
           append({ ...reply, kind: "reply", model: mode });
         }
       }
@@ -1169,12 +1189,12 @@ function App() {
                 ? { ...row, text: row.text.replace("正在回复", "失败"), phaseStatus: "failed" }
                 : row,
             ),
-          }));
-        setError(String(e) + "。可修改后重新发送。");
+          }), threadId);
+        if (threadId === thread.id) setError(String(e) + "。可修改后重新发送。");
       }
     } finally {
       if (control.signal.aborted) {
-        if (activeRunKey)
+        if (activeRunKey) {
           change((t) => ({
             ...t,
             rows: t.rows.map((row) =>
@@ -1182,12 +1202,12 @@ function App() {
                 ? { ...row, text: row.text.replace("正在回复", "已停止"), phaseStatus: "stopped" }
                 : row,
             ),
-          }));
-        setError("已停止后续派发，当前请求可能已计费。");
+          }), threadId);
+        }
+        if (threadId === thread.id) setError("已停止后续派发，当前请求可能已计费。");
       }
-      setStatus("");
-      setRequest("");
-      abort.current = null;
+      updateRuntime(threadId, { status: "", requestId: "" });
+      abortByThread.current.delete(threadId);
     }
   }
   const shownRows = rows.slice(-visibleRows);
@@ -1218,7 +1238,7 @@ function App() {
           />
           AgentsChat
         </div>
-        <button className="new" disabled={busy} onClick={() => create("team")}>
+        <button className="new" onClick={() => create("team")}>
           <Plus size={17} />
           新建协作
         </button>
@@ -1229,20 +1249,19 @@ function App() {
           current={team ? undefined : slots[mode]}
           start={(r) => create(firstSeat, r)}
           reason={reason}
-          disabled={busy}
+          disabled={false}
           configure={native ? () => show("codex") : undefined}
           refresh={rescan}
           checking={checking}
         />
-        <button disabled={!native || busy} onClick={() => show("codex")}>
+        <button disabled={!native} onClick={() => show("codex")}>
           <Plus size={18} />
           配置供应商
         </button>
         {native && (
           <button
             className="open-folder"
-            disabled={busy}
-            title={busy ? "当前任务运行中，先停止或暂停任务后再打开项目" : "打开项目"}
+            title="打开项目"
             onClick={() => pick("")}
           >
             <FolderPlus size={18} />
@@ -1272,7 +1291,7 @@ function App() {
               onOpenDirectory={openProjectDirectory}
               onRenameRoom={(room) => renameRoom(room)}
               onDeleteRoom={(room) => deleteRoom(room)}
-              disabled={busy}
+              disabled={false}
             />
           )}
           {threads
@@ -1281,8 +1300,7 @@ function App() {
               <div className="standalone-entry" key={t.id} onContextMenu={(event) => { event.preventDefault(); setRoomMenu(t.id); }}>
                 <button
                   className={thread.id === t.id ? "chosen" : ""}
-                  disabled={busy}
-                  title={busy ? "当前任务运行中，切换会话已暂时禁用。请先停止或暂停任务。" : "打开会话"}
+                  title="打开会话"
                   onClick={() => visit(t.id)}
                 >
                   {t.mode === "team" || !t.slots[t.mode] ? <UsersThree size={18} /> : <Portrait route={withPref(t.slots[t.mode]!)} size={20} />}
@@ -1367,7 +1385,7 @@ function App() {
           poolWidth={poolWidth}
           onResizePool={setPoolWidth}
           onProvider={() => show("codex")}
-          lock={lock}
+          lock={(value) => updateRuntime(thread.id, { starting: value })}
           unsaved={unsaved}
         />
       ) : (
@@ -1693,8 +1711,8 @@ function App() {
                 {status ? (
                   <button
                     onClick={() => {
-                      abort.current?.abort();
-                      setStatus("正在停止当前请求");
+                      abortByThread.current.get(thread.id)?.abort();
+                      updateRuntime(thread.id, { status: "正在停止当前请求" });
                     }}
                   >
                     <Stop />

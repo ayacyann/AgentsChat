@@ -28,6 +28,7 @@ Desktop.ini
 # Build artifacts & screenshots
 output/
 outputs/
+/exe/
 
 # Demo & smoke test artifacts
 demo/

@@ -1,4 +1,5 @@
 import { checkBreaks } from "./composer-keys.mjs";
+import { readFileSync } from "node:fs";
 import { preview } from "vite";
 import { chromium } from "playwright";
 import { models } from "../src/agents/workbuddy.ts";
@@ -24,6 +25,14 @@ const titles = [
   "PPT 制作",
   "通用协作",
 ];
+const mainSource = readFileSync("src/agents/main.tsx", "utf8");
+assert.match(mainSource, /useState<Record<string, ThreadRuntime>>/);
+assert.match(mainSource, /abortByThread/);
+assert.match(mainSource, /abortByThread\.current\.set\(threadId, control\)/);
+assert.doesNotMatch(mainSource, /const abort = useRef/);
+assert.doesNotMatch(mainSource, /const \[status, setStatus\]/);
+assert.match(mainSource, /FolderList[\s\S]*disabled=\{false\}/);
+assert.match(mainSource, /change\(update: \(t: Thread\) => Thread, id = thread\.id\)/);
 assert.deepEqual(
   presets.map((f) => f.title),
   titles,

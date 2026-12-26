@@ -598,6 +598,68 @@ impl Workspace {
         self.base = base;
         Ok(())
     }
+    /// Check the explicit read/write set without exposing file contents. The
+    /// result is persisted in the public View so the user can distinguish a
+    /// verified prerequisite from a missing or indeterminate one. When a
+    /// candidate is already materialized, the candidate itself is the expected
+    /// current value and is accepted only if it has not been edited outside
+    /// AgentsChat.
+    pub fn preflight(&self, tasks: &[Task]) -> Vec<PreconditionEvidence> {
+        let checked = now();
+        let mut seen = std::collections::HashSet::new();
+        let mut result = Vec::new();
+        for (index, task) in tasks.iter().enumerate() {
+            if !task.enabled {
+                continue;
+            }
+            for (operation, paths) in [("读取", &task.reads), ("写入", &task.writes)] {
+                for path in paths {
+                    let key = (index + 1, operation, path.to_lowercase());
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let (status, evidence) = match original(&self.root, path) {
+                        Err(error) => ("unknown", error.into_message()),
+                        Ok(current) => {
+                            let candidate = self.changes.get(path);
+                            let expected = self.base.get(path);
+                            let has_baseline = self.base.contains_key(path);
+                            let candidate_matches = candidate
+                                .map(|item| current.as_ref() == Some(&item.bytes))
+                                .unwrap_or(false);
+                            let baseline_matches = expected.map_or(current.is_none(), |base| {
+                                current.as_ref() == base.as_ref()
+                            });
+                            if candidate_matches {
+                                ("passed", "候选文件仍与本地预览一致".to_owned())
+                            } else if has_baseline && !baseline_matches && expected.is_some() {
+                                ("failed", "文件在核对后发生外部修改，已阻止覆盖".to_owned())
+                            } else if has_baseline && !baseline_matches && expected.is_none() {
+                                ("failed", "目标在核对后出现，已阻止覆盖".to_owned())
+                            } else if operation == "读取" && current.is_none() {
+                                ("failed", "目标文件不存在，无法读取".to_owned())
+                            } else if operation == "写入" && current.is_none() {
+                                ("passed", "目标不存在，将按新文件创建并避免覆盖".to_owned())
+                            } else if operation == "写入" {
+                                ("passed", "目标存在，已记录基线，应用时会再次核对".to_owned())
+                            } else {
+                                ("passed", "目标存在，读取基线已核对".to_owned())
+                            }
+                        }
+                    };
+                    result.push(PreconditionEvidence {
+                        task: index + 1,
+                        path: path.clone(),
+                        operation: operation.to_owned(),
+                        status: status.to_owned(),
+                        evidence,
+                        checked,
+                    });
+                }
+            }
+        }
+        result
+    }
     pub fn text(&self, path: &str) -> Option<&str> {
         self.changes.get(path).map(Artifact::text).or_else(|| {
             self.base

@@ -35,7 +35,14 @@ struct Run {
     locks: Mutex<Vec<File>>,
     stop: Arc<AtomicBool>,
     pause: AtomicBool,
+    append_busy: Arc<AtomicBool>,
     guidance: Mutex<Vec<String>>,
+}
+struct AppendGuard(Arc<AtomicBool>);
+impl Drop for AppendGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 fn find(id: &str) -> Res<Arc<Run>> {
     RUNS.lock()
@@ -69,6 +76,7 @@ impl Run {
             locks: Mutex::new(locks),
             stop: Default::default(),
             pause: AtomicBool::new(false),
+            append_busy: Arc::new(AtomicBool::new(false)),
             guidance: Mutex::new(Vec::new()),
         }))
     }
@@ -108,10 +116,12 @@ impl Run {
         let run = Self::new(spec)?;
         plan::check_layout(&run.spec, &tasks)?;
         let mut checked = tasks;
+        let preconditions;
         {
             let mut work = run.work.lock().unwrap();
             plan::validate(&run.spec, &work, &mut checked)?;
             work.freeze(&checked).map_err(ActionError::into_message)?;
+            preconditions = work.preflight(&checked);
         }
         let mut view = run.view.lock().unwrap();
         view.cells = checked.into_iter().map(Cell::from).collect();
@@ -138,6 +148,7 @@ impl Run {
         view.rollback_count = previous.rollback_count;
         view.round = previous.round;
         view.main_takeover = previous.main_takeover;
+        view.preconditions = preconditions;
         view.conversation = previous.conversation;
         view.agent_context = previous.agent_context;
         view.set("working", "已从中断位置继续，保留历史公开答复");
@@ -304,6 +315,21 @@ impl Run {
         let mut work = self.work.lock().unwrap();
         plan::validate(&self.spec, &work, &mut tasks)?;
         work.freeze(&tasks)?;
+        let preconditions = work.preflight(&tasks);
+        let problem = preconditions.iter().find(|item| item.status != "passed").map(|item| {
+            (item.status.clone(), item.task, item.path.clone(), item.evidence.clone())
+        });
+        if let Some((problem_status, problem_task, problem_path, problem_evidence)) = problem {
+            view.preconditions = preconditions;
+            view.event(format!(
+                "关键前置检查{} · 任务 #{} · {}",
+                if problem_status == "unknown" { "未知" } else { "未通过" },
+                problem_task,
+                problem_path
+            ));
+            return Err(format!("关键前置检查未通过 · {problem_evidence}").into());
+        }
+        view.preconditions = preconditions;
         view.cells = tasks.into_iter().map(Cell::from).collect();
         view.set("working", "计划已确认，按依赖准备执行");
         Ok(())
@@ -315,7 +341,20 @@ impl Run {
             .into_iter()
             .map(|c| c.task)
             .collect::<Vec<_>>();
-        let result = self.work.lock().unwrap().apply(&self.spec, &tasks);
+        let result = {
+            let work = self.work.lock().unwrap();
+            let preconditions = work.preflight(&tasks);
+            let problem = preconditions
+                .iter()
+                .find(|item| item.status != "passed")
+                .map(|item| item.evidence.clone());
+            if let Some(problem) = problem {
+                self.view.lock().unwrap().preconditions = preconditions;
+                return Err(format!("关键前置检查未通过，未应用文件 · {problem}"));
+            }
+            self.view.lock().unwrap().preconditions = preconditions;
+            work.apply(&self.spec, &tasks)
+        };
         match result {
             Ok(()) => {
                 self.finish("done", "已验收并写入项目目录");
@@ -335,10 +374,15 @@ impl Run {
             .filter(|cell| cell.task.enabled)
             .map(|cell| cell.task)
             .collect::<Vec<_>>();
-        self.work
-            .lock()
-            .unwrap()
-            .preview_apply(&self.spec, &tasks)?;
+        let mut work = self.work.lock().unwrap();
+        let preconditions = work.preflight(&tasks);
+        let problem = preconditions.iter().find(|item| item.status != "passed").map(|item| item.evidence.clone());
+        if let Some(problem) = problem {
+            self.view.lock().unwrap().preconditions = preconditions;
+            return Err(format!("关键前置检查未通过，未写入本地预览 · {problem}"));
+        }
+        self.view.lock().unwrap().preconditions = preconditions;
+        work.preview_apply(&self.spec, &tasks)?;
         let mut view = self.view.lock().unwrap();
         view.preview_written = true;
         view.set(
@@ -462,6 +506,14 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
     if text.chars().count() > 4000 {
         return Err("单次追加消息不能超过 4000 字".into());
     }
+    if run
+        .append_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("追加消息正在处理，请等待当前消息完成或取消后再发送".into());
+    }
+    let _append_guard = AppendGuard(run.append_busy.clone());
     // A planning run can receive guidance too. Wait for the plan transition
     // to finish, then apply the message to the resulting plan in this same
     // run instead of forcing the user to open another conversation.
@@ -498,7 +550,7 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
             let mut view = run.view.lock().unwrap();
             view.event("追加消息处理中 · 主控正在分析当前计划");
         }
-        let answer = match dispatch::revise_plan(run.clone(), &text).await {
+        let answer = match dispatch::revise_plan(run.clone(), &text, before.version).await {
             Ok(answer) => answer,
             Err(error) => {
                 run.view
@@ -631,6 +683,14 @@ pub async fn flow_action(
     tasks: Option<Vec<Task>>,
 ) -> Result<View, ActionError> {
     let run = find(&id)?;
+    if run.append_busy.load(Ordering::Acquire)
+        && matches!(
+            action.as_str(),
+            "approve" | "resume" | "pause" | "apply" | "preview_write"
+        )
+    {
+        return Err("追加消息正在处理，当前计划版本暂不能批准、恢复或应用，请等待完成或取消".into());
+    }
     let mut close = false;
     {
         let mut view = run.view.lock().unwrap();

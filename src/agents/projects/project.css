@@ -1412,6 +1412,24 @@ aside.project-aside {
   color: var(--hint);
   font-size: 13px;
 }
+.precondition-panel {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--raised);
+  font-size: 12px;
+}
+.precondition-panel > .inline { margin: 0; color: var(--text); }
+.precondition-panel ul { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.precondition-panel li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; align-items: baseline; }
+.precondition-panel li b { color: var(--ok); }
+.precondition-panel li[data-status="failed"] b { color: var(--danger); }
+.precondition-panel li[data-status="unknown"] b { color: var(--warning); }
+.precondition-panel li span { overflow-wrap: anywhere; }
+.precondition-panel li small { grid-column: 2; color: var(--hint); overflow-wrap: anywhere; }
 .board[data-phase="failed"] .phase-msg {
   color: var(--danger);
 }
@@ -1719,6 +1737,18 @@ aside.project-aside {
   color: var(--accent);
   font-weight: 600;
 }
+.acceptance-current {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--paper) 72%, var(--tint));
+}
+.acceptance-current strong { color: var(--text); }
+.acceptance-current small { color: var(--hint); }
+.raw-model-summary { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.raw-model-summary summary { cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 600; }
 .diff-view pre {
   font:
     12px/1.7 Consolas,

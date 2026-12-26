@@ -61,7 +61,7 @@ async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
 /// Re-plan an unapproved workflow in the same room. The user may challenge a
 /// first plan repeatedly. Each revision is still validated locally and remains
 /// in the editable `plan` state until the user approves it.
-pub async fn revise_plan(run: Arc<Run>, request: &str) -> Res<String> {
+pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) -> Res<String> {
     let current = run.snapshot();
     let existing = current
         .cells
@@ -90,6 +90,9 @@ pub async fn revise_plan(run: Arc<Run>, request: &str) -> Res<String> {
     let count = tasks.len();
     {
         let mut view = run.view.lock().unwrap();
+        if view.version != expected_version {
+            return Err("计划已在追加消息处理期间发生变化，请刷新后重试".into());
+        }
         view.cells = tasks.into_iter().map(Cell::from).collect();
         view.set(
             "plan",
@@ -416,6 +419,31 @@ fn heartbeat_delay(run: &Arc<Run>) -> Option<Duration> {
 }
 
 async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<String>> {
+    // Recheck the explicit read/write set before every stage. This prevents a
+    // later stage from being dispatched after a prerequisite disappeared or
+    // changed while the user was reviewing/adding guidance.
+    let tasks = run
+        .snapshot()
+        .cells
+        .into_iter()
+        .map(|cell| cell.task)
+        .collect::<Vec<_>>();
+    let preconditions = run.work.lock().unwrap().preflight(&tasks);
+    let problem = preconditions.iter().find(|item| item.status != "passed").map(|item| {
+        (item.status.clone(), item.task, item.path.clone(), item.evidence.clone())
+    });
+    if let Some((problem_status, problem_task, problem_path, problem_evidence)) = problem {
+        let mut view = run.view.lock().unwrap();
+        view.preconditions = preconditions;
+        view.event(format!(
+            "关键前置检查{} · 暂停派发任务 #{} · {}",
+            if problem_status == "unknown" { "未知" } else { "未通过" },
+            problem_task,
+            problem_path
+        ));
+        return Err(format!("关键前置检查未通过，已阻断后续派发 · {problem_evidence}"));
+    }
+    run.view.lock().unwrap().preconditions = preconditions;
     let order = super::order::queue(&run.spec, &run.view.lock().unwrap().cells, stage);
     let mut workers = JoinSet::new();
     let mut active = HashSet::new();

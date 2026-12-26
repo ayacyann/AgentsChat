@@ -210,6 +210,14 @@ export type Change = {
   author: number;
   binary: boolean;
 };
+export type PreconditionEvidence = {
+  task: number;
+  path: string;
+  operation: string;
+  status: "passed" | "failed" | "unknown" | string;
+  evidence: string;
+  checked: number;
+};
 export type Diff = {
   path: string;
   before: string;
@@ -238,6 +246,7 @@ export type View = {
   message: string;
   cells: Cell[];
   events: { time: number; text: string }[];
+  preconditions?: PreconditionEvidence[];
   changes: Change[];
   tests: Proof[];
   afterTest?: string[];

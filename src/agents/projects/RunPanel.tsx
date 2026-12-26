@@ -298,9 +298,14 @@ function LiveCollaboration({
   const latestEvent = [...v.events]
     .reverse()
     .find((event) => /规划|派发|阶段|检查|回退|完成|修订/.test(event.text));
-  const statusText = [v.message, latestEvent?.text]
-    .filter((text, i, all) => text && all.indexOf(text) === i)
-    .join("\n\n");
+  const statusParts = [v.message, latestEvent?.text]
+    .map((text) => text?.trim())
+    .filter((text): text is string => !!text)
+    .filter((text, i, all) => all.indexOf(text) === i)
+    // The final summary is rendered as its own final item below. Avoid
+    // echoing it in the runtime status when the backend used the same text.
+    .filter((text) => !ended(v) || text !== v.summary.trim());
+  const statusText = statusParts.join("\n\n");
   if (statusText) {
     items.push({
       time: latestEvent?.time || v.ended || v.started,
@@ -623,8 +628,37 @@ export function RunPanel({
   const [notice, setNotice] = useState("");
   const [conversationInput, setConversationInput] = useState("");
   const [conversationBusy, setConversationBusy] = useState(false);
-  const [pendingUserMessages, setPendingUserMessages] = useState<PendingUserMessage[]>([]);
-  const pendingUserMessagesRef = useRef<PendingUserMessage[]>([]);
+  const pendingStorageKey = `agentschat.pending-project-messages.${v.id}`;
+  const [pendingUserMessages, setPendingUserMessages] = useState<PendingUserMessage[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(pendingStorageKey) || "[]");
+      return Array.isArray(saved)
+        ? saved
+            .filter((item) => item && typeof item.id === "string" && typeof item.text === "string")
+            .map((item) => ({
+              ...item,
+              status:
+                item.status === "failed"
+                  ? "failed"
+                  : item.status === "processing" && Date.now() - Number(item.time || 0) < 120000
+                    ? "processing"
+                    : "queued",
+            }))
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const pendingUserMessagesRef = useRef<PendingUserMessage[]>(pendingUserMessages);
+  useEffect(() => {
+    pendingUserMessagesRef.current = pendingUserMessages;
+    try {
+      if (pendingUserMessages.length) localStorage.setItem(pendingStorageKey, JSON.stringify(pendingUserMessages));
+      else localStorage.removeItem(pendingStorageKey);
+    } catch {
+      // Queue visibility remains available in memory when storage is full.
+    }
+  }, [pendingUserMessages, pendingStorageKey]);
   const conversationDraining = useRef(false);
   const continueConversationRef = useRef(continueConversation);
   continueConversationRef.current = continueConversation;
@@ -637,6 +671,19 @@ export function RunPanel({
     testing = v.status === "testApproval",
     preview = v.status === "preview",
     working = v.status === "working";
+  const appendActive = pendingUserMessages.some(
+    (item) => item.status === "queued" || item.status === "processing",
+  );
+  const preconditions = v.preconditions || [];
+  const acceptanceState = v.status === "done"
+    ? "已应用并完成验收"
+    : v.status === "applying"
+      ? "正在应用候选文件"
+      : v.previewWritten || v.status === "preview"
+        ? "候选已写入本地预览，等待验收"
+        : v.changes.length
+          ? "候选变更已生成，尚未应用"
+          : "尚未产生候选变更";
   useEffect(() => {
     confirmAction(null);
     if (testing || preview) pick("files");
@@ -806,6 +853,14 @@ export function RunPanel({
     updatePendingMessages((items) => [...items, pending]);
     void drainConversationQueue();
   }
+  useEffect(() => {
+    if (!finished && pendingUserMessagesRef.current.some((item) => item.status === "queued")) {
+      void drainConversationQueue();
+    }
+    // A queue is scoped to this run id. It is intentionally resumed when the
+    // user returns to the conversation after switching projects.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [v.id, finished]);
   const canExclude =
     blocked &&
     affected.length > 0 &&
@@ -923,6 +978,23 @@ export function RunPanel({
           <div className="phase-msg">
             {v.status === "interrupted" ? offlineMessage(v) : v.message}
           </div>
+          {preconditions.length > 0 && (
+            <section className="precondition-panel" aria-label="关键前置检查">
+              <div className="inline spaced">
+                <strong>关键前置检查</strong>
+                <small>最近核对 {time(Math.max(...preconditions.map((item) => item.checked)))}</small>
+              </div>
+              <ul>
+                {preconditions.map((item) => (
+                  <li key={`${item.task}-${item.operation}-${item.path}`} data-status={item.status}>
+                    <b>{item.status === "passed" ? "通过" : item.status === "unknown" ? "未知" : "未通过"}</b>
+                    <span>任务 #{item.task} · {item.operation} · {item.path}</span>
+                    <small>{item.evidence}</small>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </div>
         <div className="run-tabs">
           {(
@@ -970,7 +1042,7 @@ export function RunPanel({
                   : "批准后按计划提供文件正文、上游摘要及变更。可改派模型或收窄读写范围。所有修改均须最后验收。"}
               </p>
             )}
-            {finished && v.summary && (
+            {finished && (v.summary || v.changes.length > 0) && (
               <div className="deliverable">
                 <div className="inline">
                   {v.status === "failed" ? (
@@ -982,11 +1054,21 @@ export function RunPanel({
                     ? last?.ok
                       ? "测试报告"
                       : "未通过 · 诊断报告"
-                    : "交付摘要"}
+                    : "交付状态与模型摘要"}
                 </div>
-                <MarkdownBody className="rendered-markdown">
-                  {v.summary}
-                </MarkdownBody>
+                <div className="acceptance-current">
+                  <strong>当前文件状态 · {acceptanceState}</strong>
+                  <small>
+                    {v.ended ? `程序记录时间 ${time(v.ended)}` : "程序仍在执行"} ·
+                    {v.changes.length ? ` 候选 ${v.changes.length} 个文件` : " 无候选文件"}
+                  </small>
+                </div>
+                {v.summary && (
+                  <details className="raw-model-summary" open={false}>
+                    <summary>模型原始摘要（生成时保留）</summary>
+                    <MarkdownBody className="rendered-markdown">{v.summary}</MarkdownBody>
+                  </details>
+                )}
               </div>
             )}
             {spec.stages.map((phase, n) => {
@@ -1408,7 +1490,7 @@ export function RunPanel({
                     : "读写权限任务可以先把候选文件写入项目目录查看效果，最终验收仍会重新核对冲突。"}
                 </span>
                 {!v.previewWritten && (
-                  <button className="soft" disabled={loading} onClick={() => act("preview_write")}>
+                  <button className="soft" disabled={loading || appendActive} onClick={() => act("preview_write")}>
                     立即写入本地预览
                   </button>
                 )}
@@ -1605,7 +1687,7 @@ export function RunPanel({
           )}
           {working && (
             <button
-              disabled={loading}
+              disabled={loading || appendActive}
               className="soft"
               onClick={() => act("pause")}
             >
@@ -1615,7 +1697,8 @@ export function RunPanel({
           )}
           {v.status === "paused" && (
             <button
-              disabled={loading}
+              disabled={loading || appendActive}
+              title={appendActive ? "追加消息正在处理，完成后才能恢复执行" : "恢复当前计划"}
               className="strong"
               onClick={() => act("resume")}
             >
@@ -1626,7 +1709,7 @@ export function RunPanel({
           {plan && (
             <button
               className="soft"
-              disabled={loading || unsaved}
+              disabled={loading || unsaved || appendActive}
               title={
                 unsaved
                   ? "存储空间不足，无法暂存"
@@ -1639,7 +1722,8 @@ export function RunPanel({
           )}
           {plan && (
             <button
-              disabled={loading || !!unavailable}
+              disabled={loading || !!unavailable || appendActive}
+              title={appendActive ? "追加消息正在处理，当前计划版本暂不能批准" : undefined}
               className="strong"
               onClick={() => act("approve")}
             >
@@ -1649,7 +1733,7 @@ export function RunPanel({
           )}
           {testing && (
             <button
-              disabled={loading}
+              disabled={loading || appendActive}
               className="strong"
               onClick={() => act("test")}
             >
@@ -1659,7 +1743,7 @@ export function RunPanel({
           )}
           {preview && (
             <button
-              disabled={loading}
+              disabled={loading || appendActive}
               className="strong"
               onClick={() => act("apply")}
             >

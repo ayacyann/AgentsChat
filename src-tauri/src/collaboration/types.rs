@@ -337,6 +337,16 @@ pub struct Entry {
     pub time: u64,
     pub text: String,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreconditionEvidence {
+    pub task: usize,
+    pub path: String,
+    pub operation: String,
+    pub status: String,
+    pub evidence: String,
+    pub checked: u64,
+}
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
@@ -345,6 +355,8 @@ pub struct View {
     pub message: String,
     pub cells: Vec<Cell>,
     pub events: Vec<Entry>,
+    #[serde(default)]
+    pub preconditions: Vec<PreconditionEvidence>,
     #[serde(default, skip_deserializing)]
     pub changes: Vec<Change>,
     pub tests: Vec<Proof>,

@@ -84,6 +84,21 @@ fn setup() -> (tempfile::TempDir, Spec, Workspace) {
     let index = workspace::scan(&dir, &[]).unwrap();
     (d, s, Workspace::new(dir, index))
 }
+#[test]
+fn preflight_records_new_targets_and_blocks_external_changes() {
+    let (d, _s, mut work) = setup();
+    let mut t = task(1, 1, &["result.txt"]);
+    t.reads = vec!["a.txt".into()];
+    work.freeze(&[t.clone()]).unwrap();
+    let evidence = work.preflight(&[t.clone()]);
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence.iter().all(|item| item.status == "passed"));
+    assert!(evidence.iter().any(|item| item.path == "result.txt" && item.evidence.contains("新文件")));
+
+    fs::write(d.path().join("result.txt"), "created outside the run").unwrap();
+    let changed = work.preflight(&[t]);
+    assert!(changed.iter().any(|item| item.path == "result.txt" && item.status == "failed"));
+}
 fn art(path: &str, s: &str) -> workspace::Artifact {
     workspace::Artifact {
         path: path.into(),
@@ -172,6 +187,22 @@ async fn saving_a_pending_plan_releases_the_directory_but_cannot_authorize_work(
     assert!(run.decide(None).is_err());
     assert!(!d.path().join("pending.txt").exists());
     RUNS.lock().unwrap().remove(&id);
+}
+#[tokio::test]
+async fn append_queue_blocks_stale_plan_actions_until_finished() {
+    let (_d, s, _) = setup();
+    let run = Run::restore_plan(s, vec![task(1, 1, &["pending.txt"])]).unwrap();
+    let view = register(&run).unwrap();
+    run.append_busy.store(true, std::sync::atomic::Ordering::Release);
+    let result = flow_action(view.id.clone(), view.version, "approve".into(), None).await;
+    let message = match result {
+        Ok(_) => panic!("追加消息期间不应批准旧计划"),
+        Err(error) => error.into_message(),
+    };
+    assert!(message.contains("追加消息正在处理"));
+    assert_eq!(run.snapshot().status, "plan");
+    run.append_busy.store(false, std::sync::atomic::Ordering::Release);
+    RUNS.lock().unwrap().remove(&view.id);
 }
 #[test]
 fn new_plans_require_the_lead_in_the_first_slot() {

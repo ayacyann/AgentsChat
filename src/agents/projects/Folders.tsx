@@ -224,17 +224,17 @@ export function FolderList({
             {project.folded ? <Folder size={16} /> : <FolderOpen size={16} />}
             <span>{project.name}</span>
           </button>
-          <button disabled={disabled} title="新建项目任务" aria-label={`新任务 ${project.name}`} onClick={() => onNew(project)}><Plus /></button>
+          <button title="新建项目任务" aria-label={`新任务 ${project.name}`} onClick={() => onNew(project)}><Plus /></button>
           <button title="文件夹选项" aria-label={`文件夹选项 ${project.name}`} onClick={() => setMenu(projectOptionsMenu ? "" : `project:${project.id}:options`)}><DotsThree size={18} weight="bold" /></button>
         </div>
         {projectMenu && <div className={`folder-menu ${projectContextMenu ? "project-context-menu" : "project-options-menu"}`} onMouseLeave={closeMenu}>
           {projectContextMenu && <>
             <small>{project.path}</small>
-            {onConfigureProject && <button disabled={disabled} onClick={() => { closeMenu(); onConfigureProject(project); }}><Gear size={13} />配置项目</button>}
-            {onOpenDirectory && <button disabled={disabled} onClick={() => { closeMenu(); onOpenDirectory(project); }}><FolderOpen size={13} />打开项目目录</button>}
+            {onConfigureProject && <button onClick={() => { closeMenu(); onConfigureProject(project); }}><Gear size={13} />配置项目</button>}
+            {onOpenDirectory && <button onClick={() => { closeMenu(); onOpenDirectory(project); }}><FolderOpen size={13} />打开项目目录</button>}
             <button disabled={disabled || ongoing} onClick={() => { closeMenu(); onForget(project); }}><Trash size={13} />{ongoing ? "请先结束任务" : "移除项目"}</button>
           </>}
-          {projectOptionsMenu && <label className="project-flow-default">新任务默认工作流<select aria-label={`默认工作流 ${project.name}`} value={defaultFlow.id} disabled={disabled} onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onDefault(project, flow); }}>{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select></label>}
+          {projectOptionsMenu && <label className="project-flow-default">新任务默认工作流<select aria-label={`默认工作流 ${project.name}`} value={defaultFlow.id} onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onDefault(project, flow); }}>{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select></label>}
         </div>}
         {!project.folded && items.map((room) => {
           const activeRoom = room.id === active;
@@ -245,11 +245,11 @@ export function FolderList({
           const recover = room.job && recoveryMode(room.job.view);
           const caption = (room.job?.spec.title || current.title) + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
           return <div className={`project-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id} ref={activeRoom ? selectedRoom : undefined} onContextMenu={(event) => { event.preventDefault(); setMenu(`room:${room.id}`); }}>
-          <button disabled={disabled} className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} aria-label={label} title={disabled ? "当前任务运行中，切换会话已暂时禁用。请先停止或暂停任务。" : `${label} · ${caption}`}>
+          <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} aria-label={label} title={`${label} · ${caption}`}>
               {room.job && !ended(room.job.view) ? <span className="activity-dot" title={phases[room.job.view.status]} /> : recover ? <ArrowCounterClockwise size={15} aria-label={recover === "plan" ? "可恢复计划" : "可复用任务清单"} /> : room.job ? <Files size={14} /> : <PaperPlaneTilt size={14} />}
               <span>{label}</span>
             </button>
-            {activeRoom && !room.job ? <select className="room-flow" disabled={disabled} aria-label={`会话工作流 ${project.name}`} value={current.id} title={disabled ? "当前任务运行中，暂不能更换工作流" : "仅切换当前会话的工作流"} onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onWorkflow(room.id, flow); }}>{current.id.startsWith("saved-") && <option value={current.id}>{current.title} · 会话版本</option>}{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select> : <button disabled={disabled} className="room-flow" title={disabled ? "当前任务运行中，切换会话已暂时禁用。请先停止或暂停任务。" : caption} aria-label={`打开 ${caption} · ${label}`} onClick={() => onVisit(room.id)}>{caption}</button>}
+            {activeRoom && !room.job ? <select className="room-flow" aria-label={`会话工作流 ${project.name}`} value={current.id} title="仅切换当前会话的工作流" onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onWorkflow(room.id, flow); }}>{current.id.startsWith("saved-") && <option value={current.id}>{current.title} · 会话版本</option>}{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select> : <button className="room-flow" title={caption} aria-label={`打开 ${caption} · ${label}`} onClick={() => onVisit(room.id)}>{caption}</button>}
             {roomMenu && <RoomMenu onRename={() => { closeMenu(); onRenameRoom(room); }} onDelete={() => { closeMenu(); onDeleteRoom(room); }} />}
           </div>;
         })}
