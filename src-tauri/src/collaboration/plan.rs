@@ -16,7 +16,7 @@ pub fn prompt(spec: &Spec, work: &Workspace) -> String {
         let account=limits::account(&m.route);
         if !accounts.contains(&account){accounts.push(account.clone());}
         json!({"model":i+1,"name":m.label,"id":m.route.model,"client":m.route.engine,"account":accounts.iter().position(|k|k==&account).unwrap()+1,
-            "access":m.access.min(spec.permission),"skill":m.skill,"priority":m.priority, "orderGroup":groups[i]})
+            "access":m.access.min(spec.permission),"skill":m.skill,"priority":m.priority, "orderGroup":groups[i], "responseLimit":m.response_limit})
     }).collect::<Vec<_>>();
     let stages=spec.stages.iter().enumerate().map(|(i,st)|{
         json!({"stage":i+1,"title":st.title,"kind":st.kind,"instruction":st.instruction,"parallel":st.parallel,
@@ -31,7 +31,7 @@ pub fn prompt(spec: &Spec, work: &Workspace) -> String {
         .collect::<Vec<_>>();
     let info = json!({"goal":spec.goal,"title":spec.title,"reportOnFailure":spec.report_on_failure,"lead":spec.main,"maxParallel":spec.parallel,"perAccount":spec.account_limit,
         "orderMode":spec.order_mode, "projectAccess":spec.permission,"rules":rules,"test":spec.test,"members":pool,"workflow":stages});
-    let prompt=format!("{SKILL}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。read 只能读，write 可读写，full 还允许运行用户批准的测试。deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。reportOnFailure 为 true 时检查现有项目，至少将一份相关文件填入 reads，所有 writes 为空。文件按相关性列出，数量较多时仅展示部分。\n{info}\n文件清单（共 {} 项）\n",work.index.files.len());
+    let prompt=format!("{SKILL}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。read 只能读，write 可读写，full 还允许运行用户批准的测试。deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。reportOnFailure 为 true 时检查现有项目，至少将一份相关文件填入 reads，所有 writes 为空。文件按相关性列出，数量较多时仅展示部分。每个 Agent 的 responseLimit 是公开答复的 Unicode 字符上限，不是 token，生成计划时也必须遵守对应主控上限。超过上限或无法完整交付时必须报错，不得截断。\n{info}\n文件清单（共 {} 项）\n",work.index.files.len());
     let room = 18800usize.saturating_sub(prompt.chars().count());
     format!(
         "{}{}",
@@ -113,7 +113,7 @@ pub(super) fn check_layout(spec: &Spec, tasks: &[Task]) -> Res<()> {
 }
 pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
     check_layout(spec, tasks)?;
-    let mut created: HashMap<String, (String, usize)> = HashMap::new();
+    let mut created: HashMap<String, (String, usize, bool)> = HashMap::new();
     let mut all_writes = HashSet::new();
     let mut latest: HashMap<String, usize> = HashMap::new();
     // Reads are mutually compatible. A later edit must also wait for earlier
@@ -154,12 +154,15 @@ pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
                 }
                 if let Some(real) = work.index.files.get(&key) {
                     *path = real.clone();
-                } else if let Some((orig, _)) = created.get(&key) {
+                } else if let Some((orig, _producer, producer_enabled)) = created.get(&key) {
+                    if !write && !producer_enabled {
+                        return Err(format!("文件由未启用的上游任务声明，不能作为读取候选 · {path}"));
+                    }
                     *path = orig.clone();
                 } else if !write {
                     return Err(format!("文件不存在，不能读取 · {path}"));
                 } else {
-                    created.insert(key.clone(), (path.clone(), n));
+                    created.insert(key.clone(), (path.clone(), n, t.enabled));
                 }
                 if let Some(prior) = latest.get(&key) {
                     t.after.push(*prior)

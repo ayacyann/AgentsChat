@@ -33,6 +33,7 @@ import type {
   SessionUsage,
 } from "../types";
 import { formatTokens } from "../format";
+import { DEFAULT_PROJECT_GROUP_ID, DEFAULT_PROJECT_GROUP_NAME } from "../sessionDirectory";
 import { AgentAvatar } from "./AgentAvatar";
 import { RUNTIME_LABELS } from "../runtimeLogos";
 import { directoryKey, ROUNDTABLE_LABELS, type RoundtableSidebarAction, type RoundtableSummary } from "../roundtableModel";
@@ -68,6 +69,7 @@ interface Props {
   usages: Record<string, SessionUsage>;
   selectedId: string | null;
   loadingId: string | null;
+  completionUnreadIds?: ReadonlySet<string>;
   typeFilter: SessionTypeFilter;
   onTypeFilter: (filter: SessionTypeFilter) => void;
   onSelect: (id: string | null) => void;
@@ -138,6 +140,7 @@ export function SessionList({
   usages,
   selectedId,
   loadingId,
+  completionUnreadIds = new Set(),
   typeFilter,
   onTypeFilter,
   onSelect,
@@ -444,46 +447,53 @@ export function SessionList({
   };
 
   // 仅 AI 会话视图按项目分组；终端视图没有项目归属，平铺即可。
-  const groupByProject = projects.length > 0 && typeFilter !== "terminal";
+  // 无真实项目时，只要存在无 projectId 的会话或无匹配项目目录的聊天，
+  // 也启用虚拟“默认项目”组。该组只存在于展示层，不会写入项目存储。
   const visibleChatThreads = useMemo(() => {
     if (typeFilter === "terminal" || filter === "stopped") return [];
     return (filter === "running" ? runningChats : chatThreads).filter(thread => filter !== "favorites" || favorites.has(chatKey(thread.id)))
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }, [chatThreads, favorites, filter, runningChats, typeFilter]);
+  const projectIdByDirectory = useMemo(() => {
+    const result = new Map<string, string>();
+    for (const project of projects) {
+      const key = directoryKey(project.path);
+      if (key && !result.has(key)) result.set(key, project.id);
+    }
+    return result;
+  }, [projects]);
+  const hasDefaultProjectItems = useMemo(() => {
+    if (typeFilter === "terminal") return false;
+    const knownProjectIds = new Set(projects.map(project => project.id));
+    return visibleSessions.some(session => !session.projectId || !knownProjectIds.has(session.projectId))
+      || visibleChatThreads.some(thread => !projectIdByDirectory.has(directoryKey(thread.directory)));
+  }, [projects, projectIdByDirectory, typeFilter, visibleChatThreads, visibleSessions]);
+  const groupByProject = typeFilter !== "terminal" && (projects.length > 0 || hasDefaultProjectItems);
   const projectGroups = useMemo(() => {
     if (!groupByProject) return null;
     const knownProjectIds = new Set(projects.map((project) => project.id));
-    const projectIdByDir = new Map<string, string>();
-    for (const project of projects) {
-      const key = directoryKey(project.path);
-      if (key && !projectIdByDir.has(key)) projectIdByDir.set(key, project.id);
-    }
     const byProject = new Map<string, SessionRecord[]>();
-    const ungrouped: SessionRecord[] = [];
+    const defaultSessions: SessionRecord[] = [];
     for (const session of visibleSessions) {
       const projectId = session.projectId;
       if (projectId && knownProjectIds.has(projectId)) {
         const bucket = byProject.get(projectId);
         if (bucket) bucket.push(session);
         else byProject.set(projectId, [session]);
-      } else {
-        ungrouped.push(session);
-      }
+      } else defaultSessions.push(session);
     }
     const chatsByProject = new Map<string, RoundtableSummary[]>();
-    const ungroupedChats: RoundtableSummary[] = [];
+    const defaultChats: RoundtableSummary[] = [];
     for (const thread of visibleChatThreads) {
-      const projectId = projectIdByDir.get(directoryKey(thread.directory));
+      const projectId = projectIdByDirectory.get(directoryKey(thread.directory));
       if (projectId) {
         const bucket = chatsByProject.get(projectId);
         if (bucket) bucket.push(thread);
         else chatsByProject.set(projectId, [thread]);
-      } else {
-        ungroupedChats.push(thread);
-      }
+      } else defaultChats.push(thread);
     }
-    return { byProject, ungrouped, chatsByProject, ungroupedChats };
-  }, [groupByProject, projects, visibleSessions, visibleChatThreads]);
+    return { byProject, defaultSessions, chatsByProject, defaultChats };
+  }, [groupByProject, projectIdByDirectory, projects, visibleSessions, visibleChatThreads]);
 
   const selectFilter = (nextFilter?: SessionFilter) => {
     setFilter(nextFilter);
@@ -597,7 +607,13 @@ export function SessionList({
               <TerminalWindowIcon size={15} />
             </span>
           )}
-          <span className={`status-dot ${session.status}`} />
+          {session.status === "running" ? (
+            <span className="status-spinner" role="status" aria-label={t("正在执行")} title={t("正在执行")} />
+          ) : session.status === "completed" ? (
+            completionUnreadIds.has(session.id) && <span className="status-dot completed unread" title={t("任务完成，点击会话标记为已读")} />
+          ) : (
+            <span className={`status-dot ${session.status}`} />
+          )}
           <span className="session-title">
             {loadingId === session.id ? "正在恢复…" : sessionDisplayTitle(session)}
           </span>
@@ -772,6 +788,31 @@ export function SessionList({
         {!collapsed && totalCount === 0 && (
           <div className="session-project-empty">{t("暂无会话，点 + 在项目下新建")}</div>
         )}
+      </div>
+    );
+  };
+
+  const renderDefaultProjectGroup = (groupSessions: SessionRecord[], groupChats: RoundtableSummary[]) => {
+    const collapsed = collapsedProjects.has(DEFAULT_PROJECT_GROUP_ID);
+    const totalCount = groupSessions.length + groupChats.length;
+    return (
+      <div className="session-project-group" key={DEFAULT_PROJECT_GROUP_ID}>
+        <div className="session-project-head session-project-head-default">
+          <button
+            type="button"
+            className="session-project-toggle"
+            aria-expanded={!collapsed}
+            title={collapsed ? t("展开默认项目会话") : t("折叠默认项目会话")}
+            aria-label={collapsed ? t("展开默认项目会话") : t("折叠默认项目会话")}
+            onClick={() => toggleProjectCollapsed(DEFAULT_PROJECT_GROUP_ID)}
+          >
+            {collapsed ? <CaretRightIcon size={13} /> : <CaretDownIcon size={13} />}
+            {collapsed ? <FolderIcon className="session-project-folder" size={15} /> : <FolderOpenIcon className="session-project-folder" size={15} />}
+          </button>
+          <span className="session-project-name" title={t("无固定文件目录的会话")}>{DEFAULT_PROJECT_GROUP_NAME}</span>
+          <span className="section-count">{totalCount}</span>
+        </div>
+        {!collapsed && renderItems(groupChats, groupSessions)}
       </div>
     );
   };
@@ -1043,15 +1084,8 @@ export function SessionList({
               return renderProjectGroup(project, groupSessions, groupChats);
             }}
             </DeferredRows>
-            {(projectGroups.ungrouped.length > 0 || projectGroups.ungroupedChats.length > 0) && (
-              <div className="session-project-group">
-                <div className="session-project-head session-project-head-plain">
-                  <span className="session-project-name">{t("未分组")}</span>
-                  <span className="section-count">{projectGroups.ungrouped.length + projectGroups.ungroupedChats.length}</span>
-                </div>
-                {renderItems(projectGroups.ungroupedChats, projectGroups.ungrouped)}
-              </div>
-            )}
+            {(projectGroups.defaultSessions.length > 0 || projectGroups.defaultChats.length > 0)
+              && renderDefaultProjectGroup(projectGroups.defaultSessions, projectGroups.defaultChats)}
           </>
         ) : (
           <>

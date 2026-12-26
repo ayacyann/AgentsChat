@@ -60,6 +60,8 @@ export interface RoundtableModelOptions {
   model: { value: string; label: string }[];
   reasoning: { value: string; label: string }[];
   selection?: { model?: string | null };
+  reasoningEditable?: boolean;
+  reasoningLocked?: boolean;
 }
 
 interface AgentModelSelection {

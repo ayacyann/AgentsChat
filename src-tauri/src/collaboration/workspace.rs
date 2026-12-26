@@ -379,6 +379,26 @@ pub fn redact(s: &str, limit: usize) -> String {
     clip(out.trim(), limit)
 }
 
+/// Redact credential-like lines while preserving every other character.
+/// Callers that need a bounded value must check the size before using this
+/// helper. Unlike `redact`, this function never appends an ellipsis or drops
+/// the tail of an Agent message.
+pub fn redact_full(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for segment in s.split_inclusive('\n') {
+        let line = segment.trim_end_matches(&['\r', '\n'][..]);
+        if sensitive(line) {
+            out.push_str("[已隐藏可能的凭据]");
+            if segment.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct Index {
     pub files: BTreeMap<String, String>,
@@ -605,11 +625,26 @@ impl Workspace {
     /// current value and is accepted only if it has not been edited outside
     /// AgentsChat.
     pub fn preflight(&self, tasks: &[Task]) -> Vec<PreconditionEvidence> {
+        self.preflight_stage(tasks, None, None)
+    }
+    /// Check only the stage being dispatched. A missing read may be approved
+    /// before execution when an earlier enabled task explicitly declares that
+    /// path in `writes`. During execution the producer must be done and its
+    /// complete overlay artifact must exist. No path is fabricated here.
+    pub fn preflight_stage(
+        &self,
+        tasks: &[Task],
+        stage: Option<usize>,
+        states: Option<&[String]>,
+    ) -> Vec<PreconditionEvidence> {
         let checked = now();
         let mut seen = std::collections::HashSet::new();
         let mut result = Vec::new();
         for (index, task) in tasks.iter().enumerate() {
             if !task.enabled {
+                continue;
+            }
+            if stage.is_some_and(|value| task.stage != value) {
                 continue;
             }
             for (operation, paths) in [("读取", &task.reads), ("写入", &task.writes)] {
@@ -637,7 +672,28 @@ impl Workspace {
                             } else if has_baseline && !baseline_matches && expected.is_none() {
                                 ("failed", "目标在核对后出现，已阻止覆盖".to_owned())
                             } else if operation == "读取" && current.is_none() {
-                                ("failed", "目标文件不存在，无法读取".to_owned())
+                                let producer = tasks[..index].iter().enumerate().rev().find(|(_, prior)| {
+                                    prior.enabled && prior.writes.iter().any(|declared| {
+                                        declared.eq_ignore_ascii_case(path)
+                                    })
+                                });
+                                match producer {
+                                    None => ("failed", "目标文件不存在，且没有成功上游声明该产物，无法读取".to_owned()),
+                                    Some((producer_index, _)) => {
+                                        let state = states
+                                            .and_then(|items| items.get(producer_index))
+                                            .map(String::as_str);
+                                        if state.is_none() {
+                                            ("candidate", "等待已声明的上游任务成功生成候选文件".to_owned())
+                                        } else if state == Some("done") && self.changes.contains_key(path) {
+                                            ("passed", "上游已成功交付候选文件，读取使用本地完整内容".to_owned())
+                                        } else if state == Some("done") {
+                                            ("failed", "上游已标记完成，但候选文件未实际生成".to_owned())
+                                        } else {
+                                            ("blocked", "上游任务未成功完成，不能读取未生成的候选文件".to_owned())
+                                        }
+                                    }
+                                }
                             } else if operation == "写入" && current.is_none() {
                                 ("passed", "目标不存在，将按新文件创建并避免覆盖".to_owned())
                             } else if operation == "写入" {

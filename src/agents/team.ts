@@ -31,6 +31,8 @@ export async function runTeam<T>(
 ) {
   if (!reviewers.length || reviewers.length > lenses.length)
     throw Error("请选择 1 至 5 名审查成员");
+  if (task.length > 20_000)
+    throw Error("Agent 间完整消息超过单条传输上限，已阻断协作，未发送截断片段。请拆分消息后重试");
   async function step(
     stage: "起草" | "审查" | "定稿",
     member: T,

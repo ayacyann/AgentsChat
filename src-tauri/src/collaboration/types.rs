@@ -4,6 +4,10 @@ use std::collections::HashMap;
 
 pub type Res<T> = Result<T, String>;
 
+pub const DEFAULT_AGENT_RESPONSE_LIMIT: usize = 5_000;
+pub const MIN_AGENT_RESPONSE_LIMIT: usize = 256;
+pub const MAX_AGENT_RESPONSE_LIMIT: usize = 64 * 1024;
+
 // Keep ordinary command errors as strings. For a blocked file the UI needs a
 // path and a location to find the affected tasks, never any part of the line.
 #[derive(Debug, Serialize)]
@@ -72,6 +76,14 @@ pub struct Member {
     pub access: Access,
     #[serde(default)]
     pub priority: u8,
+    /// Maximum public reply length in Unicode characters. This is a character
+    /// limit, independent of provider token accounting.
+    #[serde(default = "default_agent_response_limit", rename = "responseLimit", alias = "response_limit")]
+    pub response_limit: usize,
+}
+
+fn default_agent_response_limit() -> usize {
+    DEFAULT_AGENT_RESPONSE_LIMIT
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -156,6 +168,14 @@ impl Spec {
             || self.permission == Access::Deny
         {
             return Err("请检查模型池、阶段数、权限和并发上限".into());
+        }
+        if self.members.iter().any(|member| {
+            !(MIN_AGENT_RESPONSE_LIMIT..=MAX_AGENT_RESPONSE_LIMIT).contains(&member.response_limit)
+        }) {
+            return Err(format!(
+                "Agent 答复字符上限必须在 {} 到 {} 之间",
+                MIN_AGENT_RESPONSE_LIMIT, MAX_AGENT_RESPONSE_LIMIT
+            ));
         }
         if self.main != 1 {
             return Err("主控必须是项目模型池的第一位，请重新选择主控".into());
@@ -315,6 +335,17 @@ pub struct ConversationTurn {
     #[serde(default)]
     pub agent: String,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppendMessage {
+    pub id: String,
+    pub time: u64,
+    pub updated: u64,
+    pub status: String,
+    pub version: u32,
+    #[serde(default)]
+    pub error: String,
+}
 #[derive(Clone, Serialize)]
 pub struct Change {
     pub path: String,
@@ -385,6 +416,8 @@ pub struct View {
     pub conversation: Vec<ConversationTurn>,
     #[serde(default)]
     pub agent_context: HashMap<String, Vec<ConversationTurn>>,
+    #[serde(default)]
+    pub append_messages: Vec<AppendMessage>,
 }
 pub fn now() -> u64 {
     std::time::SystemTime::now()

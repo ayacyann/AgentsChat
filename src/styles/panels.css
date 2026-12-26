@@ -887,6 +887,20 @@ body {
   background: var(--text-dim);
 }
 
+.status-spinner {
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
+  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: status-spinner-rotate 0.8s linear infinite;
+}
+
+@keyframes status-spinner-rotate {
+  to { transform: rotate(360deg); }
+}
+
 .status-dot.running {
   background: var(--accent);
   box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.13);

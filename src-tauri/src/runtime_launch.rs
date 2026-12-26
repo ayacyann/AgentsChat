@@ -81,10 +81,15 @@ pub(crate) fn supports_reasoning(runtime: &str) -> bool {
     matches!(runtime, "claude_code" | "codex" | "pi" | "antigravity")
 }
 
+// These are the values already accepted by Codex's launch configuration. They
+// are also the only values offered when a selected model does not publish a
+// model-specific reasoning catalog.
+pub(crate) const CODEX_REASONING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
 pub(crate) fn valid_reasoning(runtime: &str, value: &str) -> bool {
     match runtime {
         "claude_code" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max" | "ultracode"),
-        "codex" => matches!(value, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"),
+        "codex" => CODEX_REASONING_LEVELS.contains(&value),
         "pi" => matches!(value, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"),
         "antigravity" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max"),
         _ => false,

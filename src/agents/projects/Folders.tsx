@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CaretDown,
@@ -24,8 +24,16 @@ import {
   type Access,
   levels,
   projectDefault,
+  readStorage,
   workflowForRoom,
 } from "./schema";
+import {
+  DEFAULT_AGENT_PROJECT_ID,
+  DEFAULT_AGENT_PROJECT_NAME,
+  defaultAgentRooms,
+} from "../sessions";
+
+const DEFAULT_PROJECT_FOLDED_STORAGE_KEY = "agentschat.default-project-folded.1";
 
 export function FolderPicker({
   projects,
@@ -144,6 +152,7 @@ export type Room = {
   projectId?: string;
   title?: string;
   seed?: string;
+  rows?: { text: string }[];
   job?: Job;
   workflow?: Flow;
 };
@@ -170,6 +179,7 @@ export function FolderList({
   onOpenDirectory,
   onRenameRoom,
   onDeleteRoom,
+  renderStandaloneIcon,
   disabled,
 }: {
   projects: Project[];
@@ -186,9 +196,13 @@ export function FolderList({
   onOpenDirectory?: (project: Project) => void;
   onRenameRoom: (room: Room) => void;
   onDeleteRoom: (room: Room) => void;
+  renderStandaloneIcon?: (room: Room) => ReactNode;
   disabled: boolean;
 }) {
   const [menu, setMenu] = useState("");
+  const [defaultFolded, setDefaultFolded] = useState(() =>
+    readStorage<boolean>(DEFAULT_PROJECT_FOLDED_STORAGE_KEY, false) === true,
+  );
   const selectedRoom = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setMenu("");
@@ -209,6 +223,31 @@ export function FolderList({
     return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
   }, [menu]);
   const closeMenu = () => setMenu("");
+  const projectIds = new Set(projects.map((project) => project.id));
+  const defaultRooms = defaultAgentRooms(rooms, projectIds);
+  const toggleDefaultProject = () => {
+    setDefaultFolded((current) => {
+      const next = !current;
+      try { localStorage.setItem(DEFAULT_PROJECT_FOLDED_STORAGE_KEY, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
+  const renderDefaultRoom = (room: Room) => {
+    const activeRoom = room.id === active;
+    const roomMenu = menu === `room:${room.id}`;
+    const label = room.title?.trim() || room.rows?.[0]?.text?.trim() || room.seed?.trim() || "新会话";
+    return (
+      <div className={`standalone-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id}
+        ref={activeRoom ? selectedRoom : undefined}
+        onContextMenu={(event) => { event.preventDefault(); setMenu(`room:${room.id}`); }}>
+        <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} aria-label={label} title="打开会话">
+          {renderStandaloneIcon?.(room) ?? <PaperPlaneTilt size={14} />}
+          <span>{label}</span>
+        </button>
+        {roomMenu && <RoomMenu onRename={() => { closeMenu(); onRenameRoom(room); }} onDelete={() => { closeMenu(); onDeleteRoom(room); }} />}
+      </div>
+    );
+  };
   return <>
     {projects.map((project) => {
       const items = rooms.filter((room) => room.projectId === project.id);
@@ -255,5 +294,24 @@ export function FolderList({
         })}
       </div>;
     })}
+    {defaultRooms.length > 0 && (
+      <div className="project-folder default-project-folder" data-project-id={DEFAULT_AGENT_PROJECT_ID}>
+        <div className="folder-top">
+          <button
+            title="没有固定项目目录的单聊"
+            className="fold"
+            aria-expanded={!defaultFolded}
+            aria-label={`${defaultFolded ? "展开" : "收起"}${DEFAULT_AGENT_PROJECT_NAME}`}
+            onClick={toggleDefaultProject}
+          >
+            <CaretDown className={defaultFolded ? "folded" : ""} size={12} />
+            {defaultFolded ? <Folder size={16} /> : <FolderOpen size={16} />}
+            <span>{DEFAULT_AGENT_PROJECT_NAME}</span>
+          </button>
+          <small className="default-project-count">{defaultRooms.length}</small>
+        </div>
+        {!defaultFolded && defaultRooms.map(renderDefaultRoom)}
+      </div>
+    )}
   </>;
 }

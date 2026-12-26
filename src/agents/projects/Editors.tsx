@@ -37,6 +37,9 @@ import {
   orderModes,
   reorderMembers,
   withoutMember,
+  DEFAULT_AGENT_RESPONSE_LIMIT,
+  normalizeAgentResponseLimit,
+  parseAgentResponseLimitDraft,
 } from "./schema";
 export function Level({
   label,
@@ -315,6 +318,8 @@ export function Settings({
   checking: boolean;
 }) {
   const [panel, go] = useState<Tab>(tab === "add" ? "members" : tab);
+  const [responseDrafts, setResponseDrafts] = useState<Record<string, string>>({});
+  const [responseErrors, setResponseErrors] = useState<Record<string, string>>({});
   const jump = useRef<HTMLHeadingElement>(null);
   function goToPicker() {
     jump.current?.scrollIntoView({ block: "start" });
@@ -327,6 +332,27 @@ export function Settings({
 
   const patch = (props: Partial<Config>) => edit({ ...draft, ...props });
   const members = draft.members;
+  useEffect(() => {
+    setResponseDrafts((current) => {
+      const next = { ...current };
+      for (const member of members) {
+        if (next[member.route.id] === undefined) {
+          next[member.route.id] = String(normalizeAgentResponseLimit(member.responseLimit));
+        }
+      }
+      for (const id of Object.keys(next)) {
+        if (!members.some((member) => member.route.id === id)) delete next[id];
+      }
+      return next;
+    });
+    setResponseErrors((current) => {
+      const next = { ...current };
+      for (const id of Object.keys(next)) {
+        if (!members.some((member) => member.route.id === id)) delete next[id];
+      }
+      return next;
+    });
+  }, [members]);
   const move = (from: number, to: number) =>
     edit(reorderMembers(draft, from, to));
   const orderMode = draft.orderMode ?? "specialty";
@@ -341,6 +367,27 @@ export function Settings({
     (r) => !members.some((m) => m.route.id === r.id),
   );
   const warning = checkSettings(draft, flow, issue);
+  function validateResponseLimits() {
+    const errors: Record<string, string> = {};
+    const values: Record<string, number> = {};
+    for (const member of members) {
+      const text = responseDrafts[member.route.id] ?? String(normalizeAgentResponseLimit(member.responseLimit));
+      const parsed = parseAgentResponseLimitDraft(text);
+      if (parsed.error) errors[member.route.id] = parsed.error;
+      else values[member.route.id] = parsed.value!;
+    }
+    setResponseErrors(errors);
+    if (Object.keys(errors).length) return null;
+    return values;
+  }
+  function commitResponseLimits() {
+    const values = validateResponseLimits();
+    if (!values) return null;
+    return members.map((member) => ({
+      ...member,
+      responseLimit: values[member.route.id],
+    }));
+  }
   const modifyRule = (idx: number, r: Partial<Rule>) =>
     patch({
       rules: draft.rules.map((rule, i) =>
@@ -362,14 +409,17 @@ export function Settings({
           <button
             className="strong"
             disabled={
-              !members.length || draft.rules.some((r) => !r.path.trim())
+              !members.length || draft.rules.some((r) => !r.path.trim()) || Object.keys(responseErrors).length > 0
             }
-            onClick={() =>
+            onClick={() => {
+              const committedMembers = commitResponseLimits();
+              if (!committedMembers) return;
               save({
                 ...draft,
+                members: committedMembers,
                 rules: draft.rules.map((r) => ({ ...r, path: r.path.trim() })),
-              })
-            }
+              });
+            }}
           >
             保存设置
           </button>
@@ -485,7 +535,7 @@ export function Settings({
                   </button>
                 </div>
                 <div className="member-details">
-                  <label>
+                  <label className="member-skill">
                     专长
                     <input
                       aria-label={"专长 " + m.label}
@@ -496,8 +546,47 @@ export function Settings({
                       }
                     />
                   </label>
+                  <label className="member-response-limit">
+                    答复上限（字符）
+                    <input
+                      aria-label={`答复上限 ${m.label}`}
+                      type="text"
+                      inputMode="numeric"
+                      list="agent-response-limits"
+                      value={responseDrafts[m.route.id] ?? String(normalizeAgentResponseLimit(m.responseLimit))}
+                      title="按 Unicode 字符计算，不是 token。默认 5000，可填 10000 或自定义值。"
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setResponseDrafts((current) => ({ ...current, [m.route.id]: value }));
+                        setResponseErrors((current) => {
+                          if (!current[m.route.id]) return current;
+                          const next = { ...current };
+                          delete next[m.route.id];
+                          return next;
+                        });
+                      }}
+                      onBlur={() => {
+                        const text = responseDrafts[m.route.id] ?? String(normalizeAgentResponseLimit(m.responseLimit));
+                        const parsed = parseAgentResponseLimitDraft(text);
+                        if (parsed.error) {
+                          setResponseErrors((current) => ({ ...current, [m.route.id]: parsed.error! }));
+                          return;
+                        }
+                        setResponseErrors((current) => {
+                          const next = { ...current };
+                          delete next[m.route.id];
+                          return next;
+                        });
+                        updateMember(i, { responseLimit: parsed.value! });
+                        setResponseDrafts((current) => ({ ...current, [m.route.id]: String(parsed.value) }));
+                      }}
+                    />
+                    {responseErrors[m.route.id] && (
+                      <small className="problem" role="alert">{responseErrors[m.route.id]}</small>
+                    )}
+                  </label>
                   {orderMode === "specialty" && (
-                    <label>
+                    <label className="member-order-group">
                       顺序组
                       <input
                         aria-label={"顺序组 " + m.label}
@@ -511,7 +600,7 @@ export function Settings({
                       />
                     </label>
                   )}
-                  <label>
+                  <label className="member-priority">
                     优先级
                     <select
                       value={m.priority}
@@ -524,7 +613,7 @@ export function Settings({
                       ))}
                     </select>
                   </label>
-                  <label>
+                  <label className="member-access">
                     权限上限
                     <Level
                       value={m.access}
@@ -542,6 +631,10 @@ export function Settings({
             ).map((s) => (
               <option key={s} value={s} />
             ))}
+          </datalist>
+          <datalist id="agent-response-limits">
+            <option value={DEFAULT_AGENT_RESPONSE_LIMIT} />
+            <option value={10_000} />
           </datalist>
           <h3 ref={jump} id="add-project-model">
             添加模型 · 已选 {members.length} / 12

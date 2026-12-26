@@ -15,7 +15,12 @@ import { useTranslation } from "../useInterfaceLanguage";
 import "../styles/cli-launch.css";
 
 type ModelChoice = { value: string; label: string };
-interface SessionModelOptions { model: ModelChoice[]; reasoning: ModelChoice[] }
+interface SessionModelOptions {
+  model: ModelChoice[];
+  reasoning: ModelChoice[];
+  reasoningEditable?: boolean;
+  reasoningLocked?: boolean;
+}
 
 const FOLLOW_AGENT = { model: null, reasoning: null };
 
@@ -78,6 +83,8 @@ export function CliLaunchDialog({ initialRuntime, initialDirectory, projects, on
   const customModels = Boolean(models.model || models.reasoning);
   const modelsReady = !customModels || modelStatus === "ready";
   const catalogModel = canChooseReasoning ? models.model : null;
+  const canAdjustReasoning = modelOptions?.reasoningEditable === true
+    || (Boolean(modelOptions?.reasoning.length) && modelOptions?.reasoningLocked !== true);
   useEffect(() => {
     if (!canChooseModels || !runtimeEnabled) return;
     let current = true;
@@ -136,7 +143,7 @@ export function CliLaunchDialog({ initialRuntime, initialDirectory, projects, on
             <option value="">{t("跟随 Agent 默认")}</option>
             {modelOptions?.model.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select></label>
-          {canChooseReasoning && (modelStatus !== "ready" || Boolean(modelOptions?.reasoning.length)) && <label>{t("推理级别")}<select value={models.reasoning ?? ""} disabled={busy || modelStatus !== "ready" || !modelOptions?.reasoning.length} onChange={event => {
+          {canChooseReasoning && (modelStatus !== "ready" || Boolean(modelOptions?.reasoning.length)) && <label title={modelOptions?.reasoningLocked ? "当前模型已提供对应推理强度，无法手动调整" : undefined}>{t("推理级别")}<select value={models.reasoning ?? ""} disabled={busy || modelStatus !== "ready" || !canAdjustReasoning || !modelOptions?.reasoning.length} onChange={event => {
             setModels(current => ({ ...current, reasoning: event.target.value || null }));
           }}>
             <option value="">{t("跟随 Agent 默认")}</option>

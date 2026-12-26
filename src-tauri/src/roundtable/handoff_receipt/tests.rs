@@ -61,6 +61,22 @@ fn prepare(
     .unwrap()
 }
 
+fn prepare_result(
+    stored: &StoredThread,
+    step_index: usize,
+    previous: Option<&NativeSession>,
+) -> Result<(String, Option<HandoffContext>)> {
+    let connection = Connection::open_in_memory()?;
+    connection.execute_batch(
+        "CREATE TABLE roundtable_changes (
+            thread_id TEXT, round_id TEXT, step_id TEXT, document TEXT
+        );",
+    )?;
+    let current = stored.data.rounds.last().unwrap();
+    let mut step = current.steps[step_index].clone();
+    build_prompt(&connection, stored, &current.id, &mut step, previous)
+}
+
 #[test]
 fn chat_identity_is_set_on_new_and_resumed_opencode_turns() {
     let earlier = round(
@@ -80,7 +96,7 @@ fn chat_identity_is_set_on_new_and_resumed_opencode_turns() {
 }
 
 #[test]
-fn handoff_keeps_utf8_head_and_tail_and_the_complete_current_request() {
+fn oversized_handoff_is_blocked_without_sending_an_omission_marker() {
     let original = format!("需求开头甲{}需求末尾乙", "之前😀".repeat(1800));
     let request = "本轮修正：".to_owned() + &"当前😺".repeat(2200);
     let older = round(
@@ -99,22 +115,24 @@ fn handoff_keeps_utf8_head_and_tail_and_the_complete_current_request() {
         from: Agent::Codex,
         to: Agent::ClaudeCode,
     });
-    let (prompt, receipt) = prepare(&thread(vec![older, current]), 0, None);
-    assert!(prompt.contains("需求开头甲"));
-    assert!(prompt.contains("需求末尾乙"));
-    assert!(prompt.contains(ENTRY_OMITTED));
-    assert!(prompt.ends_with(&request));
+    let error = prepare_result(&thread(vec![older, current]), 0, None).unwrap_err().to_string();
+    assert!(error.contains("超过单条或总上下文上限") && error.contains("阻断"));
     let body = ContextText::new(&original);
-    assert!(body.value.len() <= MAX_STEP_CONTEXT);
-    assert_eq!(
-        receipt.unwrap(),
-        HandoffContext {
-            included_entries: 2,
-            truncated: true,
-            reasons: vec![HandoffLimit::EntryByteLimit],
-            redacted_entries: 0,
-        }
-    );
+    assert!(body.shortened);
+    assert!(body.value.contains("需求开头甲") && body.value.contains("需求末尾乙"));
+}
+
+#[test]
+fn legacy_inherited_omission_marker_is_blocked() {
+    let mut stored = thread(vec![round(
+        "当前请求",
+        Agent::Codex,
+        Mode::Reply,
+        vec![Step::pending(Agent::Codex, Role::Reply)],
+    )]);
+    stored.inherited_context = "完整开头\n［此条消息的中段已省略］\n完整结尾".into();
+    let error = prepare_result(&stored, 0, None).unwrap_err().to_string();
+    assert!(error.contains("旧版省略或脱敏标记") && error.contains("阻断"));
 }
 
 #[test]
@@ -139,20 +157,9 @@ fn budget_only_counts_entries_passed_to_the_cli() {
     let stored = thread(rounds);
     let current = stored.data.rounds.last().unwrap();
     let selection = transfer_history(&stored, current, Agent::ClaudeCode, None, &[]);
-    assert!(selection.bytes + HISTORY_OMITTED.len() <= MAX_HISTORY_CONTEXT);
-    let (prompt, receipt) = prepare(&stored, 0, None);
-    assert!(prompt.contains(HISTORY_OMITTED));
-    assert_eq!(prompt.matches(ENTRY_OMITTED).count(), 2);
-    assert!(prompt.contains("旧轮任务5"));
-    assert!(prompt.contains("回复末尾6"));
-    assert!(!prompt.contains("旧轮任务4"));
-    assert!(prompt.find("旧轮任务5").unwrap() < prompt.find("回复末尾6").unwrap());
-    let receipt = receipt.unwrap();
-    assert_eq!(receipt.included_entries, 4);
-    assert_eq!(
-        receipt.reasons,
-        vec![HandoffLimit::EntryByteLimit, HandoffLimit::HistoryByteLimit]
-    );
+    assert!(selection.bytes <= MAX_HISTORY_CONTEXT);
+    let error = prepare_result(&stored, 0, None).unwrap_err().to_string();
+    assert!(error.contains("超过单条或总上下文上限") && error.contains("阻断"));
 }
 
 #[test]
@@ -243,7 +250,7 @@ fn retried_collaboration_counts_the_saved_delivery_once() {
     assert!(prepare(&stored, 0, None).1.is_none());
     stored.data.rounds.push(retry);
     let (prompt, receipt) = prepare(&stored, 0, None);
-    assert!(prompt.contains("Claude Code 的交付：\n实现工作报告"));
+    assert!(prompt.contains("Claude Code 的完整交付（18 字节）：\n实现工作报告"));
     assert_eq!(prompt.matches("实现工作报告").count(), 1);
     assert_eq!(receipt.unwrap().included_entries, 2);
 }
@@ -260,12 +267,12 @@ fn completed_delivery_in_the_current_round_is_a_handoff() {
         ],
     );
     let (prompt, receipt) = prepare(&thread(vec![current]), 1, None);
-    assert!(prompt.contains("Claude Code 的交付：\n实现工作报告"));
+    assert!(prompt.contains("Claude Code 的完整交付（18 字节）：\n实现工作报告"));
     assert_eq!(receipt.unwrap().included_entries, 1);
 }
 
 #[test]
-fn filtered_content_is_counted_separately_from_transferred_entries() {
+fn credential_like_handoff_is_blocked_without_sending_a_redacted_marker() {
     let synthetic_secret = "example-credential";
     let older = round(
         "连接客户端",
@@ -283,18 +290,9 @@ fn filtered_content_is_counted_separately_from_transferred_entries() {
         Mode::Reply,
         vec![Step::pending(Agent::ClaudeCode, Role::Reply)],
     );
-    let (prompt, receipt) = prepare(&thread(vec![older, current]), 0, None);
-    assert!(!prompt.contains(synthetic_secret));
-    assert!(prompt.contains("可能包含凭据"));
-    assert_eq!(
-        serde_json::to_value(receipt.unwrap()).unwrap(),
-        serde_json::json!({
-            "includedEntries": 1,
-            "truncated": false,
-            "reasons": [],
-            "redactedEntries": 1,
-        }),
-    );
+    let error = prepare_result(&thread(vec![older, current]), 0, None).unwrap_err().to_string();
+    assert!(error.contains("凭据样式内容") && error.contains("阻断"));
+    assert!(!error.contains(synthetic_secret));
 }
 
 #[test]

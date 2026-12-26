@@ -57,6 +57,18 @@ function publicFramePreview(value: string) {
     .join("\n");
   return withoutCode || "执行成员正在整理公开摘要…";
 }
+function cleanPublicProgress(value: string) {
+  const normalized = value
+    .replace(/\r/g, "")
+    .replace(/\*{3,}|_{3,}/g, "\n")
+    .replace(/\*{2}|_{2}/g, "")
+    .trim();
+  const parts = normalized
+    .split(/\n+|(?<=[。！？.!?])\s+(?=[A-Z\u4e00-\u9fff])/u)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.filter((part, index) => parts.indexOf(part) === index).join("\n\n");
+}
 export function MonitorProvider({ children }: { children: ReactNode }) {
   const [options, setOptions] = useState(loadMonitor);
   const [editing, edit] = useState(false);
@@ -375,8 +387,9 @@ export function TaskOutput({
   const [log, showLog] = useState(false);
   const body = useMemo(() => {
     if (publicOnly) {
-      if (frame.mode === "finished" && frame.text) return publicFramePreview(frame.text);
-      return publicFramePreview(frame.summary || frame.steps[frame.steps.length - 1]?.[1] || "");
+      // The public summary is rendered above. Keep the body for actual model
+      // text only, so an empty body does not repeat the final progress event.
+      return frame.text ? publicFramePreview(frame.text) : "";
     }
     return !frame.text || chat ? frame.text : projectPreview(frame.text);
   }, [frame.mode, frame.text, frame.summary, frame.steps, chat, publicOnly]);
@@ -440,7 +453,7 @@ export function TaskOutput({
         <div className="live-abstract">
           <b>公开摘要</b>
           <MarkdownBody className="rendered-markdown">
-            {frame.summary}
+            {cleanPublicProgress(frame.summary)}
           </MarkdownBody>
         </div>
       )}

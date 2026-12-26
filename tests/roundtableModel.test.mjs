@@ -59,6 +59,21 @@ test("attaches chosen skills only to their actual responders and keeps IDs out o
   assert.equal(hasRoundtableMessage({ ...draft, perAgent: { codex: draft.perAgent.codex } }, ["codex", ...agents]), false);
 });
 
+test("preserves a manually chosen Codex reasoning level across draft reload and request creation", () => {
+  const stored = {
+    text: "继续检查",
+    primary: "codex",
+    members: [],
+    perAgent: { codex: { model: "gpt-no-catalog", reasoning: "xhigh" } },
+  };
+  const restored = draftFromStored(stored);
+  const restarted = draftFromStored(JSON.parse(JSON.stringify(restored)));
+  assert.deepEqual(roundtableMessage(restarted, ["codex"]), {
+    text: "继续检查",
+    perAgent: { codex: { model: "gpt-no-catalog", reasoning: "xhigh" } },
+  });
+});
+
 test("unified diffs preserve old and new positions and skip the diff headers", () => {
   const parsed = roundtableDiffLines("--- a/old\r\n+++ b/new\r\n@@ -5,2 +7,3 @@\r\n context\r\n-old\r\n+new\r\n+also\r\n\\ No newline at end of file");
   assert.deepEqual(parsed.map(line => [line.before, line.after, line.tone ?? null]), [

@@ -37,7 +37,7 @@ function ensureHelpers() {
   assert.deepEqual(moveInList(list, 0, 3), [2, 3, 4, 1]);
   assert.equal(moveInList(list, -1, 0), list);
   const c = {
-    members: list.map((i) => ({ route: { id: "id" + i }, skill: "test" + i })),
+    members: list.map((i) => ({ route: { id: "id" + i }, skill: "test" + i, responseLimit: 5000 })),
     main: 3,
     bindings: { "demo.3": "id2" },
   };

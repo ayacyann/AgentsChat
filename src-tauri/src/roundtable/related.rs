@@ -75,7 +75,7 @@ impl RoundtableManager {
                 .round_id
                 .as_deref()
                 .map(|id| (id, origin.step_id.as_deref())),
-        );
+        )?;
         if child.inherited_context.is_empty() {
             child.inherited_context = parent.inherited_context.clone();
         }

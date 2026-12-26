@@ -75,6 +75,9 @@ import {
   agentContextKey,
   appendAgentContextForMembers,
   mergeAgentContexts,
+  mergeAppendMessages,
+  DEFAULT_USER_NAME,
+  normalizeUserName,
 } from "./projects/schema";
 import { composerKey } from "./composer";
 import { interrupt, updateView } from "./projects/recovery";
@@ -119,6 +122,9 @@ import {
 } from "./Monitor";
 
 const native = isTauri();
+const AGENT_COMPLETION_UNREAD_KEY = "agentschat.completion-unread.1";
+const AGENT_COMPLETION_PHASE_KEY = "agentschat.completion-phase.1";
+const AGENT_USER_NAME_KEY = "agentschat.user-name.1";
 async function api(path: string, input?: unknown, signal?: AbortSignal) {
   const r = await fetch(
     "/api/" + path,
@@ -146,15 +152,13 @@ function initial(projects: Project[], templates: Flow[]): Thread[] {
       const flows = workflowCatalog(templates);
       return data
         .map(restoreThread)
-        .filter(
-          (t) => !t.projectId || projects.some((project) => project.id === t.projectId),
-        )
         .map((t) => {
           const project =
             t.projectId && projects.find((p) => p.id === t.projectId);
+          const normalized = project || !t.projectId ? t : { ...t, projectId: undefined };
           return project
-            ? { ...t, workflow: restoreWorkflow(project, flows, t) }
-            : t;
+            ? { ...normalized, workflow: restoreWorkflow(project, flows, normalized) }
+            : normalized;
         });
     }
   } catch {}
@@ -181,11 +185,57 @@ function App() {
   });
   const thread = threads.find((t) => t.id === active) ?? threads[0];
   const { mode, lead, rows, extra = [] } = thread;
+  const [completionUnread, setCompletionUnread] = useState<Set<string>>(() => {
+    const saved = readStorage<string[]>(AGENT_COMPLETION_UNREAD_KEY, []);
+    return new Set(Array.isArray(saved) ? saved : []);
+  });
+  const previousRuntimePhase = useRef(
+    new Map<string, Row["phaseStatus"]>(
+      Object.entries(readStorage<Record<string, Row["phaseStatus"]>>(AGENT_COMPLETION_PHASE_KEY, {})),
+    ),
+  );
+  useEffect(() => {
+    setCompletionUnread((current) => {
+      const next = new Set(current);
+      for (const room of threads) {
+        const latest = [...room.rows]
+          .reverse()
+          .find((row) => row.kind === "runtime" && row.runKey);
+        const phase = latest?.phaseStatus;
+        const previous = previousRuntimePhase.current.get(room.id);
+        if (phase === "completed" && previous && previous !== "completed" && room.id !== active) {
+          next.add(room.id);
+        }
+        previousRuntimePhase.current.set(room.id, phase);
+      }
+      try {
+        localStorage.setItem(
+          AGENT_COMPLETION_PHASE_KEY,
+          JSON.stringify(Object.fromEntries(previousRuntimePhase.current)),
+        );
+      } catch {}
+      if (next.size === current.size && [...next].every((id) => current.has(id))) return current;
+      try { localStorage.setItem(AGENT_COMPLETION_UNREAD_KEY, JSON.stringify([...next])); } catch {}
+      return next;
+    });
+  }, [threads, active]);
+  function markCompletionRead(id: string) {
+    setCompletionUnread((current) => {
+      if (!current.has(id)) return current;
+      const next = new Set(current);
+      next.delete(id);
+      try { localStorage.setItem(AGENT_COMPLETION_UNREAD_KEY, JSON.stringify([...next])); } catch {}
+      return next;
+    });
+  }
   const [prefs, save] = useState<Preferences>(() =>
     JSON.parse(localStorage.getItem("agentschat.names") || "{}"),
   );
   const [userAvatar, setUserAvatar] = useState(() =>
     localStorage.getItem("agentschat.user-avatar.1") || "",
+  );
+  const [userName, setUserName] = useState(() =>
+    normalizeUserName(localStorage.getItem(AGENT_USER_NAME_KEY) || DEFAULT_USER_NAME),
   );
   const withPref = (r: Route) => ({ ...r, ...prefs[r.id] });
   const title = (r: Route) =>
@@ -215,7 +265,6 @@ function App() {
   const { reports, checking, detected, proxy, refresh, routeIssue, markLogin } =
     inventory;
   const [dialog, show] = useState<Engine | null>(null);
-  const [sendConfirm, setSendConfirm] = useState<{ participants: Route[] } | null>(null);
   const hidden = new Set(excluded);
   const visible = (r: Route) => !hidden.has(discoveryKey(r));
   const knownRoutes = useMemo(
@@ -317,6 +366,8 @@ function App() {
     status?: string;
     requestId?: string;
     starting?: boolean;
+    error?: string;
+    retryText?: string;
   };
   const [runtimes, setRuntimes] = useState<Record<string, ThreadRuntime>>({});
   const [visibleRows, setVisibleRows] = useState(40);
@@ -343,7 +394,18 @@ function App() {
     record({});
   }, [inventory.tick]);
   const [copied, setCopied] = useState(-1);
-  const [expandedReplies, setExpandedReplies] = useState<Record<number, boolean>>({});
+  type ReplyExpansion = Record<string, Record<string, boolean>>;
+  const [expandedReplies, setExpandedReplies] = useState<ReplyExpansion>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("agentschat.reply-expansion.1") || "{}");
+      return saved && typeof saved === "object" ? saved : {};
+    } catch {
+      return {};
+    }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("agentschat.reply-expansion.1", JSON.stringify(expandedReplies)); } catch {}
+  }, [expandedReplies]);
   const [unsaved, setUnsaved] = useState(false);
   const abortByThread = useRef(new Map<string, AbortController>());
   const updateRuntime = (id: string, patch: ThreadRuntime) => {
@@ -355,6 +417,10 @@ function App() {
   const runtime = runtimes[thread.id] || {};
   const status = runtime.status || "";
   const requestId = runtime.requestId || "";
+  useEffect(() => {
+    setError(runtime.error || "");
+    if (runtime.retryText) setInput((current) => current || runtime.retryText || "");
+  }, [thread.id]);
   const bottom = useRef<HTMLDivElement>(null);
   const emptySelect = useRef<HTMLSelectElement>(null);
   const [theme, setTheme] = useState(loadTheme);
@@ -382,30 +448,6 @@ function App() {
   );
   const [picker, pick] = useState<string | null>(null);
   const [projectConfig, setProjectConfig] = useState<Project | null>(null);
-  const [roomMenu, setRoomMenu] = useState("");
-  const sendConfirmRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!sendConfirm) return;
-    sendConfirmRef.current?.focus();
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setSendConfirm(null);
-      }
-    };
-    document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
-  }, [sendConfirm]);
-  useEffect(() => {
-    if (!roomMenu) return;
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Element && target.closest(".room-menu")) return;
-      setRoomMenu("");
-    };
-    document.addEventListener("pointerdown", closeOnOutsidePointer);
-    return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
-  }, [roomMenu]);
   const project = projects.find((p) => p.id === thread.projectId);
   const workflow = project
     ? workflowForRoom(
@@ -640,10 +682,10 @@ function App() {
   }
 
   function visit(id: string) {
+    markCompletionRead(id);
     select(id);
     setInput("");
     setError("");
-    setRoomMenu("");
   }
   function renameRoom(room: { id: string; title?: string }) {
     const next = prompt("重命名会话", room.title || "");
@@ -889,7 +931,7 @@ function App() {
     }
     change((t) => ({ ...t, seed: undefined, job }));
   }
-  async function continueConversation(message: string, sentAt = Date.now()) {
+  async function continueConversation(message: string, sentAt = Date.now(), messageId?: string): Promise<View | void> {
     const current = thread.job;
     if (!current || !project) throw Error("当前会话还没有项目任务");
     const activeRun = !ended(current.view);
@@ -900,9 +942,19 @@ function App() {
           id: current.view.id,
           message,
           sent_at: sentAt,
+          message_id: messageId,
         });
       } catch (e) {
-        if (activeRun) throw e;
+        let latest: View | undefined;
+        try {
+          latest = await invoke<View>("flow_status", { id: current.view.id });
+          change((t) => t.job && t.job.view.id === latest?.id ? { ...t, job: updateView(t.job, latest) } : t);
+        } catch { /* preserve the original error when the backend is offline */ }
+        const receipt = messageId && latest?.appendMessages?.find((entry) => entry.id === messageId);
+        if (messageId && (!receipt || ["failed", "stopped", "cancelled"].includes(receipt.status))) throw e;
+        if (activeRun) {
+          throw e;
+        }
         updated = current.view;
       }
     } else {
@@ -919,9 +971,14 @@ function App() {
       );
       const previous = sharedContext[agentContextKey(leadMember)] || [];
       const context = previous
-        .slice(-8)
         .map((turn) => `${turn.model || lead.model}：${turn.text}`)
         .join("\n");
+      const routeContext =
+        `项目目标：${current.spec.goal}\n当前状态：${current.view.status}\n` +
+        `已有主控公开上下文：\n${context}\n\n用户追加要求：\n${message}`;
+      if (Array.from(routeContext).length > 18_800) {
+        throw Error("Agent 历史公开消息超过单次上下文上限，已阻断发送，未截断或摘要替代。请拆分消息后重试。");
+      }
       const response = await invoke<string>("route_chat", {
         route: lead,
         requestId: crypto.randomUUID(),
@@ -932,9 +989,7 @@ function App() {
           },
           {
             role: "user",
-            content:
-              `项目目标：${current.spec.goal}\n当前状态：${current.view.status}\n` +
-              `已有主控公开上下文：\n${context}\n\n用户追加要求：\n${message}`,
+            content: routeContext,
           },
         ],
       });
@@ -971,7 +1026,7 @@ function App() {
           ? { ...t, job: updateView(t.job, updated) }
           : t,
       );
-      return;
+      return updated;
     }
     const nextGoal = [
       "用户追加要求：",
@@ -997,6 +1052,7 @@ function App() {
       ...nextView,
       conversation: updated.conversation || [],
       agentContext: inheritedContext,
+      appendMessages: mergeAppendMessages(current.view.appendMessages, updated.appendMessages, nextView.appendMessages),
     };
     change((t) => ({
       ...t,
@@ -1005,6 +1061,7 @@ function App() {
       job: { spec: nextSpec, view: mergedView },
       jobHistory: [...(t.jobHistory || []), current],
     }));
+    return mergedView;
   }
   useEffect(() => {
     try {
@@ -1054,22 +1111,18 @@ function App() {
   function change(update: (t: Thread) => Thread, id = thread.id) {
     setThreads((prev) => prev.map((t) => (t.id === id ? update(t) : t)));
   }
-  async function run(authorized = false) {
-    const task = input.trim();
+  async function run(_authorized = false, suppliedTask?: string) {
+    const task = (suppliedTask ?? input).trim();
     const threadId = thread.id;
     if (!task || !ready || busy || abortByThread.current.has(threadId)) return;
-    if (!authorized && !rows.length && native) {
-      setSendConfirm({ participants: participating });
-      return;
-    }
     const control = new AbortController();
     abortByThread.current.set(threadId, control);
-    updateRuntime(threadId, { status: "正在准备", requestId: "" });
+    updateRuntime(threadId, { status: "正在准备", requestId: "", error: "", retryText: "" });
     const append = (r: Row) => change((t) => ({ ...t, rows: [...t.rows, r] }), threadId);
     change((t) => ({
       ...t,
       slots,
-      rows: [...t.rows, { text: task, kind: "user" }],
+      rows: [...t.rows, { id: crypto.randomUUID(), text: task, kind: "user" }],
     }), threadId);
     setError("");
     setInput("");
@@ -1078,10 +1131,8 @@ function App() {
       if (team) {
         const past = rows
           .filter((r) => !r.model || r.stage === "定稿")
-          .slice(-6)
           .map((r) => (r.model ? "定稿" : "用户") + "：" + r.text)
-          .join("\n")
-          .slice(-4000);
+          .join("\n");
         const runId = crypto.randomUUID();
         const started = new Map<string, number>();
         await runTeam(
@@ -1131,6 +1182,7 @@ function App() {
             else if (phaseStatus === "running") {
               updateRuntime(threadId, { status: title(r) + " 正在" + stage });
               append({
+                id: runKey,
                 text: title(r) + " 正在" + stage,
                 kind: "runtime",
                 model: slot ?? reviewer,
@@ -1176,7 +1228,7 @@ function App() {
                 : row,
             ),
           }), threadId);
-          append({ ...reply, kind: "reply", model: mode });
+          append({ ...reply, id: crypto.randomUUID(), kind: "reply", model: mode });
         }
       }
     } catch (e) {
@@ -1190,7 +1242,12 @@ function App() {
                 : row,
             ),
           }), threadId);
-        if (threadId === thread.id) setError(String(e) + "。可修改后重新发送。");
+        const message = String(e) + "。可修改后重新发送。";
+        updateRuntime(threadId, { error: message, retryText: task });
+        if (threadId === thread.id) {
+          setError(message);
+          setInput(task);
+        }
       }
     } finally {
       if (control.signal.aborted) {
@@ -1225,6 +1282,7 @@ function App() {
       className={
         "shell" + (pool ? " open" : "") + (project ? " project-mode" : "")
       }
+      onContextMenu={(event) => event.preventDefault()}
     >
       <nav className={dialog ? "has-dialog" : undefined}>
         <div className="logo">
@@ -1291,27 +1349,25 @@ function App() {
               onOpenDirectory={openProjectDirectory}
               onRenameRoom={(room) => renameRoom(room)}
               onDeleteRoom={(room) => deleteRoom(room)}
+              renderStandaloneIcon={(room) => {
+                const standalone = room as Thread;
+                const runtime = runtimes[standalone.id];
+                const latestRuntime = [...standalone.rows]
+                  .reverse()
+                  .find((row) => row.kind === "runtime" && row.runKey);
+                if (runtime?.starting || runtime?.status || latestRuntime?.phaseStatus === "running") {
+                  return <span className="agent-activity-spinner" role="status" aria-label="正在执行" title="正在执行" />;
+                }
+                if (completionUnread.has(standalone.id) && latestRuntime?.phaseStatus === "completed") {
+                  return <span className="agent-completion-dot" role="status" aria-label="任务完成，点击会话标记为已读" title="任务完成，点击会话标记为已读" />;
+                }
+                return standalone.mode === "team" || !standalone.slots[standalone.mode]
+                  ? <UsersThree size={18} />
+                  : <Portrait route={withPref(standalone.slots[standalone.mode]!)} size={20} />;
+              }}
               disabled={false}
             />
           )}
-          {threads
-            .filter((t) => !t.projectId)
-            .map((t) => (
-              <div className="standalone-entry" key={t.id} onContextMenu={(event) => { event.preventDefault(); setRoomMenu(t.id); }}>
-                <button
-                  className={thread.id === t.id ? "chosen" : ""}
-                  title="打开会话"
-                  onClick={() => visit(t.id)}
-                >
-                  {t.mode === "team" || !t.slots[t.mode] ? <UsersThree size={18} /> : <Portrait route={withPref(t.slots[t.mode]!)} size={20} />}
-                  <span>{t.title?.trim() || t.rows[0]?.text || "新会话"}</span>
-                </button>
-                {roomMenu === t.id && <div className="room-menu" role="menu" onMouseLeave={() => setRoomMenu("")}>
-                  <button onClick={() => { setRoomMenu(""); renameRoom(t); }}><span>✎</span>重命名会话</button>
-                  <button onClick={() => { setRoomMenu(""); deleteRoom(t); }}><Trash size={13} />删除会话</button>
-                </div>}
-              </div>
-            ))}
         </section>
         {native && <MonitorButton />}
         <div className="appearance-row">
@@ -1344,10 +1400,12 @@ function App() {
           key={thread.id}
           project={project}
           job={thread.job}
+          queueKey={thread.id}
           history={thread.jobHistory || []}
           seed={thread.seed}
           agentContext={thread.agentContext ?? thread.job?.view.agentContext}
           userAvatar={userAvatar}
+          userName={userName}
           setGoal={(seed) => change((t) => (t.job ? t : { ...t, seed }))}
           options={projectOptions}
           custom={templates}
@@ -1365,7 +1423,7 @@ function App() {
                 t.job.view.version > view.version
               )
                 return t;
-              return { ...t, job: updateView(t.job, view) };
+              return { ...t, job: updateView(t.job, { ...view, appendMessages: mergeAppendMessages(t.job.view.appendMessages, view.appendMessages) }) };
             })
           }
           onCustom={setProjectTemplates}
@@ -1620,10 +1678,14 @@ function App() {
                     <div>
                       <details
                         className="agent-reply-details"
-                        open={expandedReplies[rowIndex] ?? (r.stage === "定稿" || !r.stage)}
+                        open={expandedReplies[thread.id]?.[r.id || `${thread.id}:${rowIndex}`] ?? true}
                         onToggle={(event) => {
                           const open = (event.currentTarget as HTMLDetailsElement).open;
-                          setExpandedReplies((current) => ({ ...current, [rowIndex]: open }));
+                          const key = r.id || `${thread.id}:${rowIndex}`;
+                          setExpandedReplies((current) => ({
+                            ...current,
+                            [thread.id]: { ...(current[thread.id] || {}), [key]: open },
+                          }));
                         }}
                       >
                         <summary>
@@ -1674,9 +1736,18 @@ function App() {
                 ) : (
                   <p className="wait">{status}…</p>
                 ))}
-              {(error || unsaved) && (
+              {(error || runtime.error || unsaved) && (
                 <p role="alert">
-                  {error} {unsaved && "本地存储已满，当前内容尚未保存。"}
+                  {error || runtime.error} {unsaved && "本地存储已满，当前内容尚未保存。"}
+                  {runtime.retryText && (
+                    <button
+                      type="button"
+                      className="soft compact-copy"
+                      onClick={() => { setInput(""); void run(false, runtime.retryText); }}
+                    >
+                      重试上一条
+                    </button>
+                  )}
                 </p>
               )}
               <div ref={bottom} hidden={!rows.length && !status && !error} />
@@ -1967,6 +2038,7 @@ function App() {
           current={theme}
           update={setTheme}
           userAvatar={userAvatar}
+          userName={userName}
           updateUserAvatar={(avatar) => {
             setUserAvatar(avatar);
             try {
@@ -1974,6 +2046,15 @@ function App() {
               else localStorage.removeItem("agentschat.user-avatar.1");
             } catch {
               setError("用户头像无法保存，本机存储空间可能已满");
+            }
+          }}
+          updateUserName={(name) => {
+            const normalized = normalizeUserName(name);
+            setUserName(normalized);
+            try {
+              localStorage.setItem(AGENT_USER_NAME_KEY, normalized);
+            } catch {
+              setError("用户名称无法保存，本机存储空间可能已满");
             }
           }}
           close={() => paint(false)}
@@ -2005,33 +2086,6 @@ function App() {
             setProjectConfig(null);
           }}
         />
-      )}
-      {sendConfirm && (
-        <div
-          className="send-confirm-backdrop"
-          role="presentation"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setSendConfirm(null);
-          }}
-        >
-          <section className="send-confirm" role="dialog" aria-modal="true" aria-labelledby="send-confirm-title">
-            <h2 id="send-confirm-title">确认发送本轮消息</h2>
-            <p>消息会发送到当前会话的已选通道，可能消耗额度。请确认角色、通道和权限。</p>
-            <ul>
-              {sendConfirm.participants.map((route, index) => (
-                <li key={`${route.id}-${index}`}>
-                  <strong>{team && index === 0 ? "起草与定稿" : team ? `审查 ${index}` : "当前对话"}</strong>
-                  <span>{title(route)} · {describeRoute(route)}</span>
-                  <small>{route.auth === "client" ? "使用客户端当前账号与配置" : route.base || route.provider} · 仅文本 · 本轮 {team && index === 0 ? 2 : 1} 次调用 · 项目权限按当前会话设置</small>
-                </li>
-              ))}
-            </ul>
-            <div className="send-confirm-actions">
-              <button type="button" onClick={() => setSendConfirm(null)}>取消</button>
-              <button ref={sendConfirmRef} type="button" className="strong" onClick={() => { setSendConfirm(null); void run(true); }}>确认发送</button>
-            </div>
-          </section>
-        </div>
       )}
       {dialog && (
         <Routes

@@ -14,7 +14,7 @@ import {
   type Route,
   type Client,
 } from "../engines";
-import { readStorage } from "./schema";
+import { DEFAULT_USER_NAME, normalizeUserName, readStorage } from "./schema";
 import { clientIcons } from "../clientIcons";
 import { Portrait } from "../Portrait";
 import appIcon from "../../../src-tauri/agentschat-icons/128x128.png";
@@ -221,17 +221,23 @@ export function ThemePicker({
   update,
   close,
   userAvatar,
+  userName,
   updateUserAvatar,
+  updateUserName,
 }: {
   current: Theme;
   update: (theme: Theme) => void;
   close: () => void;
   userAvatar?: string;
+  userName?: string;
   updateUserAvatar: (avatar: string) => void;
+  updateUserName: (name: string) => void;
 }) {
   const [before] = useState(current);
   const [failed, fail] = useState(false);
   const [avatarError, setAvatarError] = useState("");
+  const [nameDraft, setNameDraft] = useState(() => normalizeUserName(userName));
+  useEffect(() => setNameDraft(normalizeUserName(userName)), [userName]);
   const set = (patch: Partial<Theme>) => update({ ...current, ...patch });
   const cancel = () => {
     update(before);
@@ -300,8 +306,10 @@ export function ThemePicker({
           </button>
         ))}
       </div>
-      <h3>用户头像</h3>
-      <div className="user-avatar-setting">
+      <div className="appearance-top">
+        <div className="user-avatar-column">
+          <h3>用户头像</h3>
+          <div className="user-avatar-setting">
         <img
           className="user-avatar-preview"
           src={userAvatar || appIcon}
@@ -309,48 +317,63 @@ export function ThemePicker({
           draggable={false}
         />
         <div>
-          <b>用户</b>
-          <small>对话中显示在右侧。默认使用 AgentsChat 应用图标。</small>
-          <label className="soft user-avatar-upload">
-            选择图片
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
-              aria-label="选择用户头像"
-              onChange={(e) => {
-                const file = e.currentTarget.files?.[0];
-                e.currentTarget.value = "";
-                if (!file) return;
-                if (file.size > 1_500_000) {
-                  setAvatarError("图片不能超过 1.5 MB");
-                  return;
-                }
-                const reader = new FileReader();
-                reader.onload = () => {
-                  if (typeof reader.result === "string") {
-                    setAvatarError("");
-                    updateUserAvatar(reader.result);
+          <input
+            className="user-name-input"
+            aria-label="用户名称"
+            value={nameDraft}
+            maxLength={40}
+            placeholder={DEFAULT_USER_NAME}
+            onChange={(e) => setNameDraft(e.target.value)}
+            onBlur={() => updateUserName(normalizeUserName(nameDraft))}
+          />
+          <small className="user-name-hint">
+            <span>对话中显示在右侧</span>
+            <span>默认使用 AgentsChat 应用图标</span>
+          </small>
+          <div className="user-avatar-actions">
+            <label className="soft user-avatar-upload">
+              选择图片
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                aria-label="选择用户头像"
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0];
+                  e.currentTarget.value = "";
+                  if (!file) return;
+                  if (file.size > 1_500_000) {
+                    setAvatarError("图片不能超过 1.5 MB");
+                    return;
                   }
-                };
-                reader.onerror = () => setAvatarError("图片读取失败，请重新选择");
-                reader.readAsDataURL(file);
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    if (typeof reader.result === "string") {
+                      setAvatarError("");
+                      updateUserAvatar(reader.result);
+                    }
+                  };
+                  reader.onerror = () => setAvatarError("图片读取失败，请重新选择");
+                  reader.readAsDataURL(file);
+                }}
+              />
+            </label>
+            <button
+              className="text-action"
+              type="button"
+              onClick={() => {
+                setAvatarError("");
+                updateUserAvatar("");
               }}
-            />
-          </label>
-          <button
-            className="text-action"
-            type="button"
-            onClick={() => {
-              setAvatarError("");
-              updateUserAvatar("");
-            }}
-          >
-            恢复应用图标
-          </button>
+            >
+              恢复应用图标
+            </button>
+          </div>
           {avatarError && <small role="alert">{avatarError}</small>}
         </div>
-      </div>
-      <div className="paint-grid">
+          </div>
+        </div>
+        <div className="primary-paint-column">
+          <div className="paint-grid primary-paint-grid">
         {paint(
           "follow",
           "跟随主控",
@@ -378,6 +401,8 @@ export function ThemePicker({
           />
           自选颜色
         </label>
+          </div>
+        </div>
       </div>
       <h3>模型家族</h3>
       <div className="paint-grid">

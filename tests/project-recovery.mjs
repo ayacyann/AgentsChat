@@ -147,7 +147,6 @@ try {
   await seed([room]);
   await p.getByLabel("项目目标").fill(goal);
   await click("生成计划");
-  await click("授权并规划");
   await state("plan");
   const initial = await job();
   assert.equal(initial.view.cells.length, 6);

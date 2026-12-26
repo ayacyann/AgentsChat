@@ -103,6 +103,13 @@ import {
 import { useSessionData } from "./hooks/useSessionData";
 import { notifySessionTransitions } from "./sessionNotifications";
 import {
+  markCompletionRead,
+  readCompletionNoticeStore,
+  reconcileCompletionNotices,
+  writeCompletionNoticeStore,
+  type CompletionNoticeStore,
+} from "./sessionCompletionNotice";
+import {
   initializeNotificationActions,
 } from "./notificationCenter";
 import {
@@ -2001,33 +2008,22 @@ export default function App() {
     () => openSettingsSection("generalSettings"),
     [openSettingsSection],
   );
-  const [unreadCliCompletions, setUnreadCliCompletions] = useState<ReadonlySet<string>>(() => new Set());
+  const [completionNoticeStore, setCompletionNoticeStore] = useState<CompletionNoticeStore>(() => readCompletionNoticeStore());
   const previousCliSessions = useRef<SessionRecord[]>([]);
   const viewedCliId = chatActive || settingsOpen ? null : selectedSessionId;
   useEffect(() => {
-    const previous = new Map(previousCliSessions.current.map(record => [record.id, record]));
+    const previous = previousCliSessions.current;
     previousCliSessions.current = sessions;
-    setUnreadCliCompletions(current => {
-      const next = new Set<string>();
-      for (const session of sessions) {
-        if (session.status !== "completed" || session.archivedAt != null || session.runtimeCommandHost
-          || isReadOnlySession(session) || (!session.agentRuntimeKind && session.kind !== "claude")) continue;
-        if (session.id === viewedCliId && document.hasFocus()) continue;
-        const old = previous.get(session.id);
-        if (current.has(session.id) || (old?.ptyId != null && old.ptyId === session.ptyId
-          && (old.status === "running" || old.status === "waiting"))) next.add(session.id);
-      }
-      return next.size === current.size && [...next].every(id => current.has(id)) ? current : next;
+    setCompletionNoticeStore(current => {
+      const next = reconcileCompletionNotices(previous, sessions, current, viewedCliId, document.hasFocus());
+      return JSON.stringify(next) === JSON.stringify(current) ? current : next;
     });
   }, [sessions, viewedCliId]);
   const markCliCompletionRead = useCallback((id: string) => {
-    setUnreadCliCompletions(current => {
-      if (!current.has(id)) return current;
-      const next = new Set(current);
-      next.delete(id);
-      return next;
-    });
+    setCompletionNoticeStore(current => markCompletionRead(current, id));
   }, []);
+  useEffect(() => { writeCompletionNoticeStore(completionNoticeStore); }, [completionNoticeStore]);
+  const unreadCliCompletions = useMemo(() => new Set(completionNoticeStore.unread), [completionNoticeStore.unread]);
   useEffect(() => {
     if (!viewedCliId) return;
     const onFocus = () => markCliCompletionRead(viewedCliId);
@@ -2252,8 +2248,9 @@ export default function App() {
   // Keep the session tree independent of unrelated settings, menu and resize updates.
   const selectSidebarSession = useCallback((id: string | null) => {
     setSurface("sessions");
+    if (id) markCliCompletionRead(id);
     void selectSession(id);
-  }, [selectSession, setSurface]);
+  }, [markCliCompletionRead, selectSession, setSurface]);
   const openSidebarProject = useCallback((project: Project) => {
     void openProjectWorkspace(project).catch(reason => showError(String(reason)));
   }, [openProjectWorkspace, showError]);
@@ -2282,6 +2279,7 @@ export default function App() {
     <div
       className={`app-shell session-desk-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}${botsActive ? " bots-surface" : ""}`}
       style={appShellStyle}
+      onContextMenu={(event) => event.preventDefault()}
     >
       <MemoAppSidebar
         workspaceId={workspace.activeTabId}
@@ -2344,6 +2342,7 @@ export default function App() {
         onOpenSettings={openGeneralSettings}
         onOpenAttentionSession={openAttentionSession}
         unreadCliCompletions={unreadCliCompletions}
+        completionUnreadIds={unreadCliCompletions}
         viewMenu={viewMenu}
       />
       {!sidebarCollapsed && !botsActive && (

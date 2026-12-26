@@ -19,6 +19,7 @@ fn member(n: usize) -> Member {
         group: String::new(),
         access: Access::Full,
         priority: 3,
+        response_limit: DEFAULT_AGENT_RESPONSE_LIMIT,
     }
 }
 fn stage(kind: Kind, title: &str) -> Stage {
@@ -98,6 +99,68 @@ fn preflight_records_new_targets_and_blocks_external_changes() {
     fs::write(d.path().join("result.txt"), "created outside the run").unwrap();
     let changed = work.preflight(&[t]);
     assert!(changed.iter().any(|item| item.path == "result.txt" && item.status == "failed"));
+}
+
+#[test]
+fn declared_upstream_candidates_allow_multiple_readers_only_after_success() {
+    let (_dir, mut spec, mut work) = setup();
+    spec.stages.push(stage(Kind::Analysis, "复核"));
+    spec.stages[1].parallel = true;
+    let writer = task(1, 1, &["planned.txt"]);
+    let readers = (0..4)
+        .map(|n| {
+            let mut item = task(2, 2, &[]);
+            item.title = format!("只读下游 {n}");
+            item.reads = vec!["planned.txt".into()];
+            item
+        })
+        .collect::<Vec<_>>();
+    let mut tasks = vec![writer.clone()];
+    tasks.extend(readers.clone());
+    plan::validate(&spec, &work, &mut tasks).unwrap();
+    work.freeze(&tasks).unwrap();
+    let approval = work.preflight(&tasks);
+    assert_eq!(approval.iter().filter(|item| item.status == "candidate").count(), 4);
+    assert!(approval.iter().all(|item| item.status == "candidate" || item.status == "passed"));
+
+    let mut states = vec!["done".to_owned()];
+    states.extend((0..4).map(|_| "pending".to_owned()));
+    let before = work.preflight_stage(&tasks, Some(2), Some(&states));
+    assert!(before.iter().all(|item| item.status != "passed"));
+    work.stage(&spec, &tasks[0], vec![art("planned.txt", "完整候选内容")]).unwrap();
+    let after = work.preflight_stage(&tasks, Some(2), Some(&states));
+    assert!(after.iter().all(|item| item.status == "passed"));
+
+    states[0] = "failed".into();
+    let failed = work.preflight_stage(&tasks, Some(2), Some(&states));
+    assert!(failed.iter().all(|item| item.status == "blocked"));
+    work.changes.clear();
+    let blocked = work.preflight_stage(&tasks, Some(2), Some(&states));
+    assert!(blocked.iter().all(|item| item.status == "blocked"));
+}
+
+#[test]
+fn undeclared_or_denied_candidate_is_blocked_without_fabrication() {
+    let (_dir, mut spec, mut work) = setup();
+    spec.stages.push(stage(Kind::Analysis, "复核"));
+    let mut missing = task(2, 2, &[]);
+    missing.reads = vec!["not-declared.txt".into()];
+    assert!(plan::validate(&spec, &work, &mut [missing]).is_err());
+    spec.rules.push(Rule { path: "private.txt".into(), access: Access::Deny });
+    let writer = task(1, 1, &["private.txt"]);
+    assert!(plan::validate(&spec, &work, &mut [writer]).is_err());
+}
+
+#[test]
+fn disabled_upstream_is_not_a_candidate_for_readers() {
+    let (_dir, mut spec, work) = setup();
+    spec.stages.push(stage(Kind::Analysis, "复核"));
+    spec.stages[1].parallel = true;
+    let mut writer = task(1, 1, &["planned.txt"]);
+    writer.enabled = false;
+    let mut reader = task(2, 2, &[]);
+    reader.reads = vec!["planned.txt".into()];
+    assert!(plan::validate(&spec, &work, &mut [writer, reader]).is_err());
 }
 fn art(path: &str, s: &str) -> workspace::Artifact {
     workspace::Artifact {
@@ -205,6 +268,24 @@ async fn append_queue_blocks_stale_plan_actions_until_finished() {
     RUNS.lock().unwrap().remove(&view.id);
 }
 #[test]
+fn append_receipts_are_monotonic_and_cancellation_cannot_become_success() {
+    let (_d, s, _) = setup();
+    let run = Run::new(s).unwrap();
+    run.append_status("message", "processing", 1, "");
+    run.append_status("message", "applied", 2, "");
+    run.append_status("message", "processing", 1, "late poll");
+    let snapshot = run.snapshot();
+    let record = &snapshot.append_messages[0];
+    assert_eq!(record.status, "applied");
+
+    run.append_status("cancelled", "processing", 1, "");
+    run.append_status("cancelled", "stopped", 2, "用户已停止");
+    run.append_status("cancelled", "applied", 3, "late success");
+    let snapshot = run.snapshot();
+    let record = snapshot.append_messages.iter().find(|item| item.id == "cancelled").unwrap();
+    assert_eq!(record.status, "stopped");
+}
+#[test]
 fn new_plans_require_the_lead_in_the_first_slot() {
     let (_d, mut s, _w) = setup();
     s.validate().unwrap();
@@ -212,7 +293,7 @@ fn new_plans_require_the_lead_in_the_first_slot() {
     assert!(s.validate().unwrap_err().contains("主控"));
 }
 #[test]
-fn agent_sessions_are_isolated_and_capped() {
+fn agent_sessions_are_isolated_without_dropping_public_turns() {
     let (_d, s, _w) = setup();
     let run = Run::new(s).unwrap();
     for i in 0..14 {
@@ -232,16 +313,50 @@ fn agent_sessions_are_isolated_and_capped() {
         "乙的独立答复",
     );
     let view = run.snapshot();
-    assert_eq!(view.agent_context["成员甲::shared-route"].len(), 12);
+    assert_eq!(view.agent_context["成员甲::shared-route"].len(), 14);
     assert_eq!(view.agent_context["成员乙::shared-route"].len(), 1);
     assert_eq!(
         view.agent_context["成员甲::shared-route"][0].text,
-        "甲的第 2 条公开答复"
+        "甲的第 0 条公开答复"
     );
     assert_eq!(
         view.agent_context["成员乙::shared-route"][0].agent,
         "成员乙"
     );
+}
+#[test]
+fn provider_history_deduplicates_only_verbatim_handoffs() {
+    let (_d, s, _w) = setup();
+    let run = Run::new(s).unwrap();
+    run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "完整交接文本");
+    run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "旧的独立补充");
+    let current = "本次上游工作\n完整交接文本\n全文结束";
+    let history = run.agent_context_for_request("成员甲::shared-route", current);
+    assert!(!history.contains("完整交接文本"));
+    assert!(history.contains("旧的独立补充"));
+}
+#[test]
+fn provider_history_keeps_a_turn_that_is_only_a_substring() {
+    let (_d, s, _w) = setup();
+    let run = Run::new(s).unwrap();
+    run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "交接");
+    let history = run.agent_context_for_request("成员甲::shared-route", "新的交接内容");
+    assert!(history.contains("交接"));
+}
+#[test]
+fn different_model_handoff_keeps_recipient_history_only_when_not_repeated() {
+    let (_d, s, _w) = setup();
+    let run = Run::new(s).unwrap();
+    run.remember_agent_turn("Sol::sol", "Sol", "assistant", "sol-model", "Sol 的完整交接");
+    run.remember_agent_turn("Astra::astra", "Astra", "assistant", "astra-model", "Astra 的独立历史");
+    let handoff = "上游 Sol 全文开始\nSol 的完整交接\n上游 Sol 全文结束";
+    let history = run.agent_context_for_request("Astra::astra", handoff);
+    assert!(history.contains("Astra 的独立历史"));
+    assert!(!history.contains("Sol 的完整交接"));
+    let repeated = format!("{handoff}\nAstra 的独立历史");
+    assert!(!run
+        .agent_context_for_request("Astra::astra", &repeated)
+        .contains("Astra 的独立历史"));
 }
 #[test]
 fn user_follow_up_is_shared_without_merging_agent_replies() {
@@ -480,7 +595,10 @@ fn locks_and_dag_for_shared_files_and_accounts() {
     let other = task(1, 2, &["independent.txt"]);
     assert!(limits::job(&b, 2, "tmp", &tasks[1]).is_err());
     assert!(limits::job(&b, 1, "tmp", &other).is_err());
-    assert!(limits::job(&a, 2, "tmp", &other).is_err());
+    // Same model/account leases may coexist up to the configured cap. The
+    // application no longer treats a model name as a single global slot.
+    let same_model = limits::job(&a, 2, "tmp", &other).expect("same model can run concurrently");
+    drop(same_model);
     assert!(limits::job(&b, 2, "tmp", &other).is_ok());
     drop(lease);
     assert!(limits::job(&b, 1, "tmp", &tasks[1]).is_ok())
@@ -748,9 +866,10 @@ fn privacy_and_long_file_diff() {
     s.stages.push(stage(Kind::Review, "验收"));
     let mut reviewer = task(2, 2, &[]);
     reviewer.reads = vec!["a.txt".into()];
-    let context = worker::context(&s, &reviewer, &w, &View::default(), "").unwrap();
-    assert!(context.contains("old_end") && context.contains("new_end"));
-    assert!(context.chars().count() < 20000);
+    let error = worker::context(&s, &reviewer, &w, &View::default(), "")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("完整变更") && error.contains("阻断"));
     assert!(worker::decode(
         &s,
         &reviewer,
@@ -758,6 +877,119 @@ fn privacy_and_long_file_diff() {
         r#"{"summary":"pass","approved":true,"files":[{"path":"a.txt","content":"overwrite"}]}"#
     )
     .is_err());
+}
+
+#[test]
+fn upstream_agent_messages_are_complete_and_ordered_or_explicitly_blocked() {
+    let (_d, mut s, w) = setup();
+    s.stages.push(stage(Kind::Analysis, "复核"));
+    let first = task(1, 1, &[]);
+    let second = task(2, 2, &[]);
+    let mut first_cell = Cell::from(first);
+    first_cell.state = "done".into();
+    first_cell.output = format!("消息开头\n{}\n消息结尾", "完整内容".repeat(900));
+    let mut second_cell = Cell::from(second.clone());
+    second_cell.state = "busy".into();
+    let view = View { cells: vec![first_cell, second_cell], ..View::default() };
+    let context = worker::context(&s, &second, &w, &view, "").unwrap();
+    assert!(context.contains("消息开头") && context.contains("消息结尾"));
+    assert!(!context.contains("已截断"));
+    let oversized = View {
+        cells: vec![Cell {
+            state: "done".into(),
+            output: "超长".repeat(10_000),
+            ..view.cells[0].clone()
+        }, view.cells[1].clone()],
+        ..View::default()
+    };
+    let error = worker::context(&s, &second, &w, &oversized, "").unwrap_err().to_string();
+    assert!(error.contains("完整消息") && error.contains("阻断"));
+    let marked = View {
+        cells: vec![Cell {
+            state: "done".into(),
+            output: "旧片段…（已截断）".into(),
+            ..view.cells[0].clone()
+        }, view.cells[1].clone()],
+        ..View::default()
+    };
+    let error = worker::context(&s, &second, &w, &marked, "").unwrap_err().to_string();
+    assert!(error.contains("旧截断") && error.contains("无法核验全文"));
+}
+
+#[test]
+fn chinese_upstream_handoff_preserves_exact_unicode_text_and_utf8_payload() {
+    let (_d, mut s, w) = setup();
+    s.stages.push(stage(Kind::Analysis, "复核"));
+    let first = task(1, 1, &[]);
+    let second = task(2, 2, &[]);
+    let body = format!("{}{}{}", "汉字交接资料。".repeat(553), "汉字交接资料", "尾部校验");
+    assert_eq!(body.chars().count(), 3881);
+    let mut first_cell = Cell::from(first);
+    first_cell.state = "done".into();
+    first_cell.output = body.clone();
+    let view = View { cells: vec![first_cell, Cell::from(second.clone())], ..View::default() };
+    let context = worker::context(&s, &second, &w, &view, "").unwrap();
+    assert!(context.contains(&body[.."汉字交接资料。".len()]));
+    assert!(context.contains("尾部校验"));
+    assert_eq!(context.matches(&body).count(), 1);
+    assert_eq!(body.as_bytes().len(), body.chars().count() * 3);
+}
+
+#[test]
+fn oversized_agent_summary_is_rejected_before_persistence() {
+    let (_d, mut s, w) = setup();
+    s.members[0].response_limit = MAX_AGENT_RESPONSE_LIMIT;
+    let t = task(1, 1, &[]);
+    let raw = serde_json::json!({ "summary": "长".repeat(worker::MAX_AGENT_MESSAGE_CHARS + 1) }).to_string();
+    let error = match worker::decode(&s, &t, &w, &raw) {
+        Ok(_) => panic!("超长 Agent 答复不应被保存"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("超过本 Agent") && error.contains("阻断"));
+}
+
+#[test]
+fn agent_response_limit_defaults_and_counts_unicode_characters() {
+    let (_d, mut s, w) = setup();
+    let t = task(1, 1, &[]);
+    assert_eq!(s.members[0].response_limit, DEFAULT_AGENT_RESPONSE_LIMIT);
+    let exact = serde_json::json!({ "summary": "界".repeat(DEFAULT_AGENT_RESPONSE_LIMIT) }).to_string();
+    assert!(worker::decode(&s, &t, &w, &exact).is_ok());
+    let over = serde_json::json!({ "summary": "界".repeat(DEFAULT_AGENT_RESPONSE_LIMIT + 1) }).to_string();
+    let error = match worker::decode(&s, &t, &w, &over) {
+        Ok(_) => panic!("超限答复不应被保存"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("超过本 Agent") && error.contains("未截断"));
+
+    s.members[0].response_limit = 10_000;
+    let ten_k = serde_json::json!({ "summary": "界".repeat(10_000) }).to_string();
+    assert!(worker::decode(&s, &t, &w, &ten_k).is_ok());
+    s.members[0].response_limit = 7_777;
+    assert!(worker::decode(
+        &s,
+        &t,
+        &w,
+        &serde_json::json!({ "summary": "界".repeat(7_778) }).to_string()
+    )
+    .is_err());
+}
+#[test]
+fn agent_request_carries_the_configured_unicode_limit_instruction() {
+    let request = super::dispatch::constrained_agent_request("任务正文", 10_000);
+    assert!(request.contains("任务正文"));
+    assert!(request.contains("最多 10000 个 Unicode 字符"));
+    assert!(request.contains("不是 token"));
+    assert!(request.contains("不得截断或用摘要冒充全文"));
+}
+
+#[test]
+fn invalid_agent_response_limit_is_rejected() {
+    let (_d, mut s, _w) = setup();
+    s.members[0].response_limit = MIN_AGENT_RESPONSE_LIMIT - 1;
+    assert!(s.validate().is_err());
+    s.members[0].response_limit = MAX_AGENT_RESPONSE_LIMIT + 1;
+    assert!(s.validate().is_err());
 }
 
 #[test]

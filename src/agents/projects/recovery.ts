@@ -6,6 +6,7 @@ import {
   type Project,
   type Task,
   type View,
+  mergeAppendMessages,
 } from "./schema.ts";
 
 // A plan never contains model replies, terminal output, file data or grants.
@@ -25,13 +26,16 @@ export function interrupt(view: View): View {
 }
 
 export function updateView(job: Job, view: View): Job {
+  const mergedView = view.appendMessages || job.view.appendMessages
+    ? { ...view, appendMessages: mergeAppendMessages(job.view.appendMessages, view.appendMessages) }
+    : view;
   return {
     ...job,
-    view,
+    view: mergedView,
     draft:
-      view.status === "plan" ||
-      view.status === "interrupted" ||
-      view.status === "saved"
+      mergedView.status === "plan" ||
+      mergedView.status === "interrupted" ||
+      mergedView.status === "saved"
         ? job.draft
         : undefined,
   };

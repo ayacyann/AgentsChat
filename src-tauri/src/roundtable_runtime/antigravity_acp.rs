@@ -257,11 +257,12 @@ pub(super) struct AcpTurn {
     tools: HashMap<String, Value>,
     checks: Vec<Value>,
     denied: bool,
+    output_overflowed: bool,
 }
 
 impl AcpTurn {
     pub(super) fn new(agent: &'static str, model: Option<String>) -> Self {
-        Self { agent, model, text: String::new(), tools: HashMap::new(), context_window: None, checks: Vec::new(), denied: false }
+        Self { agent, model, text: String::new(), tools: HashMap::new(), context_window: None, checks: Vec::new(), denied: false, output_overflowed: false }
     }
 
     pub(super) fn observe(&mut self, update: &Value, live: &LiveTurn) {
@@ -270,6 +271,11 @@ impl AcpTurn {
                 if let Some(text) = update["content"]["text"].as_str() {
                     if self.text.len().saturating_add(text.len()) <= MAX_OUTPUT {
                         self.text.push_str(text);
+                    } else {
+                        // Never keep a plausible prefix after the transport
+                        // limit. The turn must fail explicitly so callers do
+                        // not hand an incomplete message to another Agent.
+                        self.output_overflowed = true;
                     }
                     if let Ok(mut progress) = live.progress.lock() {
                         progress.answer_delta(text);
@@ -407,6 +413,7 @@ impl AcpTurn {
 
     pub(super) fn finish(self, id: String, result: &Value) -> Result<TurnOutput> {
         ensure!(result["stopReason"] == "end_turn", "{} 未完成本轮", self.agent);
+        ensure!(!self.output_overflowed, "{} 输出超过传输上限，未完整接收，已阻断后续交接", self.agent);
         ensure!(
             !self.text.trim().is_empty(),
             "{} 未返回可显示的答复", self.agent
@@ -440,4 +447,38 @@ fn permission_option<'a>(params: &'a Value, kind: &str) -> Option<&'a str> {
         .find(|option| option["kind"] == kind)?
         .get("optionId")?
         .as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_overflow_is_reported_without_returning_a_prefix() {
+        let mut turn = AcpTurn::new("Antigravity", None);
+        let live = LiveTurn::default();
+        let chunk = "x".repeat(MAX_OUTPUT);
+        turn.observe(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": chunk}
+            }),
+            &live,
+        );
+        turn.observe(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "overflow"}
+            }),
+            &live,
+        );
+        let error = match turn.finish(
+            "session".into(),
+            &json!({"stopReason": "end_turn", "usage": {}}),
+        ) {
+            Ok(_) => panic!("overflow must block the handoff"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("超过") && error.contains("未完整接收"));
+    }
 }

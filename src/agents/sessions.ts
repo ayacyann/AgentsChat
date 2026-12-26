@@ -12,7 +12,27 @@ import type { ConversationTurn, Job, Flow } from "./projects/schema.ts";
 export const seats = ["primary", "secondary"] as const;
 export type Seat = (typeof seats)[number];
 export type Slots = Partial<Record<Seat, Route>>;
+/** 展示层虚拟分组，不对应真实项目记录或磁盘目录。 */
+export const DEFAULT_AGENT_PROJECT_ID = "virtual:default-project";
+export const DEFAULT_AGENT_PROJECT_NAME = "默认项目";
+
+export function isDefaultAgentRoom(
+  room: { projectId?: string | null },
+  projectIds: ReadonlySet<string>,
+): boolean {
+  return !room.projectId || !projectIds.has(room.projectId);
+}
+
+export function defaultAgentRooms<T extends { projectId?: string | null }>(
+  rooms: readonly T[],
+  projectIds: ReadonlySet<string>,
+): T[] {
+  return rooms.filter((room) => isDefaultAgentRoom(room, projectIds));
+}
+
 export type Row = {
+  /** Stable identity for per-message UI state and history restoration. */
+  id?: string;
   text: string;
   kind?: "user" | "runtime" | "reply";
   extra?: Route;

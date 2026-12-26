@@ -345,6 +345,19 @@
 .fold .folded {
   transform: rotate(-90deg);
 }
+.default-project-folder {
+  margin-top: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.default-project-count {
+  min-width: 18px;
+  padding: 2px 5px;
+  color: var(--hint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
 .shell nav section .project-room {
   margin: 3px 0;
   padding: 7px 8px 7px 24px;
@@ -1380,6 +1393,31 @@ aside.project-aside {
   background: var(--accent);
   box-shadow: 0 0 0 3px var(--tint);
 }
+
+.agent-activity-spinner {
+  display: inline-block;
+  flex: 0 0 14px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: agent-activity-spin 0.8s linear infinite;
+}
+
+.agent-completion-dot {
+  display: inline-block;
+  flex: 0 0 9px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ok, var(--accent));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok, var(--accent)) 18%, transparent);
+}
+
+@keyframes agent-activity-spin {
+  to { transform: rotate(360deg); }
+}
 .progress-line {
   overflow: hidden;
   height: 5px;
@@ -2038,9 +2076,33 @@ aside.project-aside {
   gap: 13px;
   margin: 4px 0 17px;
   padding: 12px;
+  min-height: 163px;
+  box-sizing: border-box;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--tint);
+}
+.appearance-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(150px, 0.65fr);
+  align-items: stretch;
+  gap: 12px;
+}
+.user-avatar-column,
+.primary-paint-column {
+  min-width: 0;
+}
+.appearance-top h3 {
+  margin-top: 0;
+}
+.primary-paint-grid {
+  grid-template-columns: 1fr;
+  align-content: start;
+  gap: 8px;
+  margin-top: 30px;
+}
+.primary-paint-grid .paint-item {
+  min-height: 47px;
 }
 .user-avatar-preview {
   width: 54px;
@@ -2053,11 +2115,27 @@ aside.project-aside {
 }
 .user-avatar-setting > div {
   display: grid;
-  gap: 5px;
+  gap: 8px;
   min-width: 0;
 }
 .user-avatar-setting small {
   color: var(--hint);
+}
+.user-name-input {
+  width: min(100%, 240px);
+  min-width: 0;
+}
+.user-name-hint {
+  display: grid;
+  gap: 2px;
+  color: var(--hint);
+  line-height: 1.35;
+}
+.user-avatar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .user-avatar-upload {
   width: max-content;
@@ -2065,6 +2143,19 @@ aside.project-aside {
 }
 .user-avatar-upload input {
   display: none;
+}
+@media (max-width: 570px) {
+  .appearance-top {
+    grid-template-columns: minmax(0, 1.2fr) minmax(132px, 0.8fr);
+    gap: 8px;
+  }
+  .primary-paint-grid {
+    margin-top: 27px;
+  }
+  .primary-paint-grid .paint-item {
+    padding-inline: 8px;
+    gap: 5px;
+  }
 }
 .conversation-heading {
   display: flex;
@@ -2109,6 +2200,10 @@ aside.project-aside {
   z-index: 2;
   background: var(--paper);
   box-shadow: 0 -8px 18px color-mix(in srgb, var(--paper) 72%, transparent);
+  max-height: min(42vh, 380px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-bottom: 96px;
 }
 .continuation-box {
   display: grid;
@@ -2128,6 +2223,8 @@ aside.project-aside {
   background: color-mix(in srgb, var(--accent) 6%, var(--raised));
   color: var(--hint);
   font-size: 12px;
+  max-height: min(22vh, 170px);
+  overflow-y: auto;
 }
 .conversation-queue strong { color: var(--accent); }
 .conversation-queue-item {
@@ -2135,6 +2232,7 @@ aside.project-aside {
   align-items: center;
   gap: 7px;
   min-width: 0;
+  flex-wrap: wrap;
 }
 .conversation-queue-item::first-line { color: var(--text); }
 .conversation-next-round {
@@ -2220,6 +2318,11 @@ aside.project-aside {
 .run-actions {
   justify-content: flex-end;
   flex-wrap: wrap;
+  position: sticky;
+  bottom: -13px;
+  z-index: 2;
+  background: var(--paper);
+  padding: 7px 0 4px;
 }
 @media (min-width: 1380px) {
   .shell.open.project-mode {
@@ -2322,6 +2425,7 @@ aside.project-aside {
    over the responsive defaults above while retaining their mobile breakpoints. */
 .shell {
   grid-template-columns: var(--nav-width, 230px) minmax(0, 1fr);
+  overflow-x: hidden;
 }
 .shell.open {
   grid-template-columns: var(--nav-width, 230px) minmax(0, 1fr) var(--pool-width, 310px);
@@ -2339,6 +2443,9 @@ aside.project-aside {
 .shell .project-aside {
   position: relative;
   overflow-x: hidden;
+}
+.shell .project-aside {
+  width: auto;
 }
 .sidebar-resize {
   position: absolute;

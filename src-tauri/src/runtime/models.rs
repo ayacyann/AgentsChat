@@ -26,6 +26,8 @@ pub(crate) struct RuntimeModelOptions {
     selection: Selection,
     model: Vec<Choice>,
     reasoning: Vec<Choice>,
+    reasoning_editable: bool,
+    reasoning_locked: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -73,10 +75,32 @@ fn choices(root: Option<&Value>) -> Vec<Choice> {
     output
 }
 
+fn codex_manual_reasoning_choices() -> Vec<Choice> {
+    crate::runtime_launch::CODEX_REASONING_LEVELS.iter().map(|value| Choice {
+        value: (*value).into(),
+        label: (*value).into(),
+    }).collect()
+}
+
 fn response(runtime: AgentRuntimeKind, saved: Option<(Vec<Value>, Selection)>) -> RuntimeModelOptions {
     let observed = saved.is_some();
     let (catalog, selection) = saved.unwrap_or_default();
-    RuntimeModelOptions { supported: supports_options(runtime), observed, selection, model:choices(option(&catalog,true)), reasoning:choices(option(&catalog,false)) }
+    let model = choices(option(&catalog, true));
+    let catalog_reasoning = choices(option(&catalog, false));
+    let reasoning_editable = runtime == AgentRuntimeKind::Codex
+        && selection.model.is_some()
+        && catalog_reasoning.is_empty();
+    let reasoning_locked = runtime == AgentRuntimeKind::Codex && !catalog_reasoning.is_empty();
+    let reasoning = if reasoning_editable { codex_manual_reasoning_choices() } else { catalog_reasoning };
+    RuntimeModelOptions {
+        supported: supports_options(runtime),
+        observed,
+        selection,
+        model,
+        reasoning,
+        reasoning_editable,
+        reasoning_locked,
+    }
 }
 
 fn supports_options(runtime: AgentRuntimeKind) -> bool {
@@ -90,6 +114,23 @@ pub(crate) fn validate_selection(catalog: &[Value], selection: &Selection) -> Re
         }
     }
     Ok(())
+}
+
+fn validate_catalog_selection(runtime: AgentRuntimeKind, catalog: &[Value], selection: &Selection) -> Result<()> {
+    let manual_codex_reasoning = runtime == AgentRuntimeKind::Codex
+        && selection.model.is_some()
+        && choices(option(catalog, false)).is_empty();
+    if manual_codex_reasoning {
+        // The model still has to come from the provider catalog. Only its
+        // missing reasoning catalog is allowed to use Codex's existing launch
+        // values above.
+        if let Some(value) = selection.reasoning.as_deref() {
+            ensure!(crate::runtime_launch::valid_reasoning("codex", value), "推理级别无法用于 CLI 启动");
+        }
+        validate_selection(catalog, &Selection { model: selection.model.clone(), reasoning: None })
+    } else {
+        validate_selection(catalog, selection)
+    }
 }
 
 pub(crate) fn validate_chat_acp_selection(selection: &Selection) -> Result<()> {
@@ -150,6 +191,8 @@ pub(crate) fn deepseek_options(catalog: &[Value], selected_model: Option<String>
         selection: Selection { model: selected_model, reasoning: None },
         model,
         reasoning,
+        reasoning_editable: false,
+        reasoning_locked: false,
     })
 }
 
@@ -167,8 +210,8 @@ pub(crate) fn cli_options(runtime: AgentRuntimeKind, selection: &Selection) -> R
             .is_some_and(|value| value.contains("orchestrator"));
     ensure!(!antigravity_orchestrator || selection.reasoning.is_none(),
         "Antigravity 编排模型不支持单独指定推理级别");
-    validate_selection(&catalog, selection)?;
-    let mut options = response(runtime, Some((catalog, Selection::default())));
+    validate_catalog_selection(runtime, &catalog, selection)?;
+    let mut options = response(runtime, Some((catalog, selection.clone())));
     options.model.retain(|choice| crate::runtime_launch::valid_model_id(&choice.value));
     options.reasoning.retain(|choice| crate::runtime_launch::valid_reasoning(runtime.as_str(), &choice.value));
     if antigravity_orchestrator { options.reasoning.clear(); }
@@ -209,7 +252,63 @@ pub(crate) fn apply_acp(connection: &mut crate::acp::AcpConnection, selection: &
 mod tests {
     use super::*;
     use crate::acp::AcpConnection;
+    use serde_json::json;
     use std::{path::Path, process::Command};
+
+    #[test]
+    fn codex_without_reasoning_metadata_exposes_only_existing_manual_levels() {
+        let catalog = vec![json!({
+            "id": "model",
+            "type": "select",
+            "options": [{"value": "gpt-5", "name": "GPT-5"}],
+        })];
+        let options = response(AgentRuntimeKind::Codex, Some((catalog, Selection {
+            model: Some("gpt-5".into()),
+            reasoning: None,
+        })));
+        assert!(options.reasoning_editable);
+        assert!(!options.reasoning_locked);
+        assert_eq!(options.reasoning.iter().map(|choice| choice.value.as_str()).collect::<Vec<_>>(),
+            crate::runtime_launch::CODEX_REASONING_LEVELS);
+    }
+
+    #[test]
+    fn codex_with_reasoning_metadata_locks_the_catalog_levels() {
+        let catalog = vec![
+            json!({
+                "id": "model",
+                "type": "select",
+                "options": [{"value": "gpt-5", "name": "GPT-5"}],
+            }),
+            json!({
+                "id": "reasoning_effort",
+                "type": "select",
+                "options": [{"value": "high", "name": "High"}],
+            }),
+        ];
+        let options = response(AgentRuntimeKind::Codex, Some((catalog, Selection {
+            model: Some("gpt-5".into()),
+            reasoning: Some("high".into()),
+        })));
+        assert!(!options.reasoning_editable);
+        assert!(options.reasoning_locked);
+        assert_eq!(options.reasoning.iter().map(|choice| choice.value.as_str()).collect::<Vec<_>>(), vec!["high"]);
+    }
+
+    #[test]
+    fn codex_manual_reasoning_requires_a_catalog_model_and_known_value() {
+        let catalog = vec![json!({
+            "id": "model",
+            "type": "select",
+            "options": [{"value": "gpt-5", "name": "GPT-5"}],
+        })];
+        let valid = Selection { model: Some("gpt-5".into()), reasoning: Some("ultra".into()) };
+        validate_catalog_selection(AgentRuntimeKind::Codex, &catalog, &valid).unwrap();
+        let unknown_model = Selection { model: Some("gpt-missing".into()), reasoning: Some("ultra".into()) };
+        assert!(validate_catalog_selection(AgentRuntimeKind::Codex, &catalog, &unknown_model).is_err());
+        let unknown_level = Selection { model: Some("gpt-5".into()), reasoning: Some("invented".into()) };
+        assert!(validate_catalog_selection(AgentRuntimeKind::Codex, &catalog, &unknown_level).is_err());
+    }
 
     #[test]
     #[ignore = "Requires locally installed runtimes and their adapters. Reads catalogs only, sends no prompt."]

@@ -11,6 +11,38 @@ import {
 } from "../engines.ts";
 import { familyFor } from "../catalog.ts";
 export type Access = "read" | "write" | "full";
+export const DEFAULT_USER_NAME = "用户";
+export const MAX_USER_NAME_LENGTH = 40;
+export function normalizeUserName(value: unknown): string {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text) return DEFAULT_USER_NAME;
+  return Array.from(text).slice(0, MAX_USER_NAME_LENGTH).join("") || DEFAULT_USER_NAME;
+}
+export const DEFAULT_AGENT_RESPONSE_LIMIT = 5000;
+export const MIN_AGENT_RESPONSE_LIMIT = 256;
+export const MAX_AGENT_RESPONSE_LIMIT = 64 * 1024;
+export function normalizeAgentResponseLimit(value: unknown): number {
+  const number = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : DEFAULT_AGENT_RESPONSE_LIMIT;
+  return number >= MIN_AGENT_RESPONSE_LIMIT && number <= MAX_AGENT_RESPONSE_LIMIT
+    ? number
+    : DEFAULT_AGENT_RESPONSE_LIMIT;
+}
+export type AgentResponseLimitDraft = {
+  value?: number;
+  error?: string;
+};
+/** Validate the editor text without changing the user's intermediate input. */
+export function parseAgentResponseLimitDraft(value: string): AgentResponseLimitDraft {
+  const text = value.trim();
+  if (!text) return { error: "请输入字符数上限" };
+  if (!/^\d+$/.test(text)) return { error: "请输入整数" };
+  const number = Number(text);
+  if (!Number.isSafeInteger(number)) return { error: "数值过大" };
+  if (number < MIN_AGENT_RESPONSE_LIMIT || number > MAX_AGENT_RESPONSE_LIMIT) {
+    return { error: `有效范围为 ${MIN_AGENT_RESPONSE_LIMIT}–${MAX_AGENT_RESPONSE_LIMIT}` };
+  }
+  return { value: number };
+}
 export const levels = { read: "只读", write: "读写", full: "完全权限" };
 export const kinds = {
   analysis: "分析与方案",
@@ -43,6 +75,7 @@ export type Member = {
   priority: number;
   skill: string;
   group?: string;
+  responseLimit: number;
 };
 export const orderModes = {
   specialty: "同组依次执行",
@@ -134,7 +167,31 @@ export type ConversationTurn = {
   model?: string;
   agent?: string;
 };
-const CONTEXT_LIMIT = 12;
+export type AppendMessage = {
+  id: string;
+  time: number;
+  updated?: number;
+  status: "queued" | "processing" | "applied" | "failed" | "stopped" | "cancelled" | string;
+  version?: number;
+  error?: string;
+};
+const APPEND_TERMINAL_STATUSES = new Set(["applied", "failed", "stopped", "cancelled"]);
+const appendStatusRank = (status: string) => APPEND_TERMINAL_STATUSES.has(status) ? 2 : status === "processing" ? 1 : 0;
+/** Merge snapshots without allowing a stale processing record to replace a terminal receipt. */
+export function mergeAppendMessages(...sources: Array<readonly AppendMessage[] | undefined>): AppendMessage[] {
+  const merged = new Map<string, AppendMessage>();
+  for (const source of sources) for (const record of source ?? []) {
+    const old = merged.get(record.id);
+    if (!old) { merged.set(record.id, record); continue; }
+    const oldRank = appendStatusRank(old.status);
+    const nextRank = appendStatusRank(record.status);
+    if (nextRank < oldRank) continue;
+    if (oldRank === 2 && nextRank === 2) continue;
+    if (nextRank === oldRank && Number(record.updated ?? record.time) < Number(old.updated ?? old.time)) continue;
+    merged.set(record.id, record);
+  }
+  return [...merged.values()].sort((a, b) => Number(a.time) - Number(b.time));
+}
 export function agentContextKey(member: Pick<Member, "label" | "route">) {
   return `${member.label}::${member.route.id}`;
 }
@@ -161,7 +218,9 @@ export function mergeAgentContexts(
         }
       }
       target.sort((a, b) => a.time - b.time);
-      merged[key] = target.slice(-CONTEXT_LIMIT);
+      // Keep every ordered public turn. The backend validates the complete
+      // handoff against its provider budget and blocks when it cannot fit.
+      merged[key] = target;
     }
   }
   return merged;
@@ -191,7 +250,7 @@ export function appendAgentContextForMembers(
       turns.push(entry);
     }
     turns.sort((a, b) => a.time - b.time);
-    next[key] = turns.slice(-CONTEXT_LIMIT);
+    next[key] = turns;
   }
   return next;
 }
@@ -265,6 +324,7 @@ export type View = {
   summary: string;
   conversation?: ConversationTurn[];
   agentContext?: Record<string, ConversationTurn[]>;
+  appendMessages?: AppendMessage[];
 };
 export type Job = {
   spec: Spec;
@@ -655,6 +715,7 @@ export const member = (route: Route): Member => ({
   access: "full",
   skill: defaultSkills(route),
   priority: 3,
+  responseLimit: DEFAULT_AGENT_RESPONSE_LIMIT,
 });
 export function moveInList<T>(items: T[], from: number, to: number) {
   if (
@@ -685,8 +746,17 @@ export function promoteMember(cfg: Config, index: number): Config {
 // Migrate only editable project defaults. Never renumber an approved job.
 export function restoreProject(project: Project): Project {
   const cfg = project.config;
+  const normalizedMembers = cfg.members.map((item) => {
+    const responseLimit = normalizeAgentResponseLimit(item.responseLimit);
+    return item.responseLimit === responseLimit ? item : { ...item, responseLimit };
+  });
+  const members = normalizedMembers.some((item, index) => item !== cfg.members[index])
+    ? normalizedMembers
+    : cfg.members;
   const migrated =
-    cfg.maxRollback == null ? { ...cfg, maxRollback: 2 } : cfg;
+    cfg.maxRollback == null || members !== cfg.members
+      ? { ...cfg, maxRollback: cfg.maxRollback ?? 2, members }
+      : cfg;
   if (cfg.main === 1) {
     return migrated === cfg ? project : { ...project, config: migrated };
   }

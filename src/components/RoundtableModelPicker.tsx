@@ -74,6 +74,10 @@ export function RoundtableModelPicker({
   const defaults = useSyncExternalStore(catalog.subscribe, () => catalog.read(displayAgent));
   const models = current?.options?.model ?? defaults?.options?.model ?? [];
   const levels = current?.options?.reasoning ?? [];
+  const reasoningLocked = current?.options?.reasoningLocked === true;
+  const reasoningCanAdjust = current?.options?.reasoningEditable === true
+    || (levels.length > 0 && !reasoningLocked);
+  const reasoningInteractionDisabled = disabled || reasoningLocked || !reasoningCanAdjust;
   const selectedModel = displayAgent === "deepseek_harness" && model
     ? current?.options?.selection?.model ?? model : model;
 
@@ -123,10 +127,10 @@ export function RoundtableModelPicker({
   const maxStepIndex = Math.max(sliderSteps.length - 1, 1);
   const sliderRatio = sliderSteps.length > 1 ? activeStepIndex / maxStepIndex : 0;
   const highestReasoning = levels[levels.length - 1]?.value;
-  const showReasoningFlow = !disabled && !!highestReasoning && reasoning === highestReasoning;
+  const showReasoningFlow = !reasoningInteractionDisabled && !!highestReasoning && reasoning === highestReasoning;
 
   function selectStep(index: number) {
-    if (disabled || !sliderSteps.length) return;
+    if (reasoningInteractionDisabled || !sliderSteps.length) return;
     const bounded = Math.min(sliderSteps.length - 1, Math.max(0, index));
     const chosen = sliderSteps[bounded];
     if (!chosen) return;
@@ -146,7 +150,7 @@ export function RoundtableModelPicker({
   }
 
   function handleSliderPointerDown(event: PointerEvent<HTMLDivElement>) {
-    if (disabled || sliderSteps.length <= 1) return;
+    if (reasoningInteractionDisabled || sliderSteps.length <= 1) return;
     draggingRef.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
     stepFromClientX(event.clientX);
@@ -166,7 +170,7 @@ export function RoundtableModelPicker({
   }
 
   function handleSliderKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (disabled || sliderSteps.length <= 1) return;
+    if (reasoningInteractionDisabled || sliderSteps.length <= 1) return;
     if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
       event.preventDefault();
       selectStep(activeStepIndex - 1);
@@ -269,9 +273,9 @@ export function RoundtableModelPicker({
               className="roundtable-effort-slider"
               data-reasoning-flow={showReasoningFlow || undefined}
               role="slider"
-              tabIndex={disabled ? -1 : 0}
+              tabIndex={reasoningInteractionDisabled ? -1 : 0}
               aria-label={t("推理等级")}
-              aria-disabled={disabled || undefined}
+              aria-disabled={reasoningInteractionDisabled || undefined}
               aria-valuemin={0}
               aria-valuemax={sliderSteps.length - 1}
               aria-valuenow={activeStepIndex}
@@ -308,6 +312,11 @@ export function RoundtableModelPicker({
           )}
           {current?.options && !levels.length && (
             <small className="roundtable-slider-note">{t("当前模型没有可选的推理等级。")}</small>
+          )}
+          {reasoningLocked && levels.length > 0 && (
+            <small className="roundtable-slider-note" role="status">
+              {t("当前模型来源已锁定推理等级。")}
+            </small>
           )}
         </div>
       )}

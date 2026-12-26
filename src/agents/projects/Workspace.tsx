@@ -18,9 +18,9 @@ import {
   Lightning,
   UsersThree,
 } from "@phosphor-icons/react";
-import { type Route, describeRoute, labels, sameConnection } from "../engines";
+import { type Route, describeRoute, sameConnection } from "../engines";
 import { Portrait } from "../Portrait";
-import { Sheet, mark } from "./Theme";
+import { mark } from "./Theme";
 import { FlowEditor, Settings, Level } from "./Editors";
 import { MemberGrip } from "./OrderGrip";
 import { SidebarResize } from "../SidebarResize";
@@ -92,7 +92,8 @@ type Props = {
   onView: (view: View) => void;
   onCustom: (flows: Flow[]) => void;
   again: (s: string, chosen?: Flow) => void;
-  continueConversation: (message: string, sentAt?: number) => Promise<void>;
+  continueConversation: (message: string, sentAt?: number, messageId?: string) => Promise<View | void>;
+  queueKey?: string;
   remove: () => void;
   issue: (r: Route) => string;
   refresh: () => void;
@@ -106,6 +107,7 @@ type Props = {
   unsaved: boolean;
   agentContext?: Record<string, ConversationTurn[]>;
   userAvatar?: string;
+  userName?: string;
 };
 export function Workspace({
   project,
@@ -125,6 +127,7 @@ export function Workspace({
   onCustom,
   again,
   continueConversation,
+  queueKey,
   remove,
   issue,
   refresh,
@@ -138,6 +141,7 @@ export function Workspace({
   unsaved,
   agentContext = {},
   userAvatar = "",
+  userName = "用户",
 }: Props) {
   const goal = seed || "";
   const [busy, wait] = useState(false);
@@ -148,7 +152,6 @@ export function Workspace({
     | "routing"
     | "access"
     | "editor"
-    | "confirm"
     | "recover"
     | null
   >(null);
@@ -277,7 +280,12 @@ export function Workspace({
       const view = await invoke<View>("flow_plan", { spec: current });
       onJob({ spec: current, view });
     } catch (e) {
-      report(String(e));
+      const message = String(e);
+      report(
+        /已有任务|父子目录/.test(message)
+          ? `${message} 当前草稿已保留，请切回原会话完成、停止或放弃原任务后重试。`
+          : message,
+      );
     } finally {
       wait(false);
       lock(false);
@@ -341,8 +349,8 @@ export function Workspace({
         </header>
         {job ? (
           <RunPanel
-            key={job.view.id}
             job={job}
+            queueKey={queueKey}
             onUpdate={onView}
             onDraft={(draft) => onJob({ ...job, draft })}
             onRestore={() => void restore()}
@@ -358,6 +366,7 @@ export function Workspace({
             report={report}
             continueConversation={continueConversation}
             userAvatar={userAvatar}
+            userName={userName}
             history={history}
           />
         ) : (
@@ -491,7 +500,7 @@ export function Workspace({
                   onChange={(e) => setGoal(e.target.value)}
                   onKeyDown={(e) =>
                     composerKey(e, setGoal, () => {
-                      if (goal.trim() && !why && !busy) show("confirm");
+                      if (goal.trim() && !why && !busy) void begin();
                     })
                   }
                 />
@@ -519,7 +528,7 @@ export function Workspace({
                   <button
                     className="strong"
                     disabled={!goal.trim() || !!why || busy}
-                    onClick={() => show("confirm")}
+                    onClick={() => void begin()}
                   >
                     {busy ? "准备中" : "生成计划"}
                     <ArrowRight weight="bold" />
@@ -557,6 +566,11 @@ export function Workspace({
         {((error && dialog !== "recover") || unsaved) && (
           <p role="alert" className="project-error">
             {error} {unsaved ? "本机存储不足，记录未保存" : ""}
+            {error && !job && (
+              <button type="button" className="soft compact-copy" onClick={() => void begin()}>
+                重试规划
+              </button>
+            )}
           </p>
         )}
       </main>
@@ -861,55 +875,6 @@ export function Workspace({
             close();
           }}
         />
-      )}
-      {dialog === "confirm" && (
-        <Sheet
-          title="确认本轮模型与资料范围"
-          onClose={close}
-          footer={
-            <>
-              <button onClick={close}>取消</button>
-              <button
-                className="strong"
-                disabled={busy || !!why}
-                onClick={begin}
-              >
-                授权并规划
-              </button>
-            </>
-          }
-        >
-          <b>
-            {flow.title} · {levels[spec.permission]}
-          </b>
-          <small className="mono-path">{spec.root}</small>
-          {spec.members.map((m, i) => (
-            <div className="permission-row" key={m.route.id}>
-              <Portrait route={m.route} size={34} />
-              <div className="flex-text">
-                <b>
-                  {m.label} · {labels[m.route.engine]}
-                </b>
-                <small>
-                  {m.route.provider} · {m.route.model}
-                </small>
-                <small>{m.route.base || "当前客户端账号与配置"}</small>
-              </div>
-              <em>{i === spec.main - 1 ? "主控" : "成员"}</em>
-            </div>
-          ))}
-          <p className="caption">
-            规划阶段只发送目标、成员、阶段、相对路径和选取的文件名。核准计划后，将按分工提供文件正文、任务成果、测试摘要与差异。只读允许读取和发送内容。请勿授权包含敏感资料的路径。
-          </p>
-          <p className="caption">
-            本轮可能消耗供应商额度，每次请求使用已选通道，不自动切换账号。最多
-            16 个任务、64 次请求。
-            {spec.repair
-              ? `允许回退 ${spec.maxRollback ?? 2} 次，之后由主控接管。`
-              : ""}
-          </p>
-          {why && <p role="alert">{why}</p>}
-        </Sheet>
       )}
     </>
   );

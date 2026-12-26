@@ -81,9 +81,11 @@ export function Portrait({
 export function UserPortrait({
   src,
   size = 46,
+  label = "用户",
 }: {
   src?: string;
   size?: number;
+  label?: string;
 }) {
   const [failed, setFailed] = useState(false);
   const image = src || appIcon;
@@ -93,13 +95,13 @@ export function UserPortrait({
     <span
       className="user-portrait"
       style={{ width: size, height: size }}
-      title="用户"
+      title={label}
       data-placeholder={safe === appIcon ? "app" : undefined}
     >
       <img
         className="face"
         src={safe}
-        alt="用户"
+        alt={label}
         draggable={false}
         decoding="sync"
         onError={() => setFailed(true)}

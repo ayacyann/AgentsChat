@@ -90,6 +90,19 @@
 .shell .member-stack .participant {
   margin: 0;
 }
+.member-stack .participant > .inline:first-child {
+  align-items: center;
+  gap: 8px;
+}
+.member-stack .participant > .inline:first-child .flex-text {
+  min-width: 0;
+  flex: 1;
+}
+.member-stack .participant > .inline:first-child .flex-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .member-stack .nudge {
   display: flex;
   gap: 1px;
@@ -105,10 +118,25 @@
   color: var(--accent);
 }
 .member-stack .participant .member-details:has(input[list]) {
-  grid-template-columns: minmax(0, 1fr) minmax(110px, 0.48fr) 74px 110px;
+  grid-template-columns: minmax(0, 2fr) minmax(150px, 1fr) minmax(120px, 0.85fr);
+  align-items: start;
+  gap: 12px;
 }
 .member-stack .participant .member-details > * {
   min-width: 0;
+}
+.member-stack .participant .member-skill {
+  grid-column: span 2;
+}
+.member-stack .participant .member-access {
+  grid-column: span 1;
+}
+.member-stack .participant .member-details > label {
+  gap: 6px;
+}
+.member-stack .participant .member-details input,
+.member-stack .participant .member-details select {
+  min-height: 38px;
 }
 .project-aside .project-seat:has(.order-grip, .lead-lock) {
   padding: 12px;
@@ -175,8 +203,12 @@
 }
 @media (max-width: 920px) {
   .member-stack .participant .member-details:has(input[list]) {
-    grid-template-columns: minmax(0, 1fr) 126px 68px 98px;
+    grid-template-columns: minmax(0, 1.65fr) minmax(138px, 1fr);
     gap: 7px;
+  }
+  .member-stack .participant .member-skill,
+  .member-stack .participant .member-access {
+    grid-column: span 1;
   }
 }
 

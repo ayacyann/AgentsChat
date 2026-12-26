@@ -83,6 +83,37 @@ test("review failure blocks delivery", async () => {
   assert.equal(n, 2);
 });
 
+test("oversized cross-agent task blocks before the first dispatch", async () => {
+  let calls = 0;
+  await assert.rejects(
+    cooperate(
+      "x".repeat(20_001),
+      models[0],
+      async () => {
+        calls++;
+        return { text: "unexpected" };
+      },
+      () => {},
+    ),
+    /完整消息.*阻断/,
+  );
+  assert.equal(calls, 0);
+});
+
+test("the cross-agent task limit accepts the exact boundary", async () => {
+  let calls = 0;
+  await cooperate(
+    "x".repeat(20_000),
+    models[0],
+    async (body) => {
+      calls++;
+      return { text: "ok", model: body.model, elapsed: 0 };
+    },
+    () => {},
+  );
+  assert.equal(calls, 3);
+});
+
 import { runTeam } from "../src/agents/team.ts";
 import { familyFor, defaultName } from "../src/agents/catalog.ts";
 test("five reviewers each see only the draft, final includes all responses", async () => {

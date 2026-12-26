@@ -31,6 +31,18 @@ pub fn needs_login(text: &str) -> bool {
 }
 pub fn failure(text: &str, native: bool) -> String {
     let s = text.to_ascii_lowercase();
+    if [
+        "max_tokens",
+        "model_context_window_exceeded",
+        "stop_reason\":\"length",
+        "stopreason\":\"length",
+        "\"reason\":\"length",
+    ]
+    .iter()
+    .any(|marker| s.contains(marker))
+    {
+        return "客户端未返回完整的最终答复，已阻断本轮协作。".into();
+    }
     if needs_login(&s) {
         return "客户端要求登录。请完成该 CLI 的登录后重新检测。".into();
     }
@@ -281,6 +293,13 @@ mod tests {
             true
         )
         .is_err());
+        let incomplete = parse(
+            "workbuddy",
+            r#"{"type":"result","subtype":"success","stop_reason":"max_tokens","result":"prefix"}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(incomplete.contains("未返回完整") && incomplete.contains("阻断"));
         assert!(parse(
             "zcode",
             r#"{"response":"bad","projection":{"status":"failed"}}"#,

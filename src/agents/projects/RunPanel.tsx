@@ -35,6 +35,7 @@ import {
   type View,
   type Diff,
   type AgentResponse,
+  type AppendMessage,
   type ConversationTurn,
   mergeAgentContexts,
 } from "./schema";
@@ -68,7 +69,7 @@ type PendingUserMessage = {
   id: string;
   time: number;
   text: string;
-  status?: "queued" | "processing" | "failed";
+  status?: "queued" | "processing" | "applied" | "failed" | "stopped" | "cancelled";
   error?: string;
 };
 
@@ -152,10 +153,26 @@ function shortAgentReply(raw: string, limit = 240) {
   if (text.length <= limit) return text;
   return text.slice(0, limit).trimEnd() + "…";
 }
+function cleanRuntimeText(raw: string) {
+  const normalized = raw
+    .replace(/\r/g, "")
+    // Streaming providers sometimes join event separators as `****` or `__`.
+    // Keep ordinary Markdown in replies, while making public progress text
+    // readable and line-oriented.
+    .replace(/\*{3,}|_{3,}/g, "\n")
+    .replace(/\*{2}|_{2}/g, "")
+    .trim();
+  const parts = normalized
+    .split(/\n+|(?<=[。！？.!?])\s+(?=[A-Z\u4e00-\u9fff])/u)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.filter((part, index) => parts.indexOf(part) === index).join("\n\n");
+}
 
 function LiveCollaboration({
   job,
   userAvatar,
+  userName,
   pendingUserMessages = [],
   heading = "实时协作对话",
   subheading = "主控与用户在右侧，执行成员在左侧",
@@ -163,6 +180,7 @@ function LiveCollaboration({
 }: {
   job: Job;
   userAvatar?: string;
+  userName?: string;
   pendingUserMessages?: PendingUserMessage[];
   heading?: string;
   subheading?: string;
@@ -210,7 +228,7 @@ function LiveCollaboration({
     items.push({
       time: turn.time,
       side: isUser || !isMember ? "right" : "left",
-      label: isUser ? "你" : turn.agent || lead.label || "主控",
+      label: isUser ? userName || "用户" : turn.agent || lead.label || "主控",
       model: isUser ? undefined : turn.model || lead.route.model,
       text: turn.text,
       route: isUser ? undefined : isMember ? spec.members.find((m) => m.label === turn.agent)?.route || lead.route : lead.route,
@@ -244,7 +262,7 @@ function LiveCollaboration({
       items.push({
         time: pending.time,
         side: "right",
-        label: "你",
+        label: userName || "用户",
         text: pending.text,
         user: true,
         status: true,
@@ -298,13 +316,17 @@ function LiveCollaboration({
   const latestEvent = [...v.events]
     .reverse()
     .find((event) => /规划|派发|阶段|检查|回退|完成|修订/.test(event.text));
+  const bodyTexts = new Set(
+    v.cells.flatMap((cell) => (cell.responses || []).map((response) => cleanRuntimeText(response.text))),
+  );
   const statusParts = [v.message, latestEvent?.text]
-    .map((text) => text?.trim())
+    .map((text) => text ? cleanRuntimeText(text) : "")
     .filter((text): text is string => !!text)
     .filter((text, i, all) => all.indexOf(text) === i)
+    .filter((text) => !bodyTexts.has(text))
     // The final summary is rendered as its own final item below. Avoid
     // echoing it in the runtime status when the backend used the same text.
-    .filter((text) => !ended(v) || text !== v.summary.trim());
+    .filter((text) => !ended(v) || text !== cleanRuntimeText(v.summary));
   const statusText = statusParts.join("\n\n");
   if (statusText) {
     items.push({
@@ -359,7 +381,7 @@ function LiveCollaboration({
               className={`live-chat-message ${item.side} ${item.status ? "status" : ""}`}
             >
               {item.user ? (
-                <UserPortrait src={userAvatar} size={42} />
+                <UserPortrait src={userAvatar} size={42} label={userName} />
               ) : item.route ? (
                 <Portrait route={item.route} size={42} />
               ) : null}
@@ -422,7 +444,7 @@ function LiveCollaboration({
   );
 }
 
-function HistoricalRounds({ history }: { history: Job[] }) {
+function HistoricalRounds({ history, userName }: { history: Job[]; userName?: string }) {
   if (!history.length) return null;
   return (
     <section className="historical-rounds" aria-label="上一轮项目会话">
@@ -466,6 +488,7 @@ function HistoricalRounds({ history }: { history: Job[] }) {
               </div>
               <LiveCollaboration
                 job={item}
+                userName={userName}
                 heading="上一轮实时对话"
                 subheading="按原轮次保留主控、用户和执行成员消息"
                 live={false}
@@ -592,7 +615,9 @@ export function RunPanel({
   again,
   report,
   continueConversation,
+  queueKey,
   userAvatar,
+  userName,
   history = [],
 }: {
   job: Job;
@@ -604,8 +629,10 @@ export function RunPanel({
   routeProblem: (id: number) => string;
   again: (goal: string) => void;
   report: (error: string) => void;
-  continueConversation: (message: string, sentAt?: number) => Promise<void>;
+  continueConversation: (message: string, sentAt?: number, messageId?: string) => Promise<View | void>;
+  queueKey?: string;
   userAvatar?: string;
+  userName?: string;
   history?: Job[];
 }) {
   const { spec, view: v } = job;
@@ -628,7 +655,7 @@ export function RunPanel({
   const [notice, setNotice] = useState("");
   const [conversationInput, setConversationInput] = useState("");
   const [conversationBusy, setConversationBusy] = useState(false);
-  const pendingStorageKey = `agentschat.pending-project-messages.${v.id}`;
+  const pendingStorageKey = `agentschat.pending-project-messages.${queueKey ?? v.id}`;
   const [pendingUserMessages, setPendingUserMessages] = useState<PendingUserMessage[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(pendingStorageKey) || "[]");
@@ -638,8 +665,8 @@ export function RunPanel({
             .map((item) => ({
               ...item,
               status:
-                item.status === "failed"
-                  ? "failed"
+                ["failed", "stopped", "cancelled", "applied"].includes(item.status)
+                  ? item.status
                   : item.status === "processing" && Date.now() - Number(item.time || 0) < 120000
                     ? "processing"
                     : "queued",
@@ -650,6 +677,24 @@ export function RunPanel({
     }
   });
   const pendingUserMessagesRef = useRef<PendingUserMessage[]>(pendingUserMessages);
+  useEffect(() => {
+    const records = v.appendMessages || [];
+    if (!records.length) return;
+    setPendingUserMessages((current) => {
+      const next = current.flatMap((item) => {
+        const record = records.find((entry) => entry.id === item.id);
+        if (!record) return [item];
+        if (record.status === "applied" || record.status === "cancelled") return [];
+        return [{
+          ...item,
+          status: record.status as PendingUserMessage["status"],
+          error: record.error || item.error,
+        }];
+      });
+      pendingUserMessagesRef.current = next;
+      return next;
+    });
+  }, [v.appendMessages]);
   useEffect(() => {
     pendingUserMessagesRef.current = pendingUserMessages;
     try {
@@ -798,14 +843,46 @@ export function RunPanel({
         );
         error("");
         try {
-          await continueConversationRef.current(next.text, next.time);
-          updatePendingMessages((items) => items.filter((item) => item.id !== next.id));
+          const updated = await continueConversationRef.current(next.text, next.time, next.id);
+          if (updated) onUpdate(updated);
+          let record = updated?.appendMessages?.find((entry) => entry.id === next.id);
+          if (!record) {
+            try {
+              const latest = await invoke<View>("flow_status", { id: v.id });
+              record = latest.appendMessages?.find((entry) => entry.id === next.id);
+              if (record) onUpdate(latest);
+            } catch { /* keep the item visible until a later snapshot confirms it */ }
+          }
+          if (record?.status === "applied" || record?.status === "cancelled") {
+            updatePendingMessages((items) => items.filter((item) => item.id !== next.id));
+          } else if (record?.status === "stopped" || record?.status === "failed") {
+            updatePendingMessages((items) => items.map((item) => item.id === next.id
+              ? { ...item, status: record.status as PendingUserMessage["status"], error: record.error }
+              : item));
+          } else if (!record) {
+            updatePendingMessages((items) => items.map((item) => item.id === next.id
+              ? { ...item, status: "processing", error: "追加消息已发送，等待后端确认最终状态" }
+              : item));
+          }
         } catch (e) {
           const message = String(e);
-          error(message);
-          updatePendingMessages((items) => items.map((item) =>
-            item.id === next.id ? { ...item, status: "failed", error: message } : item,
-          ));
+          let record: AppendMessage | undefined;
+          try {
+            const latest = await invoke<View>("flow_status", { id: v.id });
+            record = latest.appendMessages?.find((entry) => entry.id === next.id);
+            if (record) onUpdate(latest);
+          } catch { /* report the original transport error below */ }
+          if (record?.status === "applied" || record?.status === "cancelled") {
+            updatePendingMessages((items) => items.filter((item) => item.id !== next.id));
+            error(`追加消息已${record.status === "applied" ? "应用" : "取消"}，后续计划未能开始：${message}`);
+          } else {
+            error(message);
+            updatePendingMessages((items) => items.map((item) =>
+              item.id === next.id
+                ? { ...item, status: record?.status === "stopped" ? "stopped" : "failed", error: record?.error || message }
+                : item,
+            ));
+          }
         }
       }
     } finally {
@@ -821,7 +898,7 @@ export function RunPanel({
   }
   function retryQueuedConversation(id: string) {
     const item = pendingUserMessagesRef.current.find((entry) => entry.id === id);
-    if (!item || item.status !== "failed") return;
+    if (!item || !["failed", "stopped"].includes(item.status || "")) return;
     updatePendingMessages((items) => items.map((entry) =>
       entry.id === id ? { ...entry, status: "queued", error: undefined } : entry,
     ));
@@ -926,7 +1003,7 @@ export function RunPanel({
   return (
     <>
       <div ref={board} className="project-scroll board" data-phase={v.status}>
-        <HistoricalRounds history={history} />
+        <HistoricalRounds history={history} userName={userName} />
         <div className="run-top">
           <div className="inline spaced">
             <small className="eyebrow">
@@ -1551,6 +1628,7 @@ export function RunPanel({
         <LiveCollaboration
           job={job}
           userAvatar={userAvatar}
+          userName={userName}
           pendingUserMessages={pendingUserMessages}
         />
       </div>
@@ -1609,6 +1687,8 @@ export function RunPanel({
               <strong>
                 {pendingUserMessages.some((item) => item.status === "failed")
                   ? "追加消息处理失败"
+                  : pendingUserMessages.some((item) => item.status === "stopped")
+                  ? "追加消息已停止，可重试"
                   : pendingUserMessages.some((item) => item.status === "processing")
                   ? "主控正在处理追加消息"
                   : "追加消息已排队"}
@@ -1618,9 +1698,9 @@ export function RunPanel({
               </span>
               {pendingUserMessages.map((item) => (
                 <span className="conversation-queue-item" key={item.id}>
-                  {time(item.time)} · {item.status === "processing" ? "处理中" : item.status === "failed" ? "失败" : "已入队，等待主控"} · {shortAgentReply(item.text, 80)}
+                  {time(item.time)} · {item.status === "processing" ? "处理中" : item.status === "failed" ? "失败" : item.status === "stopped" ? "已停止" : "已入队，等待主控"} · {shortAgentReply(item.text, 80)}
                   {item.error && <small title={item.error}> · {shortAgentReply(item.error, 90)}</small>}
-                  {item.status === "failed" && (
+                  {(item.status === "failed" || item.status === "stopped") && (
                     <button
                       type="button"
                       className="soft compact-copy"

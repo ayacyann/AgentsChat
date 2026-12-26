@@ -26,6 +26,22 @@ use types::*;
 pub(crate) use workspace::redact;
 use workspace::{Diff, Workspace};
 
+fn verbatim_turn_present(current: &str, turn: &str) -> bool {
+    if turn.is_empty() {
+        return false;
+    }
+    for (start, _) in current.match_indices(turn) {
+        let before = current[..start].chars().next_back();
+        let end = start + turn.len();
+        let after = current[end..].chars().next();
+        let adjacent_word = |ch: Option<char>| ch.is_some_and(|value| value.is_alphanumeric());
+        if !adjacent_word(before) && !adjacent_word(after) {
+            return true;
+        }
+    }
+    false
+}
+
 static RUNS: LazyLock<Mutex<HashMap<String, Arc<Run>>>> = LazyLock::new(Default::default);
 struct Run {
     spec: Spec,
@@ -158,6 +174,36 @@ impl Run {
     fn snapshot(&self) -> View {
         self.view.lock().unwrap().clone()
     }
+    fn append_status(&self, id: &str, status: &str, version: u32, error: impl Into<String>) {
+        let mut view = self.view.lock().unwrap();
+        let now = now();
+        let message = error.into();
+        if let Some(record) = view.append_messages.iter_mut().find(|record| record.id == id) {
+            // An append receipt is a monotonic state machine. A late poll or
+            // cancellation callback must never turn an applied/failed/stopped
+            // message back into processing, or turn a cancellation into success.
+            if matches!(record.status.as_str(), "applied" | "failed" | "stopped" | "cancelled") {
+                return;
+            }
+            record.status = status.to_owned();
+            record.updated = now;
+            record.version = version;
+            record.error = message;
+        } else {
+            view.append_messages.push(AppendMessage {
+                id: id.to_owned(),
+                time: now,
+                updated: now,
+                status: status.to_owned(),
+                version,
+                error: message,
+            });
+            if view.append_messages.len() > 50 {
+                let drop = view.append_messages.len() - 50;
+                view.append_messages.drain(0..drop);
+            }
+        }
+    }
     fn take_guidance(&self) -> Vec<String> {
         std::mem::take(&mut *self.guidance.lock().unwrap())
     }
@@ -181,14 +227,12 @@ impl Run {
         history.push(ConversationTurn {
             time,
             role: role.into(),
-            text: clip(text, 12000),
+            // Keep the complete public turn. The dispatch layer rejects an
+            // oversized provider response before it reaches this store.
+            text: text.to_owned(),
             model: model.to_owned(),
             agent: agent.to_owned(),
         });
-        if history.len() > 12 {
-            let drop = history.len() - 12;
-            history.drain(0..drop);
-        }
     }
     fn remember_agent_turn(&self, key: &str, agent: &str, role: &str, model: &str, text: &str) {
         self.remember_agent_turn_at(key, agent, role, model, text, now());
@@ -223,7 +267,34 @@ impl Run {
                         } else {
                             &turn.agent
                         };
-                        format!("{}（{}）：{}", who, turn.model, clip(&turn.text, 2500))
+                        format!("{}（{}）：{}", who, turn.model, turn.text)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+    /// Build the provider history without repeating a public turn that is
+    /// already present verbatim in the current complete handoff. This is a
+    /// lossless deduplication. If the current request does not contain the
+    /// exact text, the historical turn remains in the request.
+    fn agent_context_for_request(&self, key: &str, current: &str) -> String {
+        self.view
+            .lock()
+            .unwrap()
+            .agent_context
+            .get(key)
+            .map(|turns| {
+                turns
+                    .iter()
+                    .filter(|turn| turn.text.is_empty() || !verbatim_turn_present(current, &turn.text))
+                    .map(|turn| {
+                        let who = if turn.agent.is_empty() {
+                            turn.model.as_str()
+                        } else {
+                            &turn.agent
+                        };
+                        format!("{}（{}）：{}", who, turn.model, turn.text)
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
@@ -316,7 +387,10 @@ impl Run {
         plan::validate(&self.spec, &work, &mut tasks)?;
         work.freeze(&tasks)?;
         let preconditions = work.preflight(&tasks);
-        let problem = preconditions.iter().find(|item| item.status != "passed").map(|item| {
+        // A `candidate` is an explicitly declared output of an earlier task.
+        // It is allowed at approval time because the producer has not run yet.
+        // Unknown, failed and blocked prerequisites still stop approval.
+        let problem = preconditions.iter().find(|item| item.status != "passed" && item.status != "candidate").map(|item| {
             (item.status.clone(), item.task, item.path.clone(), item.evidence.clone())
         });
         if let Some((problem_status, problem_task, problem_path, problem_evidence)) = problem {
@@ -497,8 +571,14 @@ pub async fn flow_status(id: String) -> Res<View> {
 /// dispatch opportunity. After completion the frontend can use the returned
 /// conversation turn as the seed for the next plan.
 #[tauri::command]
-pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> Res<View> {
+pub async fn flow_message(
+    id: String,
+    message: String,
+    sent_at: Option<u64>,
+    message_id: Option<String>,
+) -> Res<View> {
     let run = find(&id)?;
+    let append_id = message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let text = message.trim().to_owned();
     if text.is_empty() {
         return Err("请输入要补充给主控的内容".into());
@@ -514,12 +594,14 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
         return Err("追加消息正在处理，请等待当前消息完成或取消后再发送".into());
     }
     let _append_guard = AppendGuard(run.append_busy.clone());
+    run.append_status(&append_id, "queued", run.snapshot().version, "");
     // A planning run can receive guidance too. Wait for the plan transition
     // to finish, then apply the message to the resulting plan in this same
     // run instead of forcing the user to open another conversation.
     let mut before = run.snapshot();
     while before.status == "planning" {
         if run.halted() {
+            run.append_status(&append_id, "stopped", before.version, "当前任务已停止");
             return Err("当前任务已停止，无法继续发送指导".into());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -532,6 +614,12 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
     let previous_context = run.agent_context(&lead_key);
     {
         let mut view = run.view.lock().unwrap();
+        if run.halted() {
+            let error = "当前任务已停止，追加消息未应用";
+            drop(view);
+            run.append_status(&append_id, "stopped", before.version, error);
+            return Err(error.into());
+        }
         view.conversation.push(ConversationTurn {
             // Keep the original send time instead of the time spent waiting
             // for a planning or CLI queue. This preserves strict ordering
@@ -545,7 +633,14 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
         view.event("追加消息已入队 · 等待主控回应");
     }
     run.remember_user_turn_for_members(&text, user_time);
+    run.append_status(&append_id, "processing", before.version, "");
     if before.status == "plan" {
+        if run.halted() {
+            let error = "当前任务已停止，追加消息未应用";
+            run.append_status(&append_id, "stopped", before.version, error);
+            run.view.lock().unwrap().event("追加消息已停止 · 当前计划未修改");
+            return Err(error.into());
+        }
         {
             let mut view = run.view.lock().unwrap();
             view.event("追加消息处理中 · 主控正在分析当前计划");
@@ -553,6 +648,8 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
         let answer = match dispatch::revise_plan(run.clone(), &text, before.version).await {
             Ok(answer) => answer,
             Err(error) => {
+                let status = if run.halted() { "stopped" } else { "failed" };
+                run.append_status(&append_id, status, before.version, &error);
                 run.view
                     .lock()
                     .unwrap()
@@ -568,6 +665,12 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
             &answer,
         );
         let mut view = run.view.lock().unwrap();
+        if run.halted() {
+            let error = "当前任务已停止，追加消息未应用";
+            drop(view);
+            run.append_status(&append_id, "stopped", before.version, error);
+            return Err(error.into());
+        }
         view.conversation.push(ConversationTurn {
             time: now(),
             role: "assistant".into(),
@@ -576,7 +679,11 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
             agent: lead_member.label.clone(),
         });
         view.event("追加消息已应用 · 主控已根据要求重新生成计划");
-        return Ok(view.clone());
+        let version = view.version;
+        drop(view);
+        run.append_status(&append_id, "applied", version, "");
+        let view = run.snapshot();
+        return Ok(view);
     }
     let tasks = before
         .cells
@@ -607,10 +714,14 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
             Err(reason) if reason.contains("等待") => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 if run.halted() {
+                    run.append_status(&append_id, "stopped", before.version, "当前任务已停止");
                     return Err("当前任务已停止，无法继续发送指导".into());
                 }
             }
-            Err(reason) => return Err(reason),
+            Err(reason) => {
+                run.append_status(&append_id, "failed", before.version, &reason);
+                return Err(reason);
+            }
         }
     };
     {
@@ -634,6 +745,8 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
     )
     .await
     .map_err(|error| {
+        let status = if run.halted() { "stopped" } else { "failed" };
+        run.append_status(&append_id, status, before.version, &error);
         if let Ok(mut view) = run.view.lock() {
             view.event(&format!("追加消息处理失败 · {}", error));
         }
@@ -652,6 +765,11 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
         let view = run.view.lock().unwrap();
         !view.terminal()
     };
+    if run.halted() {
+        let error = "当前任务已停止，追加消息未应用";
+        run.append_status(&append_id, "stopped", before.version, error);
+        return Err(error.into());
+    }
     if queue_guidance {
         run.guidance.lock().unwrap().push(answer.clone());
     }
@@ -667,7 +785,10 @@ pub async fn flow_message(id: String, message: String, sent_at: Option<u64>) -> 
     if queue_guidance {
         view.event("追加消息已应用 · 主控指导已排入后续任务");
     }
-    Ok(view.clone())
+    let version = view.version;
+    drop(view);
+    run.append_status(&append_id, "applied", version, "");
+    Ok(run.snapshot())
 }
 #[tauri::command]
 pub async fn flow_diff(id: String, path: String) -> Res<Diff> {
@@ -734,6 +855,14 @@ pub async fn flow_action(
                 view.set("stopping", "正在停止派发，等待释放占用")
             }
             _ => return Err("当前状态不能执行此操作".into()),
+        }
+    }
+    if action == "cancel" {
+        let snapshot = run.snapshot();
+        for record in snapshot.append_messages.iter().filter(|record| {
+            matches!(record.status.as_str(), "queued" | "processing")
+        }) {
+            run.append_status(&record.id, "stopped", snapshot.version, "用户已停止当前任务");
         }
     }
     if close {

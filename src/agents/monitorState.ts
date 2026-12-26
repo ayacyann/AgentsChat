@@ -91,6 +91,12 @@ function structuredPreview(value: unknown, label: string): string[] {
   if (Array.isArray(value)) {
     return value.slice(0, 20).map((entry, index) => {
       if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        if (label === "文件" && typeof (entry as Record<string, unknown>).path === "string") {
+          const item = entry as Record<string, unknown>;
+          const path = String(item.path);
+          const content = item.content == null ? "" : String(item.content);
+          return `【文件】${path}\n\n【正文】\n${content}`;
+        }
         const fields = Object.entries(entry as Record<string, unknown>)
           .filter(([, field]) => field != null && field !== "")
           .slice(0, 6)

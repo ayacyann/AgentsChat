@@ -93,6 +93,7 @@ interface Props extends Pick<ComponentProps<typeof SessionList>, "onOpenProject"
   usages: Record<string, SessionUsage>;
   selectedSessionId: string | null;
   loadingSessionId: string | null;
+  completionUnreadIds?: ReadonlySet<string>;
   collapsed: boolean;
   onCollapse: () => void;
   rightSidebarMenuOpen: boolean;
@@ -441,6 +442,7 @@ export function AppSidebar(props: Props) {
           usages={props.usages}
           selectedId={props.selectedSessionId}
           loadingId={props.loadingSessionId}
+          completionUnreadIds={props.completionUnreadIds}
           typeFilter={props.sessionTypeFilter}
           onTypeFilter={props.onSessionTypeFilter}
           onSelect={props.onSelectSession}

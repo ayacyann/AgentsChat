@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveSessionDirectory } from "../src/sessionDirectory.ts";
+import { DEFAULT_PROJECT_GROUP_ID, groupSessionsByProject, resolveSessionDirectory } from "../src/sessionDirectory.ts";
 import type { Project } from "../src/types.ts";
 
 const project = (id: string, path: string): Project => ({ id, path, name: id, badgeColor: "", createdAt: 0, updatedAt: 0 });
@@ -33,4 +33,26 @@ test("UNC 共享路径忽略大小写；POSIX 路径保留大小写区别", () =
 test("已删除项目的目录退回未分组，盘符和根目录可用", () => {
   assert.deepEqual(resolveSessionDirectory("C:\\", []), { path: "C:\\", name: "C:" });
   assert.deepEqual(resolveSessionDirectory("/", []), { path: "/", name: "/" });
+});
+test("没有 projectId 的新旧会话进入稳定的虚拟默认项目组，不改写来源顺序", () => {
+  const sessions = [
+    { id: "legacy", projectId: null },
+    { id: "new", projectId: "" },
+    { id: "saved", projectId: "p1" },
+  ];
+  const groups = groupSessionsByProject(sessions, [project("p1", "F:\\project")]);
+  assert.deepEqual(sessions.map(item => item.id), ["legacy", "new", "saved"]);
+  assert.deepEqual(groups.map(group => [group.id, group.sessions.map(item => item.id)]), [
+    [DEFAULT_PROJECT_GROUP_ID, ["legacy", "new"]],
+    ["project:p1", ["saved"]],
+  ]);
+  assert.equal(groups[0].virtual, true);
+  assert.equal(groups[0].project, undefined);
+});
+test("未知 projectId 保持真实项目命名空间，不伪造 Project 记录", () => {
+  const groups = groupSessionsByProject([{ id: "orphan", projectId: "missing" }]);
+  assert.equal(groups[0].id, "project:missing");
+  assert.equal(groups[0].projectId, "missing");
+  assert.equal(groups[0].project, undefined);
+  assert.equal(groups[0].virtual, false);
 });

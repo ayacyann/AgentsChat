@@ -3,12 +3,18 @@ import { readFileSync } from "node:fs";
 import { preview } from "vite";
 import { chromium } from "playwright";
 import { models } from "../src/agents/workbuddy.ts";
-import { clientIds } from "../src/agents/engines.ts";
+import { clientIds, fromMagpie } from "../src/agents/engines.ts";
 import { configured, seedProfile } from "./sample-pool.mjs";
 import {
   presets,
   getSpec,
   initialConfig,
+  member,
+  restoreProject,
+  DEFAULT_AGENT_RESPONSE_LIMIT,
+  MIN_AGENT_RESPONSE_LIMIT,
+  MAX_AGENT_RESPONSE_LIMIT,
+  normalizeAgentResponseLimit,
   workflowCatalog,
   workflowForRoom,
   restoreWorkflow,
@@ -26,6 +32,18 @@ const titles = [
   "通用协作",
 ];
 const mainSource = readFileSync("src/agents/main.tsx", "utf8");
+const appSource = readFileSync("src/App.tsx", "utf8");
+const workspaceSource = readFileSync("src/agents/projects/Workspace.tsx", "utf8");
+const runPanelSource = readFileSync("src/agents/projects/RunPanel.tsx", "utf8");
+const editorSource = readFileSync("src/agents/projects/Editors.tsx", "utf8");
+const themeSource = readFileSync("src/agents/projects/Theme.tsx", "utf8");
+const projectCssSource = readFileSync("src/agents/projects/project.css", "utf8");
+const portraitSource = readFileSync("src/agents/Portrait.tsx", "utf8");
+const schemaSource = readFileSync("src/agents/projects/schema.ts", "utf8");
+const roundtablePickerSource = readFileSync("src/components/RoundtableModelPicker.tsx", "utf8");
+const collaborationTypesSource = readFileSync("src-tauri/src/collaboration/types.rs", "utf8");
+const collaborationDispatchSource = readFileSync("src-tauri/src/collaboration/dispatch.rs", "utf8");
+const collaborationWorkerSource = readFileSync("src-tauri/src/collaboration/worker.rs", "utf8");
 assert.match(mainSource, /useState<Record<string, ThreadRuntime>>/);
 assert.match(mainSource, /abortByThread/);
 assert.match(mainSource, /abortByThread\.current\.set\(threadId, control\)/);
@@ -33,6 +51,67 @@ assert.doesNotMatch(mainSource, /const abort = useRef/);
 assert.doesNotMatch(mainSource, /const \[status, setStatus\]/);
 assert.match(mainSource, /FolderList[\s\S]*disabled=\{false\}/);
 assert.match(mainSource, /change\(update: \(t: Thread\) => Thread, id = thread\.id\)/);
+// A first message starts immediately. Safety confirmations remain available
+// for destructive actions, but the initial chat/project send has no gate.
+assert.doesNotMatch(mainSource, /sendConfirm/);
+assert.doesNotMatch(workspaceSource, /确认本轮模型与资料范围/);
+assert.match(workspaceSource, /onClick=\{\(\) => void begin\(\)\}/);
+// Reply expansion is persisted per room and stable message id, so collapsing
+// one conversation cannot change another conversation's state.
+assert.match(mainSource, /expandedReplies\[thread\.id\]/);
+assert.match(mainSource, /agentschat\.reply-expansion\.1/);
+// Failed provider or scheduler requests retain the original text and expose a
+// retry path instead of silently clearing the composer.
+assert.match(mainSource, /retryText/);
+assert.match(mainSource, /重试上一条/);
+// Project append records carry an id and an explicit terminal state.
+assert.match(runPanelSource, /messageId\?: string/);
+assert.match(runPanelSource, /appendMessages/);
+assert.match(runPanelSource, /已停止，可重试/);
+assert.match(runPanelSource, /flow_status/);
+assert.doesNotMatch(runPanelSource, /if \(!record \|\| record\.status === "applied"/);
+assert.match(mainSource, /mergeAppendMessages\(current\.view\.appendMessages, updated\.appendMessages, nextView\.appendMessages\)/);
+assert.match(mainSource, /mergeAppendMessages\(t\.job\.view\.appendMessages, view\.appendMessages\)/);
+assert.match(editorSource, /答复上限（字符）/);
+assert.match(editorSource, /Unicode 字符/);
+assert.match(editorSource, /10_000/);
+assert.match(editorSource, /type="text"/);
+assert.match(editorSource, /onBlur=/);
+assert.match(schemaSource, /parseAgentResponseLimitDraft/);
+assert.match(schemaSource, /responseLimit/);
+assert.match(editorSource, /答复上限（字符）/);
+assert.match(collaborationTypesSource, /default_agent_response_limit/);
+assert.match(collaborationDispatchSource, /未截断或摘要替代/);
+assert.match(collaborationWorkerSource, /Unicode 字符/);
+assert.match(mainSource, /agentschat\.completion-unread\.1/);
+assert.match(mainSource, /agent-activity-spinner/);
+assert.match(mainSource, /markCompletionRead\(id\)/);
+assert.match(roundtablePickerSource, /reasoningLocked/);
+assert.match(roundtablePickerSource, /当前模型来源已锁定推理等级/);
+assert.match(themeSource, /aria-label="用户名称"/);
+assert.match(themeSource, /DEFAULT_USER_NAME/);
+assert.match(themeSource, /user-avatar-actions/);
+assert.match(themeSource, /对话中显示在右侧[\s\S]*默认使用 AgentsChat 应用图标/);
+assert.match(projectCssSource, /\.user-name-hint/);
+assert.match(projectCssSource, /\.user-avatar-setting[\s\S]*min-height: 163px/);
+assert.match(portraitSource, /label = "用户"/);
+assert.match(mainSource, /agentschat\.user-name\.1/);
+assert.match(runPanelSource, /userName \|\| "用户"/);
+assert.match(mainSource, /className=\{[\s\S]*?"shell"[\s\S]*?onContextMenu=\{\(event\) => event\.preventDefault\(\)\}/);
+assert.match(appSource, /className=\{`app-shell session-desk-shell[\s\S]*onContextMenu=\{\(event\) => event\.preventDefault\(\)\}/);
+const responseRoute = fromMagpie("direct", models[0], "response-limit-test");
+const responseMember = member(responseRoute);
+assert.equal(responseMember.responseLimit, DEFAULT_AGENT_RESPONSE_LIMIT);
+assert.equal(normalizeAgentResponseLimit(10_000), 10_000);
+assert.equal(normalizeAgentResponseLimit(MIN_AGENT_RESPONSE_LIMIT - 1), DEFAULT_AGENT_RESPONSE_LIMIT);
+assert.equal(normalizeAgentResponseLimit(MAX_AGENT_RESPONSE_LIMIT + 1), DEFAULT_AGENT_RESPONSE_LIMIT);
+const legacyResponseProject = {
+  id: "legacy-response-limit",
+  name: "旧项目",
+  path: "D:/legacy",
+  config: { ...initialConfig([responseRoute], "game"), members: [{ ...responseMember, responseLimit: undefined }] },
+};
+assert.equal(restoreProject(legacyResponseProject).config.members[0].responseLimit, DEFAULT_AGENT_RESPONSE_LIMIT);
 assert.deepEqual(
   presets.map((f) => f.title),
   titles,
@@ -316,6 +395,13 @@ try {
     await p.goto(origin);
     await p.locator(".open-folder").waitFor();
     await p.evaluate(() => document.fonts.ready);
+    const contextMenuAllowed = await p.evaluate(() => {
+      const target = document.querySelector(".shell") ?? document.body;
+      return target.dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }),
+      );
+    });
+    assert.equal(contextMenuAllowed, false, "Blank workspace must suppress the native context menu");
     assert.equal(
       await p.locator(".shell").getAttribute("data-palette"),
       "claude",
@@ -548,10 +634,18 @@ try {
     await checkBreaks(goalBox);
     await goalBox.fill("请处理本次实验");
     await goalBox.press("Enter");
-    await p.getByRole("button", { name: "授权并规划" }).waitFor();
-    await click("取消");
+    // Project submission starts immediately. The native planning command is
+    // intentionally not mocked in this browser-only harness, so assert that
+    // the error remains visible instead of expecting the removed confirmation
+    // sheet.
+    await p.locator(".project-error[role=alert]").waitFor();
     await click("展开或收起 海风小站");
-    assert.equal(await p.locator(".project-room").count(), 0);
+    const projectFolder = p
+      .locator(".project-folder")
+      .filter({
+        has: p.getByRole("button", { name: "展开或收起 海风小站" }),
+      });
+    assert.equal(await projectFolder.locator(".project-room").count(), 0);
     await click("展开或收起 海风小站");
     await click("新任务 海风小站");
     await checkWorkflows(["实验笔记"]);
@@ -602,7 +696,7 @@ try {
     assert.equal(await current(), "游戏测试");
     await click("新任务 海风小站");
     assert.equal(await current(), "HTML 游戏制作");
-    assert.equal(await p.locator(".project-room").count(), 3);
+    assert.equal(await projectFolder.locator(".project-room").count(), 3);
     await click("草稿 · 请处理本次实验");
     assert.equal(await current(), "实验笔记");
     assert.equal(await p.getByLabel("项目目标").inputValue(), "请处理本次实验");
