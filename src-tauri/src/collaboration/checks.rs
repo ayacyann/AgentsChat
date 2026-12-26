@@ -32,6 +32,7 @@ pub struct Material {
     total: usize,
     pub id: String,
     environment: String,
+    failed_path: Option<String>,
 }
 fn check_text(path: &str, text: &str) -> Res<()> {
     if text
@@ -99,9 +100,13 @@ fn collect(spec: &Spec, w: &Workspace, stop: &AtomicBool, copy_files: bool) -> R
         snapshot: None,
         static_result: validate(w, spec.report_on_failure && spec.test == "static"),
         total: 0,
+        failed_path: None,
         id: String::new(),
         environment: format!("{} / {} · {}", std::env::consts::OS, std::env::consts::ARCH, spec.test),
     };
+    if let Err(reason) = &result.static_result {
+        result.failed_path = w.changes.keys().find(|path| reason.starts_with(&format!("{path} "))).cloned();
+    }
     let mut manifest = Manifest::default();
     manifest.part(&result.environment);
     manifest.part(command_label(&spec.test).unwrap_or_default());
@@ -295,12 +300,20 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool) -> Res<String> {
 }
 pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<AtomicBool>) -> Proof {
     let start = Instant::now();
+    let failed_path = m.failed_path.clone();
     let material_id = m.id.clone();
     let file_count = m.total;
     let environment = m.environment.clone();
     let res = execute(case, m, &stop);
+    // A process error or a stack frame does not establish which writer
+    // introduced a defect. Only host checks can name a path directly.
+    let failure = res.as_ref().err().map(|error| {
+        if failed_path.is_some() { FailureKind::Defect }
+        else if error.contains("测试进程失败") { FailureKind::Clarify }
+        else { FailureKind::TestEvidence }
+    });
     Proof {
-        material_id, file_count, environment,
+        failure, failed_path, material_id, file_count, environment,
         stage,
         attempt,
         command: command_label(case).unwrap_or("未知检查").into(),

@@ -61,6 +61,10 @@ export function recoveryMode(v: View) {
     v.offlineFrom === "stopping"
   )
     return null;
+  if (v.previewWritten && !v.filesApplied) return null;
+  // An unresolved or deliberately saved failure always returns to editable
+  // approval, never straight back to model dispatch on a restart.
+  if (v.status === "saved" || v.offlineFrom === "needsAction" || v.failures?.length) return "plan";
   const untouched =
     (!v.offlineFrom || v.offlineFrom === "plan") &&
     !v.stage &&
@@ -75,6 +79,8 @@ export function recoveryMode(v: View) {
 }
 
 export function offlineMessage(v: View) {
+  if (v.previewWritten && !v.filesApplied)
+    return "预览备份已离线，请先人工核对项目文件。不会自动覆盖或撤回。";
   const mode = recoveryMode(v);
   if (mode === "plan")
     return (

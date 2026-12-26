@@ -35,7 +35,9 @@ pub fn actor(member: &Member) -> String {
 
 pub fn spec_version(spec: &Spec, v: &View) -> String {
     let members: Vec<_> = spec.members.iter().map(|m| (actor(m), m.access)).collect();
-    let tasks: Vec<_> = v.cells.iter().map(|c| &c.task).collect();
+    // The actor is checked on each ticket. An explicit reassignment keeps
+    // the criteria of unrelated branches stable.
+    let tasks: Vec<_> = v.cells.iter().map(|c| Task { model: 0, ..c.task.clone() }).collect();
     digest(serde_json::to_vec(&(
         &spec.goal, &spec.title, &spec.root, &spec.stages, &spec.rules,
         spec.permission, &spec.test, spec.report_on_failure, members, tasks,

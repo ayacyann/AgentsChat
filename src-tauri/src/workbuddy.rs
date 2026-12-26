@@ -143,6 +143,7 @@ pub fn run() {
             crate::live::route_live,
             crate::live::route_cancel,
             crate::collaboration::flow_action,
+            crate::collaboration::flow_resolve,
             crate::collaboration::flow_diff,
             crate::collaboration::open_local_project_directory,
             workbuddy_models,

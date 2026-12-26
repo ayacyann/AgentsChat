@@ -1,4 +1,4 @@
-use super::{checks, evidence, limits, plan, types::*, worker, workspace, Run};
+use super::{checks, evidence, limits, plan, repair, types::*, worker, workspace, Run};
 use crate::{routes, workbuddy::Message};
 use std::{
     collections::HashSet,
@@ -398,7 +398,9 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                 // presented as a complete Agent result.
                 return Err(e);
             }
+            Err(e) if incomplete_handoff_error(&e) || permission_failure(&e) => return Err(e),
             Err(e) if corrections < retries => {
+                run.view.lock().unwrap().cells[idx].corrections += 1;
                 corrections += 1;
                 note = if review {
                     format!("宿主未接受上轮回复（{e}）。请根据上述证据重新做决定。不能省略 approved，不能只在 summary 文本内写通过或退回。")
@@ -410,9 +412,21 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                     .unwrap()
                     .event(format!("{} 重新提交结构化结果 · {e}", member.label));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(format!("结构化交付未通过 · {e}")),
         }
     }
+}
+
+fn permission_failure(error: &str) -> bool {
+    ["未授权","超出权限","只允许修改","疑似含有凭据","补读路径","前置检查","未获授权"]
+        .iter().any(|marker| error.contains(marker))
+}
+
+fn worker_failure(error: &str) -> FailureKind {
+    if incomplete_handoff_error(error) { FailureKind::Handoff }
+    else if permission_failure(error) { FailureKind::Permission }
+    else if error.starts_with("结构化交付未通过") { FailureKind::Protocol }
+    else { FailureKind::Unknown }
 }
 
 /// Publish a safe progress report for every still-running member and let the
@@ -551,7 +565,7 @@ fn heartbeat_delay(run: &Arc<Run>) -> Option<Duration> {
     Some(Duration::from_secs(seconds.max(30)))
 }
 
-async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<String>> {
+async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failure>> {
     // Recheck the explicit read/write set before every stage. This prevents a
     // later stage from being dispatched after a prerequisite disappeared or
     // changed while the user was reviewing/adding guidance.
@@ -581,8 +595,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
     let order = super::order::queue(&run.spec, &run.view.lock().unwrap().cells, stage);
     let mut workers = JoinSet::new();
     let mut active = HashSet::new();
-    let mut error = None;
-    let mut rejected = vec![];
+    let mut issues = Vec::new();
     let mut guidance = reason.to_owned();
     let mut next_report = heartbeat_delay(run).map(|interval| Instant::now() + interval);
     let mut heartbeat = None;
@@ -602,12 +615,9 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
                 next_report = heartbeat_delay(run).map(|interval| Instant::now() + interval);
             }
         }
-        if run.halted() {
-            error = Some("已取消".to_owned());
-        }
+        if run.halted() && workers.is_empty() { run.checkpoint()?; }
         let mut waited = false;
-        if error.is_none()
-            && rejected.is_empty()
+        if !run.halted() && issues.is_empty()
             && !run.pause.load(std::sync::atomic::Ordering::Acquire)
         {
             let mut v = run.view.lock().unwrap();
@@ -652,6 +662,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
                         c.note.clear();
                         c.attempt += 1;
                         let number = c.task.model;
+                        repair::count_dispatch(&mut v, idx);
                         let injected = std::mem::take(&mut *run.guidance.lock().unwrap());
                         if !injected.is_empty() {
                             let mut ids = Vec::new();
@@ -684,7 +695,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
             }
         }
         if workers.is_empty() {
-            if error.is_some() || !rejected.is_empty() {
+            if run.halted() || !issues.is_empty() {
                 break;
             }
             sleep(Duration::from_millis(140)).await;
@@ -697,7 +708,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
             active.remove(&idx);
             match result {
                 Ok(true) => (),
-                Ok(false) => rejected.push(run.snapshot().cells[idx].output.clone()),
+                Ok(false) => issues.push(Failure::review(&run.snapshot(),idx)),
                 Err(e) => {
                     let mut v = run.view.lock().unwrap();
                     let c = &mut v.cells[idx];
@@ -725,9 +736,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
                         text: note.clone(),
                         accepted: false,
                     });
-                    if error.is_none() {
-                        error = Some(format!("{} · {}", c.task.title, note))
-                    }
+                    issues.push(Failure::worker(&v,idx,worker_failure(&e),&note));
                 }
             }
         }
@@ -735,10 +744,8 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Option<Str
     if let Some(task) = heartbeat {
         let _ = task.await;
     }
-    if let Some(e) = error {
-        return Err(e);
-    }
-    Ok((!rejected.is_empty()).then(|| rejected.join("\n")))
+    run.checkpoint()?;
+    Ok(issues)
 }
 
 async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
@@ -794,270 +801,77 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     v.tests.push(proof.clone());
     Ok(proof)
 }
-async fn review_failure(run: &Arc<Run>, stage: usize, failure: &str) -> String {
-    let snapshot = run.snapshot();
-    let failed = snapshot
-        .cells
-        .iter()
-        .enumerate()
-        .filter(|(_, cell)| cell.state == "failed")
-        .map(|(i, cell)| format!("#{} {}：{}", i + 1, cell.task.title, cell.note))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let prompt = format!(
-        "子 Agent 在第 {stage} 阶段执行失败。请作为主控分析失败原因，给出可验证的修订方案，明确后续任务需要读取、修改或改派的内容。不要声称已经完成，不要输出隐藏思维过程。失败摘要：{}\n失败任务：{}",
-        failure,
-        if failed.is_empty() { "未能取得任务详情" } else { &failed }
-    );
-    let Ok(lead) = run.spec.member(run.spec.main) else {
-        return prompt;
-    };
-    match ask(run, 0, run.spec.main, &prompt).await {
-        Ok(answer) if !answer.trim().is_empty() => {
-            if let Ok(mut view) = run.view.lock() {
-                view.conversation.push(ConversationTurn {
-                    message_id: String::new(),
-                    time: now(),
-                    role: "assistant".into(),
-                    text: answer.clone(),
-                    model: lead.route.model.clone(),
-                    agent: lead.label.clone(),
-                });
-                view.event("主控已分析子任务失败并生成修订指导");
-            }
-            run.guidance.lock().unwrap().push((String::new(), answer.clone()));
-            answer
-        }
-        Ok(_) => "主控未返回额外指导，请根据失败摘要重新规划。".into(),
-        Err(error) => {
-            if let Ok(mut view) = run.view.lock() {
-                view.event(format!(
-                    "主控失败复核未完成 · {}",
-                    workspace::redact(&error, 240)
-                ));
-            }
-            format!(
-                "主控暂未完成复核，请根据失败摘要继续修订：{}",
-                failure
-            )
-        }
-    }
-}
-
 pub async fn execute(run: Arc<Run>) -> Res<()> {
-    let mut stage = run
-        .snapshot()
-        .cells
-        .iter()
-        .filter(|c| !matches!(c.state.as_str(), "done" | "skipped"))
-        .map(|c| c.task.stage)
-        .min()
-        .unwrap_or(1);
-    let mut diagnostic_failed = false;
-    let mut feedback = String::new();
-    while stage <= run.spec.stages.len() {
+    loop {
         run.ready().await?;
-        let phase = run.spec.stage(stage)?;
-        {
+        let (stage,feedback) = {
             let mut v = run.view.lock().unwrap();
+            let Some(stage) = v.cells.iter()
+                .filter(|c| c.task.enabled && matches!(c.state.as_str(),"pending"|"queued"))
+                .map(|c|c.task.stage).min() else { break; };
             v.stage = stage;
+            let phase = run.spec.stage(stage)?;
             v.message = format!("第 {stage} 阶段 · {}", phase.title);
-            v.event(format!("开始 · {}", phase.title));
-        }
-        let mut reject = None;
-        if phase.kind == Kind::Test {
-            let proof = test(&run, stage).await?;
-            if !proof.ok && run.spec.report_on_failure {
-                diagnostic_failed = true;
-                run.view
-                    .lock()
-                    .unwrap()
-                    .event("检查未通过，继续只读诊断并汇总报告");
-            } else if !proof.ok {
-                reject = Some(format!("测试未通过。{}", proof.text))
+            v.event(format!("开始 · {}",phase.title));
+            (stage,v.repair_feedback.clone())
+        };
+        let mut issues = Vec::new();
+        let mut interpret = true;
+        if run.spec.stage(stage)?.kind == Kind::Test {
+            match test(&run,stage).await {
+                Ok(proof) if !proof.ok && !run.spec.report_on_failure =>
+                    issues.push(Failure::host_test(&run.snapshot(),&proof)),
+                Ok(proof) if !proof.ok =>
+                    run.view.lock().unwrap().event("检查未通过，继续只读诊断并汇总报告"),
+                Ok(_) => (),
+                Err(e) => {
+                    run.checkpoint()?;
+                    issues.push(Failure::new(&run.snapshot(),FailureKind::TestEvidence,&e));
+                    interpret = false;
+                }
             }
         }
-        match one_stage(&run, stage, &feedback).await {
-            Ok(Some(issues)) => reject = Some(issues),
-            Ok(None) => {}
-            Err(error) => {
-                if incomplete_handoff_error(&error) {
-                    if let Ok(mut v) = run.view.lock() {
-                        v.event("Agent 消息未完整交接，已阻断后续重试、回退和主控接管");
-                    }
-                    return Err(format!(
-                        "Agent 消息未完整交接，已阻断后续重试、回退和主控接管 · {error}"
-                    ).into());
+        if interpret {
+            match one_stage(&run,stage,&feedback).await {
+                Ok(failures) => issues.extend(failures),
+                Err(e) => {
+                    run.checkpoint()?;
+                    issues.push(Failure::new(&run.snapshot(),worker_failure(&e),&e));
                 }
-                // Keep the complete failure evidence for the lead. The next
-                // prompt enforces the provider budget and blocks explicitly
-                // if the evidence cannot fit.
-                let summary = format!("子任务执行失败：{}", workspace::redact_full(&error));
-                if let Ok(mut v) = run.view.lock() {
-                    v.conversation.push(ConversationTurn {
-                        message_id: String::new(),
-                        time: now(),
-                        role: "member".into(),
-                        text: summary.clone(),
-                        model: String::new(),
-                        agent: "执行成员".into(),
-                    });
-                    v.event("子任务失败，已返还主控分析");
-                }
-                let guidance = review_failure(&run, stage, &summary).await;
-                reject = Some(format!(
-                    "{}\n主控修订指导：{}",
-                    summary,
-                    guidance
-                ));
             }
         }
-        run.checkpoint()?;
-        let changes = run.work.lock().unwrap().list();
+        run.ready().await?;
+        if issues.is_empty() { continue; }
+        // No worker, account or file lease is retained while awaiting input.
         let mut v = run.view.lock().unwrap();
-        v.changes = changes;
-        if let Some(issues) = reject {
-            for proof in &mut v.tests { proof.current = false; }
-            let first = v
-                .cells
-                .iter()
-                .filter(|c| c.task.stage < stage && !c.task.writes.is_empty())
-                .map(|c| c.task.stage)
-                .min();
-            // A rejected acceptance or a worker error is always recoverable.
-            // The repair checkbox controls the prompt wording, while the
-            // execution engine must still produce a result. If a workflow has
-            // no earlier write stage, retry the current stage instead.
-            let restart = first.unwrap_or(stage);
-            if v.rollback_count < run.spec.max_rollback {
-                let next_round = v.rollback_count + 1;
-                let repair_hint = if run.spec.repair {
-                    "按项目设置执行自动修订"
-                } else {
-                    "项目未勾选自动修订，但为保证本轮产出，仍由主控安排必要修订"
-                };
-                feedback=format!("这是第 {} 次修订（{}）。保留已通过的部分，修复以下问题，重新提交你的全部授权文件。{}", next_round, repair_hint, issues);
-                v.event(format!(
-                    "验收退回，开始第 {} 次修订 · {}",
-                    next_round,
-                    clip(&issues, 500)
-                ));
-                v.rollback_count += 1;
-                v.round = v.rollback_count;
-                for c in v
-                    .cells
-                    .iter_mut()
-                    .filter(|c| c.task.stage >= restart && c.task.enabled)
-                {
-                    c.state = "pending".into();
-                    c.evidence = None;
-                    c.output.clear();
-                    c.note.clear();
-                    c.started = 0;
-                    c.ended = 0;
-                }
-                stage = restart;
-                continue;
-            }
-            // A workflow must still produce a result after the rollback budget
-            // is exhausted. Route all unfinished work to the fixed primary
-            // member and continue from the failed stage instead of silently
-            // ending with an empty delivery.
-            if v.rollback_count >= run.spec.max_rollback && !v.main_takeover {
-                v.main_takeover = true;
-                for c in v
-                    .cells
-                    .iter_mut()
-                    .filter(|c| c.task.stage >= restart && c.task.enabled)
-                {
-                    c.task.model = run.spec.main;
-                    if !matches!(c.state.as_str(), "done") {
-                        c.state = "pending".into();
-                        c.note.clear();
-                        c.started = 0;
-                        c.ended = 0;
-                    }
-                }
-                v.event(format!(
-                    "已达到最大回退次数 {}，后续任务交给主控继续执行",
-                    run.spec.max_rollback
-                ));
-                feedback = format!(
-                    "已达到最大回退次数 {}。请由主控直接完成后续任务并给出可交付结果。保留已完成内容，修复当前问题或明确记录限制。{}",
-                    run.spec.max_rollback,
-                    issues
-                );
-                stage = restart;
-                continue;
-            }
-            if v.main_takeover {
-                // The primary has had the final attempt. Keep its public
-                // response and advance the workflow with an explicit partial
-                // delivery instead of looping or returning an empty result.
-                for c in v.cells.iter_mut().filter(|c| c.task.stage == stage) {
-                    if !matches!(c.state.as_str(), "done" | "skipped") {
-                        if phase.kind == Kind::Review {
-                            c.state = "unverified".into();
-                            c.note = "主控接管后未满足独立审查条件".into();
-                        } else {
-                            c.state = "done".into();
-                            c.note = "主控接管后保留公开结果".into();
-                        }
-                    }
-                }
-                v.summary = format!(
-                    "主控已完成最终接管尝试。当前阶段保留公开答复，但独立审查未验证，仍有验收限制：{}",
-                    issues
-                );
-                v.event("主控最终接管后仍有未通过项，独立审查标记为未验证并继续交付说明");
-                stage += 1;
-                continue;
-            }
-            // This branch is retained as a defensive fallback. It records the
-            // issue as a public result and keeps the run deliverable instead of
-            // exposing an unrecoverable `failed` task to the user.
-            for c in v.cells.iter_mut().filter(|c| c.task.stage == stage) {
-                if !matches!(c.state.as_str(), "done" | "skipped") {
-                    if phase.kind == Kind::Review {
-                        c.state = "unverified".into();
-                        c.note = "主控接管后未满足独立审查条件".into();
-                    } else {
-                        c.state = "done".into();
-                        c.note = "主控已接管并保留验收限制".into();
-                    }
-                }
-            }
-            v.summary = format!("验收限制已交由主控处理：{}", issues);
-            v.event("主控接管后保留可交付结果");
-            stage += 1;
-            continue;
+        run.checkpoint()?;
+        repair::hold(&run.spec,&mut v,issues);
+        if !repair::automatic(&run.spec,&v) { return Ok(()); }
+        if let Err(reason) = repair::prepare(&run,&mut v,"auto",&[]) {
+            let issue = Failure::new(&v,FailureKind::Permission,&reason);
+            v.failures.push(issue);
+            v.resolution_actions.clear();
+            v.set("needsAction",reason);
+            return Ok(());
         }
-        stage += 1;
     }
     run.ready().await?;
-    let has_changes = {
-        let mut v = run.view.lock().unwrap();
-        run.checkpoint()?;
-        v.summary = v.cells.last().map(|c| c.output.clone()).unwrap_or_default();
-        if v.cells.iter().any(|cell| cell.state == "unverified") {
-            v.summary = format!("独立审查未验证，不能视为独立通过。{}", v.summary);
-            v.event("工作流完成，但独立审查明确标记为未验证");
-        }
-        if diagnostic_failed {
-            v.set("preview", "检查未通过，已汇总诊断报告，未写入源目录");
-        }
-        v.blockers = evidence::blockers(&run.spec, &v);
-        if !v.changes.is_empty() {
-            v.set("preview", "执行完成，请核对文件差异和验收证据");
-            true
-        } else {
-            false
-        }
-    };
-    if !has_changes {
-        run.finish("done", if diagnostic_failed { "诊断报告已完成，没有文件变更" } else { "工作流已完成，没有文件变更" })
-    } else if diagnostic_failed {
-        run.finish("done", "诊断报告已完成，文件仍待用户确认")
+    let mut v = run.view.lock().unwrap();
+    run.checkpoint()?;
+    v.summary = v.cells.iter().rev().find(|c| c.task.enabled)
+        .map(|c|c.output.clone()).unwrap_or_default();
+    v.blockers = evidence::blockers(&run.spec,&v);
+    let diagnostic_failed = run.spec.report_on_failure && v.tests.iter().any(|p|p.current && !p.ok);
+    if !v.blockers.is_empty() && !diagnostic_failed {
+        let issue = Failure::new(&v,FailureKind::Clarify,&v.blockers.join("、"));
+        repair::hold(&run.spec,&mut v,vec![issue]);
+    } else if !v.changes.is_empty() {
+        v.set("preview", "执行完成，请核对文件差异和验收证据");
+    } else {
+        drop(v);
+        run.finish("done", if diagnostic_failed {
+            "诊断报告已完成，检查未通过，没有文件变更"
+        } else { "工作流已完成，没有文件变更" });
     }
     Ok(())
 }

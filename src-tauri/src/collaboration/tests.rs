@@ -36,7 +36,7 @@ fn stage(kind: Kind, title: &str) -> Stage {
         parallel: kind == Kind::Build,
     }
 }
-fn spec(dir: &Path) -> Spec {
+pub(super) fn spec(dir: &Path) -> Spec {
     Spec {
         project_id: uuid::Uuid::new_v4().to_string(),
         room_id: uuid::Uuid::new_v4().to_string(),
@@ -63,7 +63,7 @@ fn spec(dir: &Path) -> Spec {
         agent_context: Default::default(),
     }
 }
-fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
+pub(super) fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
     Task {
         task_id: Default::default(),
         stage,
@@ -144,7 +144,7 @@ fn declared_upstream_candidates_allow_multiple_readers_only_after_success() {
 
 #[test]
 fn undeclared_or_denied_candidate_is_blocked_without_fabrication() {
-    let (_dir, mut spec, mut work) = setup();
+    let (_dir, mut spec, work) = setup();
     spec.stages.push(stage(Kind::Analysis, "复核"));
     let mut missing = task(2, 2, &[]);
     missing.reads = vec!["not-declared.txt".into()];
@@ -1310,4 +1310,26 @@ fn required_receipt_is_checked_at_commit_even_without_ui_and_no_test_is_optional
     assert!(view.files_applied && !view.preview_written);
     assert_eq!(view.accepted_snapshot,view.snapshot_id);
     assert_eq!(fs::read_to_string(d.path().join("a.txt")).unwrap(),"candidate");
+}
+
+#[test]
+fn explicit_takeover_never_grants_write_access_or_breaks_a_pin() {
+    for pinned in [true,false] {
+        let (_d,mut s,_) = setup();
+        s.stages.push(stage(Kind::Review,"核对"));
+        s.repair = false;
+        if pinned { s.stages[0].pinned=2; } else { s.members[0].access=Access::Read; }
+        let tasks = vec![task(1,2,&["a.txt"]),task(2,2,&[])];
+        let run = Run::restore_plan(s,tasks).unwrap();
+        run.decide(None).unwrap();
+        let mut v = run.view.lock().unwrap();
+        v.cells[0].attempt=1;
+        v.stage=2;
+        let issue = Failure::worker(&v,0,FailureKind::Defect,"确需修复");
+        repair::hold(&run.spec,&mut v,vec![issue]);
+        assert!(repair::prepare(&run,&mut v,"takeover",&[]).is_err());
+        assert_eq!(v.cells[0].task.model,2);
+        assert_eq!(v.status,"needsAction");
+        assert_eq!(v.rollback_count,0);
+    }
 }

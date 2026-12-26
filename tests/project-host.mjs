@@ -140,7 +140,7 @@ export async function projectHost() {
               entry(n, 2, "后位", [], ["second.md"]),
               entry(n, 1, "前位", [], ["first.md"]),
             ];
-          if (s.kind === "build" && state.mode === "code")
+          if (s.kind === "build" && ["code","partial"].includes(state.mode))
             return [
               entry(n, 1, "实现加法", ["addition.md"], ["src/add.mjs"]),
               entry(n, 2, "实现倍增", ["scaling.md"], ["src/scale.mjs"]),
@@ -201,6 +201,8 @@ export async function projectHost() {
         else if (prompt.includes("只读审查本轮成果")) {
           out.approved = !(state.mode === "shared" && state.round++ === 0);
           if (!out.approved) out.summary = "请修订记录并重新验收。";
+          if (state.mode === "partial" && state.round++ === 0)
+            out = { approved:false, summary:"请修复 src/scale.mjs 的零值倍增并复验。" };
           if (state.mode === "paper" && state.missingDecisions < 2) {
             state.missingDecisions++;
             out = { summary: "文字表示通过，但缺少正式决定" };

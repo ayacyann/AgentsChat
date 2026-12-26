@@ -170,3 +170,11 @@ test("archived workflow remaps pinned stages by identity, only pending jobs reta
   for (const status of ["working", "cancelled", "failed", "done"])
     assert.equal(updateView(job, { ...job.view, status }).draft, undefined);
 });
+
+test("a saved failure returns to approval and lost preview bytes need manual reconciliation", () => {
+  const v = {status:"interrupted",offlineFrom:"needsAction",stage:2,cells:[{state:"failed"}],
+    tests:[],changes:[],failures:[{kind:"unknown"}]};
+  assert.equal(recoveryMode(v),"plan");
+  assert.equal(recoveryMode({...v,status:"saved"}),"plan");
+  assert.equal(recoveryMode({...v,previewWritten:true}),null);
+});

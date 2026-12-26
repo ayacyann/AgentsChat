@@ -7,6 +7,7 @@ mod ledger;
 pub(crate) mod limits;
 mod order;
 mod plan;
+mod repair;
 mod slides;
 mod types;
 mod worker;
@@ -164,6 +165,8 @@ impl Run {
                         && old.task.stage == cell.task.stage));
             if let Some(old) = old {
                 cell.responses = old.responses.clone();
+                cell.repairs = old.repairs;
+                cell.corrections = old.corrections;
                 for response in &mut cell.responses {
                     response.accepted = false;
                 }
@@ -176,6 +179,8 @@ impl Run {
                 }
             }
         }
+        view.resolved = previous.resolved;
+        view.resolved.extend(previous.failures);
         view.tests = previous.tests;
         for proof in &mut view.tests { proof.current = false; }
         view.rollback_count = previous.rollback_count.min(run.spec.max_rollback);
@@ -496,7 +501,12 @@ impl Run {
         })();
         if let Err(e) = &result {
             v.preview_written = !w.preview_backup.is_empty();
-            v.set("preview", e.clone());
+            if e.contains("测试副本依赖") {
+                let issue = Failure::new(&v, FailureKind::TestEvidence, e);
+                repair::hold(&self.spec, &mut v, vec![issue]);
+            } else {
+                v.set("preview", e.clone());
+            }
         }
         drop(w);
         drop(v);
@@ -884,6 +894,25 @@ pub async fn flow_diff(id: String, path: String) -> Res<Diff> {
     result
 }
 #[tauri::command]
+pub async fn flow_resolve(
+    id: String, version: u32, snapshot_id: String, action: String, task_ids: Vec<String>,
+) -> Res<View> {
+    let run = find(&id)?;
+    if run.append_busy.load(Ordering::Acquire) { return Err("主控仍在处理追加消息".into()); }
+    let child = run.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = child.view.lock().unwrap();
+        if v.version != version || v.status != "needsAction" || action=="auto" {
+            return Err("当前处理条件已变化，请刷新后核对".into());
+        }
+        evidence::confirm(&v, Some(&snapshot_id), false)?;
+        repair::prepare(&child, &mut v, &action, &task_ids)
+    }).await.map_err(|_| "无法重新核对候选文件")??;
+    run.start(false);
+    Ok(run.snapshot())
+}
+
+#[tauri::command]
 pub async fn flow_action(
     id: String,
     version: u32,
@@ -895,7 +924,7 @@ pub async fn flow_action(
     if run.append_busy.load(Ordering::Acquire)
         && matches!(
             action.as_str(),
-            "approve" | "resume" | "pause" | "apply" | "preview_write"
+            "approve" | "resume" | "pause" | "apply" | "preview_write" | "save" | "test"
         )
     {
         return Err("追加消息正在处理，当前计划版本暂不能批准、恢复或应用，请等待完成或取消".into());
@@ -917,6 +946,14 @@ pub async fn flow_action(
             ("plan", "approve") => (),
             // The local conversation owns the edited checklist. A saved
             // plan releases the directory and cannot be approved by old id.
+            ("needsAction", "save") => {
+                let mut work = run.work.lock().unwrap();
+                work.rollback_preview()?;
+                drop(work);
+                view.preview_written = false;
+                view.set("saved", "已保留失败报告，释放目录。可重新载入计划并调整范围。");
+                run.release_workspace();
+            }
             ("plan", "save") => {
                 view.set(
                     "saved",
@@ -935,7 +972,7 @@ pub async fn flow_action(
             ("testApproval", "test") => view.set("working", "已授权本轮副本测试"),
             ("preview", "apply") => view.set("applying", "正在重新核对源文件并应用修改"),
             ("preview", "preview_write") => view.set("applying", "正在写入本地预览，完成后仍需验收"),
-            ("plan" | "preview", "cancel") => {
+            ("plan" | "preview" | "needsAction", "cancel") => {
                 run.stop.store(true, Ordering::Release);
                 close = true;
                 view.set("stopping", "正在清理候选变更")

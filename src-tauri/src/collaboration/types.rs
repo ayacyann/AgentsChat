@@ -127,9 +127,7 @@ pub struct Spec {
     pub test: String,
     #[serde(default)]
     pub repair: bool,
-    /// Maximum number of review/test rollbacks before the remaining work is
-    /// forced through the primary member. Kept bounded so a workflow cannot
-    /// loop forever without producing a result.
+    /// Automatic business repair batches, independent of format corrections.
     #[serde(default = "default_max_rollback")]
     pub max_rollback: usize,
     #[serde(default)]
@@ -301,6 +299,12 @@ pub struct Cell {
     pub started: u64,
     pub ended: u64,
     pub attempt: usize,
+    #[serde(default)]
+    pub repairs: usize,
+    #[serde(default)]
+    pub corrections: usize,
+    #[serde(skip)]
+    pub repairing: bool,
     pub actual: String,
     pub output: String,
     #[serde(default)]
@@ -404,6 +408,10 @@ pub struct Proof {
     pub environment: String,
     #[serde(default)]
     pub current: bool,
+    #[serde(default)]
+    pub failure: Option<FailureKind>,
+    #[serde(default)]
+    pub failed_path: Option<String>,
     pub stage: usize,
     pub attempt: usize,
     pub command: String,
@@ -426,9 +434,38 @@ pub struct PreconditionEvidence {
     pub evidence: String,
     pub checked: u64,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FailureKind {
+    Defect, TestEvidence, Clarify, Protocol, Permission, Handoff,
+    Unknown, Cancelled, IndependentReview, Counterexample,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub stage: usize,
+    pub tasks: Vec<String>,
+    pub paths: Vec<String>,
+    pub evidence_id: String,
+    pub snapshot_id: String,
+    pub detail: String,
+    pub owner: String,
+    pub next: String,
+}
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
+    #[serde(default)]
+    pub failures: Vec<Failure>,
+    #[serde(default)]
+    pub resolved: Vec<Failure>,
+    #[serde(default)]
+    pub resolution_actions: Vec<String>,
+    #[serde(skip)]
+    pub auto_batch: bool,
+    #[serde(skip)]
+    pub repair_feedback: String,
     #[serde(default)]
     pub project_id: String,
     #[serde(default)]

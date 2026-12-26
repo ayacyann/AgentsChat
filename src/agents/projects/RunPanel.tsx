@@ -67,6 +67,7 @@ type LiveChatItem = {
 
 import { reconcileMessage, restoreMessages, sameTarget, type PendingUserMessage } from "./delivery";
 import type { DeliveryTarget } from "./schema";
+import { Issues, Resolution } from "./Resolution";
 
 const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?|css|js|jsx|ts|tsx|json|py|rs|md|mjs|cjs)\s*$/i;
 const structuredLabels: Record<string, string> = {
@@ -706,7 +707,7 @@ export function RunPanel({
     show(null);
   }, [v.id, v.version, v.snapshotId]);
   useEffect(() => {
-    if (testing || preview) pick("files");
+    if (testing || preview || v.status === "needsAction") pick("files");
     if (finished || v.status === "failed") pick("tasks");
   }, [v.status]);
   useEffect(() => {
@@ -776,6 +777,17 @@ export function RunPanel({
     } finally {
       set(false);
     }
+  }
+  async function resolveIssue(action: string, taskIds: string[]) {
+    if (action === "save") return act("save");
+    if (loading) return;
+    set(true);
+    error("");
+    try {
+      onUpdate(await invoke<View>("flow_resolve", {
+        id: v.id, version: v.version, snapshotId: v.snapshotId, action, taskIds,
+      }));
+    } catch (e) { error(String(e)); } finally { set(false); }
   }
   async function inspect(path: string) {
     try {
@@ -993,8 +1005,8 @@ export function RunPanel({
               <Timer />
               {seconds(Math.max(0, (v.ended || now) - v.started))}
             </span>
-            {(v.rollbackCount || v.mainTakeover) && (
-              <span title="回退达到上限后由主控接管未完成任务">
+            {!!(v.rollbackCount || v.mainTakeover) && (
+              <span title="整轮自动修订批次，同批任务只扣一次">
                 <ArrowsClockwise />
                 回退 {v.rollbackCount || 0}/{v.maxRollback ?? spec.maxRollback ?? 2}
                 {v.mainTakeover ? " · 主控接管" : ""}
@@ -1012,6 +1024,8 @@ export function RunPanel({
           <div className="phase-msg">
             {v.status === "interrupted" ? offlineMessage(v) : v.message}
           </div>
+          {v.status === "needsAction" && <Resolution key={v.id + v.version}
+            view={v} disabled={loading || appendActive} resolve={resolveIssue} />}
           {preconditions.length > 0 && (
             <section className="precondition-panel" aria-label="关键前置检查">
               <div className="inline spaced">
@@ -1157,9 +1171,9 @@ export function RunPanel({
                             </strong>
                             <small>
                               {m.label} · {labels[m.route.engine]}{" "}
-                              {cell.attempt > 1
-                                ? "· 修订 " + (cell.attempt - 1)
-                                : ""}{" "}
+                              {cell.attempt > 1 && "· 执行 " + cell.attempt + " 次 "}
+                              {!!cell.repairs && "· 修订 " + cell.repairs + " 次 "}
+                              {!!cell.corrections && "· 补交 " + cell.corrections + " 次 "}
                               {dur ? "· " + dur : ""}
                               {cell.state === "busy" && (
                                 <OutputHint frame={frames[i + 1]} now={now} />
@@ -1550,6 +1564,7 @@ export function RunPanel({
         )}
         {tab === "events" && (
           <div className="trace">
+            {!!v.resolved?.length && <Issues items={v.resolved} />}
             {v.events.map((e, i) => (
               <div key={i}>
                 <time>{time(e.time)}</time>
@@ -1744,7 +1759,7 @@ export function RunPanel({
               onClick={() => act("cancel")}
             >
               <Stop />
-              {plan || preview ? "放弃" : "停止"}
+              {plan || preview || v.status === "needsAction" ? "放弃" : "停止"}
             </button>
           )}
           {working && (

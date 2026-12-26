@@ -151,6 +151,8 @@ export type Cell = Task & {
   started: number;
   ended: number;
   attempt: number;
+  repairs?: number;
+  corrections?: number;
   actual: string;
   output: string;
   responses?: AgentResponse[];
@@ -328,6 +330,7 @@ export const phases = {
   working: "执行中",
   paused: "已暂停",
   testApproval: "等待测试授权",
+  needsAction: "待处理",
   preview: "待验收",
   applying: "应用中",
   stopping: "停止中",
@@ -337,7 +340,22 @@ export const phases = {
   interrupted: "已中断",
   saved: "已暂存",
 };
+export type Failure = {
+  kind: "defect" | "testEvidence" | "clarify" | "protocol" | "permission" |
+    "handoff" | "unknown" | "cancelled" | "independentReview" | "counterexample";
+  stage: number;
+  tasks: string[];
+  paths: string[];
+  evidenceId: string;
+  snapshotId: string;
+  detail: string;
+  owner: string;
+  next: string;
+};
 export type View = {
+  failures?: Failure[];
+  resolved?: Failure[];
+  resolutionActions?: string[];
   projectId?: string;
   roomId?: string;
   id: string;

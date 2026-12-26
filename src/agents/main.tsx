@@ -929,7 +929,11 @@ function App() {
       visit(next.id);
       return;
     }
-    change((t) => ({ ...t, seed: undefined, job }));
+    change((t) => ({
+      ...t, seed: undefined, job,
+      jobHistory: job.restoredFrom && t.job?.view.id === job.restoredFrom && t.job.view.id !== job.view.id
+        ? [...(t.jobHistory ?? []),t.job] : t.jobHistory,
+    }));
   }
   async function continueConversation(message: string, sentAt = Date.now(), messageId?: string, target?: DeliveryTarget): Promise<View | void> {
     const current = thread.job;

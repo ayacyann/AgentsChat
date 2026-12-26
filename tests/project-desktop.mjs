@@ -158,6 +158,63 @@ async function state(wanted, wait = live ? 360000 : 40000) {
   }
   throw Error("timeout: " + wanted);
 }
+async function exerciseRepairs(base) {
+  const spec = {
+    projectId: randomUUID(), roomId: randomUUID(), root, goal: "并行实现并局部修订", title: "局部返工",
+    main: 1, parallel: 2, accountLimit: 2, permission: "full", maxRollback:1, repair:true,
+    rules: [{path:"private",access:"deny"}], test: "static",
+    stages: [{kind:"build",title:"实现",access:"write",parallel:true},
+      {kind:"test",title:"测试",access:"read"}, {kind:"review",title:"复核",access:"read"},
+      {kind:"summary",title:"汇总",access:"read"}],
+    members: models.slice(0,2).map((model,i) => ({
+      label:"成员" + i, skill:"核对", access:"full",
+      route:{ id:"fixture-" + i, engine:"direct", viaMagpie:true, base, model, auth:"none" },
+    })),
+  };
+  const action = (v, action) => call("flow_action", {id:v.id,version:v.version,snapshotId:v.snapshotId,action});
+  async function until(v, wanted) {
+    for (let i=0; i<170; i++) {
+      const current = await call("flow_status",{id:v.id});
+      if (current.status === wanted) return current;
+      if (["needsAction","failed","done","preview"].includes(current.status))
+        throw Error(current.status + " " + current.message + " " + current.summary);
+      await pause(100);
+    }
+    throw Error("timeout " + wanted);
+  }
+  for (const mode of ["partial","disabled","zero","shared"]) {
+    fixture.state.mode = mode === "shared" ? "shared" : "partial";
+    fixture.state.round = 0;
+    if (mode === "shared") await writeFile(path.join(root,"draft.md"),"BASE");
+    const auto = mode === "partial" || mode === "shared";
+    const plan = await until(await call("flow_plan",{spec:{...spec,repair:mode !== "disabled",
+      maxRollback:mode === "zero" ? 0 : 1}}),"plan");
+    const result = await until(await action(plan,"approve"),auto ? "preview" : "needsAction");
+    assert.equal(result.rollbackCount,auto ? 1 : 0);
+    assert.equal(result.cells[0].attempt,mode === "shared" ? 2 : 1);
+    assert.equal(result.cells[1].attempt,auto ? 2 : 1);
+    assert.equal(result.tests.length,auto ? 2 : 1);
+    assert(!result.mainTakeover);
+    if (mode === "shared") {
+      assert.equal((await call("flow_diff",{id:plan.id,path:"draft.md"})).after,"V2-FINAL");
+    }
+    if (!auto) {
+      assert(result.resolutionActions.includes("repair"));
+      await assert.rejects(call("flow_plan",{spec}),/已有任务/);
+      assert((await call("flow_diff",{id:plan.id,path:"src/add.mjs"})).after);
+      await assert.rejects(action(result,"apply"),/任务|交付|修订|缺陷|核对|当前/);
+    }
+    if (mode === "disabled") {
+      const again = await until(await call("flow_resolve", {id:result.id,version:result.version,
+        snapshotId:result.snapshotId,action:"retest",taskIds:[]}),"preview");
+      assert.equal(again.tests.length,2);
+      assert(again.cells.slice(0,2).every(c => c.attempt === 1));
+      assert.equal(again.rollbackCount,0);
+      await action(again,"cancel");
+    } else await action(result,"cancel");
+    console.log("PASS repair",mode);
+  }
+}
 async function exerciseReceipts(base) {
   const spec = {
     projectId: randomUUID(), roomId: randomUUID(), root, goal: "检查回执", title: "回执测试",
@@ -475,8 +532,12 @@ async function exerciseBoundaries(spec) {
     await call("flow_plan", { spec: undecided }),
     "plan",
   );
-  const reject = await waitFor(await advance(unapproved, "approve"), "failed");
-  assert.match(reject.message, /approved/);
+  const reject = await waitFor(await advance(unapproved, "approve"), "needsAction");
+  assert.match(reject.failures[0].detail, /approved/);
+  assert.equal(reject.failures[0].kind,"protocol");
+  assert.equal(reject.rollbackCount,0);
+  assert(!reject.mainTakeover);
+  await advance(reject,"cancel");
   assert.equal(reject.calls, 4);
   console.log(
     "PASS missing approval retries and persistent omission blocks acceptance",
@@ -826,7 +887,9 @@ try {
   );
   if (fixture) assert.equal(gateway.base, fixture.url + "/v1");
   console.log("project", path.basename(root), live ? "Magpie" : "loopback");
-  if (fixture && process.argv.includes("--receipts")) {
+  if (fixture && process.argv.includes("--repair")) {
+    await exerciseRepairs(gateway.base);
+  } else if (fixture && process.argv.includes("--receipts")) {
     await exerciseReceipts(gateway.base);
   } else {
   // Configure this project's providers through the same UI used in a new profile.
