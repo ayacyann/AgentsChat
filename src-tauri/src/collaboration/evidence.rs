@@ -41,6 +41,7 @@ pub fn spec_version(spec: &Spec, v: &View) -> String {
     digest(serde_json::to_vec(&(
         &spec.goal, &spec.title, &spec.root, &spec.stages, &spec.rules,
         spec.permission, &spec.test, spec.report_on_failure, members, tasks,
+        &spec.brief, digest(&spec.brief_text),
     )).unwrap())
 }
 

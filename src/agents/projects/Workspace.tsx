@@ -29,6 +29,8 @@ import { RunPanel } from "./RunPanel";
 import { MarkdownBody } from "../../components/MarkdownBody";
 import { composerKey } from "../composer";
 import { RecoverySheet } from "./RecoverySheet";
+import { BriefSheet } from "./BriefSheet";
+import type { Selection } from "./brief";
 import { recoverAssignments, recoveryMode } from "./recovery";
 import {
   type Task,
@@ -94,6 +96,8 @@ type Props = {
   again: (s: string, chosen?: Flow) => void;
   continueConversation: (message: string, sentAt?: number, messageId?: string, target?: import("./schema").DeliveryTarget) => Promise<View | void>;
   queueKey?: string;
+  brief?: Selection;
+  onBrief: (v?: Selection) => void;
   remove: () => void;
   issue: (r: Route) => string;
   refresh: () => void;
@@ -128,6 +132,8 @@ export function Workspace({
   again,
   continueConversation,
   queueKey,
+  brief,
+  onBrief,
   remove,
   issue,
   refresh,
@@ -152,6 +158,7 @@ export function Workspace({
     | "routing"
     | "access"
     | "editor"
+    | "brief"
     | "recover"
     | null
   >(null);
@@ -173,6 +180,7 @@ export function Workspace({
     goal,
     inheritedAgentContext,
     queueKey,
+    brief,
   );
   // A completed run is an archived result, not a frozen project settings
   // screen. Keep its task output in RunPanel, while the pool sidebar follows
@@ -232,7 +240,7 @@ export function Workspace({
   }
   const why = checkSettings(cfg, flow, reason);
   const mode = job && recoveryMode(job.view);
-  const recovery = mode && job ? recoverAssignments(project, flow, job) : null;
+  const recovery = mode && job ? recoverAssignments(project, flow, job, queueKey, brief) : null;
   async function restore(tasks?: Task[]) {
     if (!job || !recovery || busy) return;
     report("");
@@ -254,9 +262,13 @@ export function Workspace({
           model: previous,
         }));
       const boundSpec = { ...recovery.spec, projectId: project.id, roomId: queueKey };
+      // Changed assignments, permissions and decision versions require a new
+      // approval. A previous run never grants access to the new recipients.
+      const resume = mode === "restart" && !recovery.changed &&
+        restoredTasks.every((t,i) => t.model === recovery.entries[i].previous);
       const view = await invoke<View>(
-        mode === "restart" ? "flow_resume" : "flow_restore_plan",
-        mode === "restart"
+        resume ? "flow_resume" : "flow_restore_plan",
+        resume
           ? { spec: boundSpec, tasks: restoredTasks, previous: job.view }
           : { spec: boundSpec, tasks: restoredTasks },
       );
@@ -313,6 +325,10 @@ export function Workspace({
               {project.path}
             </small>
           </div>
+          <button title="决定与交接" aria-label="决定与交接" disabled={busy}
+            className="brief-open" onClick={() => show("brief")}>
+            交接{(spec.brief?.refs.length || 0) > 0 && " · " + spec.brief?.refs.length}
+          </button>
           {(!inUse || mode) && (
             <button
               title="项目设置"
@@ -349,6 +365,12 @@ export function Workspace({
             <SidebarSimple size={20} />
           </button>
         </header>
+        {!!spec.brief?.refs.length && <button className="brief-banner" onClick={() => show("brief")}>
+          {inUse ? "本轮已选 " : "下一轮带入 "}{spec.brief.refs.length} 条决定与交接 · {spec.brief.compact ? "短交接" : "完整历史"} · 查看版本
+        </button>}
+        {dialog === "brief" && <BriefSheet spec={spec} locked={inUse}
+          source={job?.view.id ?? history[history.length - 1]?.view.id} selection={spec.brief}
+          update={onBrief} close={() => show(null)} />}
         {job ? (
           <RunPanel
             job={job}
@@ -844,7 +866,7 @@ export function Workspace({
         <RecoverySheet
           plan={recovery}
           busy={busy}
-          separate={false}
+          reviewFirst={mode !== "restart" || recovery.changed}
           error={error}
           close={() => {
             report("");

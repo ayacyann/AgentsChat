@@ -46,6 +46,7 @@ export type Row = {
   runKey?: string;
 };
 export type Thread = {
+  brief?: import("./projects/brief").Selection;
   projectId?: string;
   // Project drafts keep the full template revision independently of the folder.
   workflow?: Flow;

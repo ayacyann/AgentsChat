@@ -95,7 +95,8 @@ export function offlineMessage(v: View) {
   return "上次退出时没有保存完整计划。可以带入原目标重新规划。";
 }
 
-export function recoverAssignments(project: Project, flow: Flow, job: Job) {
+export function recoverAssignments(project: Project, flow: Flow, job: Job,
+  roomId?: string, brief?: import("./brief").Selection) {
   const old = job.spec;
   // Keep the session's workflow revision. Always use the current directory
   // permissions, authorized members, ordering and test configuration.
@@ -107,7 +108,7 @@ export function recoverAssignments(project: Project, flow: Flow, job: Job) {
       stages: old.stages,
       reportOnFailure: old.reportOnFailure,
     },
-    old.goal,
+    old.goal, {}, roomId, brief,
   );
   const tasks = (job.draft ?? job.view.cells).map(taskOnly);
   const positions = old.members.map(
@@ -152,6 +153,10 @@ export function recoverAssignments(project: Project, flow: Flow, job: Job) {
         ? "当前项目模型池为空，请先添加成员。"
         : "";
   const changed =
+    JSON.stringify(old.brief) !== JSON.stringify(spec.brief) ||
+    old.members.length !== spec.members.length ||
+    old.members.some((m,i) => !positions[i] ||
+      m.access !== spec.members[positions[i]-1]?.access || m.label !== spec.members[positions[i]-1]?.label) ||
     positions[old.main - 1] !== spec.main ||
     old.permission !== spec.permission ||
     old.test !== spec.test ||

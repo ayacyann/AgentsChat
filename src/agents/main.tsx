@@ -694,9 +694,14 @@ function App() {
     if (!title) return;
     setThreads((prev) => prev.map((item) => item.id === room.id ? { ...item, title } : item));
   }
-  function deleteRoom(room: { id: string }) {
+  async function deleteRoom(room: { id: string }) {
     if (runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
     if (!confirm("删除这个会话？历史答复和任务记录会一并从本机列表移除。")) return;
+    const projectId = threads.find(t=>t.id===room.id)?.projectId;
+    if (native && projectId) {
+      try { await invoke("flow_clear_notes", { projectId, roomId:room.id }); }
+      catch (e) { setError(String(e)); return; }
+    }
     const next = threads.filter((item) => item.id !== room.id);
     const kept = next.length ? next : [fresh()];
     setThreads(kept);
@@ -841,7 +846,7 @@ function App() {
     setThreads(keep);
     if (remove(thread)) visit(keep[0].id);
   }
-  function forget(p: Project) {
+  async function forget(p: Project) {
     if (
       threads.some((t) => t.projectId === p.id && t.job && !ended(t.job.view))
     )
@@ -852,6 +857,10 @@ function App() {
       )
     )
       return;
+    if (native) {
+      try { await invoke("flow_clear_notes", { projectId:p.id }); }
+      catch (e) { setError(String(e)); return; }
+    }
     setProjects((prev) => prev.filter((q) => q.id !== p.id));
     removeRooms((t) => t.projectId === p.id);
   }
@@ -974,6 +983,7 @@ function App() {
       appendAgentContextForMembers(inheritedContext, project.config.members,
         { time: sentAt, role: "user", text: message, agent: "用户", messageId }),
       thread.id,
+      thread.brief,
     );
     const nextView = await invoke<View>("flow_plan", { spec: nextSpec, origin });
     const mergedView: View = {
@@ -1332,6 +1342,8 @@ function App() {
           project={project}
           job={thread.job}
           queueKey={thread.id}
+          brief={thread.brief}
+          onBrief={brief => change(t => ({ ...t, brief }), thread.id)}
           history={thread.jobHistory || []}
           seed={thread.seed}
           agentContext={thread.agentContext ?? thread.job?.view.agentContext}
@@ -1362,10 +1374,7 @@ function App() {
             continueProject(project, s, chosen ?? (s ? workflow : undefined))
           }
           continueConversation={continueConversation}
-          remove={() => {
-            if (confirm("删除本轮会话记录？项目文件会保留。"))
-              removeRooms((t) => t.id === thread.id);
-          }}
+          remove={() => void deleteRoom(thread)}
           issue={routeIssue}
           refresh={rescan}
           checking={checking}

@@ -39,6 +39,8 @@ fn stage(kind: Kind, title: &str) -> Stage {
 }
 pub(super) fn spec(dir: &Path) -> Spec {
     Spec {
+        brief: Default::default(),
+        brief_text: String::new(),
         project_id: uuid::Uuid::new_v4().to_string(),
         room_id: uuid::Uuid::new_v4().to_string(),
         root: dir.display().to_string(),

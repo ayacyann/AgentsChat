@@ -646,6 +646,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
                     issues.push(Failure::worker(&v,idx,worker_failure(&e),&note));
                 }
             }
+            run.record_facts();
         }
     }
     // Never lose a pending decision when an unrelated sibling also failed.
@@ -728,6 +729,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
             v.event(format!("开始 · {}",phase.title));
             (stage,v.repair_feedback.clone())
         };
+        run.record_facts();
         let mut issues = Vec::new();
         let mut interpret = true;
         if run.spec.stage(stage)?.kind == Kind::Test {

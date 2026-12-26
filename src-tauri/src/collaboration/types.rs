@@ -111,6 +111,10 @@ pub struct Stage {
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
     #[serde(default)]
+    pub brief: super::brief::Selection,
+    #[serde(skip)]
+    pub brief_text: String,
+    #[serde(default)]
     pub project_id: String,
     #[serde(default)]
     pub room_id: String,

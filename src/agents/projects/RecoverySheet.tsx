@@ -6,7 +6,7 @@ import type { recoverAssignments } from "./recovery";
 
 export function RecoverySheet({
   plan,
-  separate,
+  reviewFirst,
   busy,
   close,
   confirm,
@@ -14,7 +14,7 @@ export function RecoverySheet({
   settings,
 }: {
   plan: ReturnType<typeof recoverAssignments>;
-  separate: boolean;
+  reviewFirst: boolean;
   busy: boolean;
   close: () => void;
   settings: () => void;
@@ -37,11 +37,12 @@ export function RecoverySheet({
     };
   });
   const missing = tasks.some((t) => !spec.members[t.model - 1]);
+  const approval = reviewFirst || tasks.some((t, i) => t.model !== entries[i].previous);
   return (
     <Sheet
-      title={separate ? "按原计划新建一轮" : "核对恢复范围"}
+      title={approval ? "核对变更并载入计划" : "核对恢复范围"}
       hint={
-        separate
+        approval
           ? "只载入计划，批准前不会调用模型、执行测试或改写项目文件。"
           : "继续执行会重新检查当前目录和权限，并保留每个 Agent 已返回的公开答复。"
       }
@@ -61,7 +62,7 @@ export function RecoverySheet({
             onClick={() => confirm(tasks)}
             disabled={busy || !!problem || missing}
           >
-            {busy ? "检查项目中…" : separate ? "载入计划" : "从中断点继续"}
+            {busy ? "检查项目中…" : approval ? "载入计划" : "确认从头执行"}
           </button>
         </>
       }
@@ -70,14 +71,14 @@ export function RecoverySheet({
         {spec.title} · {entries.length} 项任务
       </strong>
       <div className="caption mono-path">{spec.root}</div>
-      {separate && (
+      {approval && (
         <p className="recovery-hint">
-          旧会话只保留了记录。新一轮会从第一项开始，可能重复请求并消耗额度，请先核对已有文件。
+          原轮记录保留在本房间历史中。请核对本次成员、权限、交接版本和文件范围，再批准新一轮任务。
         </p>
       )}
-      {!separate && (
+      {!approval && (
         <p className="recovery-hint">
-          已完成任务会保留为历史记录，未完成任务从中断阶段继续。候选文件不会绕过新的权限检查，继续前请核对项目目录。
+          原交付保留在历史记录中，本轮从第一项重新执行并重新验证，可能重复消耗额度。请先核对项目目录。
         </p>
       )}
       {problem ? (

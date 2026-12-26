@@ -1,6 +1,7 @@
 //! Desktop-only workflow host. Models propose structured tasks and edits.
 //! Only this module can authorize transitions, tests and final file writes.
 mod accounting;
+pub(crate) mod brief;
 mod checks;
 mod dispatch;
 mod evidence;
@@ -50,6 +51,7 @@ fn verbatim_turn_present(current: &str, turn: &str) -> bool {
 
 static RUNS: LazyLock<Mutex<HashMap<String, Arc<Run>>>> = LazyLock::new(Default::default);
 struct Run {
+    fact_key: Mutex<String>,
     spec: Spec,
     view: Mutex<View>,
     live: crate::live::Board,
@@ -83,6 +85,11 @@ impl Run {
             spec.project_id = evidence::digest(&spec.root);
             spec.room_id = uuid::Uuid::new_v4().to_string();
         }
+        spec.brief_text = brief::material(&spec)?;
+        if spec.brief.compact {
+            // Preserve archived jobs, only omit their historical turns from this new invocation.
+            spec.agent_context.clear();
+        }
         let locks = workspace::lock_root(&dir)?;
         let index = workspace::scan(&dir, &spec.rules)?;
         let mut view = View {
@@ -99,6 +106,7 @@ impl Run {
             view.event("项目较大，文件清单只包含部分可见文件。")
         }
         Ok(Arc::new(Self {
+            fact_key: Default::default(),
             spec,
             view: Mutex::new(view),
             live: Default::default(),
@@ -192,7 +200,7 @@ impl Run {
         evidence::begin(&run.spec, &mut view, &run.work.lock().unwrap());
         view.preconditions = preconditions;
         view.conversation = previous.conversation;
-        view.agent_context = previous.agent_context;
+        if !run.spec.brief.compact { view.agent_context = previous.agent_context; }
         view.set("working", "已恢复原计划，历史答复仅供参考，重新生成候选并核验全部启用任务");
         drop(view);
         Ok(run)
@@ -395,6 +403,8 @@ impl Run {
     fn mark_ended(&self) {
         let mut v = self.view.lock().unwrap();
         if let Err(error) = ledger::end(&v.id) { v.event(error); }
+        drop(v);
+        self.record_facts();
     }
     fn release_workspace(&self) {
         let mut w = self.work.lock().unwrap();
@@ -424,13 +434,14 @@ impl Run {
             })
             .await;
             match job {
-                Ok(Ok(())) => (),
+                Ok(Ok(())) => owner.record_facts(),
                 Ok(Err(e)) => owner.failed(e),
                 Err(_) => owner.failed("执行器意外退出，未应用改动。".into()),
             }
         });
     }
     fn decide(&self, tasks: Option<Vec<Task>>) -> Result<(), ActionError> {
+        brief::check(&self.spec)?;
         let mut view = self.view.lock().unwrap();
         if view.status != "plan" {
             return Err("计划不再等待批准".into());
@@ -476,6 +487,7 @@ impl Run {
         let mut w = self.work.lock().unwrap();
         let result = (|| -> Res<()> {
             self.checkpoint()?;
+            brief::check(&self.spec)?;
             if v.spec_version != evidence::spec_version(&self.spec, &v)
                 || v.snapshot_id != evidence::snapshot(&v, &w) || w.changes.is_empty() {
                 return Err("候选内容或验收条件已变化，请重新核验".into());
@@ -579,6 +591,7 @@ fn register(run: &Arc<Run>) -> Res<View> {
         {
             return Err("请先结束部分项目任务".into());
         }
+        brief::check(&run.spec)?;
         ledger::register(&view, &run.spec.root)?;
         map.insert(view.id.clone(), run.clone());
     }
@@ -642,7 +655,7 @@ pub async fn flow_live(id: String, known: Vec<u64>) -> Res<Vec<crate::live::Fram
 
 #[tauri::command]
 pub async fn flow_status(id: String) -> Res<View> {
-    Ok(find(&id)?.snapshot())
+    Ok(find(&id)?.public_snapshot())
 }
 #[tauri::command]
 pub async fn flow_receipt(id: String, project_id: String, room_id: String, message_id: String) -> Res<AppendMessage> {
@@ -913,7 +926,7 @@ pub async fn flow_resolve(
         repair::prepare(&child, &mut v, &action, &task_ids)
     }).await.map_err(|_| "无法重新核对候选文件")??;
     run.start(false);
-    Ok(run.snapshot())
+    Ok(run.public_snapshot())
 }
 
 #[tauri::command]
@@ -1018,7 +1031,7 @@ pub async fn flow_action(
             .await
             .map_err(|_| "写入本地预览时发生错误，请核对目录")??;
     }
-    Ok(run.snapshot())
+    Ok(run.public_snapshot())
 }
 #[cfg(test)]
 mod tests;

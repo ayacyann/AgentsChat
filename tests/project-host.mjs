@@ -35,6 +35,7 @@ export async function projectHost() {
     const { model, messages } = JSON.parse(raw),
       prompt = messages.at(-1).content;
     if (!catalog.includes(model)) return reply(400, {});
+    if (state.mode==="brief") (state.briefs??=[]).push(messages.map(m=>m.content).join("\n"));
     if (/NEVER_SHARE_THIS|personal-notes\.txt/.test(prompt))
       state.leaked = true;
     if (state.mode === "keyboard") {

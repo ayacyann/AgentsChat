@@ -338,9 +338,10 @@ try {
   await load.click();
   await state("plan");
   const updated = await rooms();
-  assert.equal(updated.length, 2);
-  assert.equal(updated[1].id, room.id);
-  assert.deepEqual(updated[1].job, partial);
+  assert.equal(updated.length, 1);
+  assert.equal(updated[0].id, room.id);
+  assert.deepEqual(updated[0].jobHistory.at(-1), partial);
+  assert.equal(service.state.requests.length,7);
   const fresh = updated[0].job;
   assert.equal(fresh.restoredFrom, partial.view.id);
   assert.equal(fresh.spec.permission, "read");
@@ -360,7 +361,7 @@ try {
   assert.equal(service.state.requests.length, 7);
   await discard();
   console.log(
-    "PASS separate replay with original history, missing model reassignment, current read-only access enforced",
+    "PASS same-room replay with original history, missing model reassignment, current read-only access enforced",
   );
 
   await seed([{ ...room, id: "keytest" }]);
@@ -373,13 +374,17 @@ try {
   await goalBox.pressSequentially("Hello");
   await goalBox.press("Shift+Enter");
   await goalBox.pressSequentially("Web");
-  await goalBox.press("Enter");
-  await p.getByRole("button", { name: "授权并规划" }).waitFor();
-  await click("取消");
   assert.equal(await goalBox.inputValue(), "第一行\nHello\nWeb");
   assert.equal(service.state.requests.length, 7);
+  await goalBox.press("Enter");
+  await state("plan");
+  const keyboardPlan=(await rooms())[0].job;
+  assert.equal(keyboardPlan.spec.goal, "第一行\nHello\nWeb");
+  assert.equal(keyboardPlan.view.calls,1);
+  assert.equal(service.state.requests.length,8);
+  await discard();
   console.log(
-    "PASS WebView2 Enter / Shift+Enter / Ctrl+Enter, selection, undo, length, IME events and authorization",
+    "PASS WebView2 Enter / Shift+Enter / Ctrl+Enter, selection, undo, length, IME events and one plan before approval",
   );
   service.state.mode = "keyboard";
   for (const mode of ["primary", "team"]) {
@@ -407,19 +412,6 @@ try {
     const text = "第一行\n第二行\n第三行";
     assert.equal(await box.inputValue(), text);
     assert.equal(service.state.requests.length, sent);
-    const confirm = [];
-    p.once("dialog", (d) => {
-      confirm.push(d.message());
-      return d.dismiss();
-    });
-    await box.press("Enter");
-    assert.equal(await box.inputValue(), text);
-    assert.equal(service.state.requests.length, sent);
-    assert.match(confirm[0], /确认授权/);
-    p.once("dialog", (d) => {
-      confirm.push(d.message());
-      return d.accept();
-    });
     await box.press("Enter");
     if (mode === "team")
       await p
@@ -431,7 +423,6 @@ try {
         .getByText("已收到换行测试 " + primary.model, { exact: true })
         .waitFor();
     assert.equal(await box.inputValue(), "");
-    assert.equal(confirm.length, 2);
     const expected =
       mode === "team" ? [primary, secondary, primary] : [primary];
     assert.deepEqual(
@@ -442,7 +433,7 @@ try {
     console.log(
       "PASS WebView2",
       mode,
-      "cancel authorization keeps draft, one submission preserves all three lines",
+      "one submission preserves all three lines",
     );
   }
   assert.deepEqual(errors, []);

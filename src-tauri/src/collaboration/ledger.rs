@@ -1,6 +1,7 @@
 //! One local intention per message, independent of the last 50 UI receipts.
 //! Transactions end before network calls. Only opaque IDs, digests, time and
-//! disposition are durable. Model prompts and replies stay out of this file.
+//! disposition are kept in the receipt tables. Optional user-confirmed notes
+//! and task facts use separate tables. No prompts or raw model responses.
 use super::{evidence::digest, types::*};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
@@ -34,7 +35,15 @@ fn init(db: &Connection) -> Res<()> {
         CREATE TABLE IF NOT EXISTS flow_receipts(
             id TEXT PRIMARY KEY, run TEXT NOT NULL, content TEXT NOT NULL,
             owner TEXT NOT NULL, receipt TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS receipt_run ON flow_receipts(run);").map_err(db_error)
+        CREATE INDEX IF NOT EXISTS receipt_run ON flow_receipts(run);
+        CREATE TABLE IF NOT EXISTS project_notes(
+            id TEXT NOT NULL, revision INTEGER NOT NULL, project TEXT NOT NULL, room TEXT NOT NULL,
+            policy TEXT NOT NULL, shared INTEGER NOT NULL, withdrawn INTEGER NOT NULL,
+            payload TEXT NOT NULL, PRIMARY KEY(id,revision));
+        CREATE INDEX IF NOT EXISTS notes_project ON project_notes(project,policy);
+        CREATE TABLE IF NOT EXISTS task_facts(
+            run TEXT PRIMARY KEY, project TEXT NOT NULL, room TEXT NOT NULL, policy TEXT NOT NULL,
+            payload TEXT NOT NULL);").map_err(db_error)
 }
 
 fn open() -> Res<Connection> {
@@ -52,7 +61,7 @@ fn open() -> Res<Connection> {
     Ok(db)
 }
 
-fn transaction<T>(f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+pub(super) fn transaction<T>(f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
     let mut slot = STORE.lock().map_err(|_| "回执库锁不可用")?;
     if slot.is_none() { *slot = Some(open()?); }
     let tx = slot.as_mut().unwrap()
@@ -62,7 +71,7 @@ fn transaction<T>(f: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
     Ok(result)
 }
 
-fn scope(project: &str, room: &str) -> Res<String> {
+pub(super) fn scope(project: &str, room: &str) -> Res<String> {
     for value in [project, room] {
         if value.trim().is_empty() || value.len() > 180 || value.chars().any(char::is_control) {
             return Err("项目或房间标识无效".into());

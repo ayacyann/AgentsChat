@@ -200,10 +200,11 @@ impl Run {
         member: usize,
         tasks: &[usize],
         purpose: &str,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
         live: Live,
     ) -> Res<String> {
         let mut pending = self.reserve_call(member, tasks, purpose)?;
+        super::brief::attach(&self.spec, &mut messages)?;
         let route = self.spec.member(member)?.route.clone();
         let answer = routes::infer(
             route,

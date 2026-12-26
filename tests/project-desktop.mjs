@@ -17,7 +17,8 @@ import assert from "node:assert/strict";
 import { setTimeout as pause } from "node:timers/promises";
 import { projectHost } from "./project-host.mjs";
 import { models } from "../src/agents/workbuddy.ts";
-import { presets } from "../src/agents/projects/schema.ts";
+import { initialConfig, presets } from "../src/agents/projects/schema.ts";
+import { fromMagpie } from "../src/agents/engines.ts";
 
 const live = process.argv.includes("--live"),
   diagnostic = process.argv.includes("--diagnostic"),
@@ -276,6 +277,87 @@ async function exerciseRepairs(base) {
     console.log("PASS repair",mode);
   }
 }
+async function exerciseBrief(base) {
+  const routes = models.slice(0,2).map((model,i) => fromMagpie("direct",model,"fixture-"+i,base));
+  const workflow = presets.find(f=>f.id==="general");
+  const project = {id:randomUUID(),name:"同名项目",path:root,config:initialConfig(routes,workflow.id)};
+  const room = {id:randomUUID(),mode:"team",lead:"primary",slots:{},rows:[],projectId:project.id,workflow};
+  await p.evaluate(({project,room,routes})=>{
+    for(const [key,data] of Object.entries({
+      "agentschat.projects.1":[project],"agentschat.routes":routes,"agentschat.rooms.2":[room],
+      "agentschat.active-room.1":room.id,
+    }))localStorage.setItem(key,JSON.stringify(data));
+  },{project,room,routes});
+  await p.reload();
+  await click("决定与交接");
+  await click("新增决定");
+  await p.getByLabel("适用模块",{exact:true}).fill("导出模块");
+  await p.getByLabel("决定",{exact:true}).fill("BRIEF_CSV_ONLY");
+  await p.getByLabel("理由",{exact:true}).fill("便于财务核对");
+  await p.getByLabel("明确否决的方案",{exact:true}).fill("旧版二进制");
+  await click("确认保存");
+  await p.locator(".brief-sheet article .brief-check input").check();
+  await p.getByLabel("使用短交接").check();
+  await click("确认带入 1 条");
+  await p.reload();
+  await p.locator(".brief-banner").waitFor();
+  fixture.state.mode="brief";
+  await p.getByLabel("项目目标").fill("核对导出要求");
+  await click("生成计划");
+  await state("plan");
+  const saved=await record();
+  assert.equal(saved.spec.brief.compact,true);
+  const ref=saved.spec.brief.refs[0];
+  const spec={...saved.spec,stages:[{kind:"analysis",title:"核验",access:"read"}]};
+  const note=(spec,edit)=>call("flow_note",{spec,edit:{confirmed:true,...edit}});
+  const read=(spec,source)=>call("flow_notebook",{spec,source});
+  const action=(v,action)=>call("flow_action",{id:v.id,version:v.version,snapshotId:v.snapshotId,action});
+  async function until(v,want) {
+    for(let i=0;i<140;i++) {
+      const current=await call("flow_status",{id:v.id});
+      if(current.status===want)return current;
+      if(["needsAction","failed"].includes(current.status))throw Error(current.message);
+      await pause(100);
+    }
+    throw Error("no "+want);
+  }
+  const book=await read(spec);
+  assert.equal(book.notes.length,1);
+  assert.equal((await read({...spec,projectId:randomUUID()})).notes.length,0);
+  assert.equal((await read({...spec,roomId:randomUUID()})).notes.length,0);
+  await assert.rejects(note(spec,{previous:ref}),/引用/);
+  await action(saved.view,"cancel");
+  const next=await note(spec,{previous:ref,draft:{...book.notes[0].draft,decision:"BRIEF_NEW_CSV",shared:true}});
+  assert.equal(next.version,2);
+  assert.equal((await read({...spec,roomId:randomUUID()})).notes[0].editable,false);
+  const before=fixture.state.requests.length;
+  await assert.rejects(call("flow_plan",{spec}),/撤销|替代/);
+  assert.equal(fixture.state.requests.length,before);
+  spec.brief.refs=[next];
+  const who=spec.members[0];
+  spec.agentContext={ [who.label+"::"+who.route.id]:[{role:"user",text:"OLD_DO_NOT_SEND",time:1,model:who.route.model,agent:"旧记录"}] };
+  const first=await until(await call("flow_plan",{spec}),"plan");
+  const result=await until(await action(first,"approve"),"done");
+  const fact=(await read(spec,result.id)).facts[0];
+  assert.equal(fact.state,"done");
+  assert(fact.evidenceIds.includes(result.cells[0].evidence.evidenceId));
+  const draft={kind:"handoff",module:fact.title,source:"本机任务交接",sourceRun:result.id,
+    sourceKey:fact.key,next:"验证表头顺序",missing:"表头示例",risks:"顺序需确认",progress:"已交付说明"};
+  const hand=await note(spec,{draft});
+  spec.brief.refs.push(hand);
+  const plan=await until(await call("flow_plan",{spec}),"plan");
+  const line=fixture.state.briefs.at(-1);
+  for (const expected of ["BRIEF_NEW_CSV","便于财务核对","旧版二进制",fact.owner,"验证表头顺序","未知",fact.evidenceIds[0]]) {
+    assert(line.includes(expected),expected);
+  }
+  assert(!line.includes("BRIEF_CSV_ONLY") && !line.includes("OLD_DO_NOT_SEND"));
+  await action(plan,"cancel");
+  await note(spec,{previous:next});
+  await assert.rejects(call("flow_plan",{spec}),/撤销|替代/);
+  await call("flow_clear_notes",{projectId:project.id,roomId:room.id});
+  assert.deepEqual(await read(spec,result.id),{notes:[],facts:[]});
+  console.log("PASS UI opt-in, scoped brief, confirmed revisions, host handoff, omitted constraint, stale reference, cleanup");
+}
 async function exerciseReceipts(base) {
   const spec = {
     projectId: randomUUID(), roomId: randomUUID(), root, goal: "检查回执", title: "回执测试",
@@ -510,14 +592,18 @@ async function exerciseBoundaries(spec) {
     assert.equal(waiting.tests.length, 0);
     const result = await waitFor(
       await advance(waiting, "test"),
-      fail ? "failed" : "done",
+      "done",
     );
     assert.equal(result.tests.length, 1);
     assert.equal(result.tests[0].ok, !fail, result.tests[0].text);
     assert.equal(result.changes.length, 0);
     assert(result.cells.every((c) => c.state === "done"));
     assert(result.summary.includes(flow.stages.at(-1).title), result.message);
-    if (fail) assert.match(result.message, /未通过.*报告/);
+    if (fail) {
+      assert.match(result.message, /诊断报告已完成.*检查未通过/);
+      assert.equal(result.filesApplied, false);
+      assert.equal(result.rollbackCount,0);
+    }
     console.log(
       "PASS",
       mode,
@@ -633,7 +719,7 @@ async function diagnose(spec, view) {
   assert.deepEqual((await status()).changes, []);
   await click("授权本次测试");
   await click("确认运行");
-  await state("failed");
+  await state("done");
   const result = await status();
   assert(result.cells.every((c) => c.state === "done"));
   assert.deepEqual(result.changes, []);
@@ -666,10 +752,10 @@ async function diagnose(spec, view) {
     animations: "disabled",
   });
   await p.reload();
-  await state("failed");
+  await state("done");
   assert.equal((await record()).view.summary, result.summary);
   console.log(
-    "PASS diagnosis, Node pass 1 / fail 2, no changes, failed status and saved report after reload",
+    "PASS diagnosis, Node pass 1 / fail 2, no changes, failed proof and completed report after reload",
     result.calls,
     "requests",
   );
@@ -956,12 +1042,15 @@ try {
   console.log("project", path.basename(root), live ? "Magpie" : "loopback");
   if (fixture && ["--repair","--review","--pulse"].some(arg => process.argv.includes(arg))) {
     await exerciseRepairs(gateway.base);
+  } else if (fixture && process.argv.includes("--brief")) {
+    await exerciseBrief(gateway.base);
   } else if (fixture && process.argv.includes("--receipts")) {
     await exerciseReceipts(gateway.base);
   } else {
   // Configure this project's providers through the same UI used in a new profile.
-  await click("添加模型");
+  await click("配置供应商");
   const sources = p.locator(".agent-settings");
+  await sources.locator("[data-client=direct]").click();
   assert.equal(
     await sources
       .locator(".channel-detail .model-choice[data-inpool=true]")
@@ -971,7 +1060,7 @@ try {
   const targets =
     fixture && sequenced ? [...models, "mocktext/model-alpha"] : models;
   for (const m of targets)
-    await sources.getByLabel("选择 " + m, { exact: true }).check();
+    await sources.locator('.channel-detail .model-choice[data-model="' + m + '"] input').check();
   await sources
     .locator(".channel-detail .model-choice[data-inpool=true]")
     .nth(targets.length - 1)
@@ -1095,9 +1184,12 @@ try {
     );
   } else await p.getByLabel("项目目标").fill(request);
   await snap("setup");
+  const priorRequests = fixture?.state.requests.length ?? 0;
   await click("生成计划");
-  await click("授权并规划");
   await state("plan");
+  if (fixture) {
+    assert.deepEqual(fixture.state.requests.slice(priorRequests).map(r=>r[0]),["plan"]);
+  }
   const { spec, view } = await record();
   assert.equal(spec.permission, artifact ? "write" : "full");
   assert.equal(spec.members.length, 2);
@@ -1123,33 +1215,27 @@ try {
   );
   if (diagnostic) await diagnose(spec, view);
   else await runDevelopment(spec, view);
-  // A finished run is immutable. Changing its sidebar workflow creates a fresh task.
-  const afterDone = p.getByLabel("选择工作流并新建任务");
+  // The workflow picker now changes only the preference of the current room.
+  // Historical task IDs, evidence, and author labels must remain unchanged.
+  const afterDone = p.getByLabel("当前任务工作流");
   if (!(await afterDone.isVisible())) await p.getByLabel("切换模型池").click();
-  await afterDone.selectOption("game-test");
-  await p.locator(".start-page").waitFor();
   const readRooms = () =>
     p.evaluate(() => JSON.parse(localStorage.getItem("agentschat.rooms.2")));
-  const [draft, finished] = await readRooms();
-  assert.equal(draft.workflow.id, "game-test");
-  assert.equal(draft.job, undefined);
+  const [finished] = await readRooms();
   assert.equal(finished.job.view.id, view.id);
-  assert.equal(finished.job.spec.title, spec.title);
-  assert.equal(finished.workflow.title, spec.title);
-  assert.equal(finished.job.view.status, diagnostic ? "failed" : "done");
-  await p
-    .locator('.project-entry[data-room="' + finished.id + '"] .project-room')
-    .click();
+  assert.equal(finished.job.view.status, "done");
+  await afterDone.selectOption("game-test");
+  await p.waitForFunction(() => JSON.parse(localStorage.getItem("agentschat.rooms.2"))[0].workflow.id==="game-test");
   await p.reload();
-  await p.getByLabel("选择工作流并新建任务").waitFor();
-  assert.equal(
-    await p.locator(".project-entry.active").getAttribute("data-room"),
-    finished.id,
-  );
-  assert.equal((await readRooms())[0].workflow.id, "game-test");
-  console.log(
-    "PASS finished workflow protected, new draft created and older active room restored",
-  );
+  await afterDone.waitFor();
+  const [updatedRoom] = await readRooms();
+  assert.equal(updatedRoom.id,finished.id);
+  assert.equal(updatedRoom.workflow.id,"game-test");
+  assert.equal(updatedRoom.job.spec.title,spec.title);
+  assert.deepEqual(updatedRoom.job.view.cells,finished.job.view.cells);
+  assert.deepEqual(updatedRoom.job.view.usage,finished.job.view.usage);
+  assert.deepEqual(updatedRoom.job.view.tests,finished.job.view.tests);
+  console.log("PASS same room changes workflow without mutating a finished run");
   if (fixture && sequenced) {
     // Recreate a 0.5.3 save in this disposable WebView profile only. The
     // second member was the lead and task identifiers used the old order.
@@ -1179,10 +1265,7 @@ try {
       archived.spec.members[1].route.id,
     );
     assert.match(await rows.first().locator(".seat-tag").innerText(), /主控/);
-    assert.equal(
-      await rows.locator("button.seat-tag,.order-grip,.seat-access").count(),
-      0,
-    );
+    assert((await rows.locator(".order-grip").count()) > 0, "completed run exposes editable defaults");
     assert.deepEqual(
       await p.locator(".task-card summary .flex-text small").allTextContents(),
       beforeLabels,

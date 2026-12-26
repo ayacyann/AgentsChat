@@ -10,6 +10,7 @@ import {
   nativeOnlyDefault,
 } from "../engines.ts";
 import { familyFor } from "../catalog.ts";
+import { references, type Selection } from "./brief.ts";
 export type Access = "read" | "write" | "full";
 export const DEFAULT_USER_NAME = "用户";
 export const MAX_USER_NAME_LENGTH = 40;
@@ -121,6 +122,7 @@ export type Project = {
   folded?: boolean;
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
+  brief?: Selection;
   projectId?: string;
   roomId?: string;
   root: string;
@@ -950,6 +952,7 @@ export function getSpec(
   goal: string,
   agentContext: Record<string, ConversationTurn[]> = {},
   roomId?: string,
+  brief?: Selection,
 ): Spec {
   const { flowId, bindings, ...c } = p.config;
   return {
@@ -968,7 +971,8 @@ export function getSpec(
               (m) => m.route.id === bindings[f.id + "." + i],
             ) + 1,
     })),
-    agentContext,
+    ...(brief ? { brief: references(brief) } : {}),
+    agentContext: brief?.compact ? {} : agentContext,
   };
 }
 export function checkSettings(

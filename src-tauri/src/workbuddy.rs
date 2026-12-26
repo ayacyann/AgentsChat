@@ -132,6 +132,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             crate::collaboration::choose_project,
             crate::collaboration::project_info,
+            crate::collaboration::brief::flow_notebook,
+            crate::collaboration::brief::flow_note,
+            crate::collaboration::brief::flow_clear_notes,
             crate::collaboration::flow_plan,
             crate::collaboration::flow_restore_plan,
             crate::collaboration::flow_resume,

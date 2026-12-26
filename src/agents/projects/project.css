@@ -3042,3 +3042,63 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
 .usage-row { justify-content: space-between; }
 .usage-call { flex-direction: column; }
 .usage-report > details { max-height: 300px; overflow-y: auto; }
+
+.shell .project-main .brief-open {
+  width: auto;
+  white-space: nowrap;
+  font-size: 12px;
+  padding-inline: 9px;
+  color: var(--accent);
+}
+.shell .brief-banner {
+  background: var(--tint);
+  color: var(--accent);
+  font-size: 12px;
+  padding: 7px 14px;
+  flex: none;
+}
+.brief-sheet, .brief-edit, .brief-preview, .handoff-facts {
+  display: grid;
+  min-width: 0;
+  gap: 9px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.brief-sheet :is(article, .brief-preview) {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  padding: 14px;
+  border-radius: 12px;
+}
+.brief-sheet article p, .brief-preview p {
+  margin: 8px 0;
+  white-space: pre-wrap;
+}
+.brief-sheet small { display: block; color: var(--hint); }
+.brief-sheet summary { color: var(--accent); cursor: pointer; }
+.brief-sheet .inline { flex-wrap: wrap; gap: 10px; }
+.brief-sheet .inline button {
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.brief-sheet button[aria-pressed="true"] {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: currentColor;
+}
+.studio-sheet .brief-check {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.studio-sheet .brief-check input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.handoff-facts { padding: 6px 0 10px; }
