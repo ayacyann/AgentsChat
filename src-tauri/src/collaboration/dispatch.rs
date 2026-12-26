@@ -1,9 +1,9 @@
-use super::{checks, evidence, limits, plan, repair, review, types::*, worker, workspace, Run};
+use super::{checks, evidence, limits, plan, pulse, repair, review, types::*, worker, workspace, Run};
 use crate::{routes, workbuddy::Message};
 use std::{
     collections::HashSet,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{task::JoinSet, time::sleep};
 
@@ -254,7 +254,11 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
     }
     unreachable!()
 }
-async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
+enum Delivery {
+    Done, Rejected, Checkpoint(pulse::Event),
+}
+
+async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
     let view = run.snapshot();
     let task = &view.cells[idx].task;
     let member = run.spec.member(task.model)?;
@@ -300,6 +304,26 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
         run.live.slot(idx + 1).note("正在整理公开答复");
         let result = worker::decode(&run.spec, task, &run.work.lock().unwrap(), &raw);
         match result {
+            Ok(worker::Outcome::Checkpoint(kind,detail)) => {
+                let mut v = run.view.lock().unwrap();
+                run.checkpoint()?;
+                if !evidence::valid(&run.spec,&v,&run.work.lock().unwrap(),idx,&stamp) {
+                    return Err("原阻塞输入已变化，未向主控请求复核".into());
+                }
+                let c=&mut v.cells[idx];
+                if c.checkpoints>=2 {
+                    return Err("同一任务两次复核后仍未解除阻塞，需用户裁决".into());
+                }
+                c.checkpoints+=1;
+                c.state="checkpoint".into();
+                c.note=detail.clone();
+                c.ended=now();
+                c.responses.push(AgentResponse { time:now(),attempt:c.attempt,
+                    model:member.route.model.clone(),kind:"checkpoint".into(),
+                    text:detail.clone(),accepted:false,evidence:Some(stamp.clone()) });
+                v.event(format!("任务 #{} 提出阻塞，已释放执行名额",idx+1));
+                return Ok(Delivery::Checkpoint(pulse::Event {index:idx,stamp,kind,detail}));
+            }
             Ok(worker::Outcome::Read(text)) => {
                 run.live.slot(idx + 1).note("正在补充必要上下文");
                 extra_reads += 1;
@@ -324,7 +348,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                         evidence: Some(stamp),
                     });
                     v.event(format!("任务 #{} 的旧版答复仅存入历史", idx+1));
-                    return Ok(true);
+                    return Ok(Delivery::Done);
                 }
                 let report = product.review.map(|r|review::assess(&run.spec,&v,task,r)).transpose()?;
                 let independent = report.as_ref().is_none_or(|r|r.independent);
@@ -408,7 +432,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<bool> {
                         "已退回"
                     }
                 ));
-                return Ok(accepted);
+                return Ok(if accepted {Delivery::Done} else {Delivery::Rejected});
             }
             Err(e) if e.to_string().contains("无法完整保存和传递") => {
                 // An incomplete handoff cannot be repaired by asking for an
@@ -443,144 +467,9 @@ fn permission_failure(error: &str) -> bool {
 fn worker_failure(error: &str) -> FailureKind {
     if incomplete_handoff_error(error) { FailureKind::Handoff }
     else if permission_failure(error) { FailureKind::Permission }
+    else if error.contains("需用户裁决") { FailureKind::Clarify }
     else if error.starts_with("结构化交付未通过") { FailureKind::Protocol }
     else { FailureKind::Unknown }
-}
-
-/// Publish a safe progress report for every still-running member and let the
-/// lead evaluate it. This is deliberately a coordinator report rather than a
-/// second concurrent request on a busy child CLI. The active child already
-/// owns that client's lease, so asking it again would either serialize behind
-/// the original request or create duplicate work. The report contains only
-/// task state, elapsed time and the public status note. The lead's response is
-/// queued as guidance for the next dispatch opportunity.
-async fn heartbeat_review(run: &Arc<Run>, active: &HashSet<usize>) {
-    let snapshot = run.snapshot();
-    let mut reports = Vec::new();
-    for idx in active {
-        let Some(cell) = snapshot.cells.get(*idx) else {
-            continue;
-        };
-        if !matches!(cell.state.as_str(), "busy" | "queued") {
-            continue;
-        }
-        let Some(member) = run.spec.member(cell.task.model).ok() else {
-            continue;
-        };
-        let elapsed = if cell.started == 0 {
-            "尚未开始".to_owned()
-        } else {
-            format!("{} 秒", now().saturating_sub(cell.started) / 1000)
-        };
-        let report = format!(
-            "任务 #{}「{}」仍在执行，已持续 {}。当前公开状态：{}",
-            idx + 1,
-            cell.task.title,
-            elapsed,
-            if cell.note.trim().is_empty() {
-                "模型尚未提供新的公开状态"
-            } else {
-                cell.note.as_str()
-            }
-        );
-        let key = Run::context_key(member);
-        run.remember_agent_turn(
-            &key,
-            &member.label,
-            "assistant",
-            &member.route.model,
-            &report,
-        );
-        if let Ok(mut view) = run.view.lock() {
-            view.conversation.push(ConversationTurn {
-                message_id: String::new(),
-                time: now(),
-                role: if cell.task.model == run.spec.main {
-                    "assistant"
-                } else {
-                    "member"
-                }
-                .into(),
-                text: report.clone(),
-                model: member.route.model.clone(),
-                agent: member.label.clone(),
-            });
-            view.event(format!(
-                "{} 主动汇报任务 #{} 仍在执行",
-                member.label,
-                idx + 1
-            ));
-        }
-        reports.push(report);
-    }
-    if reports.is_empty() || run.halted() {
-        return;
-    }
-    let Ok(lead) = run.spec.member(run.spec.main) else {
-        return;
-    };
-    let lead_owner = limits::account(&lead.route);
-    // A lead which is itself busy cannot be asked through the same client
-    // lease. Its own public status is already visible and it will evaluate the
-    // reports on the next heartbeat after its current call returns.
-    if active.iter().any(|idx| {
-        snapshot
-            .cells
-            .get(*idx)
-            .and_then(|cell| run.spec.member(cell.task.model).ok())
-            .is_some_and(|member| limits::account(&member.route) == lead_owner)
-    }) {
-        if let Ok(mut view) = run.view.lock() {
-            view.event("主控当前也在执行任务，已保留成员汇报并等待下一次复核");
-        }
-        return;
-    }
-    let prompt = format!(
-        "这是一次协作心跳复核。请根据成员公开汇报和当前任务状态，判断是否需要对尚未完成的任务追加具体、可验证的指导。不要声称已经修改文件，不要输出隐藏思维过程。只返回给用户可见的简短复核结论和下一步指导。\n\n成员汇报：\n{}",
-        reports.join("\n")
-    );
-    match ask(run, 0, run.spec.main, &prompt).await {
-        Ok(answer) if !answer.trim().is_empty() => {
-            let mut view = match run.view.lock() {
-                Ok(view) => view,
-                Err(_) => return,
-            };
-            view.conversation.push(ConversationTurn {
-                message_id: String::new(),
-                time: now(),
-                role: "assistant".into(),
-                text: answer.clone(),
-                model: lead.route.model.clone(),
-                agent: lead.label.clone(),
-            });
-            view.event("主控已完成心跳复核，指导将用于后续派发");
-            drop(view);
-            run.guidance.lock().unwrap().push((String::new(), answer));
-        }
-        Ok(_) => {}
-        Err(error) => {
-            if let Ok(mut view) = run.view.lock() {
-                view.event(format!(
-                    "心跳复核暂未完成 · {}",
-                    workspace::redact(&error, 240)
-                ));
-            }
-        }
-    }
-}
-
-fn heartbeat_delay(run: &Arc<Run>) -> Option<Duration> {
-    let base = crate::live::report_interval()?;
-    let snapshot = run.snapshot();
-    let complexity = snapshot.cells.len() + run.spec.stages.len();
-    let seconds = if complexity <= 4 {
-        (base.as_secs() / 2).max(60)
-    } else if complexity >= 10 {
-        (base.as_secs() * 2).min(900)
-    } else {
-        base.as_secs()
-    };
-    Some(Duration::from_secs(seconds.max(30)))
 }
 
 async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failure>> {
@@ -615,23 +504,11 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
     let mut active = HashSet::new();
     let mut issues = Vec::new();
     let mut guidance = reason.to_owned();
-    let mut next_report = heartbeat_delay(run).map(|interval| Instant::now() + interval);
-    let mut heartbeat = None;
+    let mut checkpoints = pulse::Queue::default();
     loop {
-        if let Some(due) = next_report {
-            if Instant::now() >= due
-                && !active.is_empty()
-                && heartbeat
-                    .as_ref()
-                    .is_none_or(|task: &tokio::task::JoinHandle<()>| task.is_finished())
-            {
-                let child = run.clone();
-                let snapshot = active.clone();
-                heartbeat = Some(tokio::spawn(async move {
-                    heartbeat_review(&child, &snapshot).await;
-                }));
-                next_report = heartbeat_delay(run).map(|interval| Instant::now() + interval);
-            }
+        let interval=crate::live::report_interval().map(|t|t.as_millis() as u64).unwrap_or(0);
+        if issues.is_empty() && checkpoints.due(now(),interval,active.is_empty()) {
+            issues.extend(checkpoints.review(run,&active).await?);
         }
         if run.halted() && workers.is_empty() { run.checkpoint()?; }
         let mut waited = false;
@@ -698,7 +575,9 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
                             m.label
                         ));
                         let child = run.clone();
-                        let feedback = guidance.clone();
+                        let local = std::mem::take(&mut v.cells[idx].checkpoint_feedback);
+                        let feedback = if local.is_empty() {guidance.clone()}
+                            else {format!("{guidance}\n主控对本任务阻塞的复核意见 · {local}")};
                         active.insert(idx);
                         workers.spawn(async move {
                             let _guard = lease;
@@ -708,7 +587,7 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
                 }
             }
             v.peak = v.peak.max(active.len());
-            if active.is_empty() && !waited {
+            if active.is_empty() && !waited && !checkpoints.pending() {
                 break;
             }
         }
@@ -725,8 +604,9 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
             let (idx, result) = join.map_err(|_| "子任务异常结束")?;
             active.remove(&idx);
             match result {
-                Ok(true) => (),
-                Ok(false) => issues.push(Failure::review(&run.snapshot(),idx)),
+                Ok(Delivery::Done) => (),
+                Ok(Delivery::Rejected) => issues.push(Failure::review(&run.snapshot(),idx)),
+                Ok(Delivery::Checkpoint(event)) => checkpoints.push(event),
                 Err(e) => {
                     let mut v = run.view.lock().unwrap();
                     let c = &mut v.cells[idx];
@@ -759,8 +639,12 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
             }
         }
     }
-    if let Some(task) = heartbeat {
-        let _ = task.await;
+    // Never lose a pending decision when an unrelated sibling also failed.
+    if checkpoints.pending() && !run.halted() {
+        let v=run.snapshot();
+        for (i,c) in v.cells.iter().enumerate().filter(|(_,c)| c.state=="checkpoint" && c.task.stage==stage) {
+            issues.push(Failure::worker(&v,i,FailureKind::Clarify,&c.note));
+        }
     }
     run.checkpoint()?;
     Ok(issues)

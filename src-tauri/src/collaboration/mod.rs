@@ -7,6 +7,7 @@ mod ledger;
 pub(crate) mod limits;
 mod order;
 mod plan;
+mod pulse;
 mod repair;
 mod review;
 mod slides;
@@ -363,7 +364,7 @@ impl Run {
             }
             v.set(status, reason);
             for c in &mut v.cells {
-                if matches!(c.state.as_str(), "busy" | "queued" | "pending") {
+                if matches!(c.state.as_str(), "busy" | "queued" | "pending" | "checkpoint") {
                     c.state = "cancelled".into();
                     c.ended = now();
                 }

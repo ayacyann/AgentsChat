@@ -226,7 +226,7 @@ function Settings({ initial }: { initial: MonitorOptions }) {
           <div>
             <strong>成员主动汇报间隔</strong>
             <p>
-              默认 180 秒。到点后成员回报公开进度，由主控判断并把指导排入后续派发。填 0 可关闭。
+              默认 180 秒检查待复核事件。只有明确阻塞才会请求主控，阶段空闲时可提前处理。填 0 关闭主动复核，保留本机心跳和正式审查。
             </p>
           </div>
           <span>

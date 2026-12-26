@@ -502,6 +502,7 @@ function affectedTasks(data: Task[], file: string) {
 const cellStatus: Record<string, string> = {
   pending: "待执行",
   queued: "排队",
+  checkpoint: "待主控复核",
   busy: "执行中",
   done: "已完成",
   failed: "失败",
@@ -1001,7 +1002,7 @@ export function RunPanel({
             </span>
             <span>
               <ArrowsClockwise />
-              {v.calls} 次请求
+              {v.calls} 次请求{!!v.checkpointCalls && " · 事件复核 " + v.checkpointCalls + " 次"}
             </span>
             <span>
               <Timer />
@@ -1177,6 +1178,7 @@ export function RunPanel({
                               {cell.attempt > 1 && "· 执行 " + cell.attempt + " 次 "}
                               {!!cell.repairs && "· 修订 " + cell.repairs + " 次 "}
                               {!!cell.corrections && "· 补交 " + cell.corrections + " 次 "}
+                              {!!cell.checkpoints && "· 提请复核 " + cell.checkpoints + " 次 "}
                               {dur ? "· " + dur : ""}
                               {cell.state === "busy" && (
                                 <OutputHint frame={frames[i + 1]} now={now} />
@@ -1393,7 +1395,8 @@ export function RunPanel({
                                 >
                                   <summary>
                                     <small>
-                                      {response.kind === "history" || (response.evidence &&
+                                      {response.kind === "checkpoint" ? "待裁决问题" :
+                                        response.kind === "history" || (response.evidence &&
                                         response.evidence.evidenceId !== cell.evidence?.evidenceId)
                                         ? "历史答复"
                                         : response.kind === "runtime"

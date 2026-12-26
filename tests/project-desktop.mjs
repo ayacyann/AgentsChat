@@ -182,6 +182,32 @@ async function exerciseRepairs(base) {
     }
     throw Error("timeout " + wanted);
   }
+  if (process.argv.includes("--pulse")) {
+    fixture.state.mode="pulse";
+    for (const mode of ["normal","disabled","pause"]) {
+      await call("monitor_config",{interval:10,stream:true,report:mode==="disabled"?0:180});
+      const start=fixture.state.requests.length;
+      const plan=await until(await call("flow_plan",{spec}),"plan");
+      const work=await action(plan,"approve");
+      if (mode==="pause") {
+        for(let i=0;i<60 && !fixture.state.requests.slice(start).some(r=>r[0]==="pulse");i++) await pause(50);
+        assert(fixture.state.requests.slice(start).some(r=>r[0]==="pulse"));
+        const paused=await action(await call("flow_status",{id:plan.id}),"pause");
+        await pause(900);
+        await action(paused,"resume");
+      }
+      const result=await until(work,mode==="normal"?"preview":"needsAction");
+      const calls=fixture.state.requests.slice(start).filter(r=>r[0]==="pulse").length;
+      assert.equal(calls,mode==="disabled"?0:1);
+      assert.equal(result.checkpointCalls,calls);
+      assert.equal(result.cells[0].attempt,mode==="normal"?2:1);
+      assert.equal(result.conversation.filter(t=>t.text==="CHECKPOINT_GUIDANCE").length,mode==="normal"?1:0);
+      assert(!JSON.stringify(result.agentContext).includes("仍在执行，已持续"));
+      await action(result,"cancel");
+      console.log("PASS event review",mode);
+    }
+    return;
+  }
   if (process.argv.includes("--review")) {
     fixture.state.mode="independent";
     spec.agentContext={"成员1::fixture-1":[{time:123,role:"user",text:"TRIAL_DIALOG"}]};
@@ -918,7 +944,7 @@ try {
   );
   if (fixture) assert.equal(gateway.base, fixture.url + "/v1");
   console.log("project", path.basename(root), live ? "Magpie" : "loopback");
-  if (fixture && (process.argv.includes("--repair") || process.argv.includes("--review"))) {
+  if (fixture && ["--repair","--review","--pulse"].some(arg => process.argv.includes(arg))) {
     await exerciseRepairs(gateway.base);
   } else if (fixture && process.argv.includes("--receipts")) {
     await exerciseReceipts(gateway.base);

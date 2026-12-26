@@ -422,6 +422,7 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
         c.ended = 0;
         c.evidence = None;
         c.review = None;
+        c.checkpoint_feedback.clear();
         for a in &mut v.contributions {
             if a.task_id == c.task.task_id {
                 a.current = false;

@@ -344,6 +344,10 @@ pub struct Cell {
     pub repairs: usize,
     #[serde(default)]
     pub corrections: usize,
+    #[serde(default)]
+    pub checkpoints: usize,
+    #[serde(skip)]
+    pub checkpoint_feedback: String,
     #[serde(skip)]
     pub repairing: bool,
     #[serde(default)]
@@ -547,6 +551,8 @@ pub struct View {
     pub stage: usize,
     pub peak: usize,
     pub calls: usize,
+    #[serde(default)]
+    pub checkpoint_calls: usize,
     pub version: u32,
     pub round: usize,
     #[serde(default)]

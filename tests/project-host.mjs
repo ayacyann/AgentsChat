@@ -64,6 +64,12 @@ export async function projectHost() {
     state.active++;
     state.peak = Math.max(state.active, state.peak);
     try {
+      if (prompt.startsWith("这是一次协作事件复核")) {
+        state.requests.push(["pulse", model]);
+        await sleep(680);
+        return reply(200, { model, choices: [{ message: {role:"assistant",content:"CHECKPOINT_GUIDANCE"},
+          finish_reason:"stop" }]});
+      }
       const planner = prompt.includes("本次计划输入如下");
       const entry = (
         stage,
@@ -140,7 +146,7 @@ export async function projectHost() {
               entry(n, 2, "后位", [], ["second.md"]),
               entry(n, 1, "前位", [], ["first.md"]),
             ];
-          if (s.kind === "build" && state.mode === "independent")
+          if (s.kind === "build" && ["independent","pulse"].includes(state.mode))
             return [entry(n,2,"作者",["addition.md"],["src/add.mjs"])];
           if (s.kind === "build" && ["code","partial"].includes(state.mode))
             return [
@@ -217,6 +223,8 @@ export async function projectHost() {
             out={decision:"pass",summary:"公开核验意见",taskIds:[],paths:[],repro:"",
               evidenceRefs:[details.tests[0].evidenceId],unverified:[]};
           }
+        } else if (state.mode==="pulse" && task.title==="作者" && !prompt.includes("CHECKPOINT_GUIDANCE")) {
+          out={checkpoint:"blocked",summary:"请确认零输入时的约定"};
         } else if (files.length) out.files = files;
       }
       await sleep(planner ? 180 : out.files ? 1050 : 280);

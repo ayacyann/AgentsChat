@@ -176,6 +176,7 @@ export type Cell = Task & {
   review?: ReviewReport;
   repairs?: number;
   corrections?: number;
+  checkpoints?: number;
   actual: string;
   output: string;
   responses?: AgentResponse[];
@@ -398,6 +399,7 @@ export type View = {
   stage: number;
   peak: number;
   calls: number;
+  checkpointCalls?: number;
   version: number;
   round: number;
   rollbackCount?: number;

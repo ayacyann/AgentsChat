@@ -98,3 +98,9 @@ test("partially received JSON is readable without interpreting code as new field
   );
   assert.equal(projectPreview("普通输出"), "普通输出");
 });
+
+test("automatic event review can be disabled independently from local probes", () => {
+  for (const report of [0, 30, 180, 1800]) assert(validMonitor({ ...defaults, report }));
+  for (const report of [1, 29, 1801, 30.5]) assert(!validMonitor({ ...defaults, report }));
+  assert(pulse({mode:"http",started:1,checked:360001},360001,{...defaults,report:0}).remind);
+});
