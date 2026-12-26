@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { existingViewPanel } from "../src/appView.ts";
 
 test("视图入口优先当前实例，再复用最近或已有同类实例", () => {
@@ -15,10 +15,22 @@ test("已关闭或无同类实例时才允许创建，不能选择其他类型",
   assert.equal(existingViewPanel("terminal",["start","files:one"],null,"start"),undefined);
   assert.equal(existingViewPanel("browser",["start","multi_agent:one"],null,"start"),undefined);
 });
-test("全屏权限仅授予主窗口，不扩大到控制窗口或通知窗口", () => {
+test("窗口主题、全屏和最大化权限仅授予主窗口", () => {
   const capability=JSON.parse(readFileSync(new URL("../src-tauri/capabilities/main-view.json",import.meta.url)));
   assert.deepEqual(capability.windows,["main"]);
-  assert.deepEqual(new Set(capability.permissions),new Set(["core:window:allow-is-fullscreen","core:window:allow-set-fullscreen","core:window:allow-is-maximized","core:window:allow-unmaximize","core:window:allow-maximize"]));
+  const allowed = new Set([
+    "core:window:allow-set-theme", "core:window:allow-is-fullscreen",
+    "core:window:allow-set-fullscreen", "core:window:allow-is-maximized",
+    "core:window:allow-unmaximize", "core:window:allow-maximize",
+  ]);
+  assert.deepEqual(new Set(capability.permissions),allowed);
+  const dir = new URL("../src-tauri/capabilities/",import.meta.url);
+  for (const name of readdirSync(dir).filter(n=>n.endsWith(".json"))) {
+    const other = JSON.parse(readFileSync(new URL(name,dir)));
+    if (other.permissions?.some(p=>allowed.has(typeof p==="string" ? p : p.identifier))) {
+      assert.deepEqual(other.windows,["main"],name);
+    }
+  }
   const schema=readFileSync(new URL("../src-tauri/gen/schemas/desktop-schema.json",import.meta.url),"utf8");
   for(const permission of capability.permissions)assert.ok(schema.includes(JSON.stringify(permission)),`${permission}: supported by installed Tauri`);
 });

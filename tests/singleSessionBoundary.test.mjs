@@ -21,8 +21,13 @@ test('独立会话与聊天命令并存，旧团队调度和共享记忆入口�
     'scripts/embedded-memory.mjs']) {
     assert.equal(existsSync(root(path)), false, path);
   }
+  // UPSTREAM.md keeps the original CrewVela CLI separate from the AgentsChat desktop entry.
+  const legacyEntry = read('src-tauri/src/crewvela_main.rs');
+  const desktopEntry = read('src-tauri/src/main.rs');
+  assert.match(desktopEntry, /\bworkbuddy::run\(\)/);
   for (const entry of ['"sessions"', '"send"', '"message-status"', '"--session-message-mcp"']) {
-    assert.ok(read('src-tauri/src/main.rs').includes(entry), entry);
+    assert.ok(legacyEntry.includes(entry), entry);
+    assert.equal(desktopEntry.includes(entry), false, entry);
   }
   assert.ok(read('skills/crewvela/SKILL.md').includes('CREWVELA_CLI'));
   assert.doesNotMatch(read('src-tauri/tauri.conf.json') + read('scripts/tauri-cli.mjs'), /ai-memory|CREWVELA_MEMORY_ARCHIVE/);
