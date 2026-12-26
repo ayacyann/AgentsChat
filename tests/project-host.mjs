@@ -230,6 +230,8 @@ export async function projectHost() {
       await sleep(planner ? 180 : out.files ? 1050 : 280);
       return reply(200, {
         model,
+        usage: {prompt_tokens:10000, prompt_tokens_details:{cached_tokens:8000},
+          completion_tokens:100, total_tokens:10100},
         choices: [
           {
             message: { role: "assistant", content: JSON.stringify(out) },

@@ -103,7 +103,7 @@ pub fn failure(text: &str, native: bool) -> String {
     }
     .into()
 }
-fn records(raw: &str) -> Vec<Value> {
+pub(super) fn records(raw: &str) -> Vec<Value> {
     if let Ok(value) = serde_json::from_str::<Value>(raw) {
         match value {
             Value::Array(list) => list,

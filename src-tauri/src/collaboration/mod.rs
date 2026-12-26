@@ -1,5 +1,6 @@
 //! Desktop-only workflow host. Models propose structured tasks and edits.
 //! Only this module can authorize transitions, tests and final file writes.
+mod accounting;
 mod checks;
 mod dispatch;
 mod evidence;
@@ -15,7 +16,7 @@ mod types;
 mod worker;
 mod workspace;
 
-use crate::{routes, workbuddy::Message};
+use crate::workbuddy::Message;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -792,6 +793,7 @@ pub async fn flow_message(
         before.status, run.spec.goal, tasks, previous_context, text
     );
     if prompt.chars().count() > 18_700 {
+        run.rejected(run.spec.main, &[], "guidance");
         let reason = "追加消息与完整上下文超出限制，未发送";
         run.append_status(&append_id,"failed",before.version,reason);
         return Err(reason.into());
@@ -814,16 +816,15 @@ pub async fn flow_message(
     };
     {
         let mut view = run.view.lock().unwrap();
-        if view.calls >= 64 || view.terminal() || run.halted() {
+        if view.terminal() || run.halted() {
             drop(view);
             run.append_status(&append_id,"stopped",before.version,"原任务已结束或达到调用上限");
             return Err("原任务已结束或达到调用上限".into());
         }
-        view.calls += 1;
         view.event("追加消息处理中 · 主控正在分析未完成任务");
     }
-    let answer = routes::infer(
-        lead.clone(),
+    let answer = run.infer(
+        run.spec.main, &[], "guidance",
         vec![
             Message {
                 role: "system".into(),
@@ -834,7 +835,6 @@ pub async fn flow_message(
                 content: prompt,
             },
         ],
-        run.stop.clone(),
         crate::live::Live::default(),
     )
     .await

@@ -200,6 +200,10 @@ async function exerciseRepairs(base) {
       const calls=fixture.state.requests.slice(start).filter(r=>r[0]==="pulse").length;
       assert.equal(calls,mode==="disabled"?0:1);
       assert.equal(result.checkpointCalls,calls);
+      assert.equal(result.calls,result.usage.filter(r=>r.sent).length);
+      assert.equal(result.usage.filter(r=>r.purpose==="checkpoint" && r.tokens===null).length,calls);
+      assert.equal(new Set(result.usage.map(r=>r.callId)).size,result.calls);
+      assert(result.usage.filter(r=>r.purpose==="execute").every(r=>r.targets[0]?.taskId));
       assert.equal(result.cells[0].attempt,mode==="normal"?2:1);
       assert.equal(result.conversation.filter(t=>t.text==="CHECKPOINT_GUIDANCE").length,mode==="normal"?1:0);
       assert(!JSON.stringify(result.agentContext).includes("仍在执行，已持续"));
@@ -292,6 +296,8 @@ async function exerciseReceipts(base) {
     }
     throw Error("plan timeout");
   }
+  spec.members[0].rate = {model:spec.members[0].route.model,version:"fixture",currency:"CNY",
+    input:1,cached:0.5,output:2};
   const first = await plan(await call("flow_plan",{spec}));
   const fixed = { id:first.id, projectId:spec.projectId, roomId:spec.roomId,
     messageId:"receipt-0001", sentAt:1701234567123, message:"核对计划" };
@@ -300,6 +306,10 @@ async function exerciseReceipts(base) {
   const after = await call("flow_message",fixed);
   assert.equal(after.version,first.version + 1);
   assert.equal(after.calls,first.calls + 1);
+  assert.deepEqual(after.usage.map(r=>r.purpose),["plan","revision"]);
+  assert(after.usage.every(r=>r.tokens.nonCached===2000 && r.estimate?.amount===0.0062));
+  assert.deepEqual((await call("flow_status",{id:first.id})).usage,after.usage);
+  assert(!JSON.stringify(after.usage).includes("核对计划"));
   assert.equal(fixture.state.requests.length,before + 1);
   const users = after.conversation.filter(t => t.role==="user");
   assert.equal(users.length,1);

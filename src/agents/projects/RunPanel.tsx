@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { UsagePanel } from "./UsagePanel";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CaretRight,
@@ -1017,6 +1018,7 @@ export function RunPanel({
             )}
             {!finished && <MonitorButton compact />}
           </div>
+          <UsagePanel view={v} />
           <div
             className={
               "progress-line " + (v.status === "planning" ? "shimmer" : "")

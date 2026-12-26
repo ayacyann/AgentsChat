@@ -69,6 +69,7 @@ export const commands = {
 };
 export type Rule = { path: string; access: Access | "deny" };
 export type Member = {
+  rate?: import("./usage").Rate;
   route: Route;
   label: string;
   access: Access;
@@ -399,6 +400,7 @@ export type View = {
   stage: number;
   peak: number;
   calls: number;
+  usage?: import("./usage").Call[];
   checkpointCalls?: number;
   version: number;
   round: number;

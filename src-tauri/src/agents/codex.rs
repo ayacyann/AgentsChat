@@ -128,7 +128,9 @@ impl Session {
                     self.send(json!({"id":2,"method":"thread/start","params":config}))?;
                 }
                 Some(2) if initialized => {
-                    return verify_thread(&v["result"], provider, &route.model)
+                    let id = verify_thread(&v["result"], provider, &route.model)?;
+                    live.measure(|m| m.thread(&id, &v["result"]));
+                    return Ok(id);
                 }
                 _ => (),
             }
@@ -151,6 +153,7 @@ impl Session {
             params["summary"] = json!("concise");
         }
         self.send(json!({"id":3,"method":"turn/start","params":params}))?;
+        live.measure(|m| m.sent = true);
         let mut turn = String::new();
         let mut last = None;
         loop {
@@ -176,6 +179,9 @@ impl Session {
             live.activity();
             let delta = p["delta"].as_str().unwrap_or_default();
             match v["method"].as_str().unwrap_or_default() {
+                "thread/tokenUsage/updated" if p["turnId"] == turn => {
+                    live.measure(|m| m.turn(id, &p["tokenUsage"]));
+                }
                 "item/agentMessage/delta" => live.delta(delta),
                 "item/reasoning/summaryTextDelta" => live.summary(delta),
                 "item/completed"

@@ -25,6 +25,7 @@ pub async fn generate(
     }
     let stream = live::stream_enabled();
     live.connected(false);
+    live.measure(|m| m.sent = true);
     let mut response = req
         .json(&json!({"model":route.model,"messages":messages,"stream":stream}))
         .send()
@@ -142,6 +143,7 @@ impl Decoder {
             }
             self.verified = true;
         }
+        live.measure(|meter| meter.provider(value));
         let choice = &value["choices"][0];
         if choice.is_null() {
             return Ok(());
@@ -225,6 +227,23 @@ mod tests {
             via_magpie: true,
         }
     }
+    #[test]
+    fn usage_only_tail_before_interruption_survives_and_slots_do_not_share_meters() {
+        let board = Board::default();
+        let route = target();
+        let mut parser = Decoder::default();
+        let meter = std::sync::Arc::default();
+        let live = board.slot(1).measured(std::sync::Arc::clone(&meter));
+        let tail = b"data: {\"model\":\"a\",\"choices\":[],\"usage\":{\"total_tokens\":42}}\n\n";
+        for _ in 0..2 {
+            parser.push(tail, &route, &live).unwrap();
+        }
+        assert!(parser.finish(&route, &live).is_err());
+        assert_eq!(meter.lock().unwrap().reading().0.unwrap().total,Some(42));
+        let other = board.slot(1).measured(Default::default());
+        other.measure(|m| assert!(m.reading().0.is_none()));
+    }
+
     fn decode(text: &str) -> Result<String, String> {
         let mut parser = Decoder::default();
         let live = Live::default();

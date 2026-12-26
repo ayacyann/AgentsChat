@@ -1,7 +1,7 @@
 //! A local tick never invents an event. Only an explicit request for a
 //! decision can enter this queue. Worker leases are dropped before review.
 use super::{evidence, limits, types::*, workspace, Run};
-use crate::{routes, workbuddy::Message};
+use crate::workbuddy::Message;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
@@ -130,7 +130,9 @@ impl Queue {
                 .map(|e| Failure::worker(&before, e.index, FailureKind::Clarify, reason))
                 .collect::<Vec<_>>()
         };
+        let targets: Vec<_> = events.iter().map(|e|e.index).collect();
         if prompt.chars().count() > 18_800 {
+            run.rejected(run.spec.main, &targets, "checkpoint");
             return Ok(fail("事件证据超出单次上下文上限，请拆分任务"));
         }
         {
@@ -141,20 +143,14 @@ impl Queue {
             {
                 return Ok(fail("原复核事件已变化，未请求主控"));
             }
-            if v.calls >= 64 {
-                return Ok(fail("本轮调用额度已用尽"));
-            }
-            v.calls += 1;
-            v.checkpoint_calls += 1;
             v.event(format!("主控正在合并复核 {} 项明确阻塞", events.len()));
         }
-        let reply = routes::infer(
-            lead.route.clone(),
+        let reply = run.infer(
+            run.spec.main, &targets, "checkpoint",
             vec![Message {
                 role: "user".into(),
                 content: prompt,
             }],
-            run.stop.clone(),
             crate::live::Live::default(),
         )
         .await;

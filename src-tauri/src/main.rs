@@ -7,6 +7,7 @@ mod collaboration;
 mod generation;
 mod live;
 mod routes;
+mod inference_usage;
 mod workbuddy;
 
 fn main() {

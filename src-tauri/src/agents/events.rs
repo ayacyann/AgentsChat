@@ -50,6 +50,7 @@ fn event(engine: &str, line: &[u8], live: &Live) {
     let Ok(value) = serde_json::from_slice::<Value>(line) else {
         return;
     };
+    live.measure(|m| m.client(engine, &value));
     let kind = value["type"].as_str().unwrap_or_default();
     let text = |v: &Value| {
         if let Some(part) = v.as_str() {

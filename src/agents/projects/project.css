@@ -3019,3 +3019,26 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
 .acceptance-editor label { display: flex; align-items: center; gap: 8px; margin-block: 8px; }
 .acceptance-editor :is(textarea, input:not([type=checkbox])) { flex: 1; min-width: 0; }
 .acceptance-editor fieldset { min-width: 0; padding: 8px 12px; margin-block: 8px; border: 1px solid var(--line); }
+
+.member-rates, .usage-report {
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--hint);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+:is(.member-rates, .usage-report) summary {
+  cursor: pointer;
+  padding: 5px 0;
+  color: var(--accent);
+}
+.usage-row, .usage-call {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+}
+.usage-row { justify-content: space-between; }
+.usage-call { flex-direction: column; }
+.usage-report > details { max-height: 300px; overflow-y: auto; }

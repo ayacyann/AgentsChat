@@ -437,6 +437,13 @@ pub fn launch(
         _ => return Err("未知客户端".into()),
     }
     let result = process::conversation(&mut cmd, root, input, engine, &live, &stop)?;
+    if matches!(engine, "qoder" | "gemini" | "claude" | "qwen" | "cursor" | "workbuddy") {
+        live.measure(|m| {
+            for value in response::records(&result.out) {
+                m.client(engine, &value);
+            }
+        });
+    }
     if let Some(bridge) = guard.as_ref() {
         bridge.finish()?
     }

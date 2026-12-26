@@ -317,6 +317,7 @@ async fn complete(s: &Session) -> Result<Reply, String> {
     {
         return Err("Grok 供应商返回的模型与指定模型不一致".into());
     }
+    s.live.measure(|m| m.provider(&v));
     let choice = &v["choices"][0];
     let answer = choice["message"]["content"]
         .as_str()

@@ -143,8 +143,16 @@ pub fn public_text(s: &str) -> String {
 }
 
 #[derive(Clone, Default)]
-pub struct Live(Arc<Mutex<State>>);
+pub struct Live(Arc<Mutex<State>>, Option<Arc<Mutex<crate::inference_usage::Meter>>>);
 impl Live {
+    pub fn measured(&self, meter: Arc<Mutex<crate::inference_usage::Meter>>) -> Self {
+        Self(self.0.clone(), Some(meter))
+    }
+    pub fn measure(&self, update: impl FnOnce(&mut crate::inference_usage::Meter)) {
+        if let Some(meter) = &self.1 {
+            update(&mut meter.lock().unwrap());
+        }
+    }
     pub fn begin(&self, slot: usize) {
         let mut s = self.0.lock().unwrap();
         let mut previous = std::mem::take(&mut s.frame);

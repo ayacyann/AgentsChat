@@ -205,11 +205,13 @@ fn capture(
     }
     let mut tail = monitor.and_then(|(engine, live)| {
         live.connected(true);
+        live.measure(|m| m.sent = true);
         super::events::Tail::open(&out, engine, live)
     });
     let start = Instant::now();
     let success = loop {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(tail) = &mut tail { tail.poll(true); }
             return Err("已取消".into());
         }
         if [&out, &err]

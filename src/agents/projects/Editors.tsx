@@ -18,6 +18,7 @@ import { describeRoute, type Route, labels } from "../engines";
 import { Sheet, mark } from "./Theme";
 import { ModelPicker } from "../ModelPicker";
 import { MemberGrip } from "./OrderGrip";
+import { RateFields } from "./UsagePanel";
 import {
   type Config,
   type Flow,
@@ -622,6 +623,7 @@ export function Settings({
                     />
                   </label>
                 </div>
+                <RateFields member={m} change={(rate) => updateMember(i, { rate })} />
               </div>
             ))}
           </div>

@@ -68,6 +68,8 @@ pub struct Rule {
 }
 #[derive(Clone, Deserialize)]
 pub struct Member {
+    #[serde(default)]
+    pub rate: Option<super::accounting::Rate>,
     pub route: Route,
     pub label: String,
     pub skill: String,
@@ -551,6 +553,8 @@ pub struct View {
     pub stage: usize,
     pub peak: usize,
     pub calls: usize,
+    #[serde(default)]
+    pub usage: Vec<super::accounting::Call>,
     #[serde(default)]
     pub checkpoint_calls: usize,
     pub version: u32,

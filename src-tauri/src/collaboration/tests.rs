@@ -6,6 +6,7 @@ use crate::{
 use std::{fs, path::Path};
 fn member(n: usize) -> Member {
     Member {
+        rate: None,
         route: Route {
             id: format!("magpie-{n}"),
             via_magpie: true,

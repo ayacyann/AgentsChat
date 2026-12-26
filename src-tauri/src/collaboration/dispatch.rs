@@ -1,5 +1,5 @@
 use super::{checks, evidence, limits, plan, pulse, repair, review, types::*, worker, workspace, Run};
-use crate::{routes, workbuddy::Message};
+use crate::workbuddy::Message;
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -57,7 +57,7 @@ pub(crate) fn constrained_agent_request(text: &str, response_limit: usize) -> St
     )
 }
 
-async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
+async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, text: &str) -> Res<String> {
     run.ready().await?;
     let route = run.spec.member(member)?.route.clone();
     let route_model = route.model.clone();
@@ -65,13 +65,7 @@ async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
     let response_limit = run.spec.member(member)?.response_limit;
     let constrained_text = constrained_agent_request(text, response_limit);
     let context_key = Run::context_key(run.spec.member(member)?);
-    {
-        let mut view = run.view.lock().unwrap();
-        if view.calls >= 64 {
-            return Err("达到本轮 64 次调用上限，已停止。".into());
-        }
-        view.calls += 1;
-    }
+    let targets: Vec<_> = slot.checked_sub(1).into_iter().collect();
     // A review starts with the approved criteria, complete current handoff
     // and host evidence. An author's trial history is not a review input.
     let isolated = slot > 0 && run.view.lock().unwrap().cells.get(slot-1)
@@ -80,6 +74,7 @@ async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
         run.agent_context_for_request(&context_key, &constrained_text)
     };
     if legacy_incomplete_context(&prior) {
+        run.rejected(member, &targets, purpose);
         return Err("历史 Agent 公开消息含旧截断标记，无法核验全文，已阻断发送。请从原始消息重新交接。".into());
     }
     let messages = if prior.trim().is_empty() {
@@ -104,11 +99,12 @@ async fn ask(run: &Run, slot: usize, member: usize, text: &str) -> Res<String> {
     };
     let input_chars: usize = messages.iter().map(|message| message.content.chars().count()).sum();
     if input_chars > 18_800 {
+        run.rejected(member, &targets, purpose);
         return Err("Agent 历史公开消息与当前任务超过单次上下文上限，已阻断发送，未截断或摘要替代。请拆分任务后重试。".into());
     }
     let live = run.live.slot(slot);
     live.begin(slot);
-    let reply = routes::infer(route, messages, run.stop.clone(), live.clone()).await;
+    let reply = run.infer(member, &targets, purpose, messages, live.clone()).await;
     live.finish(&reply);
     run.checkpoint()?;
     if let Ok(answer) = &reply {
@@ -165,7 +161,7 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) ->
         request,
         existing
     );
-    let raw = ask(&run, 0, run.spec.main, &prompt).await?;
+    let raw = ask(&run, 0, run.spec.main, "revision", &prompt).await?;
     let response_limit = run.spec.member(run.spec.main)?.response_limit;
     if raw.chars().count() > response_limit {
         return Err(format!(
@@ -221,10 +217,12 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
     let mut retry = String::new();
     for i in 0..=2 {
         let msg = format!("{prompt}\n{retry}");
+        let purpose = if i == 0 { "plan" } else { "correction" };
         if msg.chars().count() > 20000 {
+            run.rejected(spec.main, &[], purpose);
             return Err("工作流说明太长，请精简模型或阶段说明".into());
         }
-        let raw = ask(&run, 0, spec.main, &msg).await?;
+        let raw = ask(&run, 0, spec.main, purpose, &msg).await?;
         let response_limit = spec.member(spec.main)?.response_limit;
         if raw.chars().count() > response_limit {
             return Err(format!(
@@ -262,11 +260,19 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
     let view = run.snapshot();
     let task = &view.cells[idx].task;
     let member = run.spec.member(task.model)?;
-    let (context, mut stamp) = {
-        let w = run.work.lock().unwrap();
-        (worker::context(&run.spec, task, &w, &view, &feedback)?,
-         evidence::ticket(&run.spec, &view, &w, idx)?)
+    let mut purpose = match run.spec.stage(task.stage)?.kind {
+        Kind::Review => "review",
+        Kind::Summary => "summary",
+        _ if view.cells[idx].repairs > 0 => "repair",
+        Kind::Test => "test",
+        _ => "execute",
     };
+    let prepared = {
+        let w = run.work.lock().unwrap();
+        worker::context(&run.spec, task, &w, &view, &feedback)
+            .and_then(|context| Ok((context, evidence::ticket(&run.spec, &view, &w, idx)?)))
+    };
+    let (context, mut stamp) = prepared.inspect_err(|_|run.rejected(task.model, &[idx], purpose))?;
     let context_key = Run::context_key(member);
     run.remember_agent_turn(
         &context_key,
@@ -291,6 +297,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
             context.clone()
         } else {
             if context.chars().count() + note.chars().count() + worker::REVIEW_RESPONSE.chars().count() > 18_800 {
+                run.rejected(task.model, &[idx], purpose);
                 return Err("补读结果与原始 Agent 消息超过单次上下文上限，已阻断重试，未截断原文。请拆分任务后重试。".into());
             }
             format!("{}\n{note}", context)
@@ -300,7 +307,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
         if review {
             msg.push_str(worker::REVIEW_RESPONSE);
         }
-        let raw = ask(&run, idx + 1, task.model, &msg).await?;
+        let raw = ask(&run, idx + 1, task.model, purpose, &msg).await?;
         run.live.slot(idx + 1).note("正在整理公开答复");
         let result = worker::decode(&run.spec, task, &run.work.lock().unwrap(), &raw);
         match result {
@@ -326,6 +333,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
             }
             Ok(worker::Outcome::Read(text)) => {
                 run.live.slot(idx + 1).note("正在补充必要上下文");
+                purpose = "read";
                 extra_reads += 1;
                 if extra_reads > 2 {
                     return Err("超过单任务补读次数，请缩小任务范围".into());
@@ -443,6 +451,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
             Err(e) if incomplete_handoff_error(&e) || permission_failure(&e) => return Err(e),
             Err(e) if corrections < retries => {
                 run.view.lock().unwrap().cells[idx].corrections += 1;
+                purpose = "correction";
                 corrections += 1;
                 note = if review {
                     format!("宿主未接受上轮回复（{e}）。请根据上述证据重新做决定。按末尾协议填写 decision，旧版可用 approved。不能只在 summary 文本内写通过或退回。")
