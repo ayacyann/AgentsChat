@@ -1107,7 +1107,7 @@ export function RunPanel({
                 <ShieldCheck />
                 {spec.reportOnFailure
                   ? "请核对读取清单和负责检查的模型。本轮只做诊断，不改项目文件。"
-                  : "批准后按计划提供文件正文、上游摘要及变更。可改派模型或收窄读写范围。所有修改均须最后验收。"}
+                  : "批准后按分工提供文件正文、相关上游消息全文和变更。可改派模型或收窄读写范围。写入项目仍需单独确认。"}
               </p>
             )}
             {finished && (v.summary || v.changes.length > 0) && (

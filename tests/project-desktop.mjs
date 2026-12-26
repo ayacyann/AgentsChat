@@ -306,6 +306,9 @@ async function exerciseModules(base) {
   assert.equal(await panel.locator(".module-group").count(),2);
   const {view:plan,spec}=await record();
   assert(spec.moduleMode);
+  await p.getByText(/已定位的缺陷最多自动修订 1 次/).waitFor();
+  await p.getByText(/相关上游消息全文/).waitFor();
+  assert.equal(await p.getByText(/超出后由主控继续/).count(),0);
   assert.deepEqual(plan.cells[1].moduleAfter,[1]);
   assert.deepEqual(plan.cells[1].after,[]);
   assert.deepEqual(plan.cells[4].moduleAfter,[1,2,3]);

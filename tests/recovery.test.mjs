@@ -10,6 +10,7 @@ import {
 } from "../src/agents/projects/schema.ts";
 import {
   interrupt,
+  offlineMessage,
   recoveryMode,
   recoverAssignments,
   taskOnly,
@@ -177,4 +178,7 @@ test("a saved failure returns to approval and lost preview bytes need manual rec
   assert.equal(recoveryMode(v),"plan");
   assert.equal(recoveryMode({...v,status:"saved"}),"plan");
   assert.equal(recoveryMode({...v,previewWritten:true}),null);
+  assert.match(offlineMessage(v),/待处理问题/);
+  assert.doesNotMatch(offlineMessage(v),/尚未开始/);
+  assert.match(offlineMessage({...v,previewWritten:true}),/人工核对项目文件/);
 });

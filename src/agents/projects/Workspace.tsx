@@ -840,9 +840,9 @@ export function Workspace({
               。同一文件的读写冲突会排队。
               {spec.reportOnFailure
                 ? "测试未通过时仍汇总缺陷，不改文件。"
-                : spec.repair
-                  ? `未通过时最多回退 ${spec.maxRollback ?? 2} 次，超出后由主控继续。`
-                  : "子 Agent 运行失败时会先返还主控复核，普通验收失败仍按当前设置处理。"}
+                : spec.repair && (spec.maxRollback ?? 2) > 0
+                  ? `已定位的缺陷最多自动修订 ${spec.maxRollback ?? 2} 次。用尽后等待处理，主控代写需另行授权。`
+                  : "自动修订已关闭。发现缺陷后保留候选，等待你决定下一步。"}
             </small>
           </div>
           {inUse && (

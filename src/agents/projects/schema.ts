@@ -110,7 +110,7 @@ export type Config = {
   rules: Rule[];
   test: keyof typeof checks;
   repair: boolean;
-  /** Maximum review/test rollbacks before the remaining work uses the main. */
+  /** Automatic repair batches. A takeover always needs separate approval. */
   maxRollback: number;
   flowId: string;
   bindings: Record<string, string>;

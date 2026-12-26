@@ -82,6 +82,8 @@ export function offlineMessage(v: View) {
   if (v.previewWritten && !v.filesApplied)
     return "预览备份已离线，请先人工核对项目文件。不会自动覆盖或撤回。";
   const mode = recoveryMode(v);
+  if (mode === "plan" && (v.offlineFrom === "needsAction" || v.failures?.length))
+    return "原轮仍有待处理问题，报告已保留。请先核对分工和权限，重新批准后再生成和验证候选。";
   if (mode === "plan")
     return (
       "上次执行进程已结束，" +
