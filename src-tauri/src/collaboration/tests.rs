@@ -280,7 +280,16 @@ async fn append_queue_blocks_stale_plan_actions_until_finished() {
 fn append_receipts_are_monotonic_and_cancellation_cannot_become_success() {
     let (_d, s, _) = setup();
     let run = Run::new(s).unwrap();
-    run.append_status("message", "processing", 1, "");
+    let v = run.snapshot();
+    ledger::register(&v,&run.spec.root).unwrap();
+    assert!(!run.append_status("missing", "processing", 1, ""));
+    for id in ["message","cancelled"] {
+        let origin = ledger::Origin {
+            run_id:v.id.clone(), message_id:id.into(), sent_at:42, message:"测试".into(), retry_of:None,
+        };
+        assert!(ledger::claim(&origin,&v.project_id,&v.room_id,1).unwrap().1);
+    }
+    assert!(run.append_status("message", "processing", 1, ""));
     run.append_status("message", "applied", 2, "");
     run.append_status("message", "processing", 1, "late poll");
     let snapshot = run.snapshot();
@@ -1449,4 +1458,31 @@ fn counterexample_must_exist_in_frozen_source_and_named_runner_success() {
     for row in ["legacy-zero","not ok 1 - legacy-zero","ok 1 - legacy-zero-fake","ok 1 - legacy-zero # SKIP"] {
         assert!(!review::passed("node",row,c));
     }
+}
+
+#[test]
+fn an_evicted_active_receipt_is_finalized_through_its_original_identity() {
+    let (_dir, spec, _) = setup();
+    let run = Run::new(spec).unwrap();
+    let v = run.snapshot();
+    ledger::register(&v, &run.spec.root).unwrap();
+    let original = ledger::Origin {
+        run_id: v.id.clone(), message_id: uuid::Uuid::new_v4().to_string(), sent_at: 77,
+        message: "原始请求".into(), retry_of: None,
+    };
+    let (record, first) = ledger::claim(&original, &v.project_id, &v.room_id, 1).unwrap();
+    assert!(first);
+    {
+        let mut view = run.view.lock().unwrap();
+        Run::publish(&mut view,record);
+        for n in 0..50 {
+            Run::publish(&mut view,AppendMessage {id: n.to_string(),status:"failed".into(),..Default::default()});
+        }
+        assert!(!view.append_messages.iter().any(|item|item.id == original.message_id));
+    }
+    run.append_status(&original.message_id,"applied",2,"");
+    let (record, again) = ledger::claim(&original, &v.project_id, &v.room_id, 2).unwrap();
+    assert!(!again);
+    assert_eq!(record.status,"applied");
+    assert_eq!(record.sent_at,77);
 }

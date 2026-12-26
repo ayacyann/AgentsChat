@@ -103,11 +103,23 @@ fn binding(db: &Connection, id: &str, project: &str, room: &str) -> Res<(String,
 }
 
 fn read(db: &Connection, id: &str) -> Res<Option<(AppendMessage,String)>> {
-    let data: Option<(String,String,String)> = db.query_row(
-        "SELECT receipt,content,owner FROM flow_receipts WHERE id=?1",[id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
-    let Some((json,content,owner)) = data else { return Ok(None) };
-    let mut record: AppendMessage = serde_json::from_str(&json).map_err(|_| "本机回执无法核验")?;
+    let data: Option<(String,String,String,String)> = db.query_row(
+        "SELECT receipt,content,owner,run FROM flow_receipts WHERE id=?1",[id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db_error)?;
+    let Some((json,content,owner,run)) = data else { return Ok(None) };
+    let invalid = "本机回执已损坏，无法核验原轮。请保留记录，暂勿重新发送。";
+    let mut record: AppendMessage = serde_json::from_str(&json).map_err(|_| invalid)?;
+    // JSON may still parse if it was truncated into an older shape or assigned
+    // to another row. Never use such a receipt as proof of success or failure.
+    if record.id != id || record.run_id != run || run.is_empty() || owner.is_empty()
+        || record.sent_at == 0 || content.len() != 64 || !content.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(record.status.as_str(), "queued"|"processing"|"applied"|"failed"|"stopped"|"cancelled"|"unknown")
+        || !matches!(record.guidance.as_str(), ""|"queued"|"adopted"|"unused")
+        || (record.needs_plan && record.status != "applied")
+        || record.successor.as_ref().is_some_and(|next|!record.needs_plan || next.is_empty() || next == &run)
+    {
+        return Err(invalid.into());
+    }
     if owner != *SESSION && matches!(record.status.as_str(),"processing"|"queued") {
         record.status = "unknown".into();
         record.error = "原进程未确认结果，可能已经执行或计费，请核对原轮。".into();
@@ -184,7 +196,9 @@ pub fn claim(origin: &Origin, project: &str, room: &str, version: u32) -> Res<(A
 pub fn update(record: &AppendMessage) -> Res<AppendMessage> {
     transaction(|db| {
         let (mut old,hash) = read(db,&record.id)?.ok_or("回执不存在")?;
-        if old.run_id != record.run_id { return Err("消息目标冲突".into()); }
+        if old.run_id != record.run_id || old.sent_at != record.sent_at || old.retry_of != record.retry_of {
+            return Err("消息目标或原投递信息冲突".into());
+        }
         if matches!(old.status.as_str(),"applied"|"failed"|"stopped"|"cancelled"|"unknown") {
             if old.status == "applied" && old.guidance == "queued" && record.guidance == "adopted" {
                 old.guidance = "adopted".into();
@@ -263,6 +277,60 @@ mod tests {
         assert_eq!(update(&first).unwrap().guidance,"adopted");
         first.status = "stopped".into();
         assert_eq!(update(&first).unwrap().status,"applied");
+    }
+
+    #[test]
+    fn a_corrupt_receipt_never_becomes_a_new_send_or_another_runs_success() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        db.execute("INSERT INTO flow_runs(id,scope,root) VALUES('original',?1,'root')",
+            [scope("p","r").unwrap()]).unwrap();
+        let origin = request("original",0);
+        let (first, _) = claim_in(&db,&origin,"p","r",1,false).unwrap();
+        for sample in 0..6 {
+            let mut broken = first.clone();
+            match sample {
+                0 => broken.id = "another-intent".into(),
+                1 => broken.run_id = "other-run".into(),
+                2 => broken.sent_at = 0,
+                3 => broken.status = "typo".into(),
+                4 => broken.successor = Some("unrelated-plan".into()),
+                _ => {}
+            }
+            let raw = if sample == 5 { "{".into() } else { serde_json::to_string(&broken).unwrap() };
+            db.execute("UPDATE flow_receipts SET receipt=?1 WHERE id=?2",params![raw,origin.message_id]).unwrap();
+            assert!(read(&db, &origin.message_id).is_err(), "case {sample}");
+            assert!(claim_in(&db,&origin,"p","r",1,false).is_err());
+        }
+    }
+
+    #[test]
+    fn full_storage_refuses_a_new_claim_and_preserves_unresolved_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("limited.db");
+        let mut db = Connection::open(&file).unwrap();
+        init(&db).unwrap();
+        db.execute("INSERT INTO flow_runs(id,scope,root) VALUES('original',?1,'root')",
+            [scope("p","r").unwrap()]).unwrap();
+        let initial = request("original",0);
+        claim_in(&db,&initial,"p","r",1,false).unwrap();
+        let pages:i64 = db.query_row("PRAGMA page_count",[], |r| r.get(0)).unwrap();
+        let limit:i64 = db.query_row(&format!("PRAGMA max_page_count={pages}"),[], |r| r.get(0)).unwrap();
+        assert_eq!(limit,pages);
+        let rejected = (1..1024).find_map(|i| {
+            let origin = request("original",i);
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let r = claim_in(&tx,&origin,"p","r",1,false).and_then(|_| tx.commit().map_err(db_error));
+            r.err().map(|msg| (origin,msg))
+        }).expect("a fixed-size database should run out of pages");
+        assert!(rejected.1.contains("已停止投递"));
+        drop(db);
+        let db = Connection::open(&file).unwrap();
+        init(&db).unwrap();
+        assert!(read(&db,&rejected.0.message_id).unwrap().is_none());
+        let (original, owns) = claim_in(&db,&initial,"p","r",2,false).unwrap();
+        assert!(!owns);
+        assert_eq!(original.status, "queued");
     }
 
     #[test]

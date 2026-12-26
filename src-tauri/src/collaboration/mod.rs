@@ -222,26 +222,30 @@ impl Run {
         if view.append_messages.len() >= 50 { view.append_messages.remove(0); }
         view.append_messages.push(item);
     }
-    fn append_status(&self, id: &str, status: &str, version: u32, error: impl Into<String>) {
+    fn append_status(&self, id: &str, status: &str, version: u32, error: impl Into<String>) -> bool {
         let mut view = self.view.lock().unwrap();
-        let mut record = view.append_messages.iter().find(|r| r.id == id).cloned()
-            .unwrap_or_else(|| AppendMessage {
-                id: id.into(), run_id: view.id.clone(), time: now(), ..Default::default()
-            });
+        // The bounded UI list may already have evicted this active request.
+        // Never fabricate a receipt without its durable binding and original time.
+        let mut record = match view.append_messages.iter().find(|r| r.id == id).cloned() {
+            Some(record) => record,
+            None => match ledger::receipt(&view.id, &view.project_id, &view.room_id, id) {
+                Ok(record) => record,
+                Err(e) => { view.event(e); return false; }
+            }
+        };
         record.updated = now();
         record.status = status.into();
         record.version = version;
         record.error = error.into();
         Self::settle(&mut view, record);
+        view.append_messages.iter().any(|r| r.id == id && r.status == status)
     }
     fn settle(view: &mut View, mut record: AppendMessage) {
-        if record.sent_at > 0 {
-            match ledger::update(&record) {
-                Ok(canonical) => record = canonical,
-                Err(error) => {
-                    record.status = "unknown".into();
-                    record.error = error;
-                }
+        match ledger::update(&record) {
+            Ok(canonical) => record = canonical,
+            Err(error) => {
+                record.status = "unknown".into();
+                record.error = error;
             }
         }
         Self::publish(view, record);
@@ -723,6 +727,9 @@ pub async fn flow_message(
     let lead_member = run.spec.member(run.spec.main)?;
     let lead_key = Run::context_key(lead_member);
     let previous_context = run.agent_context(&lead_key);
+    if !run.append_status(&append_id, "processing", before.version, "") {
+        return Err("无法确认原轮投递状态，已停止发送。请先核对原消息。".into());
+    }
     {
         let mut view = run.view.lock().unwrap();
         if run.halted() {
@@ -746,7 +753,6 @@ pub async fn flow_message(
         view.event("追加消息已入队 · 等待主控回应");
     }
     run.remember_user_turn_for_members(&text, user_time);
-    run.append_status(&append_id, "processing", before.version, "");
     if before.status == "plan" {
         if run.halted() {
             let error = "当前任务已停止，追加消息未应用";
