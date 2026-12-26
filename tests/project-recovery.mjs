@@ -65,6 +65,22 @@ const ipc = (name, data = {}) =>
 const rooms = () =>
   p.evaluate(() => JSON.parse(localStorage.getItem("agentschat.rooms.2")));
 const job = async () => (await rooms()).find((t) => t.id === room.id).job;
+
+function assertRestoredPlan(cells, original) {
+  assert.equal(cells.length, original.length);
+  assert.equal(new Set(cells.map(c => c.taskId)).size, original.length);
+  for (const [i, saved] of original.entries()) {
+    const cell = cells[i];
+    assert.match(cell.taskId, /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i);
+    // Keep every original field, including a task ID if it already existed.
+    // Missing fields in a pre-upgrade save may only acquire these defaults.
+    assert.deepEqual(cell, {
+      taskId: cell.taskId, highRisk:false, independentRequired:false, criteria:[],
+      checkpoints:0, corrections:0, repairs:0, evidence:null, review:null,
+      ...saved,
+    });
+  }
+}
 const capture = (name) =>
   p.screenshot({
     path: path.join(scratch, name + ".png"),
@@ -174,13 +190,19 @@ try {
   const recovered = await job();
   assert.notEqual(recovered.view.id, initial.view.id);
   assert.equal(recovered.view.calls, 0);
-  assert.deepEqual(recovered.view.cells, initial.view.cells);
+  assertRestoredPlan(recovered.view.cells, initial.view.cells);
+  assert.equal(recovered.view.tests.length,0);
+  assert.equal(recovered.view.changes.length,0);
+  assert.equal(recovered.view.acceptedSnapshot,"");
+  assert(!recovered.view.filesApplied);
+  assert(!recovered.view.previewWritten);
   assert.equal((await rooms()).length, 1);
   assert.equal(service.state.requests.length, 1);
   await assert.rejects(ipc("flow_plan", { spec: recovered.spec }), /已有任务/);
   await capture("review");
   console.log(
-    "PASS same-profile upgrade, six original tasks, no model requests, locked until approval",
+    "PASS", legacy===exe ? "same-profile restart" : "cross-version upgrade",
+    "six original tasks, fresh evidence, no model requests, locked until approval",
   );
   await p.getByRole("button", { name: /批准并执行/ }).click();
   await p.locator(".scope-blocked").waitFor();
@@ -263,7 +285,7 @@ try {
   await click("恢复原计划");
   await state("plan");
   assert.equal((await job()).spec.main, 1);
-  assert.deepEqual((await job()).view.cells, initial.view.cells);
+  assertRestoredPlan((await job()).view.cells, initial.view.cells);
   const held = (await job()).view;
   await p.locator('.task-card[data-task="1"] .scope-editor summary').click();
   await p
