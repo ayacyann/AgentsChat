@@ -13,6 +13,7 @@ import { fromMagpie } from "../src/agents/engines.ts";
 import { initialConfig, presets } from "../src/agents/projects/schema.ts";
 import { models } from "../src/agents/workbuddy.ts";
 import { projectHost } from "./project-host.mjs";
+import { taskOnly } from "../src/agents/projects/recovery.ts";
 
 const exe = path.resolve(
   process.env.AGENTSCHAT_TEST_EXE || "release/AgentsChat.exe",
@@ -156,6 +157,94 @@ async function close() {
   }
   app = undefined;
   p = undefined;
+}
+
+// Exercise two real new app processes with no in-memory run or workspace in
+// common. The old user confirmation must not authorize a same-length replacement.
+async function restartEvidence() {
+  const dir = await mkdtemp(path.join(scratch, "evidence-"));
+  const target = path.join(dir, "version.txt");
+  await writeFile(target, "BASE");
+  const spec = {
+    projectId: "version-project", roomId: "version-room", root:dir,
+    goal:"生成四个字符并重新核对", title:"候选重验", main:1,
+    parallel:2,accountLimit:1,permission:"full",rules:[],test:"static",repair:true,maxRollback:1,
+    stages:[
+      {kind:"build",title:"写入候选",access:"write"},
+      {kind:"test",title:"测试候选",access:"read"},
+      {kind:"review",title:"独立复核",access:"read"},
+      {kind:"summary",title:"验收小结",access:"read"},
+    ],members:config.members,
+  };
+  async function until(run, wanted) {
+    for (let i=0; i<200; i++) {
+      const v=await ipc("flow_status",{id:run.id});
+      if (v.status===wanted) return v;
+      if (["needsAction","failed","done","cancelled"].includes(v.status))
+        throw Error(v.status+" "+v.message+" "+JSON.stringify(v.failures));
+      await pause(100);
+    }
+    throw Error("missing phase "+wanted);
+  }
+  const action=(v,action,snapshotId=v.snapshotId)=>ipc("flow_action",{id:v.id,version:v.version,snapshotId,action});
+  const after=v=>ipc("flow_diff",{id:v.id,path:"version.txt"}).then(d=>d.after);
+  service.state.mode="snapshot";
+  service.state.version="AAAA";
+  const plan=await until(await ipc("flow_plan",{spec}),"plan");
+  const a=await until(await action(plan,"approve"),"preview");
+  assert.equal(await after(a),"AAAA");
+  assert(a.tests[0].current && a.tests[0].ok && a.cells[2].review.independent);
+  assert.equal(await readFile(target,"utf8"),"BASE");
+  await close();
+  await open(exe);
+  const before=service.state.requests.length;
+  service.state.version="BBBB";
+  const restarted=await ipc("flow_resume",{spec,tasks:a.cells.map(taskOnly),previous:a});
+  const b=await until(restarted,"preview");
+  assert.equal(b.sourceRunId,a.id);
+  assert.deepEqual(a.cells.map(c=>c.taskId),b.cells.map(c=>c.taskId));
+  assert.equal(await after(b),"BBBB");
+  assert.notEqual(b.snapshotId,a.snapshotId);
+  assert.equal(b.tests.length,2);
+  assert(!b.tests[0].current && b.tests[1].current && b.tests[1].ok);
+  assert.equal(b.tests[0].evidence.evidenceId,a.tests[0].evidence.evidenceId);
+  assert.equal(b.tests[1].evidence.snapshotId,b.snapshotId);
+  assert.equal(service.state.requests.length,before+4);
+  for (const [i,cell] of b.cells.entries()) {
+    assert.notEqual(cell.evidence.evidenceId,a.cells[i].evidence.evidenceId);
+    assert.equal(cell.evidence.runId,b.id);
+    assert.equal(cell.responses[0].accepted,false);
+  }
+  await assert.rejects(action(a,"apply"),/离线/);
+  for (const op of ["preview_write","apply"]) await assert.rejects(action(b,op,a.snapshotId),/候选版本已变化/);
+  assert.equal(await readFile(target,"utf8"),"BASE");
+  const done=await until(await action(b,"apply"),"done");
+  assert.equal(done.acceptedSnapshot,b.snapshotId);
+  assert.equal(await readFile(target,"utf8"),"BBBB");
+  console.log("PASS restart A to B, complete re-review and re-test, prior preview/write rejected, only B applied");
+
+  // A lost reply to a follow-up must never create a second successor, even
+  // when the process holding the first successor has gone away.
+  const origin={runId:b.id,messageId:"successor-message",sentAt:1700000000040,message:"再次核对"};
+  const next={origin,spec:{...spec,goal:"用户追加要求：\n"+origin.message}};
+  const successor=await until(await ipc("flow_plan",next),"plan");
+  const revise={id:successor.id,projectId:spec.projectId,roomId:spec.roomId,
+    messageId:"revision-message",sentAt:origin.sentAt+10,message:"不要更改文件范围"};
+  await ipc("flow_message",revise);
+  const sent=service.state.requests.length;
+  await close();
+  await open(exe);
+  const saved=await ipc("flow_receipt",revise);
+  assert.equal(saved.runId,successor.id);
+  assert.equal(saved.sentAt,revise.sentAt);
+  assert.equal(saved.status,"applied");
+  const linked=await ipc("flow_receipt",{...revise,id:b.id,messageId:origin.messageId});
+  assert.equal(linked.successor,successor.id);
+  await assert.rejects(ipc("flow_plan",next),/离线/);
+  await assert.rejects(ipc("flow_message",revise),/离线/);
+  assert.equal(service.state.requests.length,sent);
+  assert.equal(await readFile(target,"utf8"),"BBBB");
+  console.log("PASS durable original-plan and successor receipts after exit, no extra calls or writes");
 }
 
 try {
@@ -458,6 +547,7 @@ try {
       "one submission preserves all three lines",
     );
   }
+  await restartEvidence();
   assert.deepEqual(errors, []);
 } catch (e) {
   if (p && !p.isClosed()) {

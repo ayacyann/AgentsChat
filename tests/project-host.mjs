@@ -100,6 +100,8 @@ export async function projectHost() {
         ).workflow;
         const tasks = workflow.flatMap((s, index) => {
           const n = index + 1;
+          if (state.mode === "snapshot" && s.kind === "build")
+            return [entry(n,1,"同长度的两个版本",[],["version.txt"])];
           if (state.mode === "modules" && s.kind === "build")
             return [
               {...entry(n,1,"导出 A",[],["export/a.txt"]),module:{name:"导出",owner:false}},
@@ -193,6 +195,7 @@ export async function projectHost() {
           "view.mjs": "export const size=20;",
           "logic.mjs": "export const step=x=>x+1;",
         };
+        if (state.mode === "snapshot") samples["version.txt"] = state.version;
         if (state.mode === "modules") {
           if (task.writes.includes("index.json"))
             samples["index.json"]=JSON.stringify(["export/a.txt","export/b.txt",...(state.round++===0?["missing.txt"]:[])]);
