@@ -1,5 +1,5 @@
 import {
-  defaultTitle,
+  displayRouteTitle,
   type Route,
   connectionKey,
   isMagpie,
@@ -22,6 +22,8 @@ export function normalizeUserName(value: unknown): string {
 export const DEFAULT_AGENT_RESPONSE_LIMIT = 5000;
 export const MIN_AGENT_RESPONSE_LIMIT = 256;
 export const MAX_AGENT_RESPONSE_LIMIT = 64 * 1024;
+export const MIN_PROJECT_CONCURRENCY = 1;
+export const MAX_PROJECT_CONCURRENCY = 16;
 export function normalizeAgentResponseLimit(value: unknown): number {
   const number = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : DEFAULT_AGENT_RESPONSE_LIMIT;
   return number >= MIN_AGENT_RESPONSE_LIMIT && number <= MAX_AGENT_RESPONSE_LIMIT
@@ -78,9 +80,21 @@ export type Member = {
   skill: string;
   group?: string;
   responseLimit: number;
+  /** Optional reasoning choice passed to a supported native runtime. */
+  reasoning?: string;
 };
+export const DEFAULT_PROJECT_REASONING = "high";
+const PROJECT_REASONING_ENGINES = new Set([
+  "codex",
+  "claude",
+  "antigravity",
+  "pi",
+]);
+export function supportsProjectReasoning(route: Route) {
+  return PROJECT_REASONING_ENGINES.has(route.engine);
+}
 export const orderModes = {
-  specialty: "同组依次执行",
+  specialty: "专长分组依次执行",
   serial: "全部依次执行",
   parallel: "独立任务并行",
 };
@@ -320,6 +334,52 @@ export function appendAgentContextForMembers(
   }
   return next;
 }
+
+/**
+ * Carry the prior round's public Agent replies into every member's next-round
+ * context. Private provider history remains keyed by member and route, while
+ * a new task can still inspect the complete, ordered public results that the
+ * user explicitly carried into the same conversation. The backend applies
+ * its lossless size check before sending, so an oversized carry-over is
+ * blocked instead of clipped.
+ */
+export function appendPublicAgentRepliesForMembers(
+  source: Record<string, ConversationTurn[]> | undefined,
+  members: Member[],
+  cells: Array<Pick<Cell, "model" | "responses">>,
+) {
+  const next = mergeAgentContexts([source]);
+  for (const cell of cells) {
+    const member = members[cell.model - 1];
+    if (!member) continue;
+    for (const response of cell.responses ?? []) {
+      if (response.kind !== "reply" || !response.text.trim()) continue;
+      const entry: ConversationTurn = {
+        time: response.time,
+        role: "assistant",
+        text: response.text,
+        model: response.model || member.route.model,
+        agent: member.label,
+      };
+      for (const target of members) {
+        const key = agentContextKey(target);
+        const turns = next[key] || [];
+        if (!turns.some((item) =>
+          item.time === entry.time &&
+          item.role === entry.role &&
+          item.text === entry.text &&
+          item.model === entry.model &&
+          item.agent === entry.agent
+        )) {
+          turns.push(entry);
+        }
+        turns.sort((a, b) => a.time - b.time);
+        next[key] = turns;
+      }
+    }
+  }
+  return next;
+}
 export type Proof = {
   evidence?: Stamp;
   materialId?: string;
@@ -337,7 +397,7 @@ export type Proof = {
 };
 export type Change = {
   path: string;
-  nature: "add" | "modify";
+  nature: "add" | "modify" | "delete";
   bytes: number;
   author: number;
   binary: boolean;
@@ -355,6 +415,7 @@ export type Diff = {
   before: string;
   after: string;
   binary: boolean;
+  nature?: "add" | "modify" | "delete";
 };
 export const phases = {
   planning: "正在拆分",
@@ -815,11 +876,12 @@ export const defaultSkills = (r: Route) => {
 };
 export const member = (route: Route): Member => ({
   route,
-  label: route.displayName?.trim() || defaultTitle(route),
+  label: displayRouteTitle(route),
   access: "full",
   skill: defaultSkills(route),
   priority: 3,
   responseLimit: DEFAULT_AGENT_RESPONSE_LIMIT,
+  reasoning: supportsProjectReasoning(route) ? DEFAULT_PROJECT_REASONING : undefined,
 });
 export function moveInList<T>(items: T[], from: number, to: number) {
   if (
@@ -852,14 +914,44 @@ export function restoreProject(project: Project): Project {
   const cfg = project.config;
   const normalizedMembers = cfg.members.map((item) => {
     const responseLimit = normalizeAgentResponseLimit(item.responseLimit);
-    return item.responseLimit === responseLimit ? item : { ...item, responseLimit };
+    const reasoning = supportsProjectReasoning(item.route)
+      ? (typeof item.reasoning === "string" && item.reasoning
+        ? item.reasoning
+        : DEFAULT_PROJECT_REASONING)
+      : undefined;
+    const generatedAntigravityLabel =
+      item.route.engine === "antigravity" &&
+      (item.label === item.route.displayName?.trim() || item.label === item.route.model)
+        ? displayRouteTitle(item.route)
+        : item.label;
+    return item.responseLimit === responseLimit && generatedAntigravityLabel === item.label && reasoning === item.reasoning
+      ? item
+      : { ...item, responseLimit, label: generatedAntigravityLabel, reasoning };
   });
   const members = normalizedMembers.some((item, index) => item !== cfg.members[index])
     ? normalizedMembers
     : cfg.members;
+  const needsConcurrencyMigration =
+    !Number.isInteger(cfg.parallel) ||
+    cfg.parallel < MIN_PROJECT_CONCURRENCY ||
+    cfg.parallel > MAX_PROJECT_CONCURRENCY ||
+    !Number.isInteger(cfg.accountLimit) ||
+    cfg.accountLimit < MIN_PROJECT_CONCURRENCY ||
+    cfg.accountLimit > MAX_PROJECT_CONCURRENCY;
   const migrated =
-    cfg.maxRollback == null || members !== cfg.members
-      ? { ...cfg, maxRollback: cfg.maxRollback ?? 2, members }
+    cfg.maxRollback == null || members !== cfg.members || cfg.orderMode == null || needsConcurrencyMigration
+      ? {
+          ...cfg,
+          maxRollback: cfg.maxRollback ?? 2,
+          orderMode: cfg.orderMode ?? "parallel",
+          parallel: Number.isInteger(cfg.parallel)
+            ? Math.max(MIN_PROJECT_CONCURRENCY, Math.min(MAX_PROJECT_CONCURRENCY, cfg.parallel))
+            : 2,
+          accountLimit: Number.isInteger(cfg.accountLimit)
+            ? Math.max(MIN_PROJECT_CONCURRENCY, Math.min(MAX_PROJECT_CONCURRENCY, cfg.accountLimit))
+            : 2,
+          members,
+        }
       : cfg;
   if (cfg.main === 1) {
     return migrated === cfg ? project : { ...project, config: migrated };
@@ -906,10 +998,10 @@ export function taskAccess(spec: Spec, task: Task, member: Member): Access {
 export function initialConfig(routes: Route[], flowId: string): Config {
   return {
     members: routes.map(member),
-    orderMode: "specialty",
+    orderMode: "parallel",
     main: 1,
     parallel: 2,
-    accountLimit: 1,
+    accountLimit: 2,
     permission: "read",
     rules: [],
     test: "static",
@@ -961,8 +1053,15 @@ export function getSpec(
   brief?: Selection,
 ): Spec {
   const { flowId, bindings, ...c } = p.config;
+  const members = c.members.map((item) => ({
+    ...item,
+    // Keep a visible project-level default for every member, while only
+    // passing a reasoning override to runtimes with a verified request path.
+    reasoning: supportsProjectReasoning(item.route) ? item.reasoning : undefined,
+  }));
   return {
     ...c,
+    members,
     ...(roomId ? { projectId: p.id, roomId } : {}),
     goal: goal.trim(),
     ...(isDiagnostic(f) ? { reportOnFailure: true, repair: false } : {}),

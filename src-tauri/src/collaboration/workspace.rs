@@ -579,12 +579,16 @@ pub struct Workspace {
     /// stay in memory until the run is accepted or rolled back.
     pub preview_backup: BTreeMap<String, Option<Vec<u8>>>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Diff {
     pub path: String,
     pub before: String,
     pub after: String,
     pub binary: bool,
+    /// The kind is derived from the frozen baseline and candidate overlay.
+    /// Deletions are not part of the current write protocol, so this remains
+    /// `add` or `modify` until a deletion artifact is explicitly authorized.
+    pub nature: &'static str,
 }
 impl Workspace {
     pub fn new(root: PathBuf, index: Index) -> Self {
@@ -732,15 +736,26 @@ impl Workspace {
         })
     }
     pub fn diff(&self, path: &str) -> Res<Diff> {
-        let a = self.changes.get(path).ok_or("此文件不在差异列表")?;
+        let a = self.changes.get(path).ok_or_else(|| {
+            if self.changes.is_empty() {
+                // A completed run may have been restored in a new process, or
+                // a failed/cancelled run may have released its overlay. Never
+                // read the current file here to reconstruct a historical diff.
+                "该轮没有可用的前后快照，无法从当前磁盘重建差异".to_owned()
+            } else {
+                format!("文件不在该轮的差异快照中 · {path}")
+            }
+        })?;
+        let before = self.base.get(path).cloned().flatten();
         Ok(Diff {
             path: path.into(),
-            before: self.base[path]
+            before: before
                 .as_ref()
                 .map(|b| String::from_utf8_lossy(b).to_string())
                 .unwrap_or_default(),
             after: a.text().into(),
             binary: a.description.is_some(),
+            nature: if before.is_none() { "add" } else { "modify" },
         })
     }
     pub fn list(&self) -> Vec<Change> {

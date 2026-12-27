@@ -86,9 +86,12 @@ pub fn prepare(route: &Route, cmd: &mut Command, root: &Path, key: &str) -> Resu
         "codex" => {
             let home = root.join("codex");
             cmd.env("CODEX_HOME", &home).env("AGENTSCHAT_KEY", secret);
+            let reasoning = route.reasoning.as_deref().map(|value| {
+                format!("model_reasoning_effort = {}\n", toml_string(value))
+            }).unwrap_or_default();
             config(root,"codex/config.toml",&format!(
-                "model_provider = \"agentschat\"\nmodel = {}\n[model_providers.agentschat]\nname = \"AgentsChat\"\nbase_url = {}\nenv_key = \"AGENTSCHAT_KEY\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n",
-                toml_string(model),toml_string(base)))?;
+                "model_provider = \"agentschat\"\nmodel = {}\n{}[model_providers.agentschat]\nname = \"AgentsChat\"\nbase_url = {}\nenv_key = \"AGENTSCHAT_KEY\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n",
+                toml_string(model), reasoning, toml_string(base)))?;
             model.clone()
         }
         "claude" => {
@@ -219,4 +222,30 @@ pub fn dsh_patch(route: &Route, root: &Path) -> Result<(), String> {
         overlay.push(json!({"id":id,"disabled":true}));
     }
     config(root, "route.json", &json!(overlay).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::Route;
+    use std::process::Command;
+
+    #[test]
+    fn codex_reasoning_is_written_to_the_isolated_request_config() {
+        let root = tempfile::tempdir().unwrap();
+        let route = Route {
+            id: "reasoning-test".into(),
+            via_magpie: false,
+            engine: "codex".into(),
+            base: "https://example.test/v1".into(),
+            model: "gpt-test".into(),
+            auth: "bearer".into(),
+            reasoning: Some("high".into()),
+        };
+        let mut command = Command::new("codex");
+        prepare(&route, &mut command, root.path(), "secret").unwrap();
+        let text = std::fs::read_to_string(root.path().join("codex/config.toml")).unwrap();
+        assert!(text.contains("model_reasoning_effort = \"high\""));
+        assert!(text.contains("model = \"gpt-test\""));
+    }
 }

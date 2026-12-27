@@ -19,3 +19,8 @@
 
 采用 single-context 布局；探索代码前，
 先读 `docs/agents/domain.md` 并按其中规则查阅领域文档。
+
+
+### EXE 输出位置
+
+构建输出统一放在 E:\Codex插件\AgentsChat\exe，当前 EXE 文件名为 AgentsChatNext.exe。构建前先确认该文件没有正在运行，独立构建不得覆盖运行中的 EXE。

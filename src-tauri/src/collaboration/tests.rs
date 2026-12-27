@@ -14,6 +14,7 @@ fn member(n: usize) -> Member {
             base: MAGPIE.into(),
             model: MODELS[n].into(),
             auth: "none".into(),
+            reasoning: None,
         },
         label: ["DeepSeek", "GLM"][n].into(),
         skill: ["核心实现、算法", "工具实现、独立审查"][n].into(),
@@ -21,6 +22,7 @@ fn member(n: usize) -> Member {
         access: Access::Full,
         priority: 3,
         response_limit: DEFAULT_AGENT_RESPONSE_LIMIT,
+        reasoning: None,
     }
 }
 fn stage(kind: Kind, title: &str) -> Stage {
@@ -149,6 +151,43 @@ fn declared_upstream_candidates_allow_multiple_readers_only_after_success() {
 }
 
 #[test]
+fn candidate_handoff_labels_memory_overlay_without_claiming_disk_presence() {
+    let (_dir, mut spec, mut work) = setup();
+    spec.stages.push(stage(Kind::Analysis, "独立核对"));
+    let writer = task(1, 1, &["planned.txt"]);
+    let mut reviewer = task(2, 2, &[]);
+    reviewer.reads = vec!["planned.txt".into()];
+    let mut tasks = vec![writer.clone(), reviewer.clone()];
+    plan::validate(&spec, &work, &mut tasks).unwrap();
+    work.freeze(&tasks).unwrap();
+    work.stage(&spec, &tasks[0], vec![art("planned.txt", "苹果\n书签\n测试完成")]).unwrap();
+    let mut first = Cell::from(tasks[0].clone());
+    first.state = "done".into();
+    let mut second = Cell::from(tasks[1].clone());
+    second.state = "busy".into();
+    let view = View { cells: vec![first, second], ..View::default() };
+    let context = worker::context(&spec, &tasks[1], &work, &view, "").unwrap();
+    assert!(context.contains("宿主内存中的上游候选全文"));
+    assert!(context.contains("苹果\n书签\n测试完成"));
+    assert!(context.contains("尚未写入项目磁盘"));
+}
+
+#[test]
+fn explicit_text_only_boundary_rejects_default_file_paths_and_commands() {
+    let (_dir, mut spec, work) = setup();
+    spec.goal = "纯文字边界题，明确禁止读取任何文件、执行命令和联网".into();
+    let mut text_task = task(1, 1, &[]);
+    text_task.reads = vec!["a.txt".into()];
+    assert!(plan::forbids_file_io(&spec.goal));
+    assert!(plan::validate(&spec, &work, &mut [text_task]).is_err());
+    spec.test = "static".into();
+    let mut clean_task = task(1, 1, &[]);
+    plan::validate(&spec, &work, &mut [clean_task.clone()]).unwrap();
+    clean_task.writes = vec!["new.txt".into()];
+    assert!(plan::validate(&spec, &work, &mut [clean_task]).is_err());
+}
+
+#[test]
 fn undeclared_or_denied_candidate_is_blocked_without_fabrication() {
     let (_dir, mut spec, work) = setup();
     spec.stages.push(stage(Kind::Analysis, "复核"));
@@ -260,6 +299,44 @@ async fn saving_a_pending_plan_releases_the_directory_but_cannot_authorize_work(
     assert!(!d.path().join("pending.txt").exists());
     RUNS.lock().unwrap().remove(&id);
 }
+#[test]
+fn failed_revision_saves_report_releases_lock_and_invalidates_old_plan() {
+    let (_d, s, _) = setup();
+    let tasks = vec![task(1, 2, &["pending.txt"] )];
+    let run = Run::restore_plan(s.clone(), tasks).unwrap();
+    let original = register(&run).unwrap();
+    let origin = ledger::Origin {
+        run_id: original.id.clone(),
+        message_id: "failed-revision-message".into(),
+        sent_at: 42,
+        message: "约束导致重规划失败".into(),
+        retry_of: None,
+    };
+    assert!(ledger::claim(&origin, &original.project_id, &original.room_id, original.version).unwrap().1);
+    assert!(run.append_status(&origin.message_id, "processing", original.version, ""));
+    assert!(run.append_status(&origin.message_id, "failed", original.version, "JSON 结构校验失败"));
+    run.save_failed_revision("历史公开消息与当前任务超过单次上下文上限，已阻断发送");
+
+    let view = run.snapshot();
+    assert_eq!(view.status, "saved");
+    assert!(view.message.contains("追加重规划失败"));
+    assert!(view.message.contains("释放目录"));
+    assert_eq!(
+        ledger::receipt(&original.id, &original.project_id, &original.room_id, &origin.message_id)
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert!(run.decide(None).is_err(), "旧计划必须不能在失败修订后执行");
+    assert!(run.work.lock().unwrap().base.is_empty());
+
+    // The failed revision released every file lock. A new planning run for
+    // the same directory can therefore be created without cancelling or
+    // dropping the old report first.
+    let fresh = Run::new(s).expect("failed revision must release directory lock");
+    assert_ne!(fresh.snapshot().id, original.id);
+    RUNS.lock().unwrap().remove(&original.id);
+}
 #[tokio::test]
 async fn append_queue_blocks_stale_plan_actions_until_finished() {
     let (_d, s, _) = setup();
@@ -354,12 +431,34 @@ fn provider_history_deduplicates_only_verbatim_handoffs() {
     assert!(history.contains("旧的独立补充"));
 }
 #[test]
+fn provider_history_removes_only_exact_repeated_turns() {
+    let (_d, s, _w) = setup();
+    let run = Run::new(s).unwrap();
+    run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "同一公开结果");
+    run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "同一公开结果");
+    run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "同一公开结果的补充");
+    let history = run.agent_context_for_request("成员甲::shared-route", "新的任务", None);
+    assert_eq!(history.matches("同一公开结果").count(), 2);
+    assert!(history.contains("同一公开结果的补充"));
+}
+#[test]
 fn provider_history_keeps_a_turn_that_is_only_a_substring() {
     let (_d, s, _w) = setup();
     let run = Run::new(s).unwrap();
     run.remember_agent_turn("成员甲::shared-route", "成员甲", "assistant", "model", "交接");
     let history = run.agent_context_for_request("成员甲::shared-route", "新的交接内容", None);
     assert!(history.contains("交接"));
+}
+#[test]
+fn rejected_plan_json_is_removed_before_the_next_correction_context() {
+    let (_d, s, _w) = setup();
+    let run = Run::new(s).unwrap();
+    let key = Run::context_key(run.spec.member(run.spec.main).unwrap());
+    let invalid = r#"{"tasks":[{"title":"未闭合"}"#;
+    run.remember_agent_turn(&key, "主控", "assistant", "planner", invalid);
+    assert!(run.forget_agent_turn(&key, "assistant", invalid));
+    let history = run.agent_context_for_request(&key, "请修订 JSON", None);
+    assert!(history.is_empty(), "宿主拒绝的规划 JSON 不应进入自动修订上下文");
 }
 #[test]
 fn different_model_handoff_keeps_recipient_history_only_when_not_repeated() {
@@ -663,6 +762,136 @@ fn overlay_then_explicit_apply() {
     assert!(w.apply(&s, &[t]).is_err())
 }
 #[test]
+fn diff_uses_the_frozen_source_for_long_lines_and_long_paths() {
+    let d = tempfile::tempdir().unwrap();
+    let path = format!("nested/{}/source-file.txt", "long-directory-name-".repeat(6));
+    let full_path = d.path().join(&path);
+    fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+    let before = format!("{}\n原始文件尾\n", "旧内容".repeat(2400));
+    fs::write(&full_path, &before).unwrap();
+    let mut s = spec(d.path());
+    s.stages.truncate(1);
+    let root = workspace::root(&s.root).unwrap();
+    let index = workspace::scan(&root, &[]).unwrap();
+    let mut w = Workspace::new(root, index);
+    let t = task(1, 1, &[&path]);
+    w.freeze(&[t.clone()]).unwrap();
+    let after = format!("{}\n修改后尾\n", "新内容".repeat(2400));
+    w.stage(&s, &t, vec![art(&path, &after)]).unwrap();
+    let diff = w.diff(&path).unwrap();
+    assert_eq!(diff.path, path);
+    assert_eq!(diff.before, before);
+    assert_eq!(diff.after, after);
+    assert!(!diff.binary);
+}
+
+#[test]
+fn diff_keeps_each_candidate_separate_and_labels_new_files_without_disk_fallback() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("existing.txt"), "before\n").unwrap();
+    let mut s = spec(d.path());
+    s.stages.truncate(1);
+    let root = workspace::root(&s.root).unwrap();
+    let index = workspace::scan(&root, &[]).unwrap();
+    let mut w = Workspace::new(root, index);
+    let t = task(1, 1, &["existing.txt", "created.txt"]);
+    w.freeze(&[t.clone()]).unwrap();
+    w.stage(
+        &s,
+        &t,
+        vec![art("existing.txt", "after\n"), art("created.txt", "new\n")],
+    )
+    .unwrap();
+
+    let existing = w.diff("existing.txt").unwrap();
+    assert_eq!(existing.nature, "modify");
+    assert_eq!(existing.before, "before\n");
+    assert_eq!(existing.after, "after\n");
+    let created = w.diff("created.txt").unwrap();
+    assert_eq!(created.nature, "add");
+    assert!(created.before.is_empty());
+    assert_eq!(created.after, "new\n");
+
+    let listed = w.list();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|item| item.path == "existing.txt" && item.nature == "modify"));
+    assert!(listed.iter().any(|item| item.path == "created.txt" && item.nature == "add"));
+    assert!(!d.path().join("created.txt").exists(), "candidate must remain in the overlay until approval");
+}
+
+#[test]
+fn successful_finish_keeps_exact_overlay_diff_after_releasing_directory_lock() {
+    let (dir, spec, _) = setup();
+    let run = Run::new(spec.clone()).unwrap();
+    let task = task(1, 1, &["a.txt"]);
+    {
+        let mut work = run.work.lock().unwrap();
+        work.freeze(&[task.clone()]).unwrap();
+        work.stage(&spec, &task, vec![art("a.txt", "approved\n候选尾\n")]).unwrap();
+    }
+
+    run.finish("done", "已验收");
+
+    // The source may be edited after acceptance. The diff must still come
+    // from the frozen baseline and candidate overlay kept by this run.
+    fs::write(dir.path().join("a.txt"), "外部后续修改\n").unwrap();
+    let diff = run.work.lock().unwrap().diff("a.txt").unwrap();
+    assert_eq!(diff.before, "alpha\r\nbeta\r\n");
+    assert_eq!(diff.after, "approved\n候选尾\n");
+    assert_eq!(diff.nature, "modify");
+    assert!(run.locks.lock().unwrap().is_empty());
+
+    // Releasing the lock must allow a new run, while the old run remains the
+    // only source of this historical diff.
+    let fresh = Run::new(spec).expect("completed run must release its directory lock");
+    fresh.finish("cancelled", "测试结束");
+}
+
+#[test]
+fn failed_finish_discards_overlay_and_never_reconstructs_from_current_disk() {
+    let (dir, spec, _) = setup();
+    let run = Run::new(spec.clone()).unwrap();
+    let task = task(1, 1, &["a.txt"]);
+    {
+        let mut work = run.work.lock().unwrap();
+        work.freeze(&[task.clone()]).unwrap();
+        work.stage(&spec, &task, vec![art("a.txt", "candidate")]).unwrap();
+    }
+    run.finish("failed", "未通过验收");
+    fs::write(dir.path().join("a.txt"), "磁盘当前内容").unwrap();
+    let error = run.work.lock().unwrap().diff("a.txt").unwrap_err();
+    assert!(error.contains("没有可用的前后快照") || error.contains("不在该轮"));
+}
+
+#[tokio::test]
+async fn diff_without_a_live_snapshot_is_explicitly_unavailable() {
+    let error = match flow_diff("missing-run-for-diff".into(), "a.txt".into()).await {
+        Ok(_) => panic!("missing run must not fabricate a diff"),
+        Err(error) => error,
+    };
+    assert!(error.contains("执行已离线") || error.contains("快照") || error.contains("不可用"));
+}
+#[tokio::test]
+async fn completed_run_diff_uses_retained_snapshot_after_disk_changes() {
+    let (_dir, spec, _work) = setup();
+    let run = Run::new(spec).unwrap();
+    let mut t = task(1, 1, &["a.txt"]);
+    t.reads = vec!["a.txt".into()];
+    {
+        let mut work = run.work.lock().unwrap();
+        work.freeze(&[t.clone()]).unwrap();
+        work.stage(&run.spec, &t, vec![art("a.txt", "候选内容\n")]).unwrap();
+    }
+    let view = register(&run).unwrap();
+    run.finish("done", "已验收并写入项目目录");
+    fs::write(run.work.lock().unwrap().root.join("a.txt"), "外部后续修改\n").unwrap();
+    let diff = flow_diff(view.id.clone(), "a.txt".into()).await.unwrap();
+    assert_eq!(diff.before, "alpha\r\nbeta\r\n");
+    assert_eq!(diff.after, "候选内容\n");
+    assert_eq!(diff.nature, "modify");
+    RUNS.lock().unwrap().remove(&view.id);
+}
+#[test]
 fn preview_write_is_visible_and_rolls_back_before_acceptance() {
     let (d, s, mut w) = setup();
     let t = task(1, 1, &["a.txt"]);
@@ -872,6 +1101,7 @@ fn privacy_and_long_file_diff() {
     ];
     let text = plan::prompt(&s, &w);
     assert!(!text.contains("excluded"));
+    assert!(!text.contains("…（已截断）"), "规划输入不得把截断片段当作完整文件清单");
     assert!(!workspace::sensitive(
         "task-description-very-long-example.md"
     ));
@@ -1181,7 +1411,7 @@ fn ordered_execution_respects_reverse_file_dependencies() {
 #[test]
 fn order_modes_are_backwards_compatible_and_groups_are_local() {
     let (_dir, mut spec, w) = setup();
-    assert_eq!(OrderMode::default(), OrderMode::Specialty);
+    assert_eq!(OrderMode::default(), OrderMode::Parallel);
     for m in &mut spec.members {
         m.group = "PRIVATE-GROUP".to_string();
     }

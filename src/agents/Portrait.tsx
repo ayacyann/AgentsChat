@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import appIcon from "../../src-tauri/agentschat-icons/128x128.png";
 import { brandBadges } from "./brandBadges";
 import { clientIcons } from "./clientIcons";
-import { labels, portraitFamily } from "./engines";
+import { displayRouteTitle, labels, portraitFamily } from "./engines";
 import { families, type Family, type Mood } from "./catalog";
 import type { Route } from "./engines";
 const files = import.meta.glob<string>(
@@ -36,8 +36,9 @@ export function Portrait({
     route.engine && route.engine !== "direct" ? route.engine : undefined;
   const title = hasArt
     ? families[family].name
-    : route.displayName ||
-      (route.model === "@default" && client ? labels[client] : route.model);
+    : route.model === "@default" && client
+      ? labels[client]
+      : displayRouteTitle(route as Route);
   const badge = family
     ? brandBadges[family]
     : client

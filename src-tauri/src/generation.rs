@@ -225,6 +225,7 @@ mod tests {
             auth: "none".into(),
             base: "http://127.0.0.1:2222/v1".into(),
             via_magpie: true,
+            reasoning: None,
         }
     }
     #[test]

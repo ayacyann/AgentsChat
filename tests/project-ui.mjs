@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { preview } from "vite";
 import { chromium } from "playwright";
 import { models } from "../src/agents/workbuddy.ts";
-import { clientIds, fromMagpie } from "../src/agents/engines.ts";
+import { clientIds, fromClient, fromMagpie } from "../src/agents/engines.ts";
 import { configured, seedProfile } from "./sample-pool.mjs";
 import {
   presets,
@@ -36,10 +36,12 @@ const titles = [
 ];
 const mainSource = readFileSync("src/agents/main.tsx", "utf8");
 const sessionsSource = readFileSync("src/agents/sessions.ts", "utf8");
+const foldersSource = readFileSync("src/agents/projects/Folders.tsx", "utf8");
 const appSource = readFileSync("src/App.tsx", "utf8");
 const workspaceSource = readFileSync("src/agents/projects/Workspace.tsx", "utf8");
 const runPanelSource = readFileSync("src/agents/projects/RunPanel.tsx", "utf8");
 const editorSource = readFileSync("src/agents/projects/Editors.tsx", "utf8");
+const briefSource = readFileSync("src/agents/projects/BriefSheet.tsx", "utf8");
 const reasoningSource = readFileSync("src/agents/projects/reasoning.ts", "utf8");
 const themeSource = readFileSync("src/agents/projects/Theme.tsx", "utf8");
 const projectCssSource = readFileSync("src/agents/projects/project.css", "utf8");
@@ -61,6 +63,17 @@ assert.match(mainSource, /abortByThread\.current\.set\(threadId, control\)/);
 assert.doesNotMatch(mainSource, /const abort = useRef/);
 assert.doesNotMatch(mainSource, /const \[status, setStatus\]/);
 assert.match(mainSource, /FolderList[\s\S]*disabled=\{false\}/);
+assert.match(foldersSource, /onClearDefaultRooms/);
+assert.match(foldersSource, /清除全部默认项目会话/);
+assert.match(foldersSource, /onClearProjectRooms/);
+assert.match(foldersSource, /清除所有会话/);
+assert.match(foldersSource, /project-show-more/);
+assert.match(foldersSource, /function positionProjectMenu/);
+assert.match(foldersSource, /createPortal\([\s\S]*role="menu"/);
+assert.match(foldersSource, /aria-label=\{mode === "context" \? `项目操作/);
+assert.match(mainSource, /requestClearDefaultRooms/);
+assert.match(mainSource, /固定项目会话不会受影响/);
+assert.match(mainSource, /requestClearProjectRooms/);
 assert.match(mainSource, /change\(update: \(t: Thread\) => Thread, id = thread\.id\)/);
 // A first message starts immediately. Safety confirmations remain available
 // for destructive actions, but the initial chat/project send has no gate.
@@ -100,7 +113,7 @@ assert.match(runPanelSource, /diff-meta/);
 assert.match(runPanelSource, /c\.nature === "delete"/);
 assert.match(runPanelSource, /disabled=\{!v\.snapshotId\}/);
 assert.match(schemaSource, /"delete"/);
-assert.match(mainSource, /mergeAppendMessages\(current\.view\.appendMessages, updated\.appendMessages, nextView\.appendMessages\)/);
+assert.match(mainSource, /mergeAppendMessages\(current\.view\.appendMessages, updated\.appendMessages, nextView\.appendMessages(?:, syntheticAppend)?\)/);
 assert.match(mainSource, /mergeAppendMessages\(t\.job\.view\.appendMessages, view\.appendMessages\)/);
 assert.match(editorSource, /答复上限（字符）/);
 assert.match(editorSource, /Unicode 字符/);
@@ -108,6 +121,8 @@ assert.match(editorSource, /10_000/);
 assert.match(editorSource, /type="text"/);
 assert.match(editorSource, /onBlur=/);
 assert.match(editorSource, /思考等级/);
+assert.match(editorSource, /removeConfirmation/);
+assert.match(briefSource, /revokeConfirmation/);
 assert.match(reasoningSource, /cli_session_model_options/);
 assert.match(agentCoreSource, /pub async fn cli_session_model_options/);
 assert.match(agentCoreSource, /antigravity_reasoning_choices/);
@@ -120,6 +135,9 @@ assert.match(mainSource, /className="solo-reasoning"/);
 assert.match(mainSource, /aria-label="单聊思考等级"/);
 assert.match(mainSource, /soloReasoningMeta/);
 assert.match(reasoningSource, /跟随模型默认/);
+assert.match(reasoningSource, /当前模型不支持/);
+assert.match(editorSource, /reasoningHint\(meta, m\.route\)/);
+assert.match(workspaceSource, /reasoningHint\(meta, m\.route\)/);
 assert.doesNotMatch(providerRoutesSource, /推理等级/);
 assert.doesNotMatch(editorSource, /顺序组/);
 assert.match(editorSource, /MAX_PROJECT_CONCURRENCY/);
@@ -136,7 +154,16 @@ assert.match(collaborationCoreSource, /local_delivery_failure/);
 assert.match(readFileSync("src-tauri/src/collaboration/plan.rs", "utf8"), /forbids_file_io/);
 assert.match(mainSource, /agentschat\.completion-unread\.1/);
 assert.match(mainSource, /agent-activity-spinner/);
+assert.match(mainSource, /threadActivity/);
+assert.match(mainSource, /runtimeStates={runtimes}/);
 assert.match(mainSource, /markCompletionRead\(id\)/);
+assert.match(sessionsSource, /export function sortProjectThreads/);
+assert.match(sessionsSource, /export function threadLatestMessageAt/);
+assert.match(projectCssSource, /\.room-status-spinner/);
+assert.match(projectCssSource, /\.folder-menu\.project-context-menu\s*\{[\s\S]*position: fixed/);
+assert.match(projectCssSource, /\.sidebar-resize\s*\{[\s\S]*z-index: var\(--z-dock-max/);
+assert.match(mainSource, /projectDeleteConfirmation/);
+assert.match(mainSource, /title="移除项目"/);
 assert.match(roomCssSource, /\.mine\.rendered-markdown \{ white-space: pre-wrap; \}/);
 assert.match(markdownBodySource, /className=\{className\}/);
 assert.match(roundtablePickerSource, /reasoningLocked/);
@@ -159,7 +186,7 @@ assert.match(appSource, /className=\{`app-shell session-desk-shell[\s\S]*onConte
 const responseRoute = fromMagpie("direct", models[0], "response-limit-test");
 const responseMember = member(responseRoute);
 assert.equal(responseMember.responseLimit, DEFAULT_AGENT_RESPONSE_LIMIT);
-assert.equal(responseMember.reasoning, DEFAULT_PROJECT_REASONING);
+assert.equal(responseMember.reasoning, undefined);
 assert.equal(normalizeAgentResponseLimit(10_000), 10_000);
 assert.equal(normalizeAgentResponseLimit(MIN_AGENT_RESPONSE_LIMIT - 1), DEFAULT_AGENT_RESPONSE_LIMIT);
 assert.equal(normalizeAgentResponseLimit(MAX_AGENT_RESPONSE_LIMIT + 1), DEFAULT_AGENT_RESPONSE_LIMIT);
@@ -426,6 +453,20 @@ try {
             if (method === "project_info")
               return { path: args.path, name: "海风小站" };
             if (method === "credential_status") return {};
+            if (method === "cli_session_model_options" && args.runtimeKind === "antigravity") {
+              const model = String(args.model || "");
+              const values = model.includes("claude-opus-5-5")
+                ? ["low", "medium", "high"]
+                : ["low", "medium", "high", "xhigh"];
+              return {
+                supported: true,
+                observed: true,
+                model: [],
+                reasoning: values.map((value) => ({ value, label: value === "xhigh" ? "XHigh" : value[0].toUpperCase() + value.slice(1) })),
+                reasoningEditable: true,
+                reasoningLocked: false,
+              };
+            }
             throw Error("unexpected " + method);
           },
         };
@@ -616,9 +657,58 @@ try {
     await grab("editor");
     await click("保存工作流");
     assert.equal(await p.locator(".flow-choice").count(), presets.length + 1);
+    if (width === 1440) {
+      const helium = fromClient("antigravity", "gemini-helium-high", "agy-helium-high");
+      const opus = fromClient("antigravity", "claude-opus-5-5-high", "agy-opus-high");
+      await p.evaluate(({ helium, opus }) => {
+        const projects = JSON.parse(localStorage.getItem("agentschat.projects.1"));
+        const routes = JSON.parse(localStorage.getItem("agentschat.routes"));
+        const project = projects[0];
+        for (const route of [helium, opus]) {
+          if (!routes.some((item) => item.id === route.id)) routes.push(route);
+          if (!project.config.members.some((item) => item.route.id === route.id)) {
+            project.config.members.push({
+              route,
+              label: route.model.startsWith("gemini") ? "Gemini Helium" : "Claude Opus 5.5",
+              access: "full",
+              skill: "通用分析、实现与核对",
+              priority: 3,
+              responseLimit: 5000,
+              reasoning: "high",
+            });
+          }
+        }
+        localStorage.setItem("agentschat.routes", JSON.stringify(routes));
+        localStorage.setItem("agentschat.projects.1", JSON.stringify(projects));
+      }, { helium, opus });
+      await p.reload();
+      await p.locator(".start-page").waitFor();
+    }
     await click("项目设置");
     await grab("members");
     await fits("members");
+    if (width === 1440) {
+      const heliumReasoning = p.locator('.member-reasoning select[aria-label="思考等级 Gemini Helium"]');
+      const opusReasoning = p.locator('.member-reasoning select[aria-label="思考等级 Claude Opus 5.5"]');
+      await p.waitForFunction(() => {
+        const helium = document.querySelector('[aria-label="思考等级 Gemini Helium"]');
+        const opus = document.querySelector('[aria-label="思考等级 Claude Opus 5.5"]');
+        return helium?.options.length === 4 && opus?.options.length === 3;
+      });
+      assert.deepEqual(await heliumReasoning.locator("option").evaluateAll((options) => options.map((option) => option.value)), ["low", "medium", "high", "xhigh"]);
+      assert.deepEqual(await opusReasoning.locator("option").evaluateAll((options) => options.map((option) => option.value)), ["low", "medium", "high"]);
+      assert.match(await p.getByText(/当前模型不支持：XHigh/).last().innerText(), /Max/);
+      await heliumReasoning.selectOption("xhigh");
+      await click("保存设置");
+      const persistedReasoning = await p.evaluate(() => {
+        const project = JSON.parse(localStorage.getItem("agentschat.projects.1"))[0];
+        return Object.fromEntries(project.config.members.filter((item) => item.route.engine === "antigravity").map((item) => [item.route.id, item.reasoning]));
+      });
+      assert.equal(persistedReasoning["agy-helium-high"], "xhigh");
+      await click("项目设置");
+      assert.equal(await p.locator('.member-reasoning select[aria-label="思考等级 Gemini Helium"]').inputValue(), "xhigh");
+      assert.match(await p.getByText(/当前模型不支持：XHigh/).last().innerText(), /Max/);
+    }
     await p.getByLabel("设为主控 GLM 5.3 Flash").click();
     await click("权限与测试");
     await p.locator(".access-choices button").last().click();
@@ -734,6 +824,50 @@ try {
         has: p.getByRole("button", { name: "展开或收起 海风小站" }),
       });
     assert.equal(await projectFolder.locator(".project-room").count(), 0);
+    const projectTop = projectFolder.locator(".folder-top");
+    const projectTopBox = await projectTop.boundingBox();
+    assert(projectTopBox);
+    const firstContextPoint = { x: Math.round(projectTopBox.x + 32), y: Math.round(projectTopBox.y + 14) };
+    await p.mouse.click(firstContextPoint.x, firstContextPoint.y, { button: "right" });
+    const projectContextMenu = p.getByRole("menu", { name: "项目操作 海风小站" });
+    const firstContextBox = await projectContextMenu.boundingBox();
+    assert(firstContextBox && Math.abs(firstContextBox.x - firstContextPoint.x) <= 2 && Math.abs(firstContextBox.y - firstContextPoint.y) <= 6, JSON.stringify({ firstContextPoint, firstContextBox }));
+    await p.mouse.click(4, 4);
+    await projectContextMenu.waitFor({ state: "hidden" });
+    if (width >= 1080) {
+      const resizeBox = await p.locator(".sidebar-resize.left").boundingBox();
+      assert(resizeBox, "left sidebar resize handle is present on the wide layout");
+      const overlapPoint = {
+        x: Math.round(Math.max(projectTopBox.x + 8, resizeBox.x - 80)),
+        y: Math.round(projectTopBox.y + 14),
+      };
+      await p.mouse.click(overlapPoint.x, overlapPoint.y, { button: "right" });
+      await projectContextMenu.waitFor({ state: "visible" });
+      const overlapBox = await projectContextMenu.boundingBox();
+      assert(overlapBox && resizeBox.x + resizeBox.width / 2 >= overlapBox.x && resizeBox.x + resizeBox.width / 2 <= overlapBox.x + overlapBox.width, JSON.stringify({ resizeBox, overlapBox }));
+      const hit = await p.evaluate(({ x, y }) => {
+        const element = document.elementFromPoint(x, y);
+        return {
+          menu: Boolean(element?.closest(".folder-menu.project-context-menu")),
+          resize: Boolean(element?.closest(".sidebar-resize")),
+        };
+      }, { x: Math.round(resizeBox.x + resizeBox.width / 2), y: Math.round(overlapBox.y + 20) });
+      assert.deepEqual(hit, { menu: true, resize: false }, JSON.stringify({ resizeBox, overlapBox, hit }));
+      await p.mouse.click(4, 4);
+      await projectContextMenu.waitFor({ state: "hidden" });
+    }
+    const secondContextPoint = { x: Math.round(projectTopBox.x + 92), y: Math.round(projectTopBox.y + 20) };
+    await p.mouse.click(secondContextPoint.x, secondContextPoint.y, { button: "right" });
+    const secondContextBox = await projectContextMenu.boundingBox();
+    assert(secondContextBox && Math.abs(secondContextBox.x - secondContextPoint.x) <= 2 && Math.abs(secondContextBox.y - secondContextPoint.y) <= 6, JSON.stringify({ secondContextPoint, secondContextBox }));
+    // Keep the second right-click on the project row but outside the currently
+    // open menu so the context-menu handler receives the new pointer location.
+    const reopenedContextPoint = { x: Math.round(projectTopBox.x + 8), y: Math.round(projectTopBox.y + 26) };
+    await p.mouse.click(reopenedContextPoint.x, reopenedContextPoint.y, { button: "right" });
+    const reopenedContextBox = await projectContextMenu.boundingBox();
+    assert(reopenedContextBox && Math.abs(reopenedContextBox.x - reopenedContextPoint.x) <= 2 && Math.abs(reopenedContextBox.y - reopenedContextPoint.y) <= 6, JSON.stringify({ reopenedContextPoint, reopenedContextBox }));
+    await p.mouse.click(4, 4);
+    await projectContextMenu.waitFor({ state: "hidden" });
     const firstFailedRoom = await p.evaluate(() => {
       const rooms = JSON.parse(localStorage.getItem("agentschat.rooms.2"));
       return rooms.find((room) => room.projectId);
@@ -797,6 +931,101 @@ try {
       (await p.evaluate(() => JSON.parse(localStorage.getItem("agentschat.projects.1"))))[0].id,
     );
     assert.equal(draftRooms.length, 1, "multiple unused new-task clicks retain one active draft");
+
+    // Sidebar status and order use persisted task state, including after a reload.
+    const statusRoomIds = await p.evaluate(() => {
+      const projects = JSON.parse(localStorage.getItem("agentschat.projects.1"));
+      const rooms = JSON.parse(localStorage.getItem("agentschat.rooms.2"));
+      const projectId = projects[0].id;
+      const makeView = (id, status, time) => ({
+        id: "view-" + id,
+        status,
+        message: status,
+        cells: [],
+        events: [{ time, text: status }],
+        changes: [],
+        tests: [],
+        started: time,
+        ended: status === "done" ? time : 0,
+        stage: 1,
+        peak: 0,
+        calls: 0,
+        version: 1,
+        round: 1,
+        fileCount: 0,
+        summary: "",
+      });
+      const makeRoom = (id, status, time) => ({
+        id,
+        mode: "team",
+        lead: "primary",
+        slots: {},
+        rows: [],
+        projectId,
+        job: {
+          spec: { title: "状态测试", goal: id, members: [], stages: [] },
+          view: makeView(id, status, time),
+        },
+      });
+      const entries = [
+        ["state-running", "working", 100],
+        ["state-waiting", "plan", 200],
+        ["state-failed", "failed", 300],
+        ["state-stopped", "cancelled", 400],
+        ["state-done", "done", 500],
+        ["state-tie-a", "done", 600],
+        ["state-tie-b", "done", 600],
+      ];
+      const added = entries.map(([id, status, time]) => makeRoom(id, status, time));
+      localStorage.setItem("agentschat.rooms.2", JSON.stringify([...rooms, ...added]));
+      return added.map((room) => room.id);
+    });
+    await p.reload();
+    await p.locator(".project-folder").filter({ has: p.getByRole("button", { name: "展开或收起 海风小站" }) }).waitFor();
+    const statusFolder = p.locator(".project-folder").filter({ has: p.getByRole("button", { name: "展开或收起 海风小站" }) });
+    while (await statusFolder.getByRole("button", { name: /展开显示/ }).count())
+      await statusFolder.getByRole("button", { name: /展开显示/ }).click();
+    const runningIcon = statusFolder.locator('[data-room="state-running"] .room-status');
+    await runningIcon.waitFor();
+    assert.equal(await runningIcon.getAttribute("aria-label"), "执行中");
+    assert.equal(await runningIcon.locator(".room-status-spinner").count(), 1);
+    const angle1 = await runningIcon.locator(".room-status-spinner").evaluate((node) => getComputedStyle(node).transform);
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    const angle2 = await runningIcon.locator(".room-status-spinner").evaluate((node) => getComputedStyle(node).transform);
+    assert.notEqual(angle1, angle2, "running status spinner must advance between frames");
+    for (const [id, label] of [["state-waiting", "核对计划"], ["state-failed", "未通过"], ["state-stopped", "已取消"], ["state-done", "已完成"]]) {
+      const icon = statusFolder.locator(`[data-room="${id}"] .room-status`);
+      assert.equal(await icon.getAttribute("aria-label"), label, id + " should expose readable status");
+      assert.equal(await icon.locator(".room-status-spinner").count(), 0, id + " must not spin");
+    }
+    const statusOrder = await statusFolder.locator(".project-entry").evaluateAll((nodes) => nodes.map((node) => node.dataset.room).filter((id) => id?.startsWith("state-")));
+    assert.deepEqual(statusOrder.slice(0, 7), ["state-tie-a", "state-tie-b", "state-done", "state-stopped", "state-failed", "state-waiting", "state-running"], "rooms sort newest first and keep equal timestamps stable");
+    const longList = await p.evaluate(() => {
+      const rooms = JSON.parse(localStorage.getItem("agentschat.rooms.2"));
+      const projectId = JSON.parse(localStorage.getItem("agentschat.projects.1"))[0].id;
+      const added = Array.from({ length: 32 }, (_, index) => ({
+        id: "state-long-" + index,
+        mode: "team",
+        lead: "primary",
+        slots: {},
+        rows: [{ kind: "user", text: "长列表 " + index, time: 700 + index }],
+        projectId,
+      }));
+      localStorage.setItem("agentschat.rooms.2", JSON.stringify([...rooms, ...added]));
+      return added.map((room) => room.id);
+    });
+    await p.reload();
+    const longFolder = p.locator(".project-folder").filter({ has: p.getByRole("button", { name: "展开或收起 海风小站" }) });
+    while (await longFolder.getByRole("button", { name: /展开显示/ }).count())
+      await longFolder.getByRole("button", { name: /展开显示/ }).click();
+    await longFolder.locator('[data-room="state-long-31"]').waitFor();
+    assert.equal(await longFolder.locator(".project-entry").count() >= 39, true, "long project lists retain all conversations");
+    await p.evaluate((ids) => {
+      const rooms = JSON.parse(localStorage.getItem("agentschat.rooms.2"));
+      localStorage.setItem("agentschat.rooms.2", JSON.stringify(rooms.filter((room) => !ids.includes(room.id))));
+    }, [...statusRoomIds, ...longList]);
+    await p.reload();
+    await p.locator(".start-page").waitFor();
     await click("草稿 · 请处理本次实验");
     assert.equal(await current(), "实验笔记");
     assert.equal(await p.getByLabel("项目目标").inputValue(), "请处理本次实验");
@@ -883,6 +1112,7 @@ try {
     assert.equal(await sidebar.inputValue(), original);
     await click("编辑工作流");
     await click("删除");
+    await p.getByRole("dialog", { name: "删除工作流", exact: true }).getByRole("button", { name: "确定删除" }).click();
     assert.match(await sidebar.inputValue(), /^saved-/);
     assert.equal(await tail(), "新成果复核");
     assert.equal(await projectFlows(), "html-game");

@@ -9,15 +9,16 @@ import {
   ArrowsLeftRight,
 } from "@phosphor-icons/react";
 import {
-  defaultTitle,
+  displayRouteTitle,
   describeRoute,
   isMagpie,
   labels,
+  uniqueModelRoutes,
   type Route,
 } from "./engines";
 import { Portrait } from "./Portrait";
 
-export const routeName = (r: Route) => r.displayName?.trim() || defaultTitle(r);
+export const routeName = (r: Route) => displayRouteTitle(r);
 const filters = {
   all: "全部",
   native: "本机默认",
@@ -67,7 +68,7 @@ export function ModelPicker({
     if (list.current) list.current.scrollTop = 0;
   }, [key, search, available, source]);
   const terms = search.toLowerCase().trim().split(/\s+/);
-  const entries = routes.map((r) => {
+  const entries = uniqueModelRoutes(routes).map((r) => {
     const group = category(r);
     const description = describeRoute(r);
     const title = routeName(r);

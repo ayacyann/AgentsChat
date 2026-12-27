@@ -2,6 +2,9 @@ import { useId, useState } from "react";
 import { MagnifyingGlass, PushPin } from "@phosphor-icons/react";
 import {
   defaultTitle,
+  displayRouteModel,
+  displayRouteTitle,
+  uniqueModelEntries,
   describeRoute,
   isMagpie,
   labels,
@@ -44,7 +47,8 @@ export function ChannelChoices({
   const [filter, search] = useState("");
   const prefix = useId();
   const query = filter.trim().toLowerCase();
-  const visible = cards.filter(
+  const uniqueCards = uniqueModelEntries(cards);
+  const visible = uniqueCards.filter(
     ({ route: r }) =>
       !query ||
       r.model === "@default" ||
@@ -53,7 +57,7 @@ export function ChannelChoices({
         .toLowerCase()
         .includes(query),
   );
-  const specific = cards.filter(({ route }) => route.model !== "@default");
+  const specific = uniqueCards.filter(({ route }) => route.model !== "@default");
   const count = specific.filter(({ selected }) => selected).length;
   if (!cards.length) return null;
   const isDefault = (r: Route) => r.auth === "client" && r.model === "@default";
@@ -85,22 +89,22 @@ export function ChannelChoices({
         {visible.map((card) => {
           const { route: r, selected, reason, linked } = card;
           const id = prefix + "-" + r.id;
-          const name = r.displayName?.trim() || defaultTitle(r);
+          const name = displayRouteTitle(r);
           const result = trials[r.id];
           const pending = testing === r.id;
           const detail = isDefault(r)
             ? "本机配置"
             : isMagpie(r)
               ? (linked ? "当前代理 · " : "") + r.provider
-              : r.auth === "client"
-                ? r.model
-                : r.provider + " · " + r.model;
+                : r.auth === "client"
+                  ? displayRouteModel(r)
+                  : r.provider + " · " + displayRouteModel(r);
           const title =
             name +
             " · " +
             describeRoute(r) +
             " · " +
-            (isDefault(r) ? "客户端默认" : r.model);
+            (isDefault(r) ? "客户端默认" : displayRouteModel(r));
           return (
             <div
               className="model-choice"

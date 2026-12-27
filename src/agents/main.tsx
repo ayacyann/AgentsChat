@@ -8,6 +8,8 @@ import {
   UsersThree,
   Trash,
   CheckCircle,
+  Clock,
+  WarningCircle,
   Flask,
   ArrowsLeftRight,
   Stop,
@@ -32,6 +34,8 @@ import {
 } from "./engines";
 import {
   reasoningChoices,
+  reasoningHint,
+  reasoningLabel,
   reasoningMetaFor,
   reasoningRuntime,
   reasoningValue,
@@ -58,6 +62,7 @@ import {
 import {
   ThemePicker,
   ModeSwitch,
+  Sheet,
   loadTheme,
   usePalette,
   mark,
@@ -104,6 +109,7 @@ import {
   retainProjectThreads,
   commitProjectDraft,
   recordProjectDraftError,
+  threadActivity,
   type Seat,
   type Row,
   type Thread,
@@ -208,29 +214,29 @@ function App() {
     const saved = readStorage<string[]>(AGENT_COMPLETION_UNREAD_KEY, []);
     return new Set(Array.isArray(saved) ? saved : []);
   });
-  const previousRuntimePhase = useRef(
-    new Map<string, Row["phaseStatus"]>(
-      Object.entries(readStorage<Record<string, Row["phaseStatus"]>>(AGENT_COMPLETION_PHASE_KEY, {})),
+  const previousCompletionPhase = useRef(
+    new Map<string, string>(
+      Object.entries(readStorage<Record<string, string>>(AGENT_COMPLETION_PHASE_KEY, {})),
     ),
   );
   useEffect(() => {
     setCompletionUnread((current) => {
       const next = new Set(current);
       for (const room of threads) {
-        const latest = [...room.rows]
-          .reverse()
-          .find((row) => row.kind === "runtime" && row.runKey);
-        const phase = latest?.phaseStatus;
-        const previous = previousRuntimePhase.current.get(room.id);
+        // Use the shared activity mapping so project runs and standalone
+        // sessions both produce the same unread completion signal.
+        const phase = threadActivity(room).state;
+        const previous = previousCompletionPhase.current.get(room.id);
         if (phase === "completed" && previous && previous !== "completed" && room.id !== active) {
           next.add(room.id);
         }
-        previousRuntimePhase.current.set(room.id, phase);
+        if (phase !== "completed") next.delete(room.id);
+        previousCompletionPhase.current.set(room.id, phase);
       }
       try {
         localStorage.setItem(
           AGENT_COMPLETION_PHASE_KEY,
-          JSON.stringify(Object.fromEntries(previousRuntimePhase.current)),
+          JSON.stringify(Object.fromEntries(previousCompletionPhase.current)),
         );
       } catch {}
       if (next.size === current.size && [...next].every((id) => current.has(id))) return current;
@@ -391,6 +397,14 @@ function App() {
 
   const [input, setInput] = useState("");
   const [channelSearch, setChannelSearch] = useState("");
+  const [deleteConfirmation, setDeleteConfirmation] = useState<{ id: string } | null>(null);
+  const [defaultClearConfirmation, setDefaultClearConfirmation] = useState<{ ids: string[] } | null>(null);
+  const [projectClearConfirmation, setProjectClearConfirmation] = useState<{
+    projectId: string;
+    projectName: string;
+    ids: string[];
+  } | null>(null);
+  const [projectDeleteConfirmation, setProjectDeleteConfirmation] = useState<Project | null>(null);
   type ThreadRuntime = {
     status?: string;
     requestId?: string;
@@ -725,9 +739,75 @@ function App() {
     if (!title) return;
     setThreads((prev) => prev.map((item) => item.id === room.id ? { ...item, title } : item));
   }
+  function requestDeleteRoom(room: { id: string }) {
+    if (runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
+    setDeleteConfirmation({ id: room.id });
+  }
+  function roomIsBusy(id: string) {
+    const room = threads.find((item) => item.id === id);
+    return !!runtimes[id]?.starting ||
+      !!runtimes[id]?.status ||
+      abortByThread.current.has(id) ||
+      (!!room?.job && !ended(room.job.view));
+  }
+  function requestClearDefaultRooms(rooms: { id: string }[]) {
+    const ids = [...new Set(rooms.map((room) => room.id))];
+    if (!ids.length) return;
+    if (ids.some((id) => roomIsBusy(id))) {
+      setError("默认项目中仍有任务正在执行，请先结束任务");
+      return;
+    }
+    setDefaultClearConfirmation({ ids });
+  }
+  function clearDefaultRooms(ids: string[]) {
+    const remove = new Set(ids);
+    if ([...remove].some((id) => roomIsBusy(id))) {
+      setError("默认项目中仍有任务正在执行，请先结束任务");
+      return;
+    }
+    const next = threads.filter((item) => !remove.has(item.id));
+    const kept = next.length ? next : [fresh()];
+    setThreads(kept);
+    if (remove.has(thread.id)) {
+      select(kept[0].id);
+      setInput("");
+      setError("");
+    }
+  }
+  function requestClearProjectRooms(project: { id: string; name: string }, rooms: { id: string }[]) {
+    const ids = [...new Set(rooms.map((room) => room.id))];
+    if (!ids.length) return;
+    if (ids.some((id) => roomIsBusy(id))) {
+      setError(`项目「${project.name}」中仍有任务正在执行，请先结束任务`);
+      return;
+    }
+    setProjectClearConfirmation({ projectId: project.id, projectName: project.name, ids });
+  }
+  async function clearProjectRooms(projectId: string, ids: string[]) {
+    const remove = new Set(ids);
+    if ([...remove].some((id) => roomIsBusy(id))) {
+      setError("项目中仍有任务正在执行，请先结束任务");
+      return;
+    }
+    if (native) {
+      try {
+        await invoke("flow_clear_notes", { projectId });
+      } catch (e) {
+        setError(String(e));
+        return;
+      }
+    }
+    const next = threads.filter((item) => !remove.has(item.id));
+    const kept = next.length ? next : [fresh()];
+    setThreads(kept);
+    if (remove.has(thread.id)) {
+      select(kept[0].id);
+      setInput("");
+    }
+    setError("");
+  }
   async function deleteRoom(room: { id: string }) {
     if (runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
-    if (!confirm("删除这个会话？历史答复和任务记录会一并从本机列表移除。")) return;
     const projectId = threads.find(t=>t.id===room.id)?.projectId;
     if (native && projectId) {
       try { await invoke("flow_clear_notes", { projectId, roomId:room.id }); }
@@ -761,6 +841,7 @@ function App() {
     const next = {
       ...fresh(),
       draftProjectId: p.id,
+      createdAt: Date.now(),
       seed,
       workflow: selected ?? projectDefault(p, workflows),
     };
@@ -781,6 +862,7 @@ function App() {
         kind: response.kind === "runtime" ? "runtime" : "reply",
         extra: route,
         stage: currentJob.spec.stages[cell.stage - 1]?.title,
+        time: response.time || cell.ended || cell.started || currentJob.view.started,
       }));
     });
     const conversationRows = (currentJob.view.conversation || []).map((turn) => ({
@@ -793,6 +875,7 @@ function App() {
             ? currentJob.spec.members.find((m) => m.label === turn.agent)?.route
             : undefined,
       stage: "主控对话",
+      time: turn.time,
     }));
     const summary = currentJob.view.summary.trim();
     return [
@@ -804,6 +887,7 @@ function App() {
               text: summary,
               kind: "reply" as const,
               extra: currentJob.spec.members[0]?.route,
+              time: currentJob.view.ended || currentJob.view.started,
             },
           ]
         : []),
@@ -877,15 +961,16 @@ function App() {
     setThreads(keep);
     if (remove(thread)) visit(keep[0].id);
   }
-  async function forget(p: Project) {
+  function requestForget(p: Project) {
     if (
       threads.some((t) => t.projectId === p.id && t.job && !ended(t.job.view))
     )
       return;
+    setProjectDeleteConfirmation(p);
+  }
+  async function forget(p: Project) {
     if (
-      !confirm(
-        "移除「" + p.name + "」和它的本机会话记录？不会删除磁盘上的项目文件。",
-      )
+      threads.some((t) => t.projectId === p.id && t.job && !ended(t.job.view))
     )
       return;
     if (native) {
@@ -963,6 +1048,7 @@ function App() {
     };
   }, [background]);
   function saveJob(job: Job, separate = false) {
+    updateRuntime(thread.id, { status: "", starting: false });
     if (separate && project && workflow) {
       const next = { ...fresh(), projectId: project.id, workflow, job };
       setThreads((prev) => [next, ...prev]);
@@ -1021,17 +1107,37 @@ function App() {
       thread.id,
       thread.brief,
     );
-    const nextView = await invoke<View>("flow_plan", { spec: nextSpec, origin });
+    // Very old persisted runs predate the project/room ledger and cannot be
+    // used as an origin. A new explicit user message can still start the next
+    // plan in this same room without replaying any old pending delivery.
+    const legacyOrigin = !updated.projectId || !updated.roomId;
+    const nextView = await invoke<View>(
+      "flow_plan",
+      legacyOrigin ? { spec: nextSpec } : { spec: nextSpec, origin },
+    );
+    const syntheticAppend = legacyOrigin
+      ? [{
+          id: messageId,
+          runId: updated.id,
+          sentAt,
+          time: sentAt,
+          status: "applied" as const,
+          needsPlan: false,
+        }]
+      : [];
     const mergedView: View = {
       ...nextView,
       conversation: [
         ...(updated.conversation || []),
         ...(nextView.conversation || []).filter(turn => turn.messageId === messageId),
+        ...(legacyOrigin && !(nextView.conversation || []).some(turn => turn.messageId === messageId)
+          ? [{ time: sentAt, role: "user", text: message, messageId }]
+          : []),
       ],
       agentContext: nextView.agentContext ?? nextSpec.agentContext,
-      appendMessages: mergeAppendMessages(current.view.appendMessages, updated.appendMessages, nextView.appendMessages),
+      appendMessages: mergeAppendMessages(current.view.appendMessages, updated.appendMessages, nextView.appendMessages, syntheticAppend),
     };
-    change((t) => t.job?.view.id !== target.runId ? t : ({
+    change((t) => t.job?.view.id !== current.view.id ? t : ({
       ...t,
       seed: undefined,
       agentContext: mergedView.agentContext,
@@ -1089,6 +1195,7 @@ function App() {
     setThreads((prev) => prev.map((t) => (t.id === id ? update(t) : t)));
   }
   function submitProjectDraft(id: string, goal: string) {
+    updateRuntime(id, { status: "正在规划", starting: true, error: "", retryText: "" });
     setThreads((prev) => prev.map((t) =>
       t.id === id ? commitProjectDraft(t, Date.now(), goal) : t,
     ));
@@ -1100,11 +1207,11 @@ function App() {
     const control = new AbortController();
     abortByThread.current.set(threadId, control);
     updateRuntime(threadId, { status: "正在准备", requestId: "", error: "", retryText: "" });
-    const append = (r: Row) => change((t) => ({ ...t, rows: [...t.rows, r] }), threadId);
+    const append = (r: Row) => change((t) => ({ ...t, rows: [...t.rows, { ...r, time: r.time || Date.now() }] }), threadId);
     change((t) => ({
       ...t,
       slots,
-      rows: [...t.rows, { id: crypto.randomUUID(), text: task, kind: "user" }],
+      rows: [...t.rows, { id: crypto.randomUUID(), text: task, kind: "user", time: Date.now() }],
     }), threadId);
     setError("");
     setInput("");
@@ -1172,6 +1279,7 @@ function App() {
                 stage,
                 phaseStatus,
                 runKey,
+                time: now,
               });
             }
           },
@@ -1188,6 +1296,7 @@ function App() {
           model: mode,
           phaseStatus: "running",
           runKey,
+          time: startedAt,
         });
         const history: Message[] = rows
           .filter((r) => r.kind !== "runtime")
@@ -1325,24 +1434,34 @@ function App() {
               active={thread.id}
               onVisit={visit}
               onNew={(p) => projectTask(p)}
-              onForget={forget}
+              onForget={requestForget}
               onFold={(p) => updateProject({ ...p, folded: !p.folded })}
               onConfigureProject={(p) => setProjectConfig(p)}
               onOpenDirectory={openProjectDirectory}
               onRenameRoom={(room) => renameRoom(room)}
-              onDeleteRoom={(room) => deleteRoom(room)}
+              onDeleteRoom={(room) => requestDeleteRoom(room)}
+              onClearDefaultRooms={(rooms) => requestClearDefaultRooms(rooms)}
+              onClearProjectRooms={(project, rooms) => requestClearProjectRooms(project, rooms)}
+              runtimeStates={runtimes}
+              completionUnreadIds={completionUnread}
               renderStandaloneIcon={(room) => {
                 const standalone = room as Thread;
-                const runtime = runtimes[standalone.id];
-                const latestRuntime = [...standalone.rows]
-                  .reverse()
-                  .find((row) => row.kind === "runtime" && row.runKey);
-                if (runtime?.starting || runtime?.status || latestRuntime?.phaseStatus === "running") {
-                  return <span className="agent-activity-spinner" role="status" aria-label="正在执行" title="正在执行" />;
+                const activity = threadActivity(standalone);
+                if (activity.state === "running") {
+                  return <span className="agent-activity-spinner" role="status" aria-label={activity.label} title={activity.label} />;
                 }
-                if (completionUnread.has(standalone.id) && latestRuntime?.phaseStatus === "completed") {
-                  return <span className="agent-completion-dot" role="status" aria-label="任务完成，点击会话标记为已读" title="任务完成，点击会话标记为已读" />;
+                if (activity.state === "completed") {
+                  const unread = completionUnread.has(standalone.id);
+                  if (unread) {
+                    return <span className="agent-completion-dot unread" role="status" aria-label="任务完成，点击会话标记为已读" title="任务完成，点击会话标记为已读" />;
+                  }
+                  return standalone.mode === "team" || !standalone.slots[standalone.mode]
+                    ? <UsersThree size={18} aria-label={activity.label} />
+                    : <Portrait route={withPref(standalone.slots[standalone.mode]!)} size={20} />;
                 }
+                if (activity.state === "waiting") return <span role="img" aria-label={activity.label} title={activity.label}><Clock size={17} aria-hidden="true" /></span>;
+                if (activity.state === "failed") return <span role="img" aria-label={activity.label} title={activity.label}><WarningCircle size={17} aria-hidden="true" /></span>;
+                if (activity.state === "stopped") return <span role="img" aria-label={activity.label} title={activity.label}><Stop size={17} aria-hidden="true" /></span>;
                 return standalone.mode === "team" || !standalone.slots[standalone.mode]
                   ? <UsersThree size={18} />
                   : <Portrait route={withPref(standalone.slots[standalone.mode]!)} size={20} />;
@@ -1401,9 +1520,10 @@ function App() {
           change={updateProject}
           onJob={saveJob}
           onSubmit={(goal) => submitProjectDraft(thread.id, goal)}
-          onDraftError={(message) =>
-            change((t) => recordProjectDraftError(t, message), thread.id)
-          }
+          onDraftError={(message) => {
+            updateRuntime(thread.id, { status: "", starting: false });
+            change((t) => recordProjectDraftError(t, message), thread.id);
+          }}
           onView={(view) =>
             change((t) => {
               if (
@@ -1420,7 +1540,7 @@ function App() {
             continueProject(project, s, chosen ?? (s ? workflow : undefined))
           }
           continueConversation={continueConversation}
-          remove={() => void deleteRoom(thread)}
+          remove={() => requestDeleteRoom(thread)}
           issue={routeIssue}
           refresh={rescan}
           checking={checking}
@@ -1446,15 +1566,7 @@ function App() {
               <button
                 aria-label="删除会话"
                 disabled={busy}
-                onClick={() => {
-                  if (!confirm("从本机删除本会话？")) return;
-                  const left = threads.filter((t) => t.id !== thread.id);
-                  if (!left.length) left.push(fresh());
-                  setThreads(left);
-                  select(left[0].id);
-                  setError("");
-                  setInput("");
-                }}
+                onClick={() => requestDeleteRoom(thread)}
               >
                 <Trash size={18} />
               </button>
@@ -1933,7 +2045,7 @@ function App() {
                     const choices = reasoningChoices(meta);
                     const value = reasoningValue(meta, route.reasoning, route);
                     const visibleChoices = value && !choices.some((choice) => choice.value === value)
-                      ? [{ value, label: value === "high" ? "High" : value }, ...choices]
+                      ? [{ value, label: reasoningLabel(value) }, ...choices]
                       : choices;
                     return (
                       <label className="solo-reasoning">
@@ -1941,7 +2053,7 @@ function App() {
                         <select
                           aria-label="单聊思考等级"
                           value={value}
-                          disabled={busy || !!rows.length || soloReasoningMeta[route.id]?.locked === true}
+                          disabled={busy || !!rows.length || soloReasoningMeta[route.id]?.locked === true || (!meta && !!reasoningRuntime(route))}
                           title={soloReasoningMeta[route.id]?.locked
                             ? "当前模型来源已公布思考等级，无法手动调整"
                             : meta?.source === "unavailable"
@@ -1961,6 +2073,7 @@ function App() {
                             <option key={choice.value || "default"} value={choice.value}>{choice.label}</option>
                           ))}
                         </select>
+                        <small>{reasoningHint(meta, route)}</small>
                       </label>
                     );
                   })()}
@@ -2109,6 +2222,106 @@ function App() {
             setProjectConfig(null);
           }}
         />
+      )}
+      {deleteConfirmation && (
+        <Sheet
+          title="删除会话"
+          onClose={() => setDeleteConfirmation(null)}
+          footer={
+            <>
+              <button onClick={() => setDeleteConfirmation(null)}>取消</button>
+              <button
+                className="strong"
+                onClick={() => {
+                  const id = deleteConfirmation.id;
+                  setDeleteConfirmation(null);
+                  void deleteRoom({ id });
+                }}
+              >
+                确定删除
+              </button>
+            </>
+          }
+        >
+          <p>删除这个会话？历史答复和任务记录会一并从本机列表移除。</p>
+        </Sheet>
+      )}
+      {projectDeleteConfirmation && (
+        <Sheet
+          title="移除项目"
+          onClose={() => setProjectDeleteConfirmation(null)}
+          footer={
+            <>
+              <button onClick={() => setProjectDeleteConfirmation(null)}>取消</button>
+              <button
+                className="strong"
+                onClick={() => {
+                  const project = projectDeleteConfirmation;
+                  setProjectDeleteConfirmation(null);
+                  void forget(project);
+                }}
+              >
+                确定移除
+              </button>
+            </>
+          }
+        >
+          <p>移除「{projectDeleteConfirmation.name}」和它的本机会话记录？</p>
+          <p className="caption">不会删除磁盘上的项目文件。项目设置和项目下的历史会话都会从本机列表移除。</p>
+        </Sheet>
+      )}
+      {defaultClearConfirmation && (
+        <Sheet
+          title="清除默认项目会话"
+          onClose={() => setDefaultClearConfirmation(null)}
+          footer={
+            <>
+              <button onClick={() => setDefaultClearConfirmation(null)}>取消</button>
+              <button
+                className="strong"
+                onClick={() => {
+                  const ids = defaultClearConfirmation.ids;
+                  setDefaultClearConfirmation(null);
+                  clearDefaultRooms(ids);
+                }}
+              >
+                确定清除
+              </button>
+            </>
+          }
+        >
+          <p>
+            将清除 {defaultClearConfirmation.ids.length} 个默认项目会话及其历史记录。
+            固定项目会话不会受影响。
+          </p>
+          <p className="caption">应用会保留一个空白新会话，方便继续使用默认项目。</p>
+        </Sheet>
+      )}
+      {projectClearConfirmation && (
+        <Sheet
+          title="清除项目会话"
+          onClose={() => setProjectClearConfirmation(null)}
+          footer={
+            <>
+              <button onClick={() => setProjectClearConfirmation(null)}>取消</button>
+              <button
+                className="strong"
+                onClick={() => {
+                  const confirmation = projectClearConfirmation;
+                  setProjectClearConfirmation(null);
+                  void clearProjectRooms(confirmation.projectId, confirmation.ids);
+                }}
+              >
+                确定清除
+              </button>
+            </>
+          }
+        >
+          <p>
+            将清除项目「{projectClearConfirmation.projectName}」中的 {projectClearConfirmation.ids.length} 个会话及其历史记录。
+          </p>
+          <p className="caption">项目设置和项目目录不会受到影响。</p>
+        </Sheet>
       )}
       {dialog && (
         <Routes

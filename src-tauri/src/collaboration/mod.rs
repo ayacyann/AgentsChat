@@ -21,7 +21,7 @@ mod workspace;
 use crate::workbuddy::Message;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -293,6 +293,24 @@ impl Run {
     fn remember_agent_turn(&self, key: &str, agent: &str, role: &str, model: &str, text: &str) {
         self.remember_agent_turn_at(key, agent, role, model, text, now(), None);
     }
+    /// Remove a provider turn which failed host-side validation before it was
+    /// accepted as public workflow history. Keeping malformed plan JSON in a
+    /// later correction request only consumes context budget and can turn a
+    /// recoverable format error into an unrelated context-overflow block.
+    fn forget_agent_turn(&self, key: &str, role: &str, text: &str) -> bool {
+        let mut view = self.view.lock().unwrap();
+        let Some(history) = view.agent_context.get_mut(key) else {
+            return false;
+        };
+        let Some(last) = history.last() else {
+            return false;
+        };
+        if last.role != role || last.text != text {
+            return false;
+        }
+        history.pop();
+        true
+    }
     /// A user follow-up belongs to the whole current project session. Keep one
     /// copy in every member's private context so the next task receives the
     /// same request while each agent's replies remain isolated by its key.
@@ -342,11 +360,23 @@ impl Run {
             .agent_context
             .get(key)
             .map(|turns| {
+                let mut seen = HashSet::new();
                 turns
                     .iter()
                     // Cross-module dependencies are delivered by worker::context,
                     // never as another module's private drafts for this member.
                     .filter(|turn| module.is_none() || turn.run_module.is_none() || turn.run_module.as_deref() == module)
+                    // Exact duplicate turns carry no additional constraint or
+                    // evidence. Preserve the first occurrence and remove only
+                    // byte-for-byte duplicates so ordering and full text stay
+                    // lossless while repeated retries do not consume budget.
+                    .filter(|turn| seen.insert((
+                        turn.run_module.as_deref(),
+                        turn.role.as_str(),
+                        turn.agent.as_str(),
+                        turn.model.as_str(),
+                        turn.text.as_str(),
+                    )))
                     .filter(|turn| turn.text.is_empty() || !verbatim_turn_present(current, &turn.text))
                     .map(|turn| {
                         let who = if turn.agent.is_empty() {
@@ -410,7 +440,16 @@ impl Run {
                 v.preview_written = false;
             }
         }
-        self.release_workspace();
+        // A successful terminal run still owns the only authoritative
+        // before/after snapshots for its change rows.  Release the directory
+        // lease, but retain the in-memory overlay so `flow_diff` can inspect
+        // the exact candidate that was approved and applied.  Failed,
+        // cancelled, and interrupted runs deliberately discard snapshots.
+        if status == "done" {
+            self.release_locks();
+        } else {
+            self.release_workspace();
+        }
         self.mark_ended();
     }
     fn mark_ended(&self) {
@@ -425,7 +464,33 @@ impl Run {
         w.changes.clear();
         w.preview_backup.clear();
         w.index.files.clear();
+        drop(w);
+        self.release_locks();
+    }
+    fn release_locks(&self) {
         self.locks.lock().unwrap().clear();
+    }
+    /// A failed revision must invalidate the old, unapproved checklist.
+    /// Keeping it in `plan` would let the user approve a plan after an
+    /// explicit constraint or context failure, while the run still held the
+    /// directory lease. Preserve the report as a saved terminal checkpoint
+    /// and release all workspace state so a fresh plan can be created safely.
+    fn save_failed_revision(&self, error: &str) {
+        {
+            let mut view = self.view.lock().unwrap();
+            if view.terminal() || view.status != "plan" {
+                return;
+            }
+            view.set(
+                "saved",
+                format!(
+                    "追加重规划失败，原计划未修改。失败报告已保留并释放目录 · {}",
+                    workspace::redact(error, 600)
+                ),
+            );
+        }
+        self.release_workspace();
+        self.mark_ended();
     }
     fn failed(&self, e: String) {
         if self.halted() {
@@ -773,6 +838,11 @@ pub async fn flow_message(
                     .lock()
                     .unwrap()
                     .event(&format!("追加消息处理失败 · {}", error));
+                // A failed re-plan must not leave the previous checklist
+                // executable under the newly rejected constraints. Keep the
+                // failure report as a saved terminal checkpoint and release
+                // the directory lease before returning the error.
+                run.save_failed_revision(&error);
                 return Err(error);
             }
         };
@@ -925,15 +995,31 @@ pub async fn flow_message(
 // Only local rejections with positive evidence qualify for a fresh retry.
 fn delivery_failure(run: &Run, error: &str) -> &'static str {
     if run.halted() { "stopped" }
-    else if ["未发送","超过配置","未通过宿主","JSON","未批准","任务序号","阶段数"]
-        .iter().any(|kind| error.contains(kind)) { "failed" }
+    else if local_delivery_failure(error) { "failed" }
     else { "unknown" }
+}
+
+pub(crate) fn local_delivery_failure(error: &str) -> bool {
+    ["未发送","超过配置","未通过宿主","JSON","未批准","任务序号","阶段数",
+        "测试工作流需要在读取清单","用户明确禁止文件访问","计划包含读取或写入路径",
+        "历史公开消息与当前任务超过单次上下文上限","完整消息超过单次上下文上限",
+        "完整变更和授权文件","补读结果与原始 Agent 消息超过单次上下文上限",
+        "工作流说明太长","未截断或摘要替代"]
+        .iter().any(|kind| error.contains(kind))
 }
 #[tauri::command]
 pub async fn flow_diff(id: String, path: String) -> Res<Diff> {
-    let run = find(&id)?;
-    let result = run.work.lock().unwrap().diff(&path);
-    result
+    let run = find(&id).map_err(|_| {
+        "差异快照不可用：本轮已离线或未保存，未读取当前磁盘内容".to_owned()
+    })?;
+    let result = {
+        let work = run.work.lock().unwrap();
+        work.diff(&path)
+    };
+    match result {
+        Ok(diff) => Ok(diff),
+        Err(_) => Err("差异快照不可用：本轮没有该文件的已保存候选，未读取当前磁盘内容".into()),
+    }
 }
 #[tauri::command]
 pub async fn flow_resolve(

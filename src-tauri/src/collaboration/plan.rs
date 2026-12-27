@@ -9,6 +9,23 @@ use std::collections::{HashMap, HashSet};
 
 const SKILL: &str = include_str!("../../../skills/agentschat-planner/SKILL.md");
 
+/// Detect an explicit user boundary for a text-only task. This is deliberately
+/// narrow and requires all three prohibitions, so ordinary requests such as
+/// "不要读取密钥文件" continue through the normal scope checks.
+pub fn forbids_file_io(goal: &str) -> bool {
+    let text = goal
+        .replace(['\r', '\n', '，', '。', '、', '：'], "")
+        .to_ascii_lowercase();
+    let files = ["禁止读取", "不得读取", "不读取", "不读"].iter().any(|m| text.contains(m))
+        && (text.contains("文件") || text.contains("任何"));
+    let commands = (["禁止执行", "不得执行", "不执行"].iter().any(|m| text.contains(m))
+        || (files && text.contains("执行命令")))
+        && (text.contains("命令") || text.contains("代码"));
+    let network = ["禁止联网", "不得联网", "不联网", "不使用网络"].iter().any(|m| text.contains(m))
+        || (files && text.contains("联网"));
+    files && commands && network
+}
+
 pub fn prompt(spec: &Spec, work: &Workspace) -> String {
     let mut accounts = Vec::new();
     let groups = super::order::groups(spec);
@@ -34,22 +51,32 @@ pub fn prompt(spec: &Spec, work: &Workspace) -> String {
     let module_guide = if spec.module_mode && !spec.report_on_failure {
         super::modules::GUIDE
     } else { "" };
-    let prompt=format!("{SKILL}{module_guide}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。read 只能读，write 可读写，full 还允许运行用户批准的测试。deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。reportOnFailure 为 true 时检查现有项目，至少将一份相关文件填入 reads，所有 writes 为空。文件按相关性列出，数量较多时仅展示部分。每个 Agent 的 responseLimit 是公开答复的 Unicode 字符上限，不是 token，生成计划时也必须遵守对应主控上限。超过上限或无法完整交付时必须报错，不得截断。\n{info}\n文件清单（共 {} 项）\n",work.index.files.len());
-    let room = 18800usize.saturating_sub(prompt.chars().count());
-    format!(
-        "{}{}",
-        prompt,
-        clip(&work.index.shortlist(&spec.goal), room)
-    )
+    let boundary = if forbids_file_io(&spec.goal) {
+        "\n用户明确要求本轮纯文字，不得读取或写入任何文件、执行命令或联网。所有 tasks 的 reads 和 writes 必须为空。若当前工作流要求实际文件或命令测试，必须明确返回无法表示该计划，不能填入默认文件路径。\n"
+    } else { "" };
+    let prompt=format!("{SKILL}{module_guide}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。read 只能读，write 可读写，full 还允许运行用户批准的测试。deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。reportOnFailure 为 true 时检查现有项目，至少将一份相关文件填入 reads，所有 writes 为空。文件按相关性列出，数量较多时仅展示部分。每个 Agent 的 responseLimit 是公开答复的 Unicode 字符上限，不是 token，生成计划时也必须遵守对应主控上限。超过上限或无法完整交付时必须报错，不得截断。{boundary}\n{info}\n文件清单（共 {} 项）\n",work.index.files.len());
+    // Keep the bounded, relevance-ranked inventory intact. If the complete
+    // planning request no longer fits the provider budget, dispatch rejects
+    // it explicitly instead of clipping the file list and letting the model
+    // plan against an incomplete constraint set.
+    format!("{}{}", prompt, work.index.shortlist(&spec.goal))
 }
 
 pub fn parse<T: DeserializeOwned>(raw: &str) -> Res<T> {
     if raw.len() > 1024 * 1024 {
         return Err("单次结构化回复过长".into());
     }
-    let first = raw.find('{').ok_or("请仅返回一个合法的 JSON 对象")?;
-    let end = raw.rfind('}').ok_or("缺少 JSON 结束符")?;
+    // Models occasionally wrap the object in a markdown fence or a short
+    // preamble.  Do not use `find('{')..rfind('}')` here.  That range makes a
+    // second object, a brace in prose, or a brace inside a quoted string part
+    // of the candidate and reports a misleading error hundreds of columns
+    // later.  Scan one balanced JSON object while respecting strings and
+    // escapes, then parse exactly that byte range.
+    let (first, end) = json_object_bounds(raw)?;
     let body = raw.get(first..=end).ok_or("JSON 不完整")?;
+    if raw[end + 1..].contains('{') {
+        return Err("只允许返回一个 JSON 对象，检测到额外对象，请完整重试".into());
+    }
     serde_json::from_str(body).map_err(|e| {
         format!(
             "JSON 结构不符合要求，检查第 {} 行第 {} 列，字段完整且类型正确，换行须转义",
@@ -57,6 +84,72 @@ pub fn parse<T: DeserializeOwned>(raw: &str) -> Res<T> {
             e.column()
         )
     })
+}
+
+fn json_object_bounds(raw: &str) -> Res<(usize, usize)> {
+    let first = raw.find('{').ok_or("请仅返回一个合法的 JSON 对象")?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in raw[first..].char_indices() {
+        let offset = first + offset;
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth = depth.saturating_add(1),
+            '}' => {
+                if depth == 0 {
+                    return Err("JSON 结束符位置无效，请完整重试".into());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((first, offset));
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_string {
+        Err("JSON 字符串未闭合，换行和引号必须正确转义".into())
+    } else {
+        Err("缺少 JSON 结束符".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+    use serde_json::Value;
+
+    #[test]
+    fn extracts_one_balanced_object_from_fence_and_braces_in_strings() {
+        let raw = "说明：请看下面。\n```json\n{\"summary\":\"保留 { 花括号 } 和 \\\"引号\\\"\",\"tasks\":[]}\n```\n";
+        let value: Value = parse(raw).unwrap();
+        assert_eq!(value["tasks"].as_array().unwrap().len(), 0);
+        assert!(value["summary"].as_str().unwrap().contains("花括号"));
+    }
+
+    #[test]
+    fn rejects_multiple_json_objects_instead_of_merging_them() {
+        let error = parse::<Value>(r#"{"tasks":[]} {"tasks":[]}"#).unwrap_err();
+        assert!(error.contains("只允许返回一个 JSON 对象"));
+    }
+
+    #[test]
+    fn reports_unescaped_newline_without_repairing_the_payload() {
+        let error = parse::<Value>("{\"tasks\":[{\"title\":\"第一行\n第二行\"}]}" ).unwrap_err();
+        assert!(error.contains("JSON 结构") || error.contains("字符串未闭合"));
+        assert!(error.contains("换行须转义") || error.contains("字符串未闭合"));
+    }
 }
 // Fields which cannot be corrected in the approval editor must already be
 // coherent before presenting a stored plan. A missing input or a changed
@@ -116,6 +209,14 @@ pub(super) fn check_layout(spec: &Spec, tasks: &[Task]) -> Res<()> {
 }
 pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
     check_layout(spec, tasks)?;
+    if forbids_file_io(&spec.goal) {
+        if spec.test != "static" {
+            return Err("用户明确禁止执行命令，当前测试方式无法表示纯文字计划".into());
+        }
+        if tasks.iter().any(|task| !task.reads.is_empty() || !task.writes.is_empty()) {
+            return Err("用户明确禁止文件访问，计划包含读取或写入路径，已阻断且未执行".into());
+        }
+    }
     let mut ids = HashSet::new();
     for task in tasks.iter_mut() {
         if uuid::Uuid::parse_str(&task.task_id).is_err() {

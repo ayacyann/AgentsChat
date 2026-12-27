@@ -275,7 +275,7 @@ foreach ($scenario in 'receipts', 'repair', 'review', 'pulse', 'brief', 'modules
 
 ### P2-2 多级负责人协作
 
-**现状。** [Spec::validate](https://github.com/ayacyann/AgentsChat/blob/f8857de255ccee4f0c449df6d9c7a70c64a900dc/src-tauri/src/collaboration/types.rs#L154) 支持 1–12 名成员、1–10 个阶段、项目并发 1–4、账号并发 1–2，主控固定为首位。[计划布局](https://github.com/ayacyann/AgentsChat/blob/f8857de255ccee4f0c449df6d9c7a70c64a900dc/src-tauri/src/collaboration/plan.rs#L61)最多 16 项任务。现有成员「顺序组」控制先后次序，不能表达父子交付关系。
+**现状。** [Spec::validate](https://github.com/ayacyann/AgentsChat/blob/f8857de255ccee4f0c449df6d9c7a70c64a900dc/src-tauri/src/collaboration/types.rs#L154) 支持 1–12 名成员、1–10 个阶段、项目并发 1–16、账号并发 1–16，主控固定为首位，旧配置缺失并发字段时默认 2。[计划布局](https://github.com/ayacyann/AgentsChat/blob/f8857de255ccee4f0c449df6d9c7a70c64a900dc/src-tauri/src/collaboration/plan.rs#L61)最多 16 项任务。现有成员「顺序组」控制先后次序，不能表达父子交付关系。
 
 **建议只增加一层可选的模块分组。** 单项任务继续直派，多个独立实现沿用现有并行模式。只有涉及多份交付、共享接口或集成验收时，才在批准页展示模块负责人、交付范围和集成标准。
 

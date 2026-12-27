@@ -114,6 +114,9 @@ impl Session {
         if route.model != "@default" {
             config["model"] = json!(route.model);
         }
+        if let Some(reasoning) = route.reasoning.as_deref() {
+            config["config"]["model_reasoning_effort"] = json!(reasoning);
+        }
         self.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"agentschat","title":"AgentsChat","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}}))?;
         let mut initialized = false;
         loop {

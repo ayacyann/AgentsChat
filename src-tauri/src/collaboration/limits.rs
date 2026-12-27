@@ -111,9 +111,10 @@ mod tests {
             id: "test-route".into(),
             via_magpie: false,
             engine: "test".into(),
-            base: "http://localhost".into(),
+            base: format!("http://localhost/{}", uuid::Uuid::new_v4()),
             model: "model".into(),
             auth: "none".into(),
+            reasoning: None,
         };
         let task = Task::default();
         let first = job(&route, 1, "root-a", &task).expect("first project lease");

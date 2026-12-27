@@ -6,7 +6,7 @@ import {
   type Route,
   type Gateway,
 } from "./engines.ts";
-import type { ConversationTurn, Job, Flow } from "./projects/schema.ts";
+import { phases, type ConversationTurn, type Job, type Flow } from "./projects/schema.ts";
 
 // Seat identity is independent of the provider and model chosen for the task.
 export const seats = ["primary", "secondary"] as const;
@@ -41,6 +41,8 @@ export type Row = {
   stage?: string;
   elapsed?: number;
   usage?: number;
+  /** Wall-clock time of the user message, runtime event, or reply. */
+  time?: number;
   /** Runtime stage state. Optional so older persisted rows remain valid. */
   phaseStatus?: "running" | "completed" | "failed" | "stopped";
   /** Links a runtime status row and its reply without changing old history. */
@@ -72,7 +74,126 @@ export type Thread = {
   lead: Seat;
   /** Optional user-facing title shown in the sidebar. */
   title?: string;
+  /** Creation time for a newly opened project task, before its first message. */
+  createdAt?: number;
 };
+
+export type ThreadActivityState = "running" | "completed" | "waiting" | "failed" | "stopped" | "idle";
+
+export type ThreadActivity = {
+  state: ThreadActivityState;
+  label: string;
+};
+
+export type ThreadActivityInput = {
+  id?: string;
+  projectId?: string;
+  draftProjectId?: string;
+  rows?: readonly Pick<Row, "time" | "kind" | "phaseStatus" | "runKey">[];
+  job?: Job;
+  jobHistory?: Job[];
+  draftSubmittedAt?: number;
+  draftError?: string;
+  createdAt?: number;
+};
+
+const runningProjectStatuses = new Set(["planning", "working", "applying", "stopping"]);
+const stoppedProjectStatuses = new Set(["cancelled", "interrupted", "saved"]);
+
+function finiteTime(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function addJobTimes(job: Job | undefined, times: number[]) {
+  if (!job) return;
+  const view = job.view;
+  for (const value of [view.started, view.ended]) {
+    const time = finiteTime(value);
+    if (time !== undefined) times.push(time);
+  }
+  for (const value of view.events || []) {
+    const time = finiteTime(value.time);
+    if (time !== undefined) times.push(time);
+  }
+  for (const value of view.conversation || []) {
+    const time = finiteTime(value.time);
+    if (time !== undefined) times.push(time);
+  }
+  for (const value of view.appendMessages || []) {
+    for (const stamp of [value.time, value.updated]) {
+      const time = finiteTime(stamp);
+      if (time !== undefined) times.push(time);
+    }
+  }
+  for (const cell of view.cells || []) {
+    for (const stamp of [cell.started, cell.ended]) {
+      const time = finiteTime(stamp);
+      if (time !== undefined) times.push(time);
+    }
+    for (const response of cell.responses || []) {
+      const time = finiteTime(response.time);
+      if (time !== undefined) times.push(time);
+    }
+  }
+}
+
+/** Return the latest persisted user-visible activity for stable sidebar sorting. */
+export function threadLatestMessageAt(thread: ThreadActivityInput): number {
+  const times: number[] = [];
+  const createdAt = finiteTime(thread.createdAt);
+  if (createdAt !== undefined) times.push(createdAt);
+  for (const row of thread.rows || []) {
+    const time = finiteTime(row.time);
+    if (time !== undefined) times.push(time);
+  }
+  addJobTimes(thread.job, times);
+  for (const job of thread.jobHistory || []) addJobTimes(job, times);
+  const draftTime = finiteTime(thread.draftSubmittedAt);
+  if (draftTime !== undefined) times.push(draftTime);
+  return times.length ? Math.max(...times) : 0;
+}
+
+/** Sort only the conversations supplied by a project. Project order stays external. */
+export function sortProjectThreads<T extends ThreadActivityInput>(threads: readonly T[]): T[] {
+  return threads
+    .map((thread, index) => ({
+      thread,
+      index,
+      draft: thread.draftProjectId && !thread.projectId ? 1 : 0,
+      time: threadLatestMessageAt(thread),
+    }))
+    .sort((a, b) => b.draft - a.draft || b.time - a.time || a.index - b.index)
+    .map(({ thread }) => thread);
+}
+
+function latestRuntimeRow(rows: readonly Pick<Row, "kind" | "runKey" | "phaseStatus">[]) {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index];
+    if (row.kind === "runtime" && row.runKey) return { row, index };
+  }
+  return undefined;
+}
+
+/** Map persisted project/chat data to a non-color status used by all sidebar entries. */
+export function threadActivity(thread: ThreadActivityInput): ThreadActivity {
+  if (thread.job) {
+    const status = thread.job.view.status;
+    if (status === "done") return { state: "completed", label: phases.done };
+    if (status === "failed") return { state: "failed", label: phases.failed };
+    if (stoppedProjectStatuses.has(status)) return { state: "stopped", label: phases[status as keyof typeof phases] || "已停止" };
+    if (runningProjectStatuses.has(status)) return { state: "running", label: phases[status as keyof typeof phases] || "正在执行" };
+    return { state: "waiting", label: phases[status as keyof typeof phases] || "等待处理" };
+  }
+  if (thread.draftError?.trim()) return { state: "failed", label: "规划失败，可重试" };
+  if (finiteTime(thread.draftSubmittedAt) !== undefined) return { state: "waiting", label: "等待规划" };
+  const latest = latestRuntimeRow(thread.rows || []);
+  if (!latest) return { state: "idle", label: "尚未开始" };
+  if (latest.row.phaseStatus === "completed") return { state: "completed", label: "已完成" };
+  if (latest.row.phaseStatus === "failed") return { state: "failed", label: "执行失败" };
+  if (latest.row.phaseStatus === "stopped") return { state: "stopped", label: "已停止" };
+  if (latest.row.phaseStatus === "running") return { state: "running", label: "正在执行" };
+  return { state: "waiting", label: "状态待确认" };
+}
 export function fresh(
   mode: Thread["mode"] = "team",
   lead: Seat = "primary",

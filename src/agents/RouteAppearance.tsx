@@ -2,7 +2,7 @@ import { useState } from "react";
 import { families, familyIds, type Family } from "./catalog";
 import { avatarFor, Portrait } from "./Portrait";
 import {
-  defaultTitle,
+  displayRouteTitle,
   describeRoute,
   type Preferences,
   type Route,
@@ -74,7 +74,7 @@ export function RouteAppearance({
               className="delete-route"
               aria-label={
                 "删除 " +
-                (draft[r.id]?.displayName || r.displayName || defaultTitle(r)) +
+                displayRouteTitle({ ...r, ...draft[r.id] }) +
                 " · " +
                 describeRoute(r)
               }
@@ -88,7 +88,7 @@ export function RouteAppearance({
             <input
               aria-label={"显示名 " + r.id}
               maxLength={48}
-              placeholder={defaultTitle(r)}
+                placeholder={displayRouteTitle(r)}
               value={draft[r.id]?.displayName ?? r.displayName ?? ""}
               onChange={(e) =>
                 edit({

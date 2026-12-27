@@ -1222,11 +1222,6 @@ try {
   await p.locator(".start-page").waitFor();
   await p.locator(".flow-choice." + template).click();
   await click("项目设置");
-  if (sequenced) {
-    const groups = p.locator('.member-stack input[list="order-groups"]');
-    assert.equal(await groups.count(), 2);
-    for (const field of await groups.all()) await field.fill("开发");
-  }
   await click("权限与测试");
   await p
     .locator(".access-choices button")
@@ -1270,10 +1265,6 @@ try {
       savedRoutes[1].id,
     );
     assert.equal(
-      await rows.first().locator('input[list="order-groups"]').inputValue(),
-      "开发",
-    );
-    assert.equal(
       await rows.first().locator("select").last().inputValue(),
       "read",
     );
@@ -1281,7 +1272,7 @@ try {
     await cap.selectOption("full");
     if (await p.locator(".project-aside button.close").isVisible())
       await click("关闭");
-    console.log("PASS WebView fixed lead, panel promotion, cap and group sync");
+    console.log("PASS WebView fixed lead, panel promotion and cap sync");
   }
   if (web) {
     await p.getByTitle("填入示例任务").click();
@@ -1297,6 +1288,45 @@ try {
   const priorRequests = fixture?.state.requests.length ?? 0;
   await click("生成计划");
   await state("plan");
+  if (process.argv.includes("--layout")) {
+    // A maximized WebView can expose a shorter client viewport than the
+    // window frame. Keep the approval affordance inside that client viewport
+    // at the same sizes used by desktop scaling and restored-window checks.
+    const originalViewport = await p.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+    for (const viewport of [
+      { width: 1920, height: 1032 },
+      { width: 1536, height: 760 },
+      { width: 1280, height: 640 },
+      { width: 1100, height: 540 },
+    ]) {
+      await p.setViewportSize(viewport);
+      await p.evaluate(() => {
+        for (const selector of [".project-scroll", ".action-wrap"]) {
+          const node = document.querySelector(selector);
+          if (node) node.scrollTop = node.scrollHeight;
+        }
+      });
+      const bounds = await p.evaluate(() => {
+        const button = [...document.querySelectorAll(".run-actions button")]
+          .find((node) => node.textContent?.includes("批准并执行"));
+        const actions = document.querySelector(".run-actions");
+        const wrap = document.querySelector(".action-wrap");
+        const box = (node) => node?.getBoundingClientRect();
+        return {
+          viewport: { width: innerWidth, height: innerHeight },
+          button: box(button) && { top: box(button).top, bottom: box(button).bottom, height: box(button).height },
+          actions: box(actions) && { top: box(actions).top, bottom: box(actions).bottom },
+          wrap: box(wrap) && { top: box(wrap).top, bottom: box(wrap).bottom },
+        };
+      });
+      assert(bounds.button && bounds.actions && bounds.wrap, "plan action controls must render");
+      assert(bounds.button.bottom <= bounds.viewport.height + 1, `approval button clipped at ${JSON.stringify(bounds)}`);
+      assert(bounds.actions.bottom <= bounds.viewport.height + 1, `action row clipped at ${JSON.stringify(bounds)}`);
+      assert(bounds.wrap.bottom <= bounds.viewport.height + 1, `action area clipped at ${JSON.stringify(bounds)}`);
+    }
+    await p.setViewportSize(originalViewport);
+    console.log("PASS plan approval controls stay inside maximized/scaled client viewports");
+  }
   if (fixture) {
     assert.deepEqual(fixture.state.requests.slice(priorRequests).map(r=>r[0]),["plan"]);
   }
@@ -1325,6 +1355,20 @@ try {
   );
   if (diagnostic) await diagnose(spec, view);
   else await runDevelopment(spec, view);
+  if (process.argv.includes("--layout")) {
+    const savedJob = (await record()).view;
+    if (["done", "failed", "cancelled", "interrupted"].includes(savedJob.status)) {
+      const states = await p.locator(".live-collaboration .live-chat-state").allTextContents();
+      assert(!states.includes("进行中"), `terminal run must not leave active chat states: ${states.join("、")}`);
+      const summary = savedJob.summary?.trim();
+      if (summary) {
+        const count = (await p.locator(".live-collaboration .rendered-markdown").allTextContents())
+          .filter((text) => text.trim() === summary).length;
+        assert(count <= 1, `terminal summary rendered more than once: ${count}`);
+      }
+      console.log("PASS terminal collaboration states and summary are synchronized");
+    }
+  }
   // The workflow picker now changes only the preference of the current room.
   // Historical task IDs, evidence, and author labels must remain unchanged.
   const afterDone = p.getByLabel("当前任务工作流");

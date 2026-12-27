@@ -367,41 +367,64 @@
 .shell nav section .project-room:not(.chosen) {
   color: var(--hint);
 }
+.project-show-more {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 2px 0 4px;
+  padding: 6px 24px;
+  border-radius: 8px;
+  color: var(--hint);
+  font-size: 12px;
+  text-align: left;
+}
+.project-show-more:hover,
+.project-show-more:focus-visible {
+  color: var(--text);
+  background: var(--tint);
+}
 .folder-menu {
   background: var(--control);
   padding: 8px;
   margin-bottom: 4px;
   border-radius: 10px;
 }
-.shell nav .folder-menu small {
+.folder-menu small {
   margin: 0;
   overflow-wrap: anywhere;
   font-size: 11px;
 }
-.shell nav .folder-menu button {
+.folder-menu button {
   padding: 5px 0;
   color: var(--danger);
   font-size: 12px;
 }
-.shell nav .folder-menu.project-context-menu {
-  position: absolute;
-  z-index: 30;
-  top: 31px;
-  right: 4px;
+.folder-menu.project-context-menu {
+  position: fixed;
+  z-index: var(--z-overlay, 40);
+  top: 0;
+  left: 0;
   display: grid;
   min-width: 168px;
+  max-width: min(300px, calc(100vw - 16px));
+  max-height: min(380px, calc(100vh - 16px));
+  overflow-y: auto;
   padding: 5px;
   margin: 0;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: var(--raised);
+  background: var(--bg-popover, var(--bg-elev, #fff));
+  background-color: var(--bg-popover, var(--bg-elev, #fff));
+  background-image: none;
+  opacity: 1;
   box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
 }
-.shell nav .folder-menu.project-context-menu small {
+.folder-menu.project-context-menu small {
   padding: 3px 7px 6px;
   color: var(--hint);
 }
-.shell nav .folder-menu.project-context-menu button {
+.folder-menu.project-context-menu button {
   display: flex;
   align-items: center;
   width: 100%;
@@ -411,10 +434,10 @@
   color: var(--text);
   text-align: left;
 }
-.shell nav .folder-menu.project-context-menu button:hover {
+.folder-menu.project-context-menu button:hover {
   background: var(--tint);
 }
-.shell nav .folder-menu.project-context-menu button:last-child {
+.folder-menu.project-context-menu button:last-child {
   color: var(--danger);
 }
 .project-entry,
@@ -422,16 +445,24 @@
   position: relative;
 }
 .room-menu {
-  position: absolute;
-  z-index: 30;
-  right: 4px;
-  top: calc(100% - 2px);
+  position: fixed;
+  z-index: var(--z-overlay, 40);
+  right: auto;
+  top: 0;
   display: grid;
   min-width: 132px;
+  max-width: min(240px, calc(100vw - 16px));
+  max-height: min(380px, calc(100vh - 16px));
+  overflow-y: auto;
   padding: 5px;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: var(--raised);
+  /* This menu is portaled to document.body, outside the project shell that
+     defines --raised. Use an opaque global popover surface here. */
+  background: var(--bg-popover, var(--bg-elev, #fff));
+  background-color: var(--bg-popover, var(--bg-elev, #fff));
+  background-image: none;
+  opacity: 1;
   box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
 }
 .room-menu button {
@@ -799,6 +830,17 @@
   grid-template-columns: minmax(0, 1fr) 80px 123px;
   margin: 12px 0 0;
   gap: 10px;
+}
+.participant .member-reasoning small {
+  display: none;
+  color: var(--hint);
+  line-height: 1.35;
+  margin-top: 4px;
+}
+.capacity-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  gap: 7px;
 }
 .candidate-list {
   margin-top: 10px;
@@ -1216,6 +1258,19 @@ aside.project-aside {
   line-height: 1.5;
   margin-top: 3px;
 }
+.project-seat > .seat-reasoning {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+  margin-top: 9px;
+  color: var(--hint);
+  font-size: 11px;
+}
+.project-seat .seat-reasoning select {
+  width: 100%;
+  margin: 0;
+  font-size: 12px;
+}
 .project-seat > .inline:last-child {
   margin-top: 10px;
   gap: 10px;
@@ -1394,6 +1449,32 @@ aside.project-aside {
   box-shadow: 0 0 0 3px var(--tint);
 }
 
+.room-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 18px;
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  color: var(--hint);
+}
+.room-status-running {
+  color: var(--accent);
+}
+.room-status-waiting {
+  color: var(--warning);
+}
+.room-status-failed {
+  color: var(--danger);
+}
+.room-status-stopped {
+  color: var(--hint);
+}
+.room-status-spinner {
+  animation: agent-activity-spin 0.8s linear infinite;
+}
+
 .agent-activity-spinner {
   display: inline-block;
   flex: 0 0 14px;
@@ -1413,6 +1494,9 @@ aside.project-aside {
   border-radius: 50%;
   background: var(--ok, var(--accent));
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok, var(--accent)) 18%, transparent);
+}
+.agent-completion-dot.unread {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok, var(--accent)) 28%, transparent);
 }
 
 @keyframes agent-activity-spin {
@@ -1734,9 +1818,12 @@ aside.project-aside {
   padding: 11px 14px;
   font-size: 13px;
   gap: 12px;
+  text-align: left;
+  min-width: 0;
 }
 .file-line:disabled {
   opacity: 1;
+  cursor: not-allowed;
 }
 .file-line span {
   font-size: 12px;
@@ -1763,6 +1850,45 @@ aside.project-aside {
   width: 26px;
   height: 26px;
   font-weight: 600;
+}
+.file-line .diff-unavailable {
+  color: var(--hint);
+  white-space: nowrap;
+}
+.diff-meta {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin: 0 0 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--control);
+  color: var(--hint);
+  font-size: 12px;
+}
+.diff-meta .mono-path {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diff-state {
+  padding: 3px 7px;
+  border-radius: 999px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.diff-state.candidate {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.diff-state.applied {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 13%, transparent);
 }
 .deliverable {
   padding: 16px;
@@ -2319,10 +2445,13 @@ aside.project-aside {
   justify-content: flex-end;
   flex-wrap: wrap;
   position: sticky;
-  bottom: -13px;
+  /* Keep the primary plan action inside the WebView client area. A negative
+     sticky offset was clipped by the Windows taskbar when a maximized window
+     exposed a shorter client viewport. */
+  bottom: 0;
   z-index: 2;
   background: var(--paper);
-  padding: 7px 0 4px;
+  padding: 7px 0 max(8px, env(safe-area-inset-bottom, 0px));
 }
 @media (min-width: 1380px) {
   .shell.open.project-mode {
@@ -2449,7 +2578,9 @@ aside.project-aside {
 }
 .sidebar-resize {
   position: absolute;
-  z-index: 50;
+  /* The context menu is a higher-level popover. Keeping the rail handle below
+     it prevents the resize stripe from showing through or stealing clicks. */
+  z-index: var(--z-dock-max, 19);
   top: 0;
   bottom: 0;
   width: 14px;
@@ -2561,6 +2692,17 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
   .continuation-box > button { grid-column: auto; }
 }
 @media (min-width: 681px) and (max-width: 900px) {
+  .studio-sheet :is(input, select, textarea) {
+    padding: 6px 8px;
+  }
+  .participant .member-details {
+    gap: 7px;
+    margin-top: 8px;
+  }
+  .studio-sheet :is(.participant, .edit-stage) {
+    padding: 11px 12px;
+    margin-bottom: 8px;
+  }
   .start-project .flow-grid { gap: 3px 6px; }
   .start-project .flow-choice {
     min-height: 28px;

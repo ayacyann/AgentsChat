@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CaretDown,
@@ -6,9 +7,11 @@ import {
   FolderOpen,
   Plus,
   Trash,
-  Files,
   PaperPlaneTilt,
-  ArrowCounterClockwise,
+  CircleNotch,
+  Clock,
+  WarningCircle,
+  Stop,
   DotsThree,
   Gear,
   PencilSimple,
@@ -17,7 +20,6 @@ import { Sheet } from "./Theme";
 import { recoveryMode } from "./recovery";
 import {
   ended,
-  phases,
   type Project,
   type Job,
   type Flow,
@@ -31,7 +33,10 @@ import {
   DEFAULT_AGENT_PROJECT_ID,
   DEFAULT_AGENT_PROJECT_NAME,
   defaultAgentRooms,
+  sortProjectThreads,
+  threadActivity,
   threadProjectId,
+  type ThreadActivityState,
 } from "../sessions";
 
 const DEFAULT_PROJECT_FOLDED_STORAGE_KEY = "agentschat.default-project-folded.1";
@@ -153,18 +158,363 @@ export type Room = {
   projectId?: string;
   draftProjectId?: string;
   draftError?: string;
+  draftSubmittedAt?: number;
   title?: string;
   seed?: string;
-  rows?: { text: string }[];
+  rows?: { text: string; kind?: "user" | "runtime" | "reply"; phaseStatus?: "running" | "completed" | "failed" | "stopped"; runKey?: string; time?: number }[];
   job?: Job;
+  jobHistory?: Job[];
   workflow?: Flow;
 };
 
-function RoomMenu({ onRename, onDelete }: { onRename: () => void; onDelete: () => void }) {
-  return <div className="room-menu" role="menu">
-    <button onClick={onRename}><PencilSimple size={13} />重命名会话</button>
-    <button onClick={onDelete}><Trash size={13} />删除会话</button>
-  </div>;
+function RoomActivityIcon({
+  room,
+  runtime,
+  completionUnread,
+}: {
+  room: Room;
+  runtime?: { status?: string; starting?: boolean };
+  completionUnread?: boolean;
+}) {
+  const activity = runtime?.starting || runtime?.status
+    ? { state: "running" as const, label: runtime.status || "正在执行" }
+    : threadActivity(room);
+  const icon = (state: ThreadActivityState) => {
+    if (state === "running") return <CircleNotch size={15} className="room-status-spinner" aria-hidden="true" />;
+    if (state === "completed") {
+      return completionUnread
+        ? <span className="agent-completion-dot unread" aria-hidden="true" />
+        : <PaperPlaneTilt size={14} aria-hidden="true" />;
+    }
+    if (state === "waiting") return <Clock size={15} aria-hidden="true" />;
+    if (state === "failed") return <WarningCircle size={15} aria-hidden="true" />;
+    if (state === "stopped") return <Stop size={15} aria-hidden="true" />;
+    return <PaperPlaneTilt size={14} aria-hidden="true" />;
+  };
+  return (
+    <span
+      className={`room-status room-status-${activity.state}`}
+      role="status"
+      aria-label={activity.label}
+      title={activity.label}
+    >
+      {icon(activity.state)}
+    </span>
+  );
+}
+
+function RoomMenu({
+  anchor,
+  point,
+  onRename,
+  onDelete,
+  onClose,
+}: {
+  anchor: HTMLElement | null;
+  point: { x: number; y: number } | null;
+  onRename: () => void;
+  onDelete: () => void;
+  onClose: (restoreFocus?: boolean) => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!menu || !anchor?.isConnected) return;
+    const list = anchor.closest("section");
+    const place = () => {
+      if (!anchor.isConnected) { onClose(); return; }
+      positionProjectMenu(menu, anchor, point);
+    };
+
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    observer.observe(anchor);
+    if (list) observer.observe(list);
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", place, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", place, true);
+    };
+  }, [anchor, point, onClose]);
+
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const frame = requestAnimationFrame(() => menu.querySelector<HTMLButtonElement>("button[role='menuitem']")?.focus());
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose(true);
+    };
+    document.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("keydown", closeOnEscape, true);
+    };
+  }, [onClose]);
+
+  const navigate = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button[role='menuitem']") ?? []);
+    if (!items.length) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      items[(current + offset + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (event.key === "Tab") {
+      event.preventDefault();
+      onClose(true);
+    }
+  };
+
+  return createPortal(
+    <div ref={menuRef} className="room-menu" role="menu" aria-label="会话操作" onKeyDown={navigate}>
+      <button type="button" role="menuitem" onClick={() => { onClose(true); onRename(); }}><PencilSimple size={13} aria-hidden="true" />重命名会话</button>
+      <button type="button" role="menuitem" onClick={() => { onClose(true); onDelete(); }}><Trash size={13} aria-hidden="true" />删除会话</button>
+    </div>,
+    document.body,
+  );
+}
+
+function positionProjectMenu(menu: HTMLDivElement, anchor: HTMLElement, point?: { x: number; y: number } | null) {
+  const anchorRect = anchor.getBoundingClientRect();
+  const edge = 8;
+  const gap = 4;
+  // Pointer-opened menus should start at the actual pointer location. The
+  // small gap is reserved for keyboard/focus-triggered menus where there is
+  // no pointer coordinate to honor.
+  const pointerGap = point ? 0 : gap;
+  const leftEdge = edge;
+  const rightEdge = window.innerWidth - edge;
+  // The menu is portaled out of the sidebar, so use the complete viewport for
+  // vertical placement. Restricting it to the scrolling section would leave
+  // no room above a low row and make the menu overlap its trigger.
+  const topEdge = edge;
+  const bottomEdge = window.innerHeight - edge;
+  const belowTop = point ? point.y + pointerGap : anchorRect.bottom + gap;
+  const aboveBottom = point ? point.y - pointerGap : anchorRect.top - gap;
+  const spaceBelow = Math.max(0, bottomEdge - belowTop);
+  const spaceAbove = Math.max(0, aboveBottom - topEdge);
+  menu.style.maxHeight = `${Math.min(380, Math.max(48, Math.max(spaceBelow, spaceAbove)))}px`;
+  const menuRect = menu.getBoundingClientRect();
+  const width = Math.min(menuRect.width, Math.max(0, rightEdge - leftEdge));
+  const maxLeft = Math.max(leftEdge, rightEdge - width);
+  const rightOfAnchor = point ? point.x : anchorRect.right + gap;
+  const leftOfAnchor = point ? point.x - width : anchorRect.left - width - gap;
+  const left = rightOfAnchor + width <= rightEdge
+    ? rightOfAnchor
+    : leftOfAnchor >= leftEdge
+      ? leftOfAnchor
+      : Math.max(leftEdge, Math.min(anchorRect.right - width - gap, maxLeft));
+  const fitsBelow = menuRect.height <= spaceBelow;
+  const fitsAbove = menuRect.height <= spaceAbove;
+  let top: number;
+  if (fitsBelow || (!fitsAbove && spaceBelow >= spaceAbove)) {
+    if (!fitsBelow) menu.style.maxHeight = `${Math.max(48, Math.min(380, spaceBelow))}px`;
+    top = belowTop;
+  } else {
+    if (!fitsAbove) menu.style.maxHeight = `${Math.max(48, Math.min(380, spaceAbove))}px`;
+    top = aboveBottom - menu.getBoundingClientRect().height;
+  }
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(Math.max(topEdge, Math.min(top, bottomEdge - menu.getBoundingClientRect().height)))}px`;
+}
+
+function ProjectMenu({
+  anchor,
+  point,
+  project,
+  mode,
+  items,
+  disabled,
+  projectBusy,
+  defaultFlow,
+  workflows,
+  onConfigureProject,
+  onOpenDirectory,
+  onForget,
+  onClearProjectRooms,
+  onDefault,
+  onClose,
+}: {
+  anchor: HTMLElement | null;
+  point: { x: number; y: number } | null;
+  project: Project;
+  mode: "context" | "options";
+  items: Room[];
+  disabled: boolean;
+  projectBusy: boolean;
+  defaultFlow: Flow;
+  workflows: Flow[];
+  onConfigureProject?: (project: Project) => void;
+  onOpenDirectory?: (project: Project) => void;
+  onForget: (project: Project) => void;
+  onClearProjectRooms: (project: Project, rooms: Room[]) => void;
+  onDefault: (project: Project, flow: Flow) => void;
+  onClose: (restoreFocus?: boolean) => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!menu || !anchor?.isConnected) return;
+    const list = anchor.closest("section");
+    const place = () => {
+      if (!anchor.isConnected) { onClose(); return; }
+      positionProjectMenu(menu, anchor, point);
+    };
+
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    observer.observe(anchor);
+    if (list) observer.observe(list);
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", place, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", place, true);
+    };
+  }, [anchor, point, onClose]);
+
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const frame = requestAnimationFrame(() => {
+      menu.querySelector<HTMLElement>("button[role='menuitem'], select")?.focus();
+    });
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose(true);
+    };
+    document.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("keydown", closeOnEscape, true);
+    };
+  }, [onClose]);
+
+  const navigate = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>("button[role='menuitem'], select") ?? []);
+    if (!items.length) return;
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      items[(current + offset + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (event.key === "Tab") {
+      event.preventDefault();
+      onClose(true);
+    }
+  };
+
+  const action = (run: () => void) => {
+    onClose(true);
+    run();
+  };
+  return createPortal(
+    <div
+      ref={menuRef}
+      className="folder-menu project-context-menu"
+      role="menu"
+      aria-label={mode === "context" ? `项目操作 ${project.name}` : `项目选项 ${project.name}`}
+      onKeyDown={navigate}
+    >
+      {mode === "context" ? <>
+        <small>{project.path}</small>
+        {onConfigureProject && <button type="button" role="menuitem" onClick={() => action(() => onConfigureProject(project))}><Gear size={13} />配置项目</button>}
+        {onOpenDirectory && <button type="button" role="menuitem" onClick={() => action(() => onOpenDirectory(project))}><FolderOpen size={13} />打开项目目录</button>}
+        <button type="button" role="menuitem" disabled={disabled || projectBusy} onClick={() => action(() => onForget(project))}><Trash size={13} />{projectBusy ? "请先结束任务" : "移除项目"}</button>
+        <button type="button" role="menuitem" disabled={disabled || projectBusy || !items.length} onClick={() => action(() => onClearProjectRooms(project, items))}><Trash size={13} />{projectBusy ? "请先结束任务" : items.length ? "清除所有会话" : "暂无会话"}</button>
+      </> : <label className="project-flow-default">新任务默认工作流<select aria-label={`默认工作流 ${project.name}`} value={defaultFlow.id} onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onDefault(project, flow); }}>{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select></label>}
+    </div>,
+    document.body,
+  );
+}
+
+function DefaultProjectMenu({
+  anchor,
+  point,
+  rooms,
+  disabled,
+  busy,
+  onClear,
+  onClose,
+}: {
+  anchor: HTMLElement | null;
+  point: { x: number; y: number } | null;
+  rooms: Room[];
+  disabled: boolean;
+  busy: boolean;
+  onClear: (rooms: Room[]) => void;
+  onClose: (restoreFocus?: boolean) => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!menu || !anchor?.isConnected) return;
+    const list = anchor.closest("section");
+    const place = () => {
+      if (!anchor.isConnected) { onClose(); return; }
+      positionProjectMenu(menu, anchor, point);
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    observer.observe(anchor);
+    if (list) observer.observe(list);
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", place, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", place, true);
+    };
+  }, [anchor, point, onClose]);
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const frame = requestAnimationFrame(() => menu.querySelector<HTMLButtonElement>("button[role='menuitem']")?.focus());
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose(true);
+    };
+    document.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("keydown", closeOnEscape, true);
+    };
+  }, [onClose]);
+  return createPortal(
+    <div ref={menuRef} className="folder-menu project-context-menu" role="menu" aria-label="默认项目操作">
+      <button type="button" role="menuitem" disabled={disabled || busy} title={busy ? "请先结束默认项目中的任务" : "清除所有默认项目会话"} onClick={() => { onClose(true); onClear(rooms); }}>
+        <Trash size={13} />{busy ? "请先结束任务" : "清除全部默认项目会话"}
+      </button>
+    </div>,
+    document.body,
+  );
 }
 
 export function FolderList({
@@ -182,7 +532,11 @@ export function FolderList({
   onOpenDirectory,
   onRenameRoom,
   onDeleteRoom,
+  onClearDefaultRooms,
+  onClearProjectRooms,
   renderStandaloneIcon,
+  runtimeStates = {},
+  completionUnreadIds = new Set(),
   disabled,
 }: {
   projects: Project[];
@@ -199,16 +553,25 @@ export function FolderList({
   onOpenDirectory?: (project: Project) => void;
   onRenameRoom: (room: Room) => void;
   onDeleteRoom: (room: Room) => void;
+  onClearDefaultRooms: (rooms: Room[]) => void;
+  onClearProjectRooms: (project: Project, rooms: Room[]) => void;
   renderStandaloneIcon?: (room: Room) => ReactNode;
+  runtimeStates?: Record<string, { status?: string; starting?: boolean }>;
+  completionUnreadIds?: ReadonlySet<string>;
   disabled: boolean;
 }) {
   const [menu, setMenu] = useState("");
+  const menuAnchor = useRef<HTMLElement | null>(null);
+  const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null);
   const [defaultFolded, setDefaultFolded] = useState(() =>
     readStorage<boolean>(DEFAULT_PROJECT_FOLDED_STORAGE_KEY, false) === true,
   );
+  const [visibleRoomCounts, setVisibleRoomCounts] = useState<Record<string, number>>({});
   const selectedRoom = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setMenu("");
+    menuAnchor.current = null;
+    setMenuPoint(null);
     selectedRoom.current?.scrollIntoView({ block: "nearest" });
   }, [active]);
   useEffect(() => {
@@ -217,18 +580,81 @@ export function FolderList({
       const target = event.target;
       if (
         target instanceof Element &&
-        target.closest(".folder-menu, .room-menu, .folder-top")
+        target.closest(".folder-menu, .room-menu")
       )
         return;
       setMenu("");
+      setMenuPoint(null);
     };
     document.addEventListener("pointerdown", closeOnOutsidePointer);
     return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
   }, [menu]);
-  const closeMenu = () => setMenu("");
+  const closeMenu = () => {
+    setMenu("");
+    setMenuPoint(null);
+    menuAnchor.current = null;
+  };
+  const openProjectMenu = (id: string, trigger: HTMLElement, point?: { x: number; y: number }) => {
+    menuAnchor.current = trigger;
+    setMenuPoint(point ?? null);
+    setMenu(id);
+  };
+  const closeRoomMenu = (restoreFocus = false) => {
+    const trigger = menuAnchor.current;
+    setMenu("");
+    setMenuPoint(null);
+    menuAnchor.current = null;
+    if (restoreFocus && trigger) {
+      requestAnimationFrame(() => {
+        if (trigger.isConnected) trigger.focus();
+      });
+    }
+  };
+  const openRoomMenu = (id: string, trigger: HTMLElement, point?: { x: number; y: number }) => {
+    menuAnchor.current = trigger;
+    setMenuPoint(point ?? null);
+    setMenu(`room:${id}`);
+  };
+  const onRoomContextMenu = (event: ReactMouseEvent<HTMLElement>, id: string) => {
+    event.preventDefault();
+    const trigger = event.currentTarget.matches("button")
+      ? event.currentTarget
+      : event.currentTarget.querySelector<HTMLElement>("button.project-room") ?? event.currentTarget;
+    openRoomMenu(id, trigger, { x: event.clientX, y: event.clientY });
+  };
+  const onRoomKeyDown = (event: ReactKeyboardEvent<HTMLElement>, id: string) => {
+    if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openRoomMenu(id, event.currentTarget);
+  };
+  const resetVisibleRooms = (id: string) => {
+    setVisibleRoomCounts((current) => {
+      if (!(id in current)) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  };
+  const showMoreRooms = (id: string, total: number) => {
+    setVisibleRoomCounts((current) => ({
+      ...current,
+      [id]: Math.min(total, (current[id] ?? 5) + 5),
+    }));
+  };
   const projectIds = new Set(projects.map((project) => project.id));
   const defaultRooms = defaultAgentRooms(rooms, projectIds);
+  const defaultProjectMenu = menu === "default-project:context";
+  const defaultVisibleCount = visibleRoomCounts[DEFAULT_AGENT_PROJECT_ID] ?? 5;
+  const visibleDefaultRooms = defaultFolded ? [] : defaultRooms.slice(0, defaultVisibleCount);
+  const defaultHasMore = !defaultFolded && defaultRooms.length > defaultVisibleCount;
+  const defaultProjectBusy = defaultRooms.some((room) =>
+    runtimeStates[room.id]?.starting ||
+    !!runtimeStates[room.id]?.status ||
+    (!!room.job && !ended(room.job.view)),
+  );
   const toggleDefaultProject = () => {
+    resetVisibleRooms(DEFAULT_AGENT_PROJECT_ID);
     setDefaultFolded((current) => {
       const next = !current;
       try { localStorage.setItem(DEFAULT_PROJECT_FOLDED_STORAGE_KEY, JSON.stringify(next)); } catch {}
@@ -242,46 +668,43 @@ export function FolderList({
     return (
       <div className={`standalone-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id}
         ref={activeRoom ? selectedRoom : undefined}
-        onContextMenu={(event) => { event.preventDefault(); setMenu(`room:${room.id}`); }}>
-        <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} aria-label={label} title="打开会话">
+        onContextMenu={(event) => onRoomContextMenu(event, room.id)}>
+        <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title="打开会话">
           {renderStandaloneIcon?.(room) ?? <PaperPlaneTilt size={14} />}
           <span>{label}</span>
         </button>
-        {roomMenu && <RoomMenu onRename={() => { closeMenu(); onRenameRoom(room); }} onDelete={() => { closeMenu(); onDeleteRoom(room); }} />}
+        {roomMenu && <RoomMenu anchor={menuAnchor.current} point={menuPoint} onClose={closeRoomMenu} onRename={() => onRenameRoom(room)} onDelete={() => onDeleteRoom(room)} />}
       </div>
     );
   };
   return <>
     {projects.map((project) => {
-      const items = rooms.filter((room) =>
+      const items = sortProjectThreads(rooms.filter((room) =>
         threadProjectId(room) === project.id &&
         (room.id === active || room.projectId || room.job || room.rows?.length || room.seed?.trim() || room.draftError?.trim() || room.title?.trim()),
-      );
+      ));
+      const visibleCount = visibleRoomCounts[project.id] ?? 5;
+      const visibleItems = project.folded ? [] : items.slice(0, visibleCount);
+      const hasMore = !project.folded && items.length > visibleCount;
       const defaultFlow = projectDefault(project, workflows);
       const ongoing = items.some((room) => room.job && !ended(room.job.view));
+      const runtimeOngoing = items.some((room) => runtimeStates[room.id]?.starting || !!runtimeStates[room.id]?.status);
+      const projectBusy = ongoing || runtimeOngoing;
       const projectContextMenu = menu === `project:${project.id}:context`;
       const projectOptionsMenu = menu === `project:${project.id}:options`;
       const projectMenu = projectContextMenu || projectOptionsMenu;
       return <div className="project-folder" key={project.id}>
-        <div className="folder-top" onContextMenu={(event) => { event.preventDefault(); setMenu(`project:${project.id}:context`); }}>
-          <button title={project.path} className="fold" aria-expanded={!project.folded} aria-label={`展开或收起 ${project.name}`} onClick={() => onFold(project)}>
+        <div className="folder-top" onContextMenu={(event) => { event.preventDefault(); openProjectMenu(`project:${project.id}:context`, event.currentTarget, { x: event.clientX, y: event.clientY }); }}>
+          <button title={project.path} className="fold" aria-expanded={!project.folded} aria-label={`展开或收起 ${project.name}`} onClick={() => { resetVisibleRooms(project.id); onFold(project); }}>
             <CaretDown className={project.folded ? "folded" : ""} size={12} />
             {project.folded ? <Folder size={16} /> : <FolderOpen size={16} />}
             <span>{project.name}</span>
           </button>
           <button title="新建项目任务" aria-label={`新任务 ${project.name}`} onClick={() => onNew(project)}><Plus /></button>
-          <button title="文件夹选项" aria-label={`文件夹选项 ${project.name}`} onClick={() => setMenu(projectOptionsMenu ? "" : `project:${project.id}:options`)}><DotsThree size={18} weight="bold" /></button>
+          <button title="文件夹选项" aria-label={`文件夹选项 ${project.name}`} onClick={(event) => { event.stopPropagation(); projectOptionsMenu ? closeMenu() : openProjectMenu(`project:${project.id}:options`, event.currentTarget, { x: event.clientX, y: event.clientY }); }}><DotsThree size={18} weight="bold" /></button>
         </div>
-        {projectMenu && <div className={`folder-menu ${projectContextMenu ? "project-context-menu" : "project-options-menu"}`} onMouseLeave={closeMenu}>
-          {projectContextMenu && <>
-            <small>{project.path}</small>
-            {onConfigureProject && <button onClick={() => { closeMenu(); onConfigureProject(project); }}><Gear size={13} />配置项目</button>}
-            {onOpenDirectory && <button onClick={() => { closeMenu(); onOpenDirectory(project); }}><FolderOpen size={13} />打开项目目录</button>}
-            <button disabled={disabled || ongoing} onClick={() => { closeMenu(); onForget(project); }}><Trash size={13} />{ongoing ? "请先结束任务" : "移除项目"}</button>
-          </>}
-          {projectOptionsMenu && <label className="project-flow-default">新任务默认工作流<select aria-label={`默认工作流 ${project.name}`} value={defaultFlow.id} onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onDefault(project, flow); }}>{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select></label>}
-        </div>}
-        {!project.folded && items.map((room) => {
+        {projectMenu && <ProjectMenu anchor={menuAnchor.current} point={menuPoint} project={project} mode={projectContextMenu ? "context" : "options"} items={items} disabled={disabled} projectBusy={projectBusy} defaultFlow={defaultFlow} workflows={workflows} onConfigureProject={onConfigureProject} onOpenDirectory={onOpenDirectory} onForget={onForget} onClearProjectRooms={onClearProjectRooms} onDefault={onDefault} onClose={closeRoomMenu} />}
+        {visibleItems.map((room) => {
           const activeRoom = room.id === active;
           const roomMenu = menu === `room:${room.id}`;
           const goalLine = room.job?.spec.goal.split(/\r?\n/).find((line) => line.trim())?.trim();
@@ -289,20 +712,42 @@ export function FolderList({
           const current = activeRoom && room.workflow ? workflowForRoom(room.workflow, workflows, room.id) : room.workflow || defaultFlow;
           const recover = room.job && recoveryMode(room.job.view);
           const caption = (room.job?.spec.title || current.title) + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
-          return <div className={`project-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id} ref={activeRoom ? selectedRoom : undefined} onContextMenu={(event) => { event.preventDefault(); setMenu(`room:${room.id}`); }}>
-          <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} aria-label={label} title={`${label} · ${caption}`}>
-              {room.job && !ended(room.job.view) ? <span className="activity-dot" title={phases[room.job.view.status]} /> : recover ? <ArrowCounterClockwise size={15} aria-label={recover === "plan" ? "可恢复计划" : "可复用任务清单"} /> : room.job ? <Files size={14} /> : room.draftError ? <ArrowCounterClockwise size={15} aria-label="规划失败，可重试" /> : <PaperPlaneTilt size={14} />}
+          return <div className={`project-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id} ref={activeRoom ? selectedRoom : undefined} onContextMenu={(event) => onRoomContextMenu(event, room.id)}>
+          <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title={`${label} · ${caption}`}>
+              <RoomActivityIcon
+                room={room}
+                runtime={runtimeStates[room.id]}
+                completionUnread={completionUnreadIds.has(room.id)}
+              />
               <span>{label}</span>
             </button>
             {activeRoom && !room.job ? <select className="room-flow" aria-label={`会话工作流 ${project.name}`} value={current.id} title="仅切换当前会话的工作流" onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onWorkflow(room.id, flow); }}>{current.id.startsWith("saved-") && <option value={current.id}>{current.title} · 会话版本</option>}{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select> : <button className="room-flow" title={caption} aria-label={`打开 ${caption} · ${label}`} onClick={() => onVisit(room.id)}>{caption}</button>}
-            {roomMenu && <RoomMenu onRename={() => { closeMenu(); onRenameRoom(room); }} onDelete={() => { closeMenu(); onDeleteRoom(room); }} />}
+            {roomMenu && <RoomMenu anchor={menuAnchor.current} point={menuPoint} onClose={closeRoomMenu} onRename={() => onRenameRoom(room)} onDelete={() => onDeleteRoom(room)} />}
           </div>;
         })}
+        {hasMore && (
+          <button
+            type="button"
+            className="project-show-more"
+            aria-label={`展开显示 ${Math.min(5, items.length - visibleCount)} 个会话`}
+            onClick={() => showMoreRooms(project.id, items.length)}
+          >
+            <CaretDown size={14} />
+            展开显示（再显示 {Math.min(5, items.length - visibleCount)} 个）
+          </button>
+        )}
       </div>;
     })}
     {defaultRooms.length > 0 && (
       <div className="project-folder default-project-folder" data-project-id={DEFAULT_AGENT_PROJECT_ID}>
-        <div className="folder-top">
+        <div
+          className="folder-top"
+          aria-haspopup="menu"
+          onContextMenu={(event) => {
+            event.preventDefault();
+            defaultProjectMenu ? closeMenu() : openProjectMenu("default-project:context", event.currentTarget, { x: event.clientX, y: event.clientY });
+          }}
+        >
           <button
             title="没有固定项目目录的单聊"
             className="fold"
@@ -315,8 +760,20 @@ export function FolderList({
             <span>{DEFAULT_AGENT_PROJECT_NAME}</span>
           </button>
           <small className="default-project-count">{defaultRooms.length}</small>
+          {defaultProjectMenu && <DefaultProjectMenu anchor={menuAnchor.current} point={menuPoint} rooms={defaultRooms} disabled={disabled} busy={defaultProjectBusy} onClear={onClearDefaultRooms} onClose={closeRoomMenu} />}
         </div>
-        {!defaultFolded && defaultRooms.map(renderDefaultRoom)}
+        {visibleDefaultRooms.map(renderDefaultRoom)}
+        {defaultHasMore && (
+          <button
+            type="button"
+            className="project-show-more"
+            aria-label={`展开显示 ${Math.min(5, defaultRooms.length - defaultVisibleCount)} 个会话`}
+            onClick={() => showMoreRooms(DEFAULT_AGENT_PROJECT_ID, defaultRooms.length)}
+          >
+            <CaretDown size={14} />
+            展开显示（再显示 {Math.min(5, defaultRooms.length - defaultVisibleCount)} 个）
+          </button>
+        )}
       </div>
     )}
   </>;

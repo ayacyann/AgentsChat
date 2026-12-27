@@ -332,7 +332,7 @@ textarea {
   padding: 12px 17px;
   max-width: 85%;
 }
-.mine.rendered-markdown { white-space: normal; }
+.mine.rendered-markdown { white-space: pre-wrap; }
 .mine.rendered-markdown > :first-child { margin-top: 0; }
 .mine.rendered-markdown > :last-child { margin-bottom: 0; }
 article {
@@ -423,6 +423,15 @@ input {
 }
 .card select {
   font-size: 12px;
+}
+.solo-reasoning {
+  display: block;
+  margin-top: 4px;
+  color: var(--hint);
+  font-size: 12px;
+}
+.solo-reasoning select {
+  margin-top: 4px;
 }
 .swap {
   width: 100%;

@@ -52,6 +52,7 @@ export function BriefSheet({ spec, source, locked, selection, update, close }: P
   const [previous, replace] = useState<NoteRef>();
   const [problem, warn] = useState("");
   const [busy, wait] = useState(false);
+  const [revokeConfirmation, setRevokeConfirmation] = useState<NoteRef | null>(null);
   const query = () => invoke<Notebook>("flow_notebook", { spec: { ...spec, agentContext: {} }, source });
   useEffect(() => {
     let live = true;
@@ -62,9 +63,12 @@ export function BriefSheet({ spec, source, locked, selection, update, close }: P
   const checked = notes.filter(n => selected(chosen, n.reference));
   const stale = checked.length !== chosen.length;
   function reset() { edit(undefined); replace(undefined); warn(""); }
-  async function submit(old?: NoteRef, change?: Draft) {
+  async function submit(old?: NoteRef, change?: Draft, confirmed = false) {
     if (busy || locked) return;
-    if (!change && !confirm("撤销本条记录？引用此版本的后续计划需要重新选择。")) return;
+    if (!change && !confirmed) {
+      setRevokeConfirmation(old || null);
+      return;
+    }
     wait(true);
     warn("");
     try {
@@ -91,7 +95,8 @@ export function BriefSheet({ spec, source, locked, selection, update, close }: P
     return <label>{label}{short ? <input {...attrs}/> : <textarea {...attrs} rows={2}/>}</label>;
   }
   const canUse = !busy && !draft && (!chosen.length || !!book && !stale && chosen.length<=16);
-  return <Sheet title="决定与交接" wide hint="保存在本机应用数据中。仅已勾选且确认的版本会发给获准的项目成员。"
+  return <>
+  <Sheet title="决定与交接" wide hint="保存在本机应用数据中。仅已勾选且确认的版本会发给获准的项目成员。"
     onClose={close} footer={locked ? <button onClick={close}>关闭</button> : <>
       <button disabled={busy} onClick={() => { update(undefined); close(); }}>本轮不带入</button>
       <button className="primary" disabled={!canUse} onClick={() => {
@@ -154,5 +159,16 @@ export function BriefSheet({ spec, source, locked, selection, update, close }: P
         <small>开启后仅带入所选记录和本轮材料。保留原公开历史、本轮完整任务、交付和证据。默认沿用完整历史。</small>
       </div>}
     </section>
-  </Sheet>;
+  </Sheet>
+  {revokeConfirmation && <Sheet
+    title="撤销记录"
+    onClose={() => setRevokeConfirmation(null)}
+    footer={<>
+      <button onClick={() => setRevokeConfirmation(null)}>取消</button>
+      <button className="strong" onClick={() => { const old = revokeConfirmation; setRevokeConfirmation(null); void submit(old, undefined, true); }}>确定撤销</button>
+    </>}
+  >
+    <p>撤销本条记录？引用此版本的后续计划需要重新选择。</p>
+  </Sheet>}
+  </>;
 }

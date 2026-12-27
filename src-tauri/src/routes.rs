@@ -5,6 +5,16 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+fn valid_reasoning(engine: &str, value: &str) -> bool {
+    match engine {
+        "claude" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max" | "ultracode"),
+        "codex" => matches!(value, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"),
+        "pi" => matches!(value, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"),
+        "antigravity" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max"),
+        _ => false,
+    }
+}
+
 pub const MAGPIE: &str = "http://127.0.0.1:3425/v1";
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -16,6 +26,8 @@ pub struct Route {
     pub base: String,
     pub model: String,
     pub auth: String,
+    #[serde(default)]
+    pub reasoning: Option<String>,
 }
 impl Route {
     pub fn native(&self) -> bool {
@@ -33,6 +45,11 @@ impl Route {
             }
     }
     pub fn verify(&self) -> Result<(), String> {
+        if let Some(reasoning) = self.reasoning.as_deref() {
+            if !valid_reasoning(&self.engine, reasoning) {
+                return Err("此模型来源不接受所选思考等级".into());
+            }
+        }
         if self.id.len() > 80
             || self.id.is_empty()
             || !self
@@ -325,12 +342,21 @@ mod tests {
             model: model.into(),
             auth: auth.into(),
             base: base.into(),
+            reasoning: None,
         }
     }
     #[test]
     fn explicit_catalog_only() {
         let data = json!({"data":[{"id":"auto/model","owned_by":"auto"},{"id":"z/model","owned_by":"bad"},{"id":"m/id","owned_by":"m"},{"id":"m/id","owned_by":"m"}]});
         assert_eq!(named_models(&data).unwrap(), vec!["m/id"]);
+    }
+    #[test]
+    fn reasoning_is_validated_without_changing_the_model_route() {
+        let mut selected = route("codex", "gpt-6.3-astra", "client", "");
+        selected.reasoning = Some("high".into());
+        assert!(selected.verify().is_ok());
+        selected.reasoning = Some("made-up".into());
+        assert!(selected.verify().is_err());
     }
     #[test]
     fn native_and_gateway_are_distinct() {

@@ -128,15 +128,22 @@ async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, text: &str) -
         // Preserve the complete public turn while removing credential-like
         // lines. Redaction is a privacy boundary, not a length-based clip.
         let safe_answer = workspace::redact_full(answer);
-        run.remember_agent_turn_at(
-            &context_key,
-            &agent_label,
-            "assistant",
-            &route_model,
-            &safe_answer,
-            now(),
-            module.as_deref(),
-        );
+        // Structured planning JSON is consumed by the host and is already
+        // represented by the editable plan or the concise public revision
+        // message. Do not put the raw object into the provider's future
+        // history. This keeps automatic corrections and later re-plans from
+        // paying context budget for duplicate machine output.
+        if !matches!(purpose, "plan" | "plan-correction" | "revision") {
+            run.remember_agent_turn_at(
+                &context_key,
+                &agent_label,
+                "assistant",
+                &route_model,
+                &safe_answer,
+                now(),
+                module.as_deref(),
+            );
+        }
     }
     reply
 }
@@ -168,6 +175,9 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) ->
         request,
         existing
     );
+    if prompt.chars().count() > 20_000 {
+        return Err("工作流说明太长，请精简模型或阶段说明，未发送截断计划".into());
+    }
     let raw = ask(&run, 0, run.spec.main, "revision", &prompt).await?;
     let response_limit = run.spec.member(run.spec.main)?.response_limit;
     if raw.chars().count() > response_limit {
@@ -226,7 +236,7 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
     let mut retry = String::new();
     for i in 0..=2 {
         let msg = format!("{prompt}\n{retry}");
-        let purpose = if i == 0 { "plan" } else { "correction" };
+        let purpose = if i == 0 { "plan" } else { "plan-correction" };
         if msg.chars().count() > 20000 {
             run.rejected(spec.main, &[], purpose);
             return Err("工作流说明太长，请精简模型或阶段说明".into());
@@ -243,20 +253,31 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
         let result = plan::decode(spec, &run.work.lock().unwrap(), &raw);
         match result {
             Ok(tasks) => {
-                let mut v = run.view.lock().unwrap();
                 run.checkpoint()?;
+                let mut v = run.view.lock().unwrap();
                 v.cells = tasks.into_iter().map(Cell::from).collect();
                 v.set("plan", "计划已生成。核对模型、依赖和读写范围后开始执行。");
                 return Ok(());
             }
             Err(e) if i < 2 => {
+                // The malformed response is not a public result. Keep this
+                // cleanup as a compatibility guard for histories created by
+                // older builds before building the correction request. It
+                // prevents invalid JSON from consuming the retry budget or
+                // making a format error look like a context overflow.
+                let key = Run::context_key(spec.member(spec.main)?);
+                run.forget_agent_turn(&key, "assistant", &raw);
                 retry=format!("上一份计划未通过校验 · {e}。请完整重新规划，所有编号从 1 开始，严格输出 JSON。");
                 run.view
                     .lock()
                     .unwrap()
                     .event(format!("主控修订计划 · {e}"));
             }
-            Err(e) => return Err(format!("主控计划未通过校验 · {e}")),
+            Err(e) => {
+                let key = Run::context_key(spec.member(spec.main)?);
+                run.forget_agent_turn(&key, "assistant", &raw);
+                return Err(format!("主控计划未通过校验 · {e}"));
+            }
         }
     }
     unreachable!()
@@ -835,6 +856,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::{incomplete_handoff_error, legacy_incomplete_context};
+    use super::super::local_delivery_failure;
 
     #[test]
     fn incomplete_handoff_markers_stop_retry_and_takeover() {
@@ -856,6 +878,19 @@ mod tests {
         assert!(!incomplete_handoff_error("JSON 结构不符合要求"));
         assert!(legacy_incomplete_context("旧记录…（已截断）"));
         assert!(!legacy_incomplete_context("完整公开记录"));
+    }
+
+    #[test]
+    fn local_plan_validation_failure_is_terminal_and_not_left_processing() {
+        for error in [
+            "测试工作流需要在读取清单中列出至少一份已有的源文件或测试文件",
+            "用户明确禁止文件访问，计划包含读取或写入路径，已阻断且未执行",
+            "历史公开消息与当前任务超过单次上下文上限，已阻断发送",
+            "Agent 间完整消息超过单次上下文上限，已阻断本阶段",
+            "工作流说明太长，请精简模型或阶段说明",
+        ] {
+            assert!(local_delivery_failure(error));
+        }
     }
 
 }

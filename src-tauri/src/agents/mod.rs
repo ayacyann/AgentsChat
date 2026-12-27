@@ -12,7 +12,7 @@ mod response;
 use crate::{routes::Route, workbuddy::Message};
 use response::needs_login;
 use serde_json::{json, Value};
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::{Command, Stdio}};
 
 pub fn custom_engine(name: &str) -> bool {
     matches!(
@@ -47,6 +47,126 @@ pub async fn available_agents() -> Result<Value, String> {
     .await
     .map_err(|_| "客户端路径检测失败".into())
 }
+
+fn effort_suffix(id: &str) -> Option<(&str, &str)> {
+    for (suffix, value) in [
+        ("-xhigh", "xhigh"),
+        ("-medium", "medium"),
+        ("-minimal", "minimal"),
+        ("-none", "none"),
+        ("-high", "high"),
+        ("-low", "low"),
+        ("-max", "max"),
+        ("-ultra", "ultra"),
+    ] {
+        if id.to_ascii_lowercase().ends_with(suffix) && id.len() > suffix.len() {
+            return Some((&id[..id.len() - suffix.len()], value));
+        }
+    }
+    None
+}
+
+fn antigravity_reasoning_choices(model: Option<&str>, rows: &[discovery::Choice]) -> Vec<Value> {
+    let selected = model.and_then(|value| effort_suffix(value).map(|(base, _)| base).or(Some(value)));
+    let mut choices = Vec::new();
+    for row in rows {
+        let Some((base, effort)) = effort_suffix(&row.id) else { continue; };
+        if selected.is_some_and(|value| !value.eq_ignore_ascii_case(base)) { continue; }
+        if !choices.iter().any(|item: &Value| item["value"] == effort) {
+            choices.push(json!({
+                "value": effort,
+                "label": if effort == "xhigh" { "XHigh".to_owned() } else { effort[..1].to_uppercase() + &effort[1..] },
+            }));
+        }
+    }
+    let order = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    choices.sort_by_key(|item| order.iter().position(|value| Some(*value) == item["value"].as_str()).unwrap_or(order.len()));
+    choices
+}
+
+fn manual_codex_reasoning_choices() -> Vec<Value> {
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        .into_iter()
+        .map(|value| json!({
+            "value": value,
+            "label": if value == "xhigh" { "XHigh".to_owned() } else { value[..1].to_uppercase() + &value[1..] },
+        }))
+        .collect()
+}
+
+fn antigravity_model_catalog() -> Result<Vec<discovery::Choice>, String> {
+    let program = discovery::resolve("antigravity")
+        .ok_or("未检测到 Antigravity CLI，无法读取思考等级目录")?;
+    let mut command = discovery::command("antigravity", &program, Path::new("."));
+    let output = command
+        .arg("models")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|_| "无法读取 Antigravity 模型目录")?;
+    if !output.status.success() {
+        return Err("Antigravity 模型目录读取失败，未返回思考等级元数据".into());
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok(catalog::parse_agy(&text))
+}
+
+/// The milestone binary does not include the legacy ACP adapter. Keep this
+/// command backed by the real local catalogs instead of returning invented
+/// levels. Antigravity levels come only from agy's actual model variants.
+#[tauri::command]
+pub async fn cli_session_model_options(runtime_kind: String, model: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if runtime_kind == "codex" {
+            return Ok(json!({
+                "supported": true,
+                "observed": false,
+                "selection": { "model": model, "reasoning": Value::Null },
+                "model": [],
+                "reasoning": manual_codex_reasoning_choices(),
+                "reasoningEditable": true,
+                "reasoningLocked": false,
+            }));
+        }
+        if runtime_kind != "antigravity" {
+            return Ok(json!({
+                "supported": false,
+                "observed": false,
+                "selection": { "model": model, "reasoning": Value::Null },
+                "model": [],
+                "reasoning": [],
+                "reasoningEditable": false,
+                "reasoningLocked": false,
+            }));
+        }
+        let rows = antigravity_model_catalog()?;
+        let reasoning = antigravity_reasoning_choices(model.as_deref(), &rows);
+        let reasoning_editable = !reasoning.is_empty();
+        let models = rows
+            .iter()
+            .map(|row| {
+                let (id, _) = effort_suffix(&row.id).unwrap_or((&row.id, ""));
+                json!({ "value": id, "label": row.name })
+            })
+            .fold(Vec::<Value>::new(), |mut result, item| {
+                if !result.iter().any(|existing| existing["value"] == item["value"]) { result.push(item); }
+                result
+            });
+        Ok(json!({
+            "supported": true,
+            "observed": true,
+            "selection": { "model": model, "reasoning": Value::Null },
+            "model": models,
+            "reasoning": reasoning,
+            "reasoningEditable": reasoning_editable,
+            "reasoningLocked": false,
+        }))
+    })
+    .await
+    .map_err(|_| String::from("读取模型目录任务失败"))?
+}
 #[tauri::command]
 pub async fn inspect_agent(engine: String) -> Result<discovery::Report, String> {
     static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
@@ -60,6 +180,50 @@ fn model_arg(cmd: &mut Command, model: &str) {
     if model != "@default" {
         cmd.args(["--model", model]);
     }
+}
+
+fn model_for_project_request(route: &Route, selected: &str) -> String {
+    if route.engine == "antigravity" && route.native() && route.reasoning.is_some() {
+        effort_suffix(selected)
+            .map(|(base, _)| base.to_owned())
+            .unwrap_or_else(|| selected.to_owned())
+    } else {
+        selected.to_owned()
+    }
+}
+
+fn configure_project_reasoning(cmd: &mut Command, route: &Route) -> Result<(), String> {
+    let Some(reasoning) = route.reasoning.as_deref() else { return Ok(()); };
+    match route.engine.as_str() {
+        "claude" => {
+            if !matches!(reasoning, "low" | "medium" | "high" | "xhigh" | "max" | "ultracode") {
+                return Err("Claude 不接受所选思考等级，未发送请求".into());
+            }
+            cmd.args(["--effort", reasoning]);
+        },
+        "antigravity" => {
+            if !matches!(reasoning, "low" | "medium" | "high" | "xhigh" | "max") {
+                return Err("Antigravity 不接受所选思考等级，未发送请求".into());
+            }
+            if route.native() && route.model != "@default" {
+                let rows = antigravity_model_catalog()?;
+                let choices = antigravity_reasoning_choices(Some(&route.model), &rows);
+                if choices.is_empty() {
+                    return Err("Antigravity 当前模型没有公布可用思考等级，未发送请求".into());
+                }
+                if !choices.iter().any(|choice| choice["value"] == reasoning) {
+                    let available = choices.iter().filter_map(|choice| choice["value"].as_str()).collect::<Vec<_>>().join("、");
+                    return Err(format!("Antigravity 当前模型不支持 {reasoning}，可用等级：{available}，未发送请求"));
+                }
+            }
+            cmd.args(["--effort", reasoning]);
+        },
+        "pi" => { cmd.args(["--thinking", reasoning]); },
+        // Codex receives this through its isolated config.toml. Other
+        // providers have no verified project-level reasoning argument.
+        _ => {}
+    }
+    Ok(())
 }
 const TEXT:&str="请按顺序阅读以下文本对话，只回答最后一轮的请求。不得使用工具、访问文件、运行命令、联网或委派。";
 const Z_DENY:&str="Read Write Edit MultiEdit NotebookEdit Bash PowerShell Glob Grep WebSearch WebFetch Task Agent ExitPlanMode EnterPlanMode AskUserQuestion Skill TaskStop TodoRead TodoWrite ListSessions ReadSession CreateSession ForkSession SendToSession WaitSessions InterruptSession RenameSession ListModels";
@@ -98,6 +262,7 @@ pub fn launch(
     } else {
         config::prepare(&route, &mut cmd, root, &secret)?
     };
+    configure_project_reasoning(&mut cmd, &route)?;
     if engine == "codex" {
         if let Some(result) = codex::try_stream(&mut cmd, &route, &task, &prompt, &stop, &live) {
             return result;
@@ -166,7 +331,8 @@ pub fn launch(
             if route.native() {
                 cmd.args(["--settings", config::AGY_PERMISSIONS]);
             }
-            model_arg(&mut cmd, &selected);
+            let model = model_for_project_request(&route, &selected);
+            model_arg(&mut cmd, &model);
             stream = json!({"event":"user","message":{"content":prompt}}).to_string() + "\n";
             input = Some(&stream);
         }
@@ -483,5 +649,89 @@ mod tests {
         let names=catalog::parse_agy("Fetching available models...\nAvailable models:\n  Gemini 4 Neon (High)\n  * Gemini 4 Helium (High) (current)\n");
         assert_eq!(names.len(), 2);
         assert_eq!(names[1].id, "Gemini 4 Helium (High)");
+    }
+    #[test]
+    fn project_reasoning_uses_existing_runtime_arguments() {
+        for reasoning in ["low", "medium", "high", "xhigh"] {
+            let mut command = Command::new("agent");
+            let route = Route {
+                id: "agy-reasoning".into(),
+                via_magpie: false,
+                engine: "antigravity".into(),
+                base: String::new(),
+                model: "gemini-4-neon-high".into(),
+                auth: "bearer".into(),
+                reasoning: Some(reasoning.into()),
+            };
+            configure_project_reasoning(&mut command, &route).unwrap();
+            let args = command.get_args().map(|value| value.to_string_lossy().into_owned()).collect::<Vec<_>>();
+            assert_eq!(args, vec!["--effort", reasoning]);
+        }
+    }
+
+    #[test]
+    fn antigravity_reasoning_catalog_uses_only_real_variants_for_each_model() {
+        let rows = catalog::parse_agy(
+            "gemini-4-neon-low\tGemini Neon (Low)\n\
+             gemini-4-neon-high\tGemini Neon (High)\n\
+             gemini-helium-medium\tGemini Helium (Medium)\n\
+             gemini-helium-high\tGemini Helium (High)\n\
+             gemini-helium-xhigh\tGemini Helium (XHigh)\n\
+             claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+             claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+             claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+             gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+        );
+        let neon = antigravity_reasoning_choices(Some("gemini-4-neon-high"), &rows);
+        assert_eq!(
+            neon.iter().filter_map(|item| item["value"].as_str()).collect::<Vec<_>>(),
+            vec!["low", "high"],
+        );
+        let helium_base = antigravity_reasoning_choices(Some("gemini-helium"), &rows);
+        assert_eq!(
+            helium_base.iter().filter_map(|item| item["value"].as_str()).collect::<Vec<_>>(),
+            vec!["medium", "high", "xhigh"],
+        );
+        let helium_selected = antigravity_reasoning_choices(Some("gemini-helium-high"), &rows);
+        assert_eq!(
+            helium_selected.iter().filter_map(|item| item["value"].as_str()).collect::<Vec<_>>(),
+            vec!["medium", "high", "xhigh"],
+        );
+        let opus = antigravity_reasoning_choices(Some("claude-opus-5-5-high"), &rows);
+        assert_eq!(
+            opus.iter().filter_map(|item| item["value"].as_str()).collect::<Vec<_>>(),
+            vec!["low", "medium", "high"],
+        );
+        assert!(!opus.iter().any(|item| item["value"] == "xhigh" || item["value"] == "max"));
+        assert!(antigravity_reasoning_choices(Some("gemini-pro-orchestrator-neon"), &rows).is_empty());
+    }
+
+    #[test]
+    fn antigravity_effort_request_uses_base_model_and_rejects_unpublished_level() {
+        assert_eq!(effort_suffix("claude-opus-5-5-high"), Some(("claude-opus-5-5", "high")));
+        let route_for_mapping = Route {
+            id: "agy-opus-mapping".into(),
+            via_magpie: false,
+            engine: "antigravity".into(),
+            base: String::new(),
+            model: "claude-opus-5-5-high".into(),
+            auth: "client".into(),
+            reasoning: Some("high".into()),
+        };
+        assert_eq!(model_for_project_request(&route_for_mapping, "claude-opus-5-5-high"), "claude-opus-5-5");
+        let mut command = Command::new("agent");
+        let route = Route {
+            id: "agy-opus".into(),
+            via_magpie: false,
+            engine: "antigravity".into(),
+            base: String::new(),
+            model: "claude-opus-5-5-high".into(),
+            auth: "client".into(),
+            reasoning: Some("ultra".into()),
+        };
+        // Model-specific catalog validation is performed before a real launch.
+        // This unit check covers the protocol-level argument gate without
+        // issuing a provider request.
+        assert!(configure_project_reasoning(&mut command, &route).is_err());
     }
 }

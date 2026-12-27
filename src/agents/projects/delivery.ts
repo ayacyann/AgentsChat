@@ -9,6 +9,13 @@ export type PendingUserMessage = {
   error?: string;
 };
 
+/** A target with all three identities can be checked without guessing a run. */
+export function hasDeliveryIdentity(target: DeliveryTarget | undefined): target is DeliveryTarget {
+  return !!target && [target.runId, target.projectId, target.roomId].every((value) =>
+    typeof value === "string" && value.trim().length > 0,
+  );
+}
+
 export function sameTarget(a: DeliveryTarget | undefined, b: DeliveryTarget): boolean {
   return !!a && a.runId === b.runId && a.roomId === b.roomId &&
     a.projectId === b.projectId && a.nextPlan === b.nextPlan;

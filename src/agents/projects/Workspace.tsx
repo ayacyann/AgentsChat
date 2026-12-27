@@ -31,10 +31,11 @@ import { composerKey } from "../composer";
 import { RecoverySheet } from "./RecoverySheet";
 import { BriefSheet } from "./BriefSheet";
 import {
-  DEFAULT_REASONING,
   clearReasoningMetaCache,
   loadReasoningMeta,
   reasoningChoices,
+  reasoningHint,
+  reasoningLabel,
   reasoningMetaFor,
   reasoningRuntime,
   reasoningValue,
@@ -411,6 +412,7 @@ export function Workspace({
         {job ? (
           <RunPanel
             job={job}
+            projectId={project.id}
             queueKey={queueKey}
             onUpdate={onView}
             onDraft={(draft) => onJob({ ...job, draft })}
@@ -763,7 +765,7 @@ export function Workspace({
                     const choices = reasoningChoices(meta);
                     const value = reasoningValue(meta, m.reasoning, m.route);
                     const selected = value && !choices.some((choice) => choice.value === value)
-                      ? [{ value, label: value === DEFAULT_REASONING ? "High" : value }, ...choices]
+                      ? [{ value, label: reasoningLabel(value) }, ...choices]
                       : choices;
                     return (
                       <label className="seat-reasoning">
@@ -771,7 +773,7 @@ export function Workspace({
                         <select
                           aria-label={`思考等级 ${m.label}`}
                           value={value}
-                          disabled={!canEditPool || busy || reasoningMeta[m.route.id]?.locked === true}
+                          disabled={!canEditPool || busy || reasoningMeta[m.route.id]?.locked === true || (!meta && !!reasoningRuntime(m.route))}
                           onFocus={() => loadSeatReasoning(m.route)}
                           title={reasoningMeta[m.route.id]?.locked
                             ? "当前模型来源已公布思考等级，无法手动调整"
@@ -788,6 +790,7 @@ export function Workspace({
                             <option key={choice.value || "default"} value={choice.value}>{choice.label}</option>
                           ))}
                         </select>
+                        <small>{reasoningHint(meta, m.route)}</small>
                       </label>
                     );
                   })()}

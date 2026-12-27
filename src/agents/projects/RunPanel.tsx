@@ -68,7 +68,7 @@ type LiveChatItem = {
   final?: boolean;
 };
 
-import { reconcileMessage, restoreMessages, sameTarget, type PendingUserMessage } from "./delivery";
+import { hasDeliveryIdentity, reconcileMessage, restoreMessages, sameTarget, type PendingUserMessage } from "./delivery";
 import type { DeliveryTarget } from "./schema";
 import { Issues, Resolution } from "./Resolution";
 import { Acceptance, reviewWarning } from "./Acceptance";
@@ -322,10 +322,11 @@ function LiveCollaboration({
       model: lead.route.model,
       text: statusText,
       route: lead.route,
-      status: true,
+      status: !ended(v),
     });
   }
-  if (v.summary && ended(v)) {
+  const summaryText = v.summary ? cleanRuntimeText(v.summary) : "";
+  if (summaryText && ended(v) && !bodyTexts.has(summaryText)) {
     items.push({
       time: v.ended || Date.now(),
       side: "right",
@@ -333,7 +334,7 @@ function LiveCollaboration({
       model: lead.route.model,
       text: v.summary,
       route: lead.route,
-      status: true,
+      status: false,
       final: true,
     });
   }
@@ -519,7 +520,19 @@ export const seconds = (n: number) =>
     : (n / 1000).toFixed(1) + " 秒";
 const time = (stamp: number) =>
   new Date(stamp).toLocaleTimeString("zh-CN", { hour12: false });
-function DiffPanel({ data, close }: { data: Diff; close: () => void }) {
+function DiffPanel({
+  data,
+  close,
+  nature,
+  applied,
+  state,
+}: {
+  data: Diff;
+  close: () => void;
+  nature?: string;
+  applied?: boolean;
+  state?: string;
+}) {
   const a = data.before.split("\n"),
     b = data.after.split("\n");
   let start = 0,
@@ -558,6 +571,13 @@ function DiffPanel({ data, close }: { data: Diff; close: () => void }) {
         </>
       }
     >
+      <div className="diff-meta" role="status">
+        <span className={applied ? "diff-state applied" : "diff-state candidate"}>
+          {state || (applied ? "已应用" : "候选 · 尚未应用")}
+        </span>
+        <span>{nature === "add" ? "新增文件" : nature === "delete" ? "删除文件" : "前后版本"}</span>
+        <span className="mono-path" title={data.path}>{data.path}</span>
+      </div>
       <div className="diff-view">
         {start > 0 && (
           <pre>
@@ -593,6 +613,7 @@ function DiffPanel({ data, close }: { data: Diff; close: () => void }) {
 }
 export function RunPanel({
   job,
+  projectId,
   onUpdate,
   onDraft,
   onRestore,
@@ -608,6 +629,7 @@ export function RunPanel({
   history = [],
 }: {
   job: Job;
+  projectId: string;
   onUpdate: (v: View) => void;
   onDraft: (tasks: Task[]) => void;
   onRestore: () => void;
@@ -647,8 +669,13 @@ export function RunPanel({
   const [conversationBusy, setConversationBusy] = useState(false);
   const pendingStorageKey = `agentschat.pending-project-messages.${queueKey ?? v.id}`;
   const deliveryTarget: DeliveryTarget = {
-    runId: v.id, projectId: spec.projectId ?? v.projectId ?? "",
-    roomId: queueKey ?? spec.roomId ?? v.roomId ?? "", nextPlan: ended(v),
+    runId: v.id,
+    // New messages in a legacy completed room use the current project and
+    // room identity. Existing queued records keep their original target and
+    // therefore remain non-replayable until the original round is verified.
+    projectId: spec.projectId ?? v.projectId ?? projectId,
+    roomId: queueKey ?? spec.roomId ?? v.roomId ?? "",
+    nextPlan: ended(v),
   };
   const [pendingUserMessages, setPendingUserMessages] = useState<PendingUserMessage[]>(() => {
     try {
@@ -707,6 +734,11 @@ export function RunPanel({
           ? v.snapshotId ? "报告已完成，无文件写入" : "历史记录缺少写入凭据"
           : preview ? "待验收，尚未写入项目目录"
             : v.changes.length ? "候选变更已生成，尚未应用" : "尚未产生候选变更";
+  const diffState = v.filesApplied && v.acceptedSnapshot
+    ? "已应用"
+    : v.previewWritten
+      ? "本地预览 · 尚未验收"
+      : "候选 · 尚未应用";
   useEffect(() => {
     confirmAction(null);
     show(null);
@@ -808,7 +840,7 @@ export function RunPanel({
     try {
       show(await invoke<Diff>("flow_diff", { id: v.id, path }));
     } catch (e) {
-      error(String(e));
+      error("历史候选快照不可用，未读取当前磁盘内容。请在原运行实例中查看前后版本。\n" + String(e));
     }
   }
   const done = v.cells.filter((c) => c.state === "done").length;
@@ -857,7 +889,7 @@ export function RunPanel({
       while (true) {
         const next = pendingUserMessagesRef.current.find(item => item.status === "queued");
         if (!next) break;
-        if (!sameTarget(next.target, deliveryTarget)) {
+        if (!hasDeliveryIdentity(next.target) || !hasDeliveryIdentity(deliveryTarget) || !sameTarget(next.target, deliveryTarget)) {
           await checkDelivery(next);
           continue;
         }
@@ -1507,30 +1539,35 @@ export function RunPanel({
               <button
                 className="file-line"
                 key={c.path}
-                disabled={finished}
+                disabled={!v.snapshotId}
                 onClick={() => inspect(c.path)}
               >
                 <span className="status-icon">
-                  {c.nature === "add" ? "+" : "M"}
+                  {c.nature === "add" ? "+" : c.nature === "delete" ? "−" : "M"}
                 </span>
                 <div className="flex-text">
                   <strong>{c.path}</strong>
                   <small>
                     {Array.from(new Set((v.contributions ?? []).filter(a => a.current && a.path === c.path)
                       .map(a => spec.members[a.member - 1]?.label))).join("、") || spec.members[c.author - 1].label} ·{" "}
-                    {c.bytes.toLocaleString()} 字节 {c.binary ? "· 幻灯片" : ""}
+                    {c.bytes.toLocaleString()} 字节 · {diffState}{c.binary ? " · 幻灯片" : ""}
                   </small>
                 </div>
-                {!finished && (
+                {v.snapshotId ? (
                   <>
                     <span>{c.binary ? "查看内容" : "查看差异"}</span>
                     <CaretRight />
                   </>
-                )}
+                ) : <span className="diff-unavailable">历史快照不可用</span>}
               </button>
             ))}
             {!v.changes.length && !spec.reportOnFailure && (
               <p className="caption">当前没有候选修改。</p>
+            )}
+            {finished && v.snapshotId && !v.changes.length && (
+              <p className="notice" role="status">
+                历史差异快照不可用，未读取当前磁盘内容。请在原运行实例中查看前后版本。
+              </p>
             )}
             {v.snapshotId && (
               <p className="caption" title={v.snapshotId}>
@@ -1972,7 +2009,13 @@ export function RunPanel({
           )}
         </Sheet>
       )}
-      {diff && <DiffPanel data={diff} close={() => show(null)} />}
+      {diff && <DiffPanel
+        data={diff}
+        nature={v.changes.find((item) => item.path === diff.path)?.nature || diff.nature}
+        applied={!!(v.filesApplied && v.acceptedSnapshot)}
+        state={diffState}
+        close={() => show(null)}
+      />}
     </>
   );
 }

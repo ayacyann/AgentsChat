@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowUp,
   ArrowDown,
@@ -14,11 +15,23 @@ import {
   UsersThree,
 } from "@phosphor-icons/react";
 import { Portrait } from "../Portrait";
-import { describeRoute, type Route, labels } from "../engines";
+import { describeRoute, modelDisplayKey, type Route, labels } from "../engines";
 import { Sheet, mark } from "./Theme";
 import { ModelPicker } from "../ModelPicker";
 import { MemberGrip } from "./OrderGrip";
 import { RateFields } from "./UsagePanel";
+import {
+  DEFAULT_REASONING,
+  clearReasoningMetaCache,
+  loadReasoningMeta,
+  reasoningChoices,
+  reasoningHint,
+  reasoningLabel,
+  reasoningMetaFor,
+  reasoningRuntime,
+  reasoningValue,
+  type ReasoningMeta,
+} from "./reasoning";
 import {
   type Config,
   type Flow,
@@ -41,7 +54,10 @@ import {
   DEFAULT_AGENT_RESPONSE_LIMIT,
   normalizeAgentResponseLimit,
   parseAgentResponseLimitDraft,
+  MIN_PROJECT_CONCURRENCY,
+  MAX_PROJECT_CONCURRENCY,
 } from "./schema";
+
 export function Level({
   label,
   value,
@@ -93,6 +109,7 @@ export function FlowEditor({
           title: flow.title + " · 自定义",
         },
   );
+  const [removeConfirmation, setRemoveConfirmation] = useState(false);
   const stages = draft.stages;
   const change = (i: number, v: Partial<Stage>) =>
     set({
@@ -108,7 +125,7 @@ export function FlowEditor({
     !!draft.title.trim() &&
     stages.length > 0 &&
     stages.every((s) => s.title.trim());
-  return (
+  return <>
     <Sheet
       title={custom ? "编辑工作流" : "新建自定义工作流"}
       hint="主控先规划，再按下列阶段执行。每个阶段可单独设置说明、权限和并行方式。"
@@ -119,14 +136,7 @@ export function FlowEditor({
           {custom && (
             <button
               className="danger"
-              onClick={() => {
-                if (
-                  confirm(
-                    "从模板列表删除这个工作流？已选用它的草稿和历史会话会保留原有阶段。",
-                  )
-                )
-                  remove();
-              }}
+              onClick={() => setRemoveConfirmation(true)}
             >
               <Trash />
               删除
@@ -289,7 +299,17 @@ export function FlowEditor({
         阶段能提交文件，审查与汇总始终只读。测试阶段选择「完全权限」后，仍需批准实际命令。
       </p>
     </Sheet>
-  );
+    {removeConfirmation && <Sheet
+      title="删除工作流"
+      onClose={() => setRemoveConfirmation(false)}
+      footer={<>
+        <button onClick={() => setRemoveConfirmation(false)}>取消</button>
+        <button className="strong" onClick={() => { setRemoveConfirmation(false); remove(); }}>确定删除</button>
+      </>}
+    >
+      <p>从模板列表删除这个工作流？已选用它的草稿和历史会话会保留原有阶段。</p>
+    </Sheet>}
+  </>;
 }
 
 type Tab = "members" | "access" | "routing";
@@ -321,6 +341,12 @@ export function Settings({
   const [panel, go] = useState<Tab>(tab === "add" ? "members" : tab);
   const [responseDrafts, setResponseDrafts] = useState<Record<string, string>>({});
   const [responseErrors, setResponseErrors] = useState<Record<string, string>>({});
+  const [capacityDrafts, setCapacityDrafts] = useState({
+    parallel: String(draft.parallel),
+    accountLimit: String(draft.accountLimit),
+  });
+  const [reasoningMeta, setReasoningMeta] = useState<Record<string, ReasoningMeta>>({});
+  const reasoningRequested = useRef(new Set<string>());
   const jump = useRef<HTMLHeadingElement>(null);
   function goToPicker() {
     jump.current?.scrollIntoView({ block: "start" });
@@ -333,6 +359,18 @@ export function Settings({
 
   const patch = (props: Partial<Config>) => edit({ ...draft, ...props });
   const members = draft.members;
+  // Load reasoning metadata as soon as the project member panel is available.
+  // Focus remains a fallback for a member added while the request is in flight.
+  const loadReasoning = (item: (typeof members)[number]) => {
+    if (!reasoningRuntime(item.route) || reasoningRequested.current.has(item.route.id)) return;
+    reasoningRequested.current.add(item.route.id);
+    void loadReasoningMeta(item.route).then((meta) => {
+      setReasoningMeta((current) => ({ ...current, [item.route.id]: meta }));
+    });
+  };
+  useEffect(() => {
+    for (const item of members) loadReasoning(item);
+  }, [members]);
   useEffect(() => {
     setResponseDrafts((current) => {
       const next = { ...current };
@@ -354,9 +392,15 @@ export function Settings({
       return next;
     });
   }, [members]);
+  useEffect(() => {
+    setCapacityDrafts({
+      parallel: String(draft.parallel),
+      accountLimit: String(draft.accountLimit),
+    });
+  }, [draft.parallel, draft.accountLimit]);
   const move = (from: number, to: number) =>
     edit(reorderMembers(draft, from, to));
-  const orderMode = draft.orderMode ?? "specialty";
+  const orderMode = draft.orderMode ?? "parallel";
   const updateMember = (
     idx: number,
     props: Partial<(typeof members)[number]>,
@@ -365,7 +409,7 @@ export function Settings({
       members: members.map((m, i) => (i === idx ? { ...m, ...props } : m)),
     });
   const remaining = options.filter(
-    (r) => !members.some((m) => m.route.id === r.id),
+    (r) => !members.some((m) => modelDisplayKey(m.route) === modelDisplayKey(r)),
   );
   const warning = checkSettings(draft, flow, issue);
   function validateResponseLimits() {
@@ -388,6 +432,15 @@ export function Settings({
       ...member,
       responseLimit: values[member.route.id],
     }));
+  }
+  function commitCapacity(key: "parallel" | "accountLimit") {
+    const text = capacityDrafts[key].trim();
+    const value = Number(text);
+    if (Number.isInteger(value) && value >= MIN_PROJECT_CONCURRENCY && value <= MAX_PROJECT_CONCURRENCY) {
+      patch(key === "parallel" ? { parallel: value } : { accountLimit: value });
+      return;
+    }
+    setCapacityDrafts((current) => ({ ...current, [key]: String(draft[key]) }));
   }
   const modifyRule = (idx: number, r: Partial<Rule>) =>
     patch({
@@ -456,7 +509,16 @@ export function Settings({
               <Plus />
               添加模型
             </button>
-            <button className="soft" onClick={refresh} disabled={checking}>
+            <button
+              className="soft"
+              onClick={() => {
+                clearReasoningMetaCache();
+                reasoningRequested.current.clear();
+                setReasoningMeta({});
+                refresh();
+              }}
+              disabled={checking}
+            >
               <ArrowsClockwise className={checking ? "turn" : ""} />
               重新检测
             </button>
@@ -464,11 +526,7 @@ export function Settings({
           <p className="caption">
             主控固定在第一位，其他成员可拖动排序。专长与优先级相当时优先选靠前的成员，优先级
             5 最高。
-            {orderMode === "specialty"
-              ? "同一顺序组按位置依次执行。组名留空时，专长相同的成员自动成组。"
-              : "当前采用「" +
-                orderModes[orderMode] +
-                "」，可在「阶段与调度」更改。"}
+            当前采用「{orderModes[orderMode]}」，可在「阶段与调度」更改。
           </p>
           <div data-order-list className="member-stack">
             {members.map((m, i) => (
@@ -586,21 +644,36 @@ export function Settings({
                       <small className="problem" role="alert">{responseErrors[m.route.id]}</small>
                     )}
                   </label>
-                  {orderMode === "specialty" && (
-                    <label className="member-order-group">
-                      顺序组
-                      <input
-                        aria-label={"顺序组 " + m.label}
-                        placeholder="自动按专长"
-                        maxLength={32}
-                        list="order-groups"
-                        value={m.group || ""}
-                        onChange={(e) =>
-                          updateMember(i, { group: e.target.value })
-                        }
-                      />
-                    </label>
-                  )}
+                  {(() => {
+                    const meta = reasoningMetaFor(m.route, reasoningMeta[m.route.id]);
+                    const choices = reasoningChoices(meta);
+                    const value = reasoningValue(meta, m.reasoning, m.route);
+                    const selected = value && !choices.some((choice) => choice.value === value)
+                      ? [{ value, label: reasoningLabel(value) }, ...choices]
+                      : choices;
+                    return (
+                      <label className="member-reasoning">
+                        思考等级
+                        <select
+                          aria-label={`思考等级 ${m.label}`}
+                          value={value}
+                          disabled={reasoningMeta[m.route.id]?.locked === true || (!meta && !!reasoningRuntime(m.route))}
+                          onFocus={() => loadReasoning(m)}
+                          title={reasoningMeta[m.route.id]?.locked
+                            ? "当前模型来源已公布思考等级，无法手动调整"
+                            : meta?.source === "unavailable"
+                              ? "未读取到思考等级，使用模型默认值"
+                              : "思考等级按项目成员单独保存"}
+                          onChange={(e) => updateMember(i, { reasoning: e.target.value || undefined })}
+                        >
+                          {selected.map((choice) => (
+                            <option key={choice.value || "default"} value={choice.value}>{choice.label}</option>
+                          ))}
+                        </select>
+                        <small>{reasoningHint(meta, m.route)}</small>
+                      </label>
+                    );
+                  })()}
                   <label className="member-priority">
                     优先级
                     <select
@@ -627,13 +700,6 @@ export function Settings({
               </div>
             ))}
           </div>
-          <datalist id="order-groups">
-            {Array.from(
-              new Set(members.map((m) => m.group?.trim()).filter(Boolean)),
-            ).map((s) => (
-              <option key={s} value={s} />
-            ))}
-          </datalist>
           <datalist id="agent-response-limits">
             <option value={DEFAULT_AGENT_RESPONSE_LIMIT} />
             <option value={10_000} />
@@ -811,7 +877,7 @@ export function Settings({
           </select>
           <p className="caption">
             {orderMode === "specialty"
-              ? "同一阶段内，组名相同的成员按列表顺序依次执行。未填组名时按完整专长分组。不同组可以并行。"
+              ? "同一阶段内，已有分组和相同专长的成员按列表顺序依次执行，不同组可以并行。"
               : orderMode === "serial"
                 ? "同一阶段按成员顺序一次执行一个任务，适合需要逐个处理的工作。"
                 : "按成员顺序派发已就绪的任务，有空位就并行，不等待同组成员完成。"}{" "}
@@ -833,32 +899,46 @@ export function Settings({
           <div className="form-row">
             <label>
               项目并发上限
-              <select
-                value={draft.parallel}
-                onChange={(e) => patch({ parallel: Number(e.target.value) })}
-              >
-                {[1, 2, 3, 4].map((n) => (
-                  <option value={n} key={n}>
-                    {n} 个任务
-                  </option>
-                ))}
-              </select>
+              <input
+                type="number"
+                min={MIN_PROJECT_CONCURRENCY}
+                max={MAX_PROJECT_CONCURRENCY}
+                step={1}
+                aria-label="项目并发上限"
+                value={capacityDrafts.parallel}
+                onChange={(e) => setCapacityDrafts((current) => ({ ...current, parallel: e.target.value }))}
+                onBlur={() => commitCapacity("parallel")}
+              />
+              <small>1–{MAX_PROJECT_CONCURRENCY} 个任务，默认 2</small>
             </label>
             <label>
-              同一账号并发
-              <select
-                value={draft.accountLimit}
-                onChange={(e) =>
-                  patch({ accountLimit: Number(e.target.value) })
-                }
-              >
-                <option value="1">一次一个模型</option>
-                <option value="2">允许两个独立模型</option>
-              </select>
+              同一账号并发上限
+              <div className="capacity-controls">
+                <input
+                  type="number"
+                  min={MIN_PROJECT_CONCURRENCY}
+                  max={MAX_PROJECT_CONCURRENCY}
+                  step={1}
+                  aria-label="自定义账号并发上限"
+                  value={capacityDrafts.accountLimit}
+                  onChange={(e) => setCapacityDrafts((current) => ({ ...current, accountLimit: e.target.value }))}
+                  onBlur={() => commitCapacity("accountLimit")}
+                />
+                <select
+                  aria-label="同一账号并发"
+                  value={draft.accountLimit}
+                  onChange={(e) => patch({ accountLimit: Number(e.target.value) })}
+                >
+                  {Array.from({ length: MAX_PROJECT_CONCURRENCY }, (_, index) => index + 1).map((value) => (
+                    <option key={value} value={value}>{value} 个</option>
+                  ))}
+                </select>
+              </div>
+              <small>允许同一账号下多个独立任务，默认 2</small>
             </label>
           </div>
           <p className="caption">
-            同一模型或同一 CLI 保持串行。Magpie
+            同一模型可以在不同任务中并发使用，每个任务保留独立上下文和任务编号。Magpie
             按模型所属供应商分组，直连接口按地址分组。本轮有{" "}
             {new Set(members.map((m) => owner(m.route))).size}{" "}
             个账号组。只有文件范围和依赖互不冲突时才并行。

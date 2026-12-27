@@ -78,8 +78,45 @@ fn choices(root: Option<&Value>) -> Vec<Choice> {
 fn codex_manual_reasoning_choices() -> Vec<Choice> {
     crate::runtime_launch::CODEX_REASONING_LEVELS.iter().map(|value| Choice {
         value: (*value).into(),
-        label: (*value).into(),
+        label: if *value == "xhigh" { "XHigh".into() } else { value[..1].to_uppercase() + &value[1..] },
     }).collect()
+}
+
+fn fallback_reasoning_choices(runtime: AgentRuntimeKind) -> Vec<Choice> {
+    if runtime == AgentRuntimeKind::Codex {
+        return codex_manual_reasoning_choices();
+    }
+    let values: &[&str] = match runtime {
+        AgentRuntimeKind::ClaudeCode => &["low", "medium", "high", "xhigh", "max", "ultracode"],
+        AgentRuntimeKind::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        // Antigravity exposes model-specific thought_level values through its
+        // ACP catalog. There is no safe provider-wide fallback here. Returning
+        // a guessed list would let an unavailable model receive an invalid
+        // effort override.
+        AgentRuntimeKind::Antigravity => &[],
+        _ => &[],
+    };
+    values.iter().map(|value| Choice {
+        value: (*value).into(),
+        label: if *value == "xhigh" { "XHigh".into() } else { value[..1].to_uppercase() + &value[1..] },
+    }).collect()
+}
+
+/// agy's public model list exposes effort variants as separate IDs, while the
+/// Antigravity ACP catalog publishes the base model ID and a separate effort
+/// option. Normalize only the catalog lookup and validation. The original ID
+/// remains in `Selection` so the actual CLI request keeps the user's route.
+fn catalog_model_id(runtime: AgentRuntimeKind, model: &str) -> String {
+    if runtime != AgentRuntimeKind::Antigravity || model == "@default" {
+        return model.into();
+    }
+    let lower = model.to_ascii_lowercase();
+    for suffix in ["-xhigh", "-medium", "-minimal", "-none", "-high", "-low", "-max", "-ultra"] {
+        if lower.ends_with(suffix) && model.len() > suffix.len() {
+            return model[..model.len() - suffix.len()].to_owned();
+        }
+    }
+    model.into()
 }
 
 fn response(runtime: AgentRuntimeKind, saved: Option<(Vec<Value>, Selection)>) -> RuntimeModelOptions {
@@ -87,11 +124,11 @@ fn response(runtime: AgentRuntimeKind, saved: Option<(Vec<Value>, Selection)>) -
     let (catalog, selection) = saved.unwrap_or_default();
     let model = choices(option(&catalog, true));
     let catalog_reasoning = choices(option(&catalog, false));
-    let reasoning_editable = runtime == AgentRuntimeKind::Codex
-        && selection.model.is_some()
-        && catalog_reasoning.is_empty();
-    let reasoning_locked = runtime == AgentRuntimeKind::Codex && !catalog_reasoning.is_empty();
-    let reasoning = if reasoning_editable { codex_manual_reasoning_choices() } else { catalog_reasoning };
+    let fallback = fallback_reasoning_choices(runtime);
+    let reasoning_editable = catalog_reasoning.is_empty()
+        && !fallback.is_empty();
+    let reasoning_locked = !catalog_reasoning.is_empty();
+    let reasoning = if reasoning_editable { fallback } else { catalog_reasoning };
     RuntimeModelOptions {
         supported: supports_options(runtime),
         observed,
@@ -117,15 +154,15 @@ pub(crate) fn validate_selection(catalog: &[Value], selection: &Selection) -> Re
 }
 
 fn validate_catalog_selection(runtime: AgentRuntimeKind, catalog: &[Value], selection: &Selection) -> Result<()> {
-    let manual_codex_reasoning = runtime == AgentRuntimeKind::Codex
+    let manual_reasoning = !fallback_reasoning_choices(runtime).is_empty()
         && selection.model.is_some()
         && choices(option(catalog, false)).is_empty();
-    if manual_codex_reasoning {
+    if manual_reasoning {
         // The model still has to come from the provider catalog. Only its
-        // missing reasoning catalog is allowed to use Codex's existing launch
-        // values above.
+        // a missing reasoning catalog is allowed to use the runtime's existing
+        // validated launch values above.
         if let Some(value) = selection.reasoning.as_deref() {
-            ensure!(crate::runtime_launch::valid_reasoning("codex", value), "推理级别无法用于 CLI 启动");
+            ensure!(fallback_reasoning_choices(runtime).iter().any(|choice| choice.value == value), "推理级别无法用于 CLI 启动");
         }
         validate_selection(catalog, &Selection { model: selection.model.clone(), reasoning: None })
     } else {
@@ -199,8 +236,9 @@ pub(crate) fn deepseek_options(catalog: &[Value], selected_model: Option<String>
 pub(crate) fn cli_options(runtime: AgentRuntimeKind, selection: &Selection) -> Result<RuntimeModelOptions> {
     crate::runtime_launch::validate_models(runtime.as_str(), selection)?;
     let _lease = crate::runtime_preferences::acquire(runtime)?;
+    let catalog_selection_model = selection.model.as_deref().map(|model| catalog_model_id(runtime, model));
     let model = if crate::runtime_launch::supports_reasoning(runtime.as_str()) {
-        selection.model.as_deref()
+        catalog_selection_model.as_deref()
     } else {
         None
     };
@@ -210,7 +248,11 @@ pub(crate) fn cli_options(runtime: AgentRuntimeKind, selection: &Selection) -> R
             .is_some_and(|value| value.contains("orchestrator"));
     ensure!(!antigravity_orchestrator || selection.reasoning.is_none(),
         "Antigravity 编排模型不支持单独指定推理级别");
-    validate_catalog_selection(runtime, &catalog, selection)?;
+    let mut catalog_selection = selection.clone();
+    if runtime == AgentRuntimeKind::Antigravity {
+        catalog_selection.model = catalog_selection_model;
+    }
+    validate_catalog_selection(runtime, &catalog, &catalog_selection)?;
     let mut options = response(runtime, Some((catalog, selection.clone())));
     options.model.retain(|choice| crate::runtime_launch::valid_model_id(&choice.value));
     options.reasoning.retain(|choice| crate::runtime_launch::valid_reasoning(runtime.as_str(), &choice.value));
@@ -254,6 +296,14 @@ mod tests {
     use crate::acp::AcpConnection;
     use serde_json::json;
     use std::{path::Path, process::Command};
+
+    #[test]
+    fn antigravity_effort_variants_normalize_only_for_catalog_lookup() {
+        assert_eq!(catalog_model_id(AgentRuntimeKind::Antigravity, "gemini-4-neon-high"), "gemini-4-neon");
+        assert_eq!(catalog_model_id(AgentRuntimeKind::Antigravity, "gemini-helium-xhigh"), "gemini-helium");
+        assert_eq!(catalog_model_id(AgentRuntimeKind::Antigravity, "gemini-pro-orchestrator-neon"), "gemini-pro-orchestrator-neon");
+        assert_eq!(catalog_model_id(AgentRuntimeKind::Codex, "gemini-4-neon-high"), "gemini-4-neon-high");
+    }
 
     #[test]
     fn codex_without_reasoning_metadata_exposes_only_existing_manual_levels() {
@@ -311,6 +361,45 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_without_separate_catalog_does_not_invent_editable_levels() {
+        let catalog = vec![json!({
+            "id": "model",
+            "type": "select",
+            "options": [{"value": "gemini-4-neon-high", "name": "Gemini Neon (High)"}],
+        })];
+        let options = response(AgentRuntimeKind::Antigravity, Some((catalog, Selection {
+            model: Some("gemini-4-neon-high".into()),
+            reasoning: None,
+        })));
+        assert!(!options.reasoning_editable);
+        assert!(!options.reasoning_locked);
+        assert!(options.reasoning.is_empty());
+    }
+
+    #[test]
+    fn a_published_antigravity_catalog_locks_its_reasoning_levels() {
+        let catalog = vec![
+            json!({
+                "id": "model",
+                "type": "select",
+                "options": [{"value": "gemini-4-neon-high", "name": "Gemini Neon (High)"}],
+            }),
+            json!({
+                "id": "effort",
+                "type": "select",
+                "options": [{"value": "high", "name": "High"}, {"value": "low", "name": "Low"}],
+            }),
+        ];
+        let options = response(AgentRuntimeKind::Antigravity, Some((catalog, Selection {
+            model: Some("gemini-4-neon-high".into()),
+            reasoning: Some("high".into()),
+        })));
+        assert!(!options.reasoning_editable);
+        assert!(options.reasoning_locked);
+        assert_eq!(options.reasoning.len(), 2);
+    }
+
+    #[test]
     #[ignore = "Requires locally installed runtimes and their adapters. Reads catalogs only, sends no prompt."]
     fn installed_cli_model_catalogs_before_launch() {
         let mut failures = Vec::new();
@@ -343,6 +432,36 @@ mod tests {
                 Ok(())
             })();
             if let Err(error) = result { failures.push(format!("{}: {error}", runtime.as_str())); }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    #[ignore = "Reads the locally installed Antigravity ACP catalog for the two regression models and sends no prompt."]
+    fn installed_antigravity_neon_and_helium_options() {
+        let catalog = cli_options(AgentRuntimeKind::Antigravity, &Selection::default())
+            .expect("Antigravity ACP model catalog must be readable");
+        let available = catalog.model.iter().map(|choice| choice.value.clone()).collect::<Vec<_>>();
+        eprintln!("antigravity model ids: {available:?}");
+        let mut failures = Vec::new();
+        for (raw_model, family) in [("gemini-4-neon-high", "neon"), ("gemini-helium-high", "helium")] {
+            let Some(canonical) = available.iter().find(|value| value.to_ascii_lowercase().contains(family)) else {
+                failures.push(format!("missing {family} model id for {raw_model}"));
+                continue;
+            };
+            match cli_options(
+                AgentRuntimeKind::Antigravity,
+                &Selection { model: Some(raw_model.into()), reasoning: None },
+            ) {
+                Ok(options) => {
+                    let levels = options.reasoning.iter().map(|choice| choice.value.as_str()).collect::<Vec<_>>();
+                    eprintln!(
+                        "antigravity {raw_model} -> {canonical}: models={}, reasoning={levels:?}, editable={}, locked={}",
+                        options.model.len(), options.reasoning_editable, options.reasoning_locked,
+                    );
+                }
+                Err(error) => failures.push(format!("{raw_model}: {error}")),
+            }
         }
         assert!(failures.is_empty(), "{failures:?}");
     }

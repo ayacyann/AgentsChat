@@ -317,6 +317,7 @@ async function exercise(width, height) {
   await soloBox.press("Control+Enter");
   await soloBox.press("Enter");
   await page.getByText("模拟回复 claude-opus-5-5", { exact: true }).waitFor();
+  assert.equal(await page.locator(".mine").first().innerText(), "测试单聊隔离\n第二行");
   const sent = await page.evaluate(() => window.sent);
   assert.equal(sent[0].messages[0].content, "测试单聊隔离\n第二行");
   assert.deepEqual(
@@ -384,8 +385,6 @@ async function exercise(width, height) {
   await page.getByLabel("成员执行顺序").selectOption("serial");
   await page.getByLabel("成员执行顺序").selectOption("specialty");
   await click("模型池与主控");
-  await page.getByLabel("顺序组 " + names[0]).fill("开发");
-  await page.getByLabel("顺序组 " + names[1]).fill("开发");
   await page.locator(".sheet-content").evaluate((el) => (el.scrollTop = 0));
   const sorted = ["magpie-0", "magpie-1", pins[2], "third-claude"];
   const confirmLock = async (parent, expected) => {
@@ -436,18 +435,8 @@ async function exercise(width, height) {
   await seatGrips.first().press("ArrowUp");
   await confirmLock(seats, sorted);
   assert.equal((await config()).bindings["develop.1"], "magpie-0");
-  assert.equal((await config()).members[1].group, "开发");
   await page.locator("aside").evaluate((el) => (el.scrollTop = 0));
   await page.locator(".aside-controls b").click();
-  assert(
-    await page
-      .locator(".group-tag")
-      .first()
-      .evaluate(
-        (el) =>
-          el.getBoundingClientRect().width > el.getBoundingClientRect().height,
-      ),
-  );
   await snap("sorted");
   const promoteLast = () =>
     page.locator(".member-stack .pick-lead").last().click();
@@ -482,7 +471,6 @@ async function exercise(width, height) {
   await confirmLock(seats, promoted);
   assert.equal(await page.locator(".seat-tag").first().innerText(), "主控");
   assert.equal((await config()).bindings["develop.1"], "magpie-0");
-  assert.equal((await config()).members[2].group, "开发");
   assert.equal((await config()).members[2].access, "read");
   await snap("promoted");
   const quickLead = (i) =>

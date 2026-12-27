@@ -21,7 +21,7 @@ import {
   type Preferences,
   type Choice,
   clientProtocol,
-  defaultTitle,
+  displayRouteTitle,
   canProxy,
   gatewayLabels,
   labels,
@@ -229,9 +229,7 @@ export function Routes({
     reset(next, null, family);
   }
   const display = (r: Route) =>
-    draft[r.id]?.displayName?.trim() ||
-    r.displayName?.trim() ||
-    defaultTitle(r);
+    displayRouteTitle({ ...r, ...draft[r.id] });
   async function remove(r: Route, reversible = false) {
     if (busy) return;
     lock(true);

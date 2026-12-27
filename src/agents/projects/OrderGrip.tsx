@@ -80,7 +80,10 @@ export function OrderGrip({
       x >= bounds.left - 10 &&
       x <= bounds.right + 10 &&
       y >= bounds.top - 12 &&
-      y <= bounds.bottom + 12;
+      // The sheet footer can cover the lower edge at short heights. Keep a
+      // handle whose target is still inside the viewport draggable instead of
+      // cancelling the reorder merely because the overlay owns that strip.
+      y <= Math.max(bounds.bottom + 12, window.innerHeight - 2);
     const draw = () => {
       const delta = y - startY + scroller.scrollTop - scrollStart;
       const shift = Math.max(

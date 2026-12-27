@@ -99,6 +99,8 @@ export type Route = {
   model: string;
   base: string;
   auth: "none" | "bearer" | "key" | "client" | "gemini";
+  /** Optional runtime reasoning choice selected for a project member. */
+  reasoning?: string;
 };
 export type Status =
   | "missing"
@@ -226,6 +228,53 @@ export function defaultTitle(r: Route) {
   return r.model === "@default"
     ? labels[r.engine] + " 默认"
     : defaultName(r.model);
+}
+const ANTIGRAVITY_REASONING_LABEL_SUFFIX =
+  /\s*\((?:none|minimal|low|medium|high|xhigh|max|ultra)\)\s*$/i;
+const ANTIGRAVITY_REASONING_ID_SUFFIX =
+  /[-_](?:none|minimal|low|medium|high|xhigh|max|ultra)$/i;
+export function hideAntigravityReasoning(value: string) {
+  const stripped = value
+    .replace(ANTIGRAVITY_REASONING_LABEL_SUFFIX, "")
+    .replace(ANTIGRAVITY_REASONING_ID_SUFFIX, "")
+    .trim();
+  return stripped || value;
+}
+export function displayRouteTitle(r: Route) {
+  const value = r.displayName?.trim() || defaultTitle(r);
+  return r.engine === "antigravity" ? hideAntigravityReasoning(value) : value;
+}
+export function displayRouteModel(r: Route) {
+  return r.engine === "antigravity"
+    ? hideAntigravityReasoning(r.model)
+    : r.model;
+}
+export function modelDisplayKey(r: Route) {
+  if (r.engine !== "antigravity" || r.model === "@default") return r.id;
+  return JSON.stringify([
+    r.engine,
+    r.auth,
+    r.base,
+    hideAntigravityReasoning(r.model).toLowerCase(),
+  ]);
+}
+export type ModelDisplayEntry = { route: Route; selected?: boolean };
+/**
+ * Collapse provider catalog variants that differ only by a reasoning suffix.
+ * If the same visible model is both available and already selected, keep the
+ * selected entry so removing it still targets the route the user sees.
+ */
+export function uniqueModelEntries<T extends ModelDisplayEntry>(entries: readonly T[]) {
+  const byModel = new Map<string, T>();
+  for (const entry of entries) {
+    const key = modelDisplayKey(entry.route);
+    const previous = byModel.get(key);
+    if (!previous || (!previous.selected && entry.selected)) byModel.set(key, entry);
+  }
+  return [...byModel.values()];
+}
+export function uniqueModelRoutes(routes: readonly Route[]) {
+  return uniqueModelEntries(routes.map((route) => ({ route }))).map(({ route }) => route);
 }
 export function describeRoute(r: Route) {
   return [

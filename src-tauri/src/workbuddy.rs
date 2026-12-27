@@ -154,6 +154,7 @@ pub fn run() {
             workbuddy_chat,
             crate::routes::route_secret,
             crate::agents::available_agents,
+            crate::agents::cli_session_model_options,
             crate::agents::install::agent_install_docs,
             crate::agents::install::open_agent_console,
             crate::agents::install::install_agent,

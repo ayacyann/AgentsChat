@@ -7,6 +7,8 @@ pub type Res<T> = Result<T, String>;
 pub const DEFAULT_AGENT_RESPONSE_LIMIT: usize = 5_000;
 pub const MIN_AGENT_RESPONSE_LIMIT: usize = 256;
 pub const MAX_AGENT_RESPONSE_LIMIT: usize = 64 * 1024;
+pub const MIN_PROJECT_CONCURRENCY: usize = 1;
+pub const MAX_PROJECT_CONCURRENCY: usize = 16;
 
 // Keep ordinary command errors as strings. For a blocked file the UI needs a
 // path and a location to find the affected tasks, never any part of the line.
@@ -82,6 +84,9 @@ pub struct Member {
     /// limit, independent of provider token accounting.
     #[serde(default = "default_agent_response_limit", rename = "responseLimit", alias = "response_limit")]
     pub response_limit: usize,
+    /// Optional reasoning choice selected for a supported native runtime.
+    #[serde(default)]
+    pub reasoning: Option<String>,
 }
 
 fn default_agent_response_limit() -> usize {
@@ -90,9 +95,9 @@ fn default_agent_response_limit() -> usize {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum OrderMode {
-    #[default]
     Specialty,
     Serial,
+    #[default]
     Parallel,
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -128,9 +133,11 @@ pub struct Spec {
     pub stages: Vec<Stage>,
     pub rules: Vec<Rule>,
     pub permission: Access,
+    #[serde(default = "default_project_concurrency")]
     pub parallel: usize,
     #[serde(default)]
     pub order_mode: OrderMode,
+    #[serde(default = "default_project_concurrency")]
     pub account_limit: usize,
     pub test: String,
     #[serde(default)]
@@ -171,8 +178,8 @@ impl Spec {
         }
         if !(1..=12).contains(&self.members.len())
             || !(1..=10).contains(&self.stages.len())
-            || !(1..=4).contains(&self.parallel)
-            || !(1..=2).contains(&self.account_limit)
+            || !(MIN_PROJECT_CONCURRENCY..=MAX_PROJECT_CONCURRENCY).contains(&self.parallel)
+            || !(MIN_PROJECT_CONCURRENCY..=MAX_PROJECT_CONCURRENCY).contains(&self.account_limit)
             || self.max_rollback > 8
             || self.rules.len() > 48
             || self.permission == Access::Deny
@@ -193,7 +200,9 @@ impl Spec {
         self.member(self.main)?;
         let mut members = std::collections::HashSet::new();
         for m in &self.members {
-            m.route.verify()?;
+            let mut route = m.route.clone();
+            route.reasoning = m.reasoning.clone();
+            route.verify()?;
             if m.label.trim().is_empty()
                 || m.label.chars().count() > 100
                 || m.skill.chars().count() > 240
@@ -262,6 +271,9 @@ impl Spec {
     }
 }
 fn default_max_rollback() -> usize {
+    2
+}
+fn default_project_concurrency() -> usize {
     2
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]

@@ -209,6 +209,12 @@ pub fn context(
     for path in paths {
         if let Some(txt) = work.text(path) {
             let size = txt.chars().count();
+            if work.changes.contains_key(*path) && !work.preview_backup.contains_key(*path) {
+                prompt.push_str(&format!(
+                    "\n{} 是宿主内存中的上游候选全文，尚未写入项目磁盘。请核对下面的完整候选内容和证据，不能声称磁盘已经存在或已应用。\n",
+                    path
+                ));
+            }
             if size > per {
                 clipped = true
             }

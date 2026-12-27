@@ -54,5 +54,5 @@ export function MarkdownBody({ className, id, "aria-live": ariaLive, components,
       skipHtml
     />
   );
-  return className ? <div id={id} aria-live={ariaLive}>{/* markdown is intentionally wrapped for stable styling */}{markdown}</div> : markdown;
+  return className ? <div id={id} className={className} aria-live={ariaLive}>{/* markdown is intentionally wrapped for stable styling */}{markdown}</div> : markdown;
 }

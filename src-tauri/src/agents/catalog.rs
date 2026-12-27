@@ -72,6 +72,16 @@ fn unmark(line: &str) -> &str {
 fn columns(line: &str) -> Option<(&str, &str)> {
     line.split_once('\t')
         .or_else(|| line.split_once("  "))
+        .or_else(|| {
+            let (id, name) = line.split_once(' ')?;
+            let id = id.trim();
+            // A single-space fallback is intentionally conservative because
+            // status lines such as "Available models" are also plain text.
+            // Real agy selectors contain a provider/model separator or a
+            // hyphenated model slug.
+            (valid_id(id, false) && id.bytes().any(|byte| b"-_/".contains(&byte)))
+                .then_some((id, name))
+        })
         .map(|(id, label)| (id.trim(), label.trim()))
 }
 
@@ -132,8 +142,14 @@ pub(super) fn antigravity(r: &mut Report, probe: &Probe<'_>) {
         Ok(out) if requires_login(&out) => return account_prompt(r, LOGIN),
         Ok(out) if out.success => {
             r.models = parse_agy(&out.out);
-            if r.models.is_empty() {
-                r.models = parse_agy(&out.err);
+            // Some agy builds write the table header and part of the catalog
+            // to stdout, then stream additional rows or warnings to stderr.
+            // Parse both streams and merge by the raw model ID so a non-empty
+            // stdout result cannot hide valid stderr rows.
+            for choice in parse_agy(&out.err) {
+                if !r.models.iter().any(|item| item.id == choice.id) {
+                    r.models.push(choice);
+                }
             }
             if !r.models.is_empty() {
                 r.status = "authorized".into();
@@ -563,6 +579,19 @@ mod tests {
     }
 
     #[test]
+    fn agy_single_space_columns_keep_valid_models_and_ignore_status_text() {
+        let list = parse_agy(concat!(
+            "Available models:\n",
+            "gemini-4-neon-high Gemini Neon (High)\n",
+            "gemini-helium-high Gemini Helium (High) (current)\n",
+            "Signed in as account@example.invalid\n",
+        ));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "gemini-4-neon-high");
+        assert_eq!(list[1].name, "Gemini Helium (High)");
+    }
+
+    #[test]
     fn agy_auth_and_directory_are_independent_and_private() {
         let mut r = report();
         antigravity(&mut r, &|a, _| match a {
@@ -592,6 +621,24 @@ mod tests {
         });
         assert_eq!(r.status, "authorized");
         assert_eq!(r.models.len(), 1);
+    }
+    #[test]
+    fn agy_catalog_merges_rows_from_stdout_and_stderr_without_duplicates() {
+        let mut r = report();
+        antigravity(&mut r, &|a, _| match a {
+            ["help", "login"] => output(false, "", "Unknown command"),
+            ["models"] => output(
+                true,
+                "ID\tName\ngemini-4-neon-high\tGemini Neon (High)\n",
+                "gemini-4-neon-low\tGemini Neon (Low)\n gemini-4-neon-high\tDuplicate\n",
+            ),
+            _ => panic!(),
+        });
+        assert_eq!(r.status, "authorized");
+        assert_eq!(
+            r.models.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["gemini-4-neon-high", "gemini-4-neon-low"]
+        );
     }
     #[test]
     fn commands_select_ids_keep_names_and_ignore_non_models() {

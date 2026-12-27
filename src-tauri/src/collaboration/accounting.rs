@@ -205,7 +205,9 @@ impl Run {
     ) -> Res<String> {
         let mut pending = self.reserve_call(member, tasks, purpose)?;
         super::brief::attach(&self.spec, &mut messages)?;
-        let route = self.spec.member(member)?.route.clone();
+        let member_config = self.spec.member(member)?;
+        let mut route = member_config.route.clone();
+        route.reasoning = member_config.reasoning.clone();
         let answer = routes::infer(
             route,
             messages,
