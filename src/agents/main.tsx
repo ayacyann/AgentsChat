@@ -25,10 +25,19 @@ import {
   isMagpie,
   labels,
   quickRoutes,
-  defaultTitle,
+  displayRouteTitle,
+  displayRouteModel,
   describeRoute,
   sameConnection,
 } from "./engines";
+import {
+  reasoningChoices,
+  reasoningMetaFor,
+  reasoningRuntime,
+  reasoningValue,
+  loadReasoningMeta,
+  type ReasoningMeta,
+} from "./projects/reasoning";
 import { useInventory } from "./inventory";
 import { runTeam, lenses } from "./team";
 import "./room.css";
@@ -74,6 +83,7 @@ import {
   getSpec,
   type DeliveryTarget,
   appendAgentContextForMembers,
+  appendPublicAgentRepliesForMembers,
   mergeAgentContexts,
   mergeAppendMessages,
   DEFAULT_USER_NAME,
@@ -90,6 +100,10 @@ import {
   restoreThread,
   retainSavedSelections,
   webOptions,
+  threadProjectId,
+  retainProjectThreads,
+  commitProjectDraft,
+  recordProjectDraftError,
   type Seat,
   type Row,
   type Thread,
@@ -153,9 +167,14 @@ function initial(projects: Project[], templates: Flow[]): Thread[] {
       return data
         .map(restoreThread)
         .map((t) => {
-          const project =
-            t.projectId && projects.find((p) => p.id === t.projectId);
-          const normalized = project || !t.projectId ? t : { ...t, projectId: undefined };
+          const boundProjectId = threadProjectId(t);
+          const project = boundProjectId && projects.find((p) => p.id === boundProjectId);
+          const legacyEmpty = !!t.projectId && !t.job && !t.jobHistory?.length && !t.rows.length && !t.seed?.trim();
+          const normalized = project || !boundProjectId
+            ? (legacyEmpty && project
+              ? { ...t, projectId: undefined, draftProjectId: project.id }
+              : t)
+            : { ...t, projectId: undefined, draftProjectId: undefined };
           return project
             ? { ...normalized, workflow: restoreWorkflow(project, flows, normalized) }
             : normalized;
@@ -239,7 +258,7 @@ function App() {
   );
   const withPref = (r: Route) => ({ ...r, ...prefs[r.id] });
   const title = (r: Route) =>
-    withPref(r).displayName?.trim() || defaultTitle(r);
+    displayRouteTitle(withPref(r));
 
   const [excluded, setExcluded] = useState(exclusions);
   const [custom, setCustom] = useState<Route[]>(() => {
@@ -296,6 +315,16 @@ function App() {
     const entry = thread.slots[seat];
     if (entry) slots[seat] = withPref(entry);
   }
+  const selectedReasoningRoute = mode === "team" ? undefined : slots[mode];
+  useEffect(() => {
+    const route = selectedReasoningRoute;
+    const requestKey = route && `${route.id}\u0000${route.model}`;
+    if (!route || !reasoningRuntime(route) || !requestKey || soloReasoningRequested.current.has(requestKey)) return;
+    soloReasoningRequested.current.add(requestKey);
+    void loadReasoningMeta(route).then((meta) => {
+      setSoloReasoningMeta((current) => ({ ...current, [route.id]: meta }));
+    });
+  }, [mode, selectedReasoningRoute?.id, selectedReasoningRoute?.model]);
   const inPool = (r?: Route) =>
     !!r && projectOptions.some((o) => o.id === r.id && sameConnection(o, r));
   const emptySeat = (seat: Seat) => {
@@ -448,7 +477,9 @@ function App() {
   );
   const [picker, pick] = useState<string | null>(null);
   const [projectConfig, setProjectConfig] = useState<Project | null>(null);
-  const project = projects.find((p) => p.id === thread.projectId);
+  const [soloReasoningMeta, setSoloReasoningMeta] = useState<Record<string, ReasoningMeta>>({});
+  const soloReasoningRequested = useRef(new Set<string>());
+  const project = projects.find((p) => p.id === threadProjectId(thread));
   const workflow = project
     ? workflowForRoom(
         restoreWorkflow(project, workflows, thread),
@@ -722,14 +753,14 @@ function App() {
       prev.map((t) =>
         // Workflow is a room setting. Keep the current job and its history in
         // place when it changes, including after an accepted task.
-        t.id === id && t.projectId ? { ...t, workflow } : t,
+        t.id === id && (t.projectId || t.draftProjectId) ? { ...t, workflow } : t,
       ),
     );
   }
   function projectTask(p: Project, seed = "", selected?: Flow) {
     const next = {
       ...fresh(),
-      projectId: p.id,
+      draftProjectId: p.id,
       seed,
       workflow: selected ?? projectDefault(p, workflows),
     };
@@ -737,7 +768,7 @@ function App() {
       { ...p, folded: false },
       ...prev.filter((it) => it.id !== p.id),
     ]);
-    setThreads((prev) => [next, ...prev]);
+    setThreads((prev) => [next, ...retainProjectThreads(prev)]);
     visit(next.id);
     pick(null);
   }
@@ -862,7 +893,7 @@ function App() {
       catch (e) { setError(String(e)); return; }
     }
     setProjects((prev) => prev.filter((q) => q.id !== p.id));
-    removeRooms((t) => t.projectId === p.id);
+    removeRooms((t) => threadProjectId(t) === p.id);
   }
   function setProjectTemplates(next: Flow[]) {
     // A stage binding belongs to one exact revision of a shared template.
@@ -939,7 +970,7 @@ function App() {
       return;
     }
     change((t) => ({
-      ...t, seed: undefined, job,
+      ...t, seed: undefined, draftError: undefined, job,
       jobHistory: job.restoredFrom && t.job?.view.id === job.restoredFrom && t.job.view.id !== job.view.id
         ? [...(t.jobHistory ?? []),t.job] : t.jobHistory,
     }));
@@ -976,11 +1007,16 @@ function App() {
       current.view.agentContext,
       updated.agentContext,
     ]);
+    const publicContext = appendPublicAgentRepliesForMembers(
+      inheritedContext,
+      project.config.members,
+      updated.cells,
+    );
     const nextSpec = getSpec(
       project,
       workflow,
       nextGoal,
-      appendAgentContextForMembers(inheritedContext, project.config.members,
+      appendAgentContextForMembers(publicContext, project.config.members,
         { time: sentAt, role: "user", text: message, agent: "用户", messageId }),
       thread.id,
       thread.brief,
@@ -1011,7 +1047,7 @@ function App() {
       // Project jobs are deliberately stored with their public agent replies
       // and test evidence. Raw prompts, credentials and hidden reasoning are
       // never part of the View model, so there is no lossy "reduced" copy.
-      localStorage.setItem(storage, JSON.stringify(threads));
+      localStorage.setItem(storage, JSON.stringify(retainProjectThreads(threads, active)));
       localStorage.setItem(activeRoomKey, JSON.stringify(active));
       setUnsaved(false);
     } catch {
@@ -1043,7 +1079,7 @@ function App() {
     if (next === "team" && team && !project) t.extra = extra.filter(inPool);
     setThreads((prev) => [
       t,
-      ...prev.filter((p) => p.rows.length || p.projectId),
+      ...retainProjectThreads(prev),
     ]);
     select(t.id);
     setInput("");
@@ -1051,6 +1087,11 @@ function App() {
   }
   function change(update: (t: Thread) => Thread, id = thread.id) {
     setThreads((prev) => prev.map((t) => (t.id === id ? update(t) : t)));
+  }
+  function submitProjectDraft(id: string, goal: string) {
+    setThreads((prev) => prev.map((t) =>
+      t.id === id ? commitProjectDraft(t, Date.now(), goal) : t,
+    ));
   }
   async function run(_authorized = false, suppliedTask?: string) {
     const task = (suppliedTask ?? input).trim();
@@ -1346,6 +1387,7 @@ function App() {
           onBrief={brief => change(t => ({ ...t, brief }), thread.id)}
           history={thread.jobHistory || []}
           seed={thread.seed}
+          draftError={thread.draftError}
           agentContext={thread.agentContext ?? thread.job?.view.agentContext}
           userAvatar={userAvatar}
           userName={userName}
@@ -1358,6 +1400,10 @@ function App() {
           onSort={() => sortFlows(true)}
           change={updateProject}
           onJob={saveJob}
+          onSubmit={(goal) => submitProjectDraft(thread.id, goal)}
+          onDraftError={(message) =>
+            change((t) => recordProjectDraftError(t, message), thread.id)
+          }
           onView={(view) =>
             change((t) => {
               if (
@@ -1881,6 +1927,43 @@ function App() {
                       </option>
                     ))}
                   </select>
+                  {!team && !emptySeat(m) && (() => {
+                    const route = slots[m]!;
+                    const meta = reasoningMetaFor(route, soloReasoningMeta[route.id]);
+                    const choices = reasoningChoices(meta);
+                    const value = reasoningValue(meta, route.reasoning, route);
+                    const visibleChoices = value && !choices.some((choice) => choice.value === value)
+                      ? [{ value, label: value === "high" ? "High" : value }, ...choices]
+                      : choices;
+                    return (
+                      <label className="solo-reasoning">
+                        思考等级
+                        <select
+                          aria-label="单聊思考等级"
+                          value={value}
+                          disabled={busy || !!rows.length || soloReasoningMeta[route.id]?.locked === true}
+                          title={soloReasoningMeta[route.id]?.locked
+                            ? "当前模型来源已公布思考等级，无法手动调整"
+                            : meta?.source === "unavailable"
+                              ? "未读取到思考等级，使用模型默认值"
+                              : "思考等级按当前单聊通道保存"}
+                          onChange={(event) => {
+                            const reasoning = event.target.value || undefined;
+                            change((current) => {
+                              const selected = current.slots[m];
+                              return selected
+                                ? { ...current, slots: { ...current.slots, [m]: { ...selected, reasoning } } }
+                                : current;
+                            });
+                          }}
+                        >
+                          {visibleChoices.map((choice) => (
+                            <option key={choice.value || "default"} value={choice.value}>{choice.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                    );
+                  })()}
                   {!emptySeat(m) && testButton(slots[m]!)}
                 </div>
               ))}
@@ -1893,7 +1976,7 @@ function App() {
                       <em>审查 {i + 2}</em>
                     </div>
                     <p>
-                      {labels[r.engine]} · {r.model}
+                          {labels[r.engine]} · {displayRouteModel(r)}
                     </p>
                     <small>{lenses[i + 1]}</small>
                     {testButton(r)}

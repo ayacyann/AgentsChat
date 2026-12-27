@@ -31,6 +31,7 @@ import {
   DEFAULT_AGENT_PROJECT_ID,
   DEFAULT_AGENT_PROJECT_NAME,
   defaultAgentRooms,
+  threadProjectId,
 } from "../sessions";
 
 const DEFAULT_PROJECT_FOLDED_STORAGE_KEY = "agentschat.default-project-folded.1";
@@ -150,6 +151,8 @@ export function ProjectConfigSheet({
 export type Room = {
   id: string;
   projectId?: string;
+  draftProjectId?: string;
+  draftError?: string;
   title?: string;
   seed?: string;
   rows?: { text: string }[];
@@ -250,7 +253,10 @@ export function FolderList({
   };
   return <>
     {projects.map((project) => {
-      const items = rooms.filter((room) => room.projectId === project.id);
+      const items = rooms.filter((room) =>
+        threadProjectId(room) === project.id &&
+        (room.id === active || room.projectId || room.job || room.rows?.length || room.seed?.trim() || room.draftError?.trim() || room.title?.trim()),
+      );
       const defaultFlow = projectDefault(project, workflows);
       const ongoing = items.some((room) => room.job && !ended(room.job.view));
       const projectContextMenu = menu === `project:${project.id}:context`;
@@ -285,7 +291,7 @@ export function FolderList({
           const caption = (room.job?.spec.title || current.title) + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
           return <div className={`project-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id} ref={activeRoom ? selectedRoom : undefined} onContextMenu={(event) => { event.preventDefault(); setMenu(`room:${room.id}`); }}>
           <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} aria-label={label} title={`${label} · ${caption}`}>
-              {room.job && !ended(room.job.view) ? <span className="activity-dot" title={phases[room.job.view.status]} /> : recover ? <ArrowCounterClockwise size={15} aria-label={recover === "plan" ? "可恢复计划" : "可复用任务清单"} /> : room.job ? <Files size={14} /> : <PaperPlaneTilt size={14} />}
+              {room.job && !ended(room.job.view) ? <span className="activity-dot" title={phases[room.job.view.status]} /> : recover ? <ArrowCounterClockwise size={15} aria-label={recover === "plan" ? "可恢复计划" : "可复用任务清单"} /> : room.job ? <Files size={14} /> : room.draftError ? <ArrowCounterClockwise size={15} aria-label="规划失败，可重试" /> : <PaperPlaneTilt size={14} />}
               <span>{label}</span>
             </button>
             {activeRoom && !room.job ? <select className="room-flow" aria-label={`会话工作流 ${project.name}`} value={current.id} title="仅切换当前会话的工作流" onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onWorkflow(room.id, flow); }}>{current.id.startsWith("saved-") && <option value={current.id}>{current.title} · 会话版本</option>}{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select> : <button className="room-flow" title={caption} aria-label={`打开 ${caption} · ${label}`} onClick={() => onVisit(room.id)}>{caption}</button>}

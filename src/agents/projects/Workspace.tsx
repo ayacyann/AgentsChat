@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   FolderOpen,
@@ -30,6 +30,16 @@ import { MarkdownBody } from "../../components/MarkdownBody";
 import { composerKey } from "../composer";
 import { RecoverySheet } from "./RecoverySheet";
 import { BriefSheet } from "./BriefSheet";
+import {
+  DEFAULT_REASONING,
+  clearReasoningMetaCache,
+  loadReasoningMeta,
+  reasoningChoices,
+  reasoningMetaFor,
+  reasoningRuntime,
+  reasoningValue,
+  type ReasoningMeta,
+} from "./reasoning";
 import type { Selection } from "./brief";
 import { recoverAssignments, recoveryMode } from "./recovery";
 import {
@@ -82,6 +92,7 @@ type Props = {
   job?: Job;
   history?: Job[];
   seed?: string;
+  draftError?: string;
   setGoal: (s: string) => void;
   options: Route[];
   custom: Flow[];
@@ -91,6 +102,8 @@ type Props = {
   onSort: () => void;
   change: (p: Project) => void;
   onJob: (j: Job, separate?: boolean) => void;
+  onSubmit?: (goal: string) => void;
+  onDraftError?: (error: string) => void;
   onView: (view: View) => void;
   onCustom: (flows: Flow[]) => void;
   again: (s: string, chosen?: Flow) => void;
@@ -118,6 +131,7 @@ export function Workspace({
   job,
   history = [],
   seed,
+  draftError,
   setGoal,
   options,
   custom,
@@ -127,6 +141,8 @@ export function Workspace({
   onSort,
   change,
   onJob,
+  onSubmit,
+  onDraftError,
   onView,
   onCustom,
   again,
@@ -151,7 +167,10 @@ export function Workspace({
 }: Props) {
   const goal = seed || "";
   const [busy, wait] = useState(false);
-  const [error, report] = useState("");
+  const [error, report] = useState(draftError || "");
+  const starting = useRef(false);
+  const [reasoningMeta, setReasoningMeta] = useState<Record<string, ReasoningMeta>>({});
+  const reasoningRequested = useRef(new Set<string>());
   const [dialog, show] = useState<
     | "members"
     | "add"
@@ -182,6 +201,9 @@ export function Workspace({
     queueKey,
     brief,
   );
+  useEffect(() => {
+    if (draftError) report(draftError);
+  }, [draftError]);
   // A completed run is an archived result, not a frozen project settings
   // screen. Keep its task output in RunPanel, while the pool sidebar follows
   // the current project configuration so members and permissions remain
@@ -238,6 +260,16 @@ export function Workspace({
       return "原通道已改变，请移除后重新选择";
     return issue(r);
   }
+  function loadSeatReasoning(route: Route) {
+    if (!reasoningRuntime(route) || reasoningRequested.current.has(route.id)) return;
+    reasoningRequested.current.add(route.id);
+    void loadReasoningMeta(route).then((meta) => {
+      setReasoningMeta((current) => ({ ...current, [route.id]: meta }));
+    });
+  }
+  useEffect(() => {
+    for (const member of spec.members) loadSeatReasoning(member.route);
+  }, [spec.members]);
   const why = checkSettings(cfg, flow, reason);
   const mode = job && recoveryMode(job.view);
   const recovery = mode && job ? recoverAssignments(project, flow, job, queueKey, brief) : null;
@@ -285,14 +317,17 @@ export function Workspace({
     }
   }
   async function begin() {
-    if (busy || !current.goal || why || job) return;
+    if (busy || starting.current || !current.goal || why || job) return;
+    starting.current = true;
     wait(true);
     lock(true);
     report("");
     show(null);
+    onSubmit?.(current.goal);
     try {
       const view = await invoke<View>("flow_plan", { spec: current });
       onJob({ spec: current, view });
+      onDraftError?.("");
     } catch (e) {
       const message = String(e);
       report(
@@ -300,7 +335,9 @@ export function Workspace({
           ? `${message} 当前草稿已保留，请切回原会话完成、停止或放弃原任务后重试。`
           : message,
       );
+      onDraftError?.(message);
     } finally {
+      starting.current = false;
       wait(false);
       lock(false);
     }
@@ -605,7 +642,12 @@ export function Workspace({
             <button
               className="recheck"
               disabled={checking || busy}
-              onClick={refresh}
+              onClick={() => {
+                clearReasoningMetaCache();
+                reasoningRequested.current.clear();
+                setReasoningMeta({});
+                refresh();
+              }}
             >
               <ArrowsClockwise size={15} className={checking ? "turn" : ""} />
               {checking ? "检测中" : "重新检测"}
@@ -716,6 +758,39 @@ export function Workspace({
                       </span>
                     )}
                   </div>
+                  {(() => {
+                    const meta = reasoningMetaFor(m.route, reasoningMeta[m.route.id]);
+                    const choices = reasoningChoices(meta);
+                    const value = reasoningValue(meta, m.reasoning, m.route);
+                    const selected = value && !choices.some((choice) => choice.value === value)
+                      ? [{ value, label: value === DEFAULT_REASONING ? "High" : value }, ...choices]
+                      : choices;
+                    return (
+                      <label className="seat-reasoning">
+                        思考等级
+                        <select
+                          aria-label={`思考等级 ${m.label}`}
+                          value={value}
+                          disabled={!canEditPool || busy || reasoningMeta[m.route.id]?.locked === true}
+                          onFocus={() => loadSeatReasoning(m.route)}
+                          title={reasoningMeta[m.route.id]?.locked
+                            ? "当前模型来源已公布思考等级，无法手动调整"
+                            : meta?.source === "unavailable"
+                              ? "未读取到思考等级，使用模型默认值"
+                              : "思考等级按项目成员单独保存"}
+                          onChange={(e) => save({
+                            members: cfg.members.map((other, n) =>
+                              n === i ? { ...other, reasoning: e.target.value || undefined } : other,
+                            ),
+                          })}
+                        >
+                          {selected.map((choice) => (
+                            <option key={choice.value || "default"} value={choice.value}>{choice.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                    );
+                  })()}
                   <div className="inline spaced">
                     <small className="seat-note">
                       {active ? (
@@ -725,12 +800,6 @@ export function Workspace({
                         </>
                       ) : (
                         <>
-                          {(spec.orderMode ?? "specialty") === "specialty" &&
-                            m.group?.trim() && (
-                              <span className="group-tag">
-                                {m.group.trim()}
-                              </span>
-                            )}
                           {(canEditPool && reason(m.route)) || m.skill}
                         </>
                       )}
@@ -836,7 +905,7 @@ export function Workspace({
               </div>
             </div>
             <small>
-              {orderModes[spec.orderMode ?? "specialty"]}
+              {orderModes[spec.orderMode ?? "parallel"]}
               。同一文件的读写冲突会排队。
               {spec.reportOnFailure
                 ? "测试未通过时仍汇总缺陷，不改文件。"

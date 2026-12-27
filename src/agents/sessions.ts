@@ -17,13 +17,14 @@ export const DEFAULT_AGENT_PROJECT_ID = "virtual:default-project";
 export const DEFAULT_AGENT_PROJECT_NAME = "默认项目";
 
 export function isDefaultAgentRoom(
-  room: { projectId?: string | null },
+  room: { projectId?: string | null; draftProjectId?: string | null },
   projectIds: ReadonlySet<string>,
 ): boolean {
-  return !room.projectId || !projectIds.has(room.projectId);
+  const bound = room.projectId ?? room.draftProjectId;
+  return !bound || !projectIds.has(bound);
 }
 
-export function defaultAgentRooms<T extends { projectId?: string | null }>(
+export function defaultAgentRooms<T extends { projectId?: string | null; draftProjectId?: string | null }>(
   rooms: readonly T[],
   projectIds: ReadonlySet<string>,
 ): T[] {
@@ -48,6 +49,11 @@ export type Row = {
 export type Thread = {
   brief?: import("./projects/brief").Selection;
   projectId?: string;
+  /** Folder selected for a project draft before the first real submission. */
+  draftProjectId?: string;
+  /** Last planning error is part of a recoverable draft, not transient UI state. */
+  draftError?: string;
+  draftSubmittedAt?: number;
   // Project drafts keep the full template revision independently of the folder.
   workflow?: Flow;
   job?: Job;
@@ -72,6 +78,41 @@ export function fresh(
   lead: Seat = "primary",
 ): Thread {
   return { id: crypto.randomUUID(), mode, lead, slots: {}, rows: [] };
+}
+
+/** A project task exists only after a job, history, message, goal or failure exists. */
+export function threadHasProjectContent(thread: Pick<Thread, "projectId" | "job" | "jobHistory" | "rows" | "seed" | "brief" | "draftError">) {
+  return !!thread.projectId || !!thread.job || !!thread.jobHistory?.length ||
+    !!thread.rows.length || !!thread.seed?.trim() || !!thread.draftError?.trim() ||
+    !!thread.brief?.refs?.length;
+}
+
+/** Keep meaningful drafts and historical rooms while dropping unused new-task shells. */
+export function retainProjectThreads(threads: Thread[], activeId?: string) {
+  return threads.filter((thread) =>
+    threadHasProjectContent(thread) ||
+    (!!activeId && thread.id === activeId && !!thread.draftProjectId),
+  );
+}
+
+export function threadProjectId(thread: Pick<Thread, "projectId" | "draftProjectId">) {
+  return thread.projectId ?? thread.draftProjectId;
+}
+
+export function commitProjectDraft(thread: Thread, submittedAt = Date.now(), goal?: string): Thread {
+  if (!thread.draftProjectId || thread.projectId) return thread;
+  return {
+    ...thread,
+    projectId: thread.draftProjectId,
+    draftProjectId: undefined,
+    draftError: undefined,
+    draftSubmittedAt: submittedAt,
+    ...(goal?.trim() ? { seed: goal.trim() } : {}),
+  };
+}
+
+export function recordProjectDraftError(thread: Thread, error: string): Thread {
+  return error.trim() ? { ...thread, draftError: error } : { ...thread, draftError: undefined };
 }
 
 type LegacyThread = Omit<Thread, "mode" | "slots" | "rows" | "lead"> & {

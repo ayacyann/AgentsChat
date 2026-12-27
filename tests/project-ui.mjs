@@ -15,9 +15,12 @@ import {
   MIN_AGENT_RESPONSE_LIMIT,
   MAX_AGENT_RESPONSE_LIMIT,
   normalizeAgentResponseLimit,
+  MIN_PROJECT_CONCURRENCY,
+  MAX_PROJECT_CONCURRENCY,
   workflowCatalog,
   workflowForRoom,
   restoreWorkflow,
+  DEFAULT_PROJECT_REASONING,
 } from "../src/agents/projects/schema.ts";
 const titles = [
   "程序开发",
@@ -32,18 +35,26 @@ const titles = [
   "通用协作",
 ];
 const mainSource = readFileSync("src/agents/main.tsx", "utf8");
+const sessionsSource = readFileSync("src/agents/sessions.ts", "utf8");
 const appSource = readFileSync("src/App.tsx", "utf8");
 const workspaceSource = readFileSync("src/agents/projects/Workspace.tsx", "utf8");
 const runPanelSource = readFileSync("src/agents/projects/RunPanel.tsx", "utf8");
 const editorSource = readFileSync("src/agents/projects/Editors.tsx", "utf8");
+const reasoningSource = readFileSync("src/agents/projects/reasoning.ts", "utf8");
 const themeSource = readFileSync("src/agents/projects/Theme.tsx", "utf8");
 const projectCssSource = readFileSync("src/agents/projects/project.css", "utf8");
+const roomCssSource = readFileSync("src/agents/room.css", "utf8");
+const markdownBodySource = readFileSync("src/components/MarkdownBody.tsx", "utf8");
 const portraitSource = readFileSync("src/agents/Portrait.tsx", "utf8");
 const schemaSource = readFileSync("src/agents/projects/schema.ts", "utf8");
 const roundtablePickerSource = readFileSync("src/components/RoundtableModelPicker.tsx", "utf8");
+const providerRoutesSource = readFileSync("src/agents/Routes.tsx", "utf8");
 const collaborationTypesSource = readFileSync("src-tauri/src/collaboration/types.rs", "utf8");
 const collaborationDispatchSource = readFileSync("src-tauri/src/collaboration/dispatch.rs", "utf8");
 const collaborationWorkerSource = readFileSync("src-tauri/src/collaboration/worker.rs", "utf8");
+const collaborationCoreSource = readFileSync("src-tauri/src/collaboration/mod.rs", "utf8");
+const agentCoreSource = readFileSync("src-tauri/src/agents/mod.rs", "utf8");
+const appEntrySource = readFileSync("src-tauri/src/workbuddy.rs", "utf8");
 assert.match(mainSource, /useState<Record<string, ThreadRuntime>>/);
 assert.match(mainSource, /abortByThread/);
 assert.match(mainSource, /abortByThread\.current\.set\(threadId, control\)/);
@@ -56,10 +67,20 @@ assert.match(mainSource, /change\(update: \(t: Thread\) => Thread, id = thread\.
 assert.doesNotMatch(mainSource, /sendConfirm/);
 assert.doesNotMatch(workspaceSource, /确认本轮模型与资料范围/);
 assert.match(workspaceSource, /onClick=\{\(\) => void begin\(\)\}/);
+assert.match(mainSource, /draftProjectId/);
+assert.match(mainSource, /commitProjectDraft/);
+assert.match(mainSource, /retainProjectThreads\(threads, active\)/);
+assert.match(workspaceSource, /onSubmit\?\./);
+assert.match(workspaceSource, /starting\.current/);
+assert.match(sessionsSource, /export function threadHasProjectContent/);
+assert.match(sessionsSource, /export function commitProjectDraft/);
 // Reply expansion is persisted per room and stable message id, so collapsing
 // one conversation cannot change another conversation's state.
 assert.match(mainSource, /expandedReplies\[thread\.id\]/);
 assert.match(mainSource, /agentschat\.reply-expansion\.1/);
+assert.match(mainSource, /const requestId = crypto\.randomUUID\(\)/);
+assert.match(mainSource, /through\(r, messages, requestId, signal\)/);
+assert.match(readFileSync("src/agents/Routes.tsx", "utf8"), /route_chat", \{ route, messages, requestId \}/);
 // Failed provider or scheduler requests retain the original text and expose a
 // retry path instead of silently clearing the composer.
 assert.match(mainSource, /retryText/);
@@ -70,6 +91,15 @@ assert.match(runPanelSource, /appendMessages/);
 assert.match(runPanelSource, /已停止，可重试/);
 assert.match(runPanelSource, /flow_status/);
 assert.doesNotMatch(runPanelSource, /if \(!record \|\| record\.status === "applied"/);
+// Completed candidates keep a real snapshot-backed diff entry. The UI labels
+// candidate versus applied state and refuses to fabricate a history diff when
+// the snapshot identity is absent.
+assert.match(runPanelSource, /flow_diff/);
+assert.match(runPanelSource, /历史候选快照不可用/);
+assert.match(runPanelSource, /diff-meta/);
+assert.match(runPanelSource, /c\.nature === "delete"/);
+assert.match(runPanelSource, /disabled=\{!v\.snapshotId\}/);
+assert.match(schemaSource, /"delete"/);
 assert.match(mainSource, /mergeAppendMessages\(current\.view\.appendMessages, updated\.appendMessages, nextView\.appendMessages\)/);
 assert.match(mainSource, /mergeAppendMessages\(t\.job\.view\.appendMessages, view\.appendMessages\)/);
 assert.match(editorSource, /答复上限（字符）/);
@@ -77,15 +107,38 @@ assert.match(editorSource, /Unicode 字符/);
 assert.match(editorSource, /10_000/);
 assert.match(editorSource, /type="text"/);
 assert.match(editorSource, /onBlur=/);
+assert.match(editorSource, /思考等级/);
+assert.match(reasoningSource, /cli_session_model_options/);
+assert.match(agentCoreSource, /pub async fn cli_session_model_options/);
+assert.match(agentCoreSource, /antigravity_reasoning_choices/);
+assert.match(appEntrySource, /crate::agents::cli_session_model_options/);
+assert.match(workspaceSource, /思考等级/);
+assert.match(workspaceSource, /\.locked === true/);
+assert.match(editorSource, /className="member-reasoning"/);
+assert.match(workspaceSource, /className="seat-reasoning"/);
+assert.match(mainSource, /className="solo-reasoning"/);
+assert.match(mainSource, /aria-label="单聊思考等级"/);
+assert.match(mainSource, /soloReasoningMeta/);
+assert.match(reasoningSource, /跟随模型默认/);
+assert.doesNotMatch(providerRoutesSource, /推理等级/);
+assert.doesNotMatch(editorSource, /顺序组/);
+assert.match(editorSource, /MAX_PROJECT_CONCURRENCY/);
+assert.match(editorSource, /type="number"/);
 assert.match(schemaSource, /parseAgentResponseLimitDraft/);
 assert.match(schemaSource, /responseLimit/);
 assert.match(editorSource, /答复上限（字符）/);
 assert.match(collaborationTypesSource, /default_agent_response_limit/);
 assert.match(collaborationDispatchSource, /未截断或摘要替代/);
 assert.match(collaborationWorkerSource, /Unicode 字符/);
+assert.match(collaborationWorkerSource, /宿主内存中的上游候选全文/);
+assert.match(collaborationCoreSource, /测试工作流需要在读取清单/);
+assert.match(collaborationCoreSource, /local_delivery_failure/);
+assert.match(readFileSync("src-tauri/src/collaboration/plan.rs", "utf8"), /forbids_file_io/);
 assert.match(mainSource, /agentschat\.completion-unread\.1/);
 assert.match(mainSource, /agent-activity-spinner/);
 assert.match(mainSource, /markCompletionRead\(id\)/);
+assert.match(roomCssSource, /\.mine\.rendered-markdown \{ white-space: pre-wrap; \}/);
+assert.match(markdownBodySource, /className=\{className\}/);
 assert.match(roundtablePickerSource, /reasoningLocked/);
 assert.match(roundtablePickerSource, /当前模型来源已锁定推理等级/);
 assert.match(themeSource, /aria-label="用户名称"/);
@@ -94,14 +147,19 @@ assert.match(themeSource, /user-avatar-actions/);
 assert.match(themeSource, /对话中显示在右侧[\s\S]*默认使用 AgentsChat 应用图标/);
 assert.match(projectCssSource, /\.user-name-hint/);
 assert.match(projectCssSource, /\.user-avatar-setting[\s\S]*min-height: 163px/);
+assert.match(projectCssSource, /\.run-actions[\s\S]*bottom: 0;[\s\S]*safe-area-inset-bottom/);
+assert.doesNotMatch(projectCssSource, /\.run-actions[\s\S]*bottom: -13px/);
 assert.match(portraitSource, /label = "用户"/);
 assert.match(mainSource, /agentschat\.user-name\.1/);
 assert.match(runPanelSource, /userName \|\| "用户"/);
+assert.match(runPanelSource, /status: !ended\(v\)/);
+assert.match(runPanelSource, /summaryText && ended\(v\) && !bodyTexts\.has\(summaryText\)/);
 assert.match(mainSource, /className=\{[\s\S]*?"shell"[\s\S]*?onContextMenu=\{\(event\) => event\.preventDefault\(\)\}/);
 assert.match(appSource, /className=\{`app-shell session-desk-shell[\s\S]*onContextMenu=\{\(event\) => event\.preventDefault\(\)\}/);
 const responseRoute = fromMagpie("direct", models[0], "response-limit-test");
 const responseMember = member(responseRoute);
 assert.equal(responseMember.responseLimit, DEFAULT_AGENT_RESPONSE_LIMIT);
+assert.equal(responseMember.reasoning, DEFAULT_PROJECT_REASONING);
 assert.equal(normalizeAgentResponseLimit(10_000), 10_000);
 assert.equal(normalizeAgentResponseLimit(MIN_AGENT_RESPONSE_LIMIT - 1), DEFAULT_AGENT_RESPONSE_LIMIT);
 assert.equal(normalizeAgentResponseLimit(MAX_AGENT_RESPONSE_LIMIT + 1), DEFAULT_AGENT_RESPONSE_LIMIT);
@@ -112,6 +170,24 @@ const legacyResponseProject = {
   config: { ...initialConfig([responseRoute], "game"), members: [{ ...responseMember, responseLimit: undefined }] },
 };
 assert.equal(restoreProject(legacyResponseProject).config.members[0].responseLimit, DEFAULT_AGENT_RESPONSE_LIMIT);
+const schedulingDefaults = initialConfig([responseRoute], "game");
+assert.equal(schedulingDefaults.orderMode, "parallel");
+assert.equal(schedulingDefaults.parallel, 2);
+assert.equal(schedulingDefaults.accountLimit, 2);
+assert.equal(MIN_PROJECT_CONCURRENCY, 1);
+assert.equal(MAX_PROJECT_CONCURRENCY, 16);
+const legacyConcurrency = restoreProject({
+  ...legacyResponseProject,
+  config: { ...schedulingDefaults, maxRollback: 2, parallel: undefined, accountLimit: undefined },
+}).config;
+assert.equal(legacyConcurrency.parallel, 2);
+assert.equal(legacyConcurrency.accountLimit, 2);
+const clampedConcurrency = restoreProject({
+  ...legacyResponseProject,
+  config: { ...schedulingDefaults, parallel: 0, accountLimit: 99 },
+}).config;
+assert.equal(clampedConcurrency.parallel, 1);
+assert.equal(clampedConcurrency.accountLimit, 16);
 assert.deepEqual(
   presets.map((f) => f.title),
   titles,
@@ -557,10 +633,22 @@ try {
     await grab("permissions");
     await fits("permissions");
     await click("阶段与调度");
-    await p.getByLabel("同一账号并发").selectOption("2");
+    const projectConcurrency = p.getByLabel("项目并发上限");
+    const accountConcurrency = p.getByLabel("自定义账号并发上限");
+    await projectConcurrency.fill("");
+    assert.equal(await projectConcurrency.inputValue(), "");
+    await projectConcurrency.fill("3");
+    await accountConcurrency.fill("");
+    assert.equal(await accountConcurrency.inputValue(), "");
+    await accountConcurrency.fill("4");
     await p.getByLabel("固定模型 运行检查").selectOption("magpie-0");
     await click("保存设置");
     await p.getByText("主控 · GLM 5.3 Flash").waitFor();
+    const savedScheduling = await p.evaluate(
+      () => JSON.parse(localStorage.getItem("agentschat.projects.1"))[0].config,
+    );
+    assert.equal(savedScheduling.parallel, 3);
+    assert.equal(savedScheduling.accountLimit, 4);
     await click("外观与配色");
     assert.equal(await p.locator(".paint-item").count(), 40);
     if (width === 1440) {
@@ -646,6 +734,12 @@ try {
         has: p.getByRole("button", { name: "展开或收起 海风小站" }),
       });
     assert.equal(await projectFolder.locator(".project-room").count(), 0);
+    const firstFailedRoom = await p.evaluate(() => {
+      const rooms = JSON.parse(localStorage.getItem("agentschat.rooms.2"));
+      return rooms.find((room) => room.projectId);
+    });
+    assert(firstFailedRoom?.projectId, "first real submission establishes one project task");
+    assert.match(firstFailedRoom?.draftError || "", /unexpected|网关|invoke|Tauri/i);
     await click("展开或收起 海风小站");
     await click("新任务 海风小站");
     await checkWorkflows(["实验笔记"]);
@@ -691,12 +785,18 @@ try {
     await p.locator(".shell[data-mode=light] .start-page").waitFor();
     assert.equal(await p.getByLabel("项目目标").inputValue(), "请处理本次实验");
     assert.equal(await current(), "实验笔记");
-    await p.getByTitle("新项目任务 · 游戏测试", { exact: true }).click();
+    await click("新任务 海风小站");
     assert.equal(await p.getByLabel("项目目标").inputValue(), "");
-    assert.equal(await current(), "游戏测试");
+    assert.equal(await current(), "HTML 游戏制作");
     await click("新任务 海风小站");
     assert.equal(await current(), "HTML 游戏制作");
-    assert.equal(await projectFolder.locator(".project-room").count(), 3);
+    assert.equal(await projectFolder.locator(".project-room").count(), 2);
+    const draftRooms = await p.evaluate((projectId) =>
+      JSON.parse(localStorage.getItem("agentschat.rooms.2"))
+        .filter((room) => room.draftProjectId === projectId),
+      (await p.evaluate(() => JSON.parse(localStorage.getItem("agentschat.projects.1"))))[0].id,
+    );
+    assert.equal(draftRooms.length, 1, "multiple unused new-task clicks retain one active draft");
     await click("草稿 · 请处理本次实验");
     assert.equal(await current(), "实验笔记");
     assert.equal(await p.getByLabel("项目目标").inputValue(), "请处理本次实验");
@@ -831,6 +931,8 @@ try {
       },
     );
     await p.reload();
+    if (!(await p.locator(".intro").isVisible().catch(() => false)))
+      await click("新建协作");
     await p.locator(".intro").waitFor();
     const extraTitles = added.map((item) => item.title);
     await checkWorkflows(extraTitles);
