@@ -38,11 +38,15 @@ pub fn spec_version(spec: &Spec, v: &View) -> String {
     // The actor is checked on each ticket. An explicit reassignment keeps
     // the criteria of unrelated branches stable.
     let tasks: Vec<_> = v.cells.iter().map(|c| Task { model: 0, ..c.task.clone() }).collect();
-    digest(serde_json::to_vec(&(
+    let base = digest(serde_json::to_vec(&(
         &spec.goal, &spec.title, &spec.root, &spec.stages, &spec.rules,
         spec.permission, &spec.test, spec.report_on_failure, members, tasks,
         &spec.brief, digest(&spec.brief_text),
-    )).unwrap())
+    )).unwrap());
+    match spec.delivery_mode {
+        None => base,
+        Some(mode) => digest(serde_json::to_vec(&(base, mode, &spec.report_source_id, digest(&spec.report_text))).unwrap()),
+    }
 }
 
 fn files<'a>(w: &Workspace, paths: impl Iterator<Item = &'a String>, m: &mut Manifest) {
@@ -177,7 +181,11 @@ pub fn blockers(spec: &Spec, v: &View) -> Vec<String> {
         }
         if stage.kind == Kind::Test {
             let proof = v.tests.iter().rev().find(|p| p.stage == t.stage && p.evidence.run_id == v.id);
-            if !proof.is_some_and(|p| p.ok && p.evidence.spec_version == v.spec_version
+            // A pre-implementation stage can have no candidates yet. This
+            // never qualifies it as verification of a later file change.
+            let no_candidate_expected = !final_check || (last_write == 0 && v.changes.is_empty());
+            if !proof.is_some_and(|p| (p.ok || (p.skipped && no_candidate_expected))
+                && p.evidence.spec_version == v.spec_version
                 && (!final_check || (p.current && p.evidence.snapshot_id == v.snapshot_id))
                 && c.evidence.as_ref().is_some_and(|e| e.proof_id == p.evidence.evidence_id)) {
                 issues.push(format!("第 {} 阶段缺少匹配的宿主检查", t.stage));

@@ -22,6 +22,7 @@
     "test:project-footer": "node tests/project-footer-ui.mjs",
     "test:project-pictures-desktop": "node tests/project-effort-context-desktop.mjs --pictures",
     "test:project-external-desktop": "node tests/project-effort-context-desktop.mjs --external",
+    "test:project-delivery-desktop": "node tests/project-effort-context-desktop.mjs --delivery",
     "test:provider-control": "node tests/provider-control.mjs",
     "test:model-picker": "node tests/model-picker.mjs",
     "test:project-recovery": "node --test tests/recovery.test.mjs && node tests/project-recovery.mjs",

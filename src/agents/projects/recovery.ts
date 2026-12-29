@@ -146,7 +146,18 @@ export function recoverAssignments(project: Project, flow: Flow, job: Job,
     old.goal, {}, roomId, brief,
   );
   // A historical stage may have a narrower cap than today's built-in preset.
-  spec.stages.forEach((stage, i) => { stage.access = old.stages[i].access; });
+  spec.stages.forEach((stage, i) => {
+    stage.access = old.stages[i].access;
+    const prior = old.deliveryStageMap?.[i];
+    if (prior !== undefined && stage.kind !== "summary") {
+      const id = prior === -1 ? undefined : project.config.bindings[flow.id + "." + prior];
+      stage.pinned = id ? spec.members.findIndex(m => m.route.id === id) + 1 : 0;
+    }
+  });
+  if (old.deliveryMode) spec.deliveryMode = old.deliveryMode;
+  if (old.deliveryMode === "analysis" && !old.reportOnFailure) spec.test = "static";
+  if (old.reportSourceId) spec.reportSourceId = old.reportSourceId;
+  if (old.deliveryStageMap) spec.deliveryStageMap = old.deliveryStageMap;
   if (!spec.brief?.compact) spec.agentContext = job.view.agentContext ?? old.agentContext ?? {};
   const tasks = (job.draft ?? job.view.cells).map(taskOnly);
   const positions = old.members.map(

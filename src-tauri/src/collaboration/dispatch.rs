@@ -124,6 +124,7 @@ async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, mut request: 
 /// first plan repeatedly. Each revision is still validated locally and remains
 /// in the editable `plan` state until the user approves it.
 pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32, pictures: crate::pictures::Pictures) -> Res<String> {
+    super::deliverable::check_planning(&run.spec)?;
     let current = run.snapshot();
     let existing = current
         .cells
@@ -151,6 +152,7 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32, pi
     prompt.attach(pictures);
     let raw = ask(&run, 0, run.spec.main, "revision", prompt).await?.text;
     let tasks = plan::decode(&run.spec, &run.work.lock().unwrap(), &raw)?;
+    let targets = super::deliverable::targets(&run.work.lock().unwrap(), &tasks);
     let count = tasks.len();
     {
         let mut view = run.view.lock().unwrap();
@@ -164,6 +166,7 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32, pi
         view.main_takeover = false;
         view.rollback_count = 0;
         view.round = 0;
+        view.planned_targets = targets;
         view.cells = tasks.into_iter().map(Cell::from).collect();
         view.set(
             "plan",
@@ -214,7 +217,9 @@ pub async fn generate(run: Arc<Run>, pictures: crate::pictures::Pictures) -> Res
         match result {
             Ok(tasks) => {
                 run.checkpoint()?;
+                let targets = super::deliverable::targets(&run.work.lock().unwrap(), &tasks);
                 let mut v = run.view.lock().unwrap();
+                v.planned_targets = targets;
                 v.cells = tasks.into_iter().map(Cell::from).collect();
                 v.set("plan", "计划已生成。核对模型、依赖和读写范围后开始执行。");
                 return Ok(());
@@ -405,7 +410,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                     text: format!("补读 {path} · 字符 {offset} 起\n{reason}"), evidence: None });
                 v.event(format!("{} 正在补读已授权文件 {path} · 字符 {offset} 起", member.label));
             }
-            Ok(worker::Outcome::Done(product)) => {
+            Ok(worker::Outcome::Done(mut product)) => {
                 run.checkpoint()?;
                 let mut v = run.view.lock().unwrap();
                 let mut ws = run.work.lock().unwrap();
@@ -421,6 +426,17 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                     return Ok(Delivery::Done);
                 }
                 let report = product.review.map(|r|review::assess(&run.spec,&v,task,r)).transpose()?;
+                if let Some(r) = report.as_ref().filter(|r| !r.pending_application.is_empty()) {
+                    product.summary.push_str("\n\n范围说明（候选待确认）\n- ");
+                    product.summary.push_str(&r.pending_application.join("\n- "));
+                    v.event(format!("任务 #{} · 已核实候选尚未应用，保留为写入前的范围说明", idx + 1));
+                }
+                if let Some(r) = report.as_ref().filter(|r| !r.original_task_ids.is_empty()) {
+                    v.event(format!(
+                        "任务 #{} · 按本轮证据校正审查对象编号（{} → {}），未重新调用模型",
+                        idx + 1, r.original_task_ids.join("、"), r.task_ids.join("、")
+                    ));
+                }
                 let independent = report.as_ref().is_none_or(|r|r.independent);
                 let blocked = report.as_ref().is_some_and(|r|r.blocker.is_some());
                 let integration = super::modules::mismatch(&v, &ws, task);
@@ -810,7 +826,7 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
         "{} · 第 {} 次检查{}",
         cmd,
         round,
-        if proof.ok { "通过" } else { "失败" }
+        if proof.skipped { "未执行（无候选文件）" } else if proof.ok { "通过" } else { "失败" }
     ));
     v.after_test.clear();
     v.tests.push(proof.clone());
@@ -840,6 +856,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         if run.spec.stage(stage)?.kind == Kind::Test && tested_on_takeover != Some(stage) {
             if takeover { tested_on_takeover = Some(stage); }
             match test(&run,stage).await {
+                Ok(proof) if proof.skipped => (),
                 Ok(proof) if !proof.ok && !run.spec.report_on_failure =>
                     issues.push(Failure::host_test(&run.snapshot(),&proof)),
                 Ok(proof) if !proof.ok =>
@@ -923,6 +940,13 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
     v.summary = summary;
     if v.cells.iter().any(|c|c.review.as_ref().is_some_and(|r|!r.independent)) {
         v.summary = format!("本轮包含作者自检，未计作独立审查。\n{}",v.summary);
+    }
+    if super::deliverable::missing_changes(&run.spec, &v) {
+        let reason = "本轮计划要求修改文件，但未产生实际差异。已保留报告，未完成实施。";
+        v.summary = format!("## 未完成实施\n\n{reason}\n\n{}", v.summary);
+        drop(v);
+        run.finish("partial", reason);
+        return Ok(());
     }
     let missing = review::missing(&v);
     if !missing.is_empty() {

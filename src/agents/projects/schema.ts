@@ -152,6 +152,11 @@ export type Project = {
   folded?: boolean;
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
+  deliveryMode?: import("./deliveryMode").DeliveryMode;
+  /** Original workflow positions for the projected stages. -1 is the analysis prelude. */
+  deliveryStageMap?: number[];
+  /** Only the reference is persisted. Report text is supplied to the planner at dispatch. */
+  reportSourceId?: string;
   brief?: Selection;
   projectId?: string;
   roomId?: string;
@@ -172,10 +177,13 @@ export type Counterexample = {
 export type ReviewReport = {
   decision: "pass" | "findings" | "rework" | "escalate";
   taskIds: string[];
+  /** Present only when the host corrected a verified reference mix-up. */
+  originalTaskIds?: string[];
   paths: string[];
   repro: string;
   evidenceRefs: string[];
   unverified: string[];
+  pendingApplication?: string[];
   independent: boolean;
   correlated: boolean;
   legacy: boolean;
@@ -403,6 +411,7 @@ export function appendPublicAgentRepliesForMembers(
   return next;
 }
 export type Proof = {
+  skipped?: boolean;
   evidence?: Stamp;
   materialId?: string;
   cases?: string[];
@@ -469,6 +478,7 @@ export type Failure = {
   next: string;
 };
 export type View = {
+  plannedTargets?: Record<string, "add" | "modify">;
   pausedModules?: string[];
   pausedTasks?: string[];
   modules?: { name:string; owner:number; taskIds:string[]; state:string; completed:number; version?:string }[];

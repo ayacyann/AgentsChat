@@ -1,6 +1,7 @@
 import type { AppendMessage, DeliveryTarget, Job, View } from "./schema.ts";
 
 export type PendingUserMessage = {
+  deliveryMode?: import("./deliveryMode").DeliveryMode;
   imageIds?: string[];
   allowPlanner?: boolean;
   lead?: string;

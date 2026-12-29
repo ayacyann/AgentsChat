@@ -3,6 +3,9 @@
 use super::{evidence, types::*, workspace, Workspace};
 use std::collections::HashSet;
 
+mod references;
+pub(super) use references::{append_context, visible_path};
+
 pub fn high_risk(spec: &Spec, task: &Task) -> bool {
     if !task.enabled || task.writes.is_empty() {
         return false;
@@ -255,43 +258,17 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
             report.task_ids.push(only.task.task_id.clone());
         }
     }
-    let current = |id: &String| {
-        v.tests.iter().any(|p| {
-            p.current
-                && p.evidence.evidence_id == *id
-                && p.evidence.run_id == v.id
-                && p.evidence.snapshot_id == v.snapshot_id
-        }) || v.cells.iter().any(|c| {
-            c.state == "done"
-                && c.evidence.as_ref().is_some_and(|e| {
-                    e.run_id == v.id && e.spec_version == v.spec_version && e.evidence_id == *id
-                })
-        })
-    };
-    let bad_ref = report.evidence_refs.iter().any(|id| !current(id));
-    let bad_target = report
-        .paths
-        .iter()
-        .any(|path| !v.changes.iter().any(|p| &p.path == path))
-        || report.task_ids.iter().any(|id| {
-            !v.cells.iter().any(|c| {
-                &c.task.task_id == id
-                    && c.state == "done"
-                    && (!c.task.writes.is_empty() || (!c.output.is_empty()
-                        && spec.stage(c.task.stage).is_ok_and(|s| matches!(s.kind,Kind::Build | Kind::Analysis))))
-                    && c.task.stage < task.stage
-            })
-        });
-    if bad_ref || bad_target {
+    if let Err(reason) = references::validate(spec, v, task, &mut report) {
         report.blocker = Some(FailureKind::Clarify);
-        report
-            .unverified
-            .push("引用了过期证据或本轮范围外的任务、文件".into());
+        report.unverified.push(reason.into());
     } else if report.decision == "escalate" {
         report.blocker = Some(FailureKind::Clarify);
     } else if matches!(report.decision.as_str(), "pass" | "findings") {
         let required = requirements(v, task);
         let missing = missing(v);
+        if missing.is_empty() && references::only_pending_application(spec, v, task, &report) {
+            report.pending_application = std::mem::take(&mut report.unverified);
+        }
         if !missing.is_empty() {
             report
                 .unverified
@@ -322,26 +299,11 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
                             })
                     }))
         {
-            report
-                .unverified
-                .push("要求独立审查时须明确引用当前证据并说明未验证项".into());
+            if report.unverified.is_empty() {
+                report.unverified.push("独立审查须明确引用本轮验收所需的当前证据".into());
+            }
             report.blocker = Some(FailureKind::Clarify);
         }
     }
     Ok(report)
-}
-
-pub fn context(v: &View) -> String {
-    let outputs: Vec<_> = v.cells.iter().filter(|c|c.task.enabled && c.state=="done").map(|c|
-        serde_json::json!({"taskId": c.task.task_id,"accept":c.task.accept,"criteria":c.task.criteria,
-            "evidenceId":c.evidence.as_ref().map(|e|&e.evidence_id),"writes":c.task.writes})).collect();
-    let tests: Vec<_> = v.tests.iter().filter(|p|p.current).map(|p|
-        serde_json::json!({"evidenceId":p.evidence.evidence_id,"passed":p.ok,"command":p.command,
-            "verifiedCases":p.verified_cases,"text":p.text})).collect();
-    format!(
-        "\n本轮已确认标准与证据 {}\n",
-        serde_json::json!({
-            "snapshotId":v.snapshot_id,"tasks":outputs,"tests":tests,"missingCases":missing(v)
-        })
-    )
 }

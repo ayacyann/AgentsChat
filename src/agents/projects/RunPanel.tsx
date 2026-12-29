@@ -1,6 +1,8 @@
 import { memo, useEffect, useId, useRef, useState } from "react";
 import type { Element, Root } from "hast";
 import { UsagePanel } from "./UsagePanel";
+import { DeliverySelect, PlanOverview } from "./DeliveryControls";
+import { canConvert, deliveryOverview, deliveryLabels as modeLabels, prepareDelivery, skippedCheck, type DeliveryMode } from "./deliveryMode";
 import { ModulePanel } from "./ModulePanel";
 import { AccessConfirmation, CommandEditor, LocalOperations, scopeFromError, type ExternalScope } from "./LocalAccess";
 import { prerequisites } from "./modules";
@@ -607,8 +609,9 @@ function LiveCollaboration({
   );
 }
 
-function HistoricalRounds({ history, userName, archived }: {
+function HistoricalRounds({ history, userName, archived, onConvert, nextBase, conversionLocked }: {
   history: Job[]; userName?: string; archived: PendingUserMessage[];
+  nextBase: Job["spec"]; conversionLocked: boolean; onConvert?: (job: Job) => void;
 }) {
   if (!history.length) return null;
   return (
@@ -637,6 +640,12 @@ function HistoricalRounds({ history, userName, archived }: {
               <MarkdownBody className="historical-round-goal rendered-markdown">
                 {visibleGoal(item.spec.goal)}
               </MarkdownBody>
+              {onConvert && canConvert(item, nextBase.projectId, nextBase.roomId, nextBase.root) && (
+                <button className="soft convert-report" disabled={conversionLocked} onClick={() => onConvert(item)}
+                  title={conversionLocked ? "请先处理当前草稿或等待消息完成" : "引用本轮报告准备实施草稿，不调用模型"}>
+                  转为实施计划 <ArrowRight />
+                </button>
+              )}
               <div className="historical-round-plan" aria-label="上一轮任务规划">
                 {item.view.cells.map((cell, taskIndex) => {
                   const member = item.spec.members[cell.model - 1];
@@ -832,6 +841,10 @@ function PreconditionPanel({ items }: { items: PreconditionEvidence[] }) {
 
 export function RunPanel({
   job,
+  deliveryMode,
+  onDeliveryMode,
+  nextBase,
+  onConvert,
   pictureDraft,
   onPictures,
   pictureRoute,
@@ -852,6 +865,10 @@ export function RunPanel({
   history = [],
 }: PictureProps & {
   job: Job;
+  deliveryMode: DeliveryMode;
+  onDeliveryMode: (mode: DeliveryMode) => void;
+  nextBase: Job["spec"];
+  onConvert: (job: Job) => void;
   pictureRoute?: Job["spec"]["members"][number]["route"];
   onUpdate: (v: View) => void;
   onDraft: (tasks: Task[]) => void;
@@ -916,6 +933,8 @@ export function RunPanel({
       ? "原轮追加消息未收到确认，未重发" : "追加消息未收到确认，未重发";
   };
   const finished = ended(v);
+  const conversionLocked = loading || restoring || appendActive || !!pictures.value.trim() || !!pictures.ids.length;
+  const next = finished ? prepareDelivery({ ...nextBase, goal: pictures.message }, deliveryMode) : undefined;
   const materialGaps = finished
     ? [...new Set(v.cells.filter(hasFindings).flatMap(c => c.gaps ?? []))]
     : [];
@@ -1074,6 +1093,7 @@ export function RunPanel({
   const last = v.tests.slice().reverse().find(p => p.current && p.evidence?.runId === v.id);
   const progress = v.cells.length ? (100 * done) / v.cells.length : 0;
   const data = plan || mode === "plan" ? (draft ?? v.cells) : v.cells;
+  const overview = deliveryOverview(spec, data, v);
   const reviewNote = plan ? reviewWarning(spec, data) : "";
   const unavailable =
     plan && job.restoredFrom
@@ -1091,8 +1111,8 @@ export function RunPanel({
     error("");
   }
   function sendConversation() {
-    if (pictures.disabled) return;
-    if (!outbox.enqueue(pictures.message, pictures.ids.length ? pictures.ids : undefined, pictures.allowPlanner())) {
+    if (pictures.disabled || next?.problem) return;
+    if (!outbox.enqueue(pictures.message, pictures.ids.length ? pictures.ids : undefined, pictures.allowPlanner(), deliveryMode)) {
       error("本地存储空间不足，消息还在输入框中，未发送。");
       return;
     }
@@ -1164,7 +1184,8 @@ export function RunPanel({
   return (
     <>
       <div ref={board} className="project-scroll board" data-phase={v.status}>
-        <HistoricalRounds history={history} userName={userName} archived={archivedMessages} />
+        <HistoricalRounds history={history} userName={userName} archived={archivedMessages}
+          onConvert={finished ? onConvert : undefined} nextBase={nextBase} conversionLocked={conversionLocked} />
         <div className="run-top">
           <div className="inline spaced">
             <small className="eyebrow">
@@ -1265,6 +1286,9 @@ export function RunPanel({
               <TaskOutput now={now} frame={frames[0]} />
             )}
             {plan && (
+              <PlanOverview spec={spec} stats={overview} />
+            )}
+            {plan && (
               <p className="callout">
                 <ShieldCheck />
                 {spec.reportOnFailure
@@ -1295,6 +1319,10 @@ export function RunPanel({
                     {v.ended ? `程序记录时间 ${time(v.ended)}` : "程序仍在执行"} ·
                     {v.changes.length ? ` 候选 ${v.changes.length} 个文件` : " 无候选文件"}
                   </small>
+                  {spec.deliveryMode && <small>
+                    {modeLabels[spec.deliveryMode]} · 计划写入 {overview.write} 个文件 · 实际差异 {v.changes.length} 个文件
+                    {spec.reportSourceId && " · 已引用分析报告"}
+                  </small>}
                 </div>
                 {materialGaps.length > 0 && (
                   <details aria-label="已交付报告中的材料缺口">
@@ -1568,7 +1596,7 @@ export function RunPanel({
                                 </label>
                               ))}
                               <CommandEditor index={i+1} items={t.commands} disabled={loading}
-                                allowed={reviewedAccess === "full" && ["analysis", "build", "test"].includes(phase.kind)
+                                allowed={spec.deliveryMode !== "analysis" && reviewedAccess === "full" && ["analysis", "build", "test"].includes(phase.kind)
                                   && spec.rules.every(rule => rule.access === "full")}
                                 update={commands => change(i, {commands})} />
                             </details>
@@ -1658,7 +1686,7 @@ export function RunPanel({
             {!v.changes.length && !spec.reportOnFailure && (
               <p className="caption">当前没有候选修改。</p>
             )}
-            {finished && v.snapshotId && !v.changes.length && (
+            {finished && v.snapshotId && !v.changes.length && (v.filesApplied || v.previewWritten) && (
               <p className="notice" role="status">
                 历史差异快照不可用，未读取当前磁盘内容。请在原运行实例中查看前后版本。
               </p>
@@ -1679,8 +1707,8 @@ export function RunPanel({
                 open={i === v.tests.length - 1}
               >
                 <summary>
-                  <span className={"state " + (p.ok ? "done" : "failed")}>
-                    {!p.current && "历史 · "}{p.ok ? "通过" : "失败"}
+                  <span className={"state " + (skippedCheck(p) ? "skipped" : p.ok ? "done" : "failed")}>
+                    {!p.current && "历史 · "}{skippedCheck(p) ? "未执行" : p.ok ? "通过" : "失败"}
                   </span>
                   <span>{p.command}</span>
                   <small>{seconds(p.elapsed)}</small>
@@ -1700,6 +1728,9 @@ export function RunPanel({
             {preview && v.summary && (
               <div className="deliverable">
                 <b>主控验收</b>
+                {spec.deliveryMode && (
+                  <p className="caption">{modeLabels[spec.deliveryMode]} · 计划写入 {overview.write} 个文件 · 实际差异 {v.changes.length} 个文件</p>
+                )}
                 <MarkdownBody className="rendered-markdown">
                   {v.summary}
                 </MarkdownBody>
@@ -1879,10 +1910,14 @@ export function RunPanel({
                 </div>
               </div>
             )}
-            {finished && (
-              <p className="conversation-next-round" role="status">
-                当前轮已结束，发送后会在同一会话创建下一轮计划，预计至少调用主控模型 1 次。历史规划和答复会保留。
-              </p>
+          {finished && next && (
+            <div className="conversation-next-round">
+              <DeliverySelect mode={deliveryMode} onChange={onDeliveryMode} disabled={restoring} />
+              <span role="status" title={next.hint} className={next.problem ? "delivery-problem" : ""}>
+                {next.problem || "当前轮已结束，发送后会在同一会话创建下一轮计划，预计至少调用主控模型 1 次。历史规划和答复会保留。"}
+                {!next.problem && next.spec.deliveryMode !== deliveryMode && " " + next.hint}
+              </span>
+            </div>
             )}
             {pictures.tray}
           </div>
@@ -1906,7 +1941,7 @@ export function RunPanel({
           />
           <button
             className="strong"
-            disabled={pictures.disabled}
+            disabled={pictures.disabled || !!next?.problem}
             onClick={sendConversation}
           >
             {appendActive ? "继续发送" : finished ? "发送并生成下一轮计划" : plan ? "重新生成计划" : "发送给主控"}
@@ -1976,8 +2011,8 @@ export function RunPanel({
           )}
           {plan && (
             <button
-              disabled={loading || !!unavailable || appendActive}
-              title={appendActive ? "追加消息正在处理，当前计划版本暂不能批准" : undefined}
+              disabled={loading || !!unavailable || appendActive || !!overview.problem}
+              title={overview.problem || (appendActive ? "追加消息正在处理，当前计划版本暂不能批准" : undefined)}
               className="strong"
               onClick={() => act("approve")}
             >
@@ -2007,6 +2042,13 @@ export function RunPanel({
           )}
           {finished && (
             <>
+              {canConvert(job, nextBase.projectId, nextBase.roomId, nextBase.root) && (
+                <button className="soft convert-report" disabled={conversionLocked}
+                  title={conversionLocked ? "请先处理当前草稿或等待消息完成" : "引用本轮报告准备实施草稿，不调用模型"}
+                  onClick={() => onConvert(job)}>
+                  转为实施计划 <ArrowRight />
+                </button>
+              )}
               <button
                 className="soft"
                 disabled={restoring || appendActive}

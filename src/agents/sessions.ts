@@ -50,6 +50,8 @@ export type Row = {
   runKey?: string;
 };
 export type Thread = {
+  deliveryMode?: import("./projects/deliveryMode").DeliveryMode;
+  reportSourceId?: string;
   pictureDraft?: import("./PictureComposer").PictureDraft;
   brief?: import("./projects/brief").Selection;
   projectId?: string;

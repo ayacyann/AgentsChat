@@ -6,6 +6,7 @@ mod checks;
 mod context;
 mod continuation;
 mod delivery;
+mod deliverable;
 mod dispatch;
 mod evidence;
 mod external;
@@ -86,8 +87,14 @@ fn find(id: &str) -> Res<Arc<Run>> {
 impl Run {
     fn new(mut spec: Spec) -> Res<Arc<Self>> {
         spec.validate()?;
+        Self::open_validated(spec)
+    }
+    fn open_validated(mut spec: Spec) -> Res<Arc<Self>> {
         let dir = workspace::root(&spec.root)?;
         spec.root = workspace::display_root(&dir);
+        if !spec.report_source_id.is_empty() {
+            ledger::check_report_source(&spec)?;
+        }
         if spec.project_id.is_empty() && spec.room_id.is_empty() {
             // Old desktop callers without a room get a private one for this run.
             spec.project_id = evidence::digest(&spec.root);
@@ -131,8 +138,9 @@ impl Run {
     // A historical task is untrusted input, never an execution lease.
     // Reacquire the directory and use a new id with no prior approvals,
     // file contents, test results, counters or model output.
-    fn restore_plan(spec: Spec, mut tasks: Vec<Task>) -> Res<Arc<Self>> {
-        let run = Self::new(spec)?;
+    fn restore_plan(mut spec: Spec, mut tasks: Vec<Task>) -> Res<Arc<Self>> {
+        spec.validate_snapshot()?;
+        let run = Self::open_validated(spec)?;
         plan::check_layout(&run.spec, &tasks)?;
         // Allocate once even when the draft still needs path corrections.
         // Old clients may supply no task id. The two steps of a command
@@ -143,8 +151,14 @@ impl Run {
             }
         }
         let mut checked = tasks.clone();
-        let validation = plan::validate(&run.spec, &run.work.lock().unwrap(), &mut checked);
+        let (validation, targets) = {
+            let work = run.work.lock().unwrap();
+            let validation = plan::validate(&run.spec, &work, &mut checked);
+            let targets = deliverable::targets(&work, if validation.is_ok() { &checked } else { &tasks });
+            (validation, targets)
+        };
         let mut view = run.view.lock().unwrap();
+        view.planned_targets = targets;
         match validation {
             Ok(()) => {
                 view.cells = checked.into_iter().map(Cell::from).collect();
@@ -609,6 +623,7 @@ impl Run {
             return Err(format!("关键前置检查未通过 · {problem_evidence}").into());
         }
         let mut next = view.clone();
+        next.planned_targets = deliverable::targets(&work, &tasks);
         next.preconditions = preconditions;
         next.cells = tasks.into_iter().map(Cell::from).collect();
         evidence::begin(&self.spec, &mut next, &work);

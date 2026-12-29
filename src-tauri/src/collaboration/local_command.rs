@@ -40,7 +40,7 @@ fn valid_arg(s: &str) -> bool {
 }
 
 pub(super) fn allowed(spec: &Spec) -> bool {
-    spec.permission == Access::Full
+    !spec.analysis_only() && spec.permission == Access::Full
         && spec.rules.iter().all(|r| r.access == Access::Full)
         && ![
             "不执行命令",

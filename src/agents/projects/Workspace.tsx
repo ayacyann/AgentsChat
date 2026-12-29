@@ -26,6 +26,8 @@ import { MemberGrip } from "./OrderGrip";
 import { SidebarResize } from "../SidebarResize";
 import { WorkflowChoices, SortWorkflows } from "./Workflows";
 import { RunPanel } from "./RunPanel";
+import { DeliverySelect } from "./DeliveryControls";
+import { canConvert, prepareDelivery, reportFor, withReport, type DeliveryMode } from "./deliveryMode";
 import { MarkdownBody } from "../../components/MarkdownBody";
 import { composerKey } from "../composer";
 import { usePictureComposer, type PictureProps } from "../PictureComposer";
@@ -96,6 +98,11 @@ const visibleProjectText = (text: string) =>
   text.replace(/\r?\n主控模型建议：[\s\S]*$/u, "").trim();
 type Props = PictureProps & {
   project: Project;
+  deliveryMode: DeliveryMode;
+  onDeliveryMode: (mode: DeliveryMode) => void;
+  reportSourceId?: string;
+  onConvert: (source: Job) => void;
+  onDetach: () => void;
   job?: Job;
   history?: Job[];
   seed?: string;
@@ -136,6 +143,11 @@ type Props = PictureProps & {
 };
 export function Workspace({
   project,
+  deliveryMode,
+  onDeliveryMode,
+  reportSourceId,
+  onConvert,
+  onDetach,
   job,
   history = [],
   seed,
@@ -206,7 +218,7 @@ export function Workspace({
     agentContext,
     job?.view.agentContext,
   ]);
-  const current = getSpec(
+  const base = getSpec(
     { ...project, config: cfg },
     flow,
     withImagePrompt(goal, !job ? pictureDraft?.ids : undefined),
@@ -214,6 +226,9 @@ export function Workspace({
     queueKey,
     brief,
   );
+  const delivery = prepareDelivery(base, deliveryMode, reportSourceId);
+  const current = delivery.spec;
+  const source = reportFor(current, history);
   useEffect(() => {
     if (draftError) report(draftError);
   }, [draftError]);
@@ -311,7 +326,10 @@ export function Workspace({
   useEffect(() => {
     for (const member of spec.members) loadSeatReasoning(member.route);
   }, [spec.members]);
-  const why = checkSettings(cfg, flow, reason);
+  const deliveryProblem = reportSourceId && !source ? "来源报告无法核对，请取消引用并重新选择。" : delivery.problem;
+  const why = deliveryProblem || checkSettings({ ...cfg, test: current.test }, {
+      ...flow, stages: current.deliveryMode === "analysis" ? current.stages : flow.stages,
+    }, reason);
   const [intent, setIntent] = useState<"continue" | "restart" | undefined>();
   const mode = job && recoveryMode(job.view);
   const recovery = mode && job ? recoverAssignments(project, flow, job, queueKey, brief) : null;
@@ -337,7 +355,9 @@ export function Workspace({
           model: previous,
         }));
       const boundSpec = { ...recovery.spec, projectId: project.id, roomId: queueKey,
-        agentContext: recovery.spec.brief?.compact ? {} : inheritedAgentContext };
+        agentContext: recovery.spec.reportSourceId ? job.view.agentContext ?? {} :
+          recovery.spec.brief?.compact ? {} : inheritedAgentContext };
+      const runtimeSpec = withReport(boundSpec, history);
       // Changed assignments, permissions and decision versions require a new
       // approval. A previous run never grants access to the new recipients.
       const resume = !choice && mode === "restart" && !recovery.changed &&
@@ -351,8 +371,8 @@ export function Workspace({
       const view = await invoke<View>(
         resume ? "flow_resume" : "flow_restore_plan",
         resume
-          ? { spec: boundSpec, tasks: restoredTasks, previous: job.view }
-          : { spec: boundSpec, tasks: restoredTasks, previous: source },
+          ? { spec: runtimeSpec, tasks: restoredTasks, previous: job.view }
+          : { spec: runtimeSpec, tasks: restoredTasks, previous: source },
       );
       onJob(
         { spec: boundSpec, view, restoredFrom: job.view.id },
@@ -375,8 +395,9 @@ export function Workspace({
     show(null);
     try {
       const uploads = await imageArgs(pictures.ids, lead?.route, pictures.allowPlanner());
+      const runtimeSpec = withReport(current, history);
       onSubmit?.(current.goal);
-      const view = await invoke<View>("flow_plan", { spec: current, ...uploads });
+      const view = await invoke<View>("flow_plan", { spec: runtimeSpec, ...uploads });
       onJob({ spec: current, view });
       onDraftError?.("");
     } catch (e) {
@@ -462,6 +483,10 @@ export function Workspace({
         {job ? (
           <RunPanel
             job={job}
+              deliveryMode={deliveryMode}
+              onDeliveryMode={onDeliveryMode}
+              nextBase={base}
+              onConvert={onConvert}
             pictureDraft={pictureDraft}
             onPictures={onPictures}
             pictureRoute={lead?.route}
@@ -515,6 +540,11 @@ export function Workspace({
                               {visibleProjectText(item.view.summary || item.spec.goal)}
                             </MarkdownBody>
                             <div className="project-history-actions">
+                              {canConvert(item, project.id, queueKey, project.path) && (
+                                <button className="soft" disabled={busy || !!goal.trim() || !!pictureDraft?.ids.length}
+                                  title={goal.trim() ? "请先处理当前草稿" : "引用报告创建实施草稿，不会调用模型"}
+                                  onClick={() => onConvert(item)}>转为实施计划</button>
+                              )}
                               <button
                                 className="soft"
                                 onClick={(event) => {
@@ -589,7 +619,7 @@ export function Workspace({
                   </div>
                   <div className="flow-path">
                     <span>主控规划</span>
-                    {flow.stages.map((s, i) => (
+                    {(current.deliveryStageMap || deliveryMode === "analysis" ? current.stages : flow.stages).map((s, i) => (
                       <span key={i}>
                         <ArrowRight size={13} />
                         {s.title}
@@ -601,7 +631,19 @@ export function Workspace({
               </div>
             </div>
             <div className="compose-project">
-              {why && (
+              {reportSourceId && (
+                <section className="delivery-reference" aria-label="引用分析报告">
+                  <div>
+                    <strong>已引用分析报告{source && <em>{source.view.summary.length.toLocaleString()} 字符</em>}</strong>
+                    <span title={source?.spec.goal}>{source ? [source.spec.title, source.spec.goal].filter(Boolean).join(" · ") : "未找到原始报告"}</span>
+                    <small>可编辑实施范围。生成时将报告交给当前主控，不重跑原任务。</small>
+                  </div>
+                  <button className="soft" disabled={busy} onClick={() => { onDetach(); report(""); }}>取消引用</button>
+                </section>
+              )}
+              {deliveryProblem && !deliveryProblem.includes("权限") ? (
+                <p className="caption delivery-problem" role="alert">{why}</p>
+              ) : why && (
                 <button
                   className="attention"
                   onClick={() =>
@@ -628,9 +670,10 @@ export function Workspace({
                     })
                   }
                 />
-                <div>
+                <div className="delivery-tools">
                   <div className="inline quick-tools">
                     {pictures.button}
+                    <DeliverySelect mode={deliveryMode} onChange={onDeliveryMode} disabled={busy || !!reportSourceId} />
                     <button title="权限与测试" onClick={() => show("access")}>
                       <ShieldCheck />
                       {levels[cfg.permission]}
@@ -655,7 +698,7 @@ export function Workspace({
                     disabled={pictures.disabled || !!why}
                     onClick={() => void begin()}
                   >
-                    {busy ? "准备中" : "生成计划"}
+                    {busy ? "准备中" : reportSourceId ? "生成实施计划" : "生成计划"}
                     <ArrowRight weight="bold" />
                   </button>
                 </div>
@@ -671,7 +714,7 @@ export function Workspace({
                       : checks[cfg.test] + " · 授权后在副本运行，保留失败报告"}
                     <ArrowRight />
                   </button>
-                ) : cfg.permission === "read" &&
+                ) : cfg.permission === "read" && deliveryMode !== "analysis" &&
                   flow.stages.some(
                     (s) => s.kind === "build" || s.kind === "slides",
                   ) ? (
@@ -679,12 +722,12 @@ export function Workspace({
                     className="read-reminder"
                     onClick={() => show("access")}
                   >
-                    当前只读 · 需要生成文件时请选择读写或完全权限 <ArrowRight />
+                    当前只读 · 本轮仅分析，实施前请选择读写或完全权限 <ArrowRight />
                   </button>
-              ) : cfg.permission === "full" ? (
-                "完全权限成员可按需读取外部文件。可直接填写本机绝对路径，外部写入和命令需确认。"
               ) : (
-                "先核对分工，再执行任务。读写仅限当前项目。"
+                  <span role="status">{delivery.hint}
+                    {cfg.permission === "full" && " 完全权限可按需补读外部文件。"}
+                  </span>
                 )}
               </footer>
             </div>

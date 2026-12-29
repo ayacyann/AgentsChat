@@ -70,6 +70,7 @@ pub fn prompt(spec: &Spec, work: &Workspace) -> Prompt {
     let mut request = Prompt::new(prompt);
     request.inventory(&work.index.shortlist(&spec.goal));
     request.inventory(&external::inventory(spec, &work.root, &spec.goal));
+    super::deliverable::instruct(spec, &mut request);
     request
 }
 
@@ -342,6 +343,7 @@ pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
         t.reads.dedup();
         t.high_risk = super::review::high_risk(spec,t);
     }
+    super::deliverable::validate_plan(spec, tasks)?;
     super::modules::expand(spec,tasks)?;
     if spec.report_on_failure && tasks.iter().all(|t| t.reads.is_empty()) {
         return Err("测试工作流需要在读取清单中列出至少一份已有的源文件或测试文件".into());

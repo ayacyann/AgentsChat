@@ -322,6 +322,8 @@ async function exerciseModules(base) {
   await option.check();
   await click("保存设置");
   fixture.state.mode="modules";
+  // The module fixture assigns module owners by task number, starting with the writer.
+  await p.getByLabel("交付模式",{exact:true}).selectOption("implement");
   await p.getByLabel("项目目标").fill("导出两份清单并核对索引");
   await click("生成计划");
   await state("plan");
@@ -336,7 +338,7 @@ async function exerciseModules(base) {
   assert.match(notice,/可修复问题最多返工 1 次，达到上限后由主控在已授权范围内接管剩余任务/);
   assert.match(notice,/文件正文、相关上游消息和变更/);
   assert.match(notice,/长输入将分段核对后汇总，可能增加模型调用和费用/);
-  assert.match(notice,/写入项目仍需单独确认/);
+  assert.match(notice,/写入文件仍需单独确认/);
   assert.deepEqual(plan.cells[1].moduleAfter,[1]);
   assert.deepEqual(plan.cells[1].after,[]);
   assert.deepEqual(plan.cells[4].moduleAfter,[1,2,3]);
@@ -386,7 +388,14 @@ async function exerciseModules(base) {
   assert(v.modules.every(m=>m.state==="integrated" && m.version));
   assert.equal(v.tests.length,2);
   assert(v.tests[1].current && !v.tests[0].current);
+  const reviewed = v.cells[4].review;
+  assert.equal(reviewed.decision,"pass");
+  assert(reviewed.independent);
+  assert.deepEqual([...reviewed.evidenceRefs].sort(),
+    v.cells.slice(0,3).map(c=>c.evidence.evidenceId).sort());
   assert.equal(await panel.getByText(/集成已核验/).count(),2);
+  assert.equal(v.filesApplied,false);
+  assert(!existsSync(path.join(root,"export")));
   assert(!existsSync(path.join(root,"index.json")));
   await snap("modules");
   await call("flow_action",{id,version:v.version,snapshotId:v.snapshotId,action:"apply"});
@@ -549,7 +558,8 @@ async function exerciseReceipts(base) {
 }
 async function exerciseBoundaries(spec) {
   const file = path.join(root, "draft.md");
-  const cfg = { ...spec, goal: "接力更新文稿", test: "static", repair: true };
+  // The boundary cases switch between text, diagnostic and file workflows.
+  const cfg = { ...spec, deliveryMode: "auto", goal: "接力更新文稿", test: "static", repair: true };
   const advance = (v, action) =>
     call("flow_action", { id: v.id, version: v.version, snapshotId: v.snapshotId, action });
   const waitFor = async (v, status) => {
@@ -1338,6 +1348,10 @@ try {
         " 每阶段只安排一个任务。只写 index.html 这一个文件，内联样式和脚本，设置 viewport。提供三场活动，使用按钮筛选和原生 details 展开详情。不要加载远程资源，页面代码控制在 4500 字以内。",
     );
   } else await p.getByLabel("项目目标").fill(request);
+  if (fixture && !artifact && !diagnostic) {
+    // These scope and conflict tests edit the first two implementation tasks.
+    await p.getByLabel("交付模式",{exact:true}).selectOption("implement");
+  }
   await snap("setup");
   const priorRequests = fixture?.state.requests.length ?? 0;
   await click("生成计划");

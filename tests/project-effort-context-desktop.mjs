@@ -703,7 +703,10 @@ async function partialWrite(page) {
 }
 
 try {
-  if (process.argv.includes("--external")) {
+  if (process.argv.includes("--delivery")) {
+    const { verifyDelivery } = await import("./project-delivery-desktop.mjs");
+    await verifyDelivery({launch,project,routes,room,local,stored,phase,capture,readRequests,button,runState});
+  } else if (process.argv.includes("--external")) {
     const { verifyExternal } = await import("./project-external-desktop.mjs");
     await verifyExternal({launch,call,project,routes,room,local,stored,phase,capture,readRequests,button,runState});
   } else if (pictures) {

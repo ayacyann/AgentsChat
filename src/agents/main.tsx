@@ -62,6 +62,7 @@ import { SidebarResize } from "./SidebarResize";
 import { SettingsCenter, loadReading } from "./SettingsCenter";
 import { loadSchedulingDefaults } from "./projects/scheduling";
 import { Workspace } from "./projects/Workspace";
+import { canConvert, defaultDelivery, deliveryChoice, DeliveryError, prepareDelivery, reportGoal } from "./projects/deliveryMode";
 import { useDeliveryQueue } from "./projects/useDeliveryQueue";
 import type { PendingUserMessage } from "./projects/delivery";
 import {
@@ -939,6 +940,8 @@ function App() {
       ...t,
       projectId: p.id,
       workflow: selected ?? workflow,
+      deliveryMode: undefined,
+      reportSourceId: undefined,
       seed,
       agentContext: mergeAgentContexts([
         ...(t.jobHistory || []).map((item) => item.view.agentContext),
@@ -950,6 +953,24 @@ function App() {
     }));
     setInput("");
     setError("");
+  }
+  function convertReport(p: Project, source: Job) {
+    // Prepare a draft only. No IPC, no replay of pending messages and no
+    // second copy of the lengthy report in the goal or the stored spec.
+    if (!canConvert(source, p.id, thread.id, p.path)) return;
+    const chosen = workflow?.stages.some(stage => stage.kind === "build" || stage.kind === "slides")
+      ? workflow : presets.find(item => item.id === "develop")!;
+    change(t => {
+      if (t.pictureDraft?.ids.length || (t.job ? !ended(t.job.view) : t.seed?.trim())) return t;
+      const history = [...(t.jobHistory ?? [])];
+      if (t.job && !history.some(h => h.view.id === t.job!.view.id)) history.push(t.job);
+      if (!history.some(h => h.view.id === source.view.id)) return t;
+      return {
+        ...t, job: undefined, jobHistory: history, workflow: chosen,
+        seed: reportGoal,
+        reportSourceId: source.view.id, draftError: undefined, deliveryMode: "implement",
+      };
+    });
   }
   function openFolder(
     path: string,
@@ -1088,6 +1109,7 @@ function App() {
     }
     change((t) => ({
       ...t, seed: undefined, draftError: undefined, job,
+      ...(t.reportSourceId ? { reportSourceId: undefined, deliveryMode: undefined } : {}),
       pictureDraft: t.job ? t.pictureDraft : undefined,
       jobHistory: job.restoredFrom && t.job?.view.id === job.restoredFrom && t.job.view.id !== job.view.id
         ? [...(t.jobHistory ?? []),t.job] : t.jobHistory,
@@ -1140,7 +1162,7 @@ function App() {
       project.config.members,
       updated.cells,
     );
-    const nextSpec = getSpec(
+    const baseSpec = getSpec(
       project,
       workflow,
       nextGoal,
@@ -1149,6 +1171,9 @@ function App() {
       thread.id,
       thread.brief,
     );
+    const delivery = prepareDelivery(baseSpec, deliveryChoice(pending.deliveryMode ?? thread.deliveryMode));
+    if (delivery.problem) throw new DeliveryError(delivery.problem);
+    const nextSpec = delivery.spec;
     // Very old persisted runs predate the project/room ledger and cannot be
     // used as an origin. A new explicit user message can still start the next
     // plan in this same room without replaying any old pending delivery.
@@ -1599,6 +1624,12 @@ function App() {
         <Workspace
           key={thread.id}
           project={project}
+          deliveryMode={deliveryChoice(thread.deliveryMode)}
+          onDeliveryMode={deliveryMode => change(t => ({ ...t, deliveryMode }))}
+          reportSourceId={thread.reportSourceId}
+          onConvert={source => convertReport(project, source)}
+          onDetach={() => change(t => ({ ...t, reportSourceId: undefined, deliveryMode: defaultDelivery,
+            seed: t.seed === reportGoal ? "" : t.seed, draftError: undefined }))}
           job={thread.job}
           queueKey={thread.id}
           brief={thread.brief}

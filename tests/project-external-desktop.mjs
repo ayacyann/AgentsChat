@@ -62,6 +62,8 @@ export async function verifyExternal({launch,call,project,routes,room,local,stor
     assert.equal(await worker.inputValue(),"full");
     assert.equal(await lead.inputValue(),"write");
     console.log("PASS project caps and independent member grants persisted");
+    // This fixture requests a three-stage direct write with an external grant.
+    await page.getByLabel("交付模式",{exact:true}).selectOption("implement");
     await page.getByLabel("项目目标").fill("AC_LOCAL_SCOPE 请根据"+directory+"目录下的资料执行核验，写入交付结果。");
     await button(page,"生成计划").click();
     await phase(page,"plan");
@@ -159,6 +161,7 @@ export async function verifyExternal({launch,call,project,routes,room,local,stor
     spec.members[0].access="full";
     spec.members[1].access="read";
     spec.stages=[{...spec.stages[0],kind:"analysis",pinned:1}];
+    spec.deliveryMode="analysis";
     spec.goal="AC_LOCAL_SCOPE LEAD_DISCOVERY 请根据"+directory+"目录下的资料执行只读核验";
     async function settle(view) {
       for (let n=0; n<180 && ["working","planning"].includes(view.status); n++) {

@@ -69,7 +69,7 @@ pub fn report(v: &View, reason: &str) -> String {
         .iter()
         .filter(|p| p.current && p.evidence.run_id == v.id)
     {
-        let verdict = if test.ok { "通过" } else { "未通过" };
+        let verdict = if test.skipped { "无候选文件，未执行" } else if test.ok { "通过" } else { "未通过" };
         let _ = writeln!(out, "- 宿主检查 {} · {verdict}", test.command);
     }
     if !v.changes.is_empty() {

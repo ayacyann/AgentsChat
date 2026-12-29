@@ -25,6 +25,43 @@ const entry = (stage, model, title, reads) => ({
 async function answer(text, protocol, model, effort) {
   const messages = JSON.parse(text.slice(text.indexOf("\n") + 1));
   const body = messages.at(-1).content;
+  if (fs.existsSync(local("delivery-mode"))) {
+    const lines = body.split("\n");
+    const plan = lines.find(line => line.startsWith("{") && line.includes('"workflow":'));
+    const task = lines.find(line => line.startsWith("本次任务 "));
+    if (!plan && !task) process.exit(29);
+    const workflow = plan && JSON.parse(plan).workflow;
+    const kind = plan ? "plan" : JSON.parse(task.slice("本次任务 ".length)).title;
+    const facts = {
+      kind, model, phases: workflow?.map(s => s.kind),
+      inherited: body.includes("AC_FINDING_LAYOUT"),
+      skipped: body.includes("未执行静态检查"),
+      start: body.split("AC_PUBLIC_START").length - 1,
+      end: body.split("AC_PUBLIC_END").length - 1,
+      previous: messages.slice(0,-1).some(m => /AC_(?:PUBLIC|FINDING|ORIGINAL)/.test(m.content)),
+      conversion: body.includes("使用已有分析报告直接编排实施"),
+    };
+    fs.appendFileSync(local("requests.jsonl"), JSON.stringify(facts)+"\n");
+    if (plan) {
+      await delay(300);
+      return {tasks:workflow.map(({stage,kind}) => {
+        const item = entry(stage, kind==="review" ? 3 : kind==="build" ? 2 : 1,
+          kind, kind==="analysis" ? ["layout.txt"] : []);
+        if (kind==="build") item.writes = ["result.txt"];
+        return item;
+      })};
+    }
+    if (kind==="analysis") return {summary:"AC_FINDING_LAYOUT 已核对样例布局"};
+    if (kind==="build") return {summary:"已形成改动",files:[{path:"result.txt",content:"fixture delivered"}]};
+    if (kind==="review") return {summary:"已核对",decision:"pass"};
+    if (kind==="test") return {summary:"已查看宿主检查记录"};
+    if (kind==="summary" && facts.skipped) return {
+      summary:"AC_PUBLIC_START\n"+"合成结论".repeat(1300)+"\nAC_PUBLIC_END",
+      gaps:["合成材料缺口"],
+    };
+    if (kind==="summary") return {summary:"交付合成文件，待验收"};
+    process.exit(30);
+  }
   if (body.includes("AC_LOCAL_SCOPE") && fs.existsSync(local("local-scope.json"))) {
     const {base,source,dest,cmd} = JSON.parse(fs.readFileSync(local("local-scope.json"),"utf8"));
     const planner = body.includes("本次计划输入如下");

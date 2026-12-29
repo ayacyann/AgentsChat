@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useReducer, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { PictureError } from "../pictures";
+import { DeliveryError } from "./deliveryMode";
 import { threadProjectId, type Thread } from "../sessions";
 import { ended, type AppendMessage, type DeliveryTarget, type Job, type Project, type View } from "./schema";
 import {
@@ -22,7 +23,7 @@ export type Outbox = {
   items: Message[];
   target: DeliveryTarget;
   change: Room["change"];
-  enqueue: (text: string, imageIds?: string[], allowPlanner?: boolean) => boolean;
+  enqueue: (text: string, imageIds?: string[], allowPlanner?: boolean, deliveryMode?: Message["deliveryMode"]) => boolean;
   retry: (item: Message) => Promise<void>;
   stop: () => void;
   busy: boolean;
@@ -186,7 +187,7 @@ export function useDeliveryQueue(threads: Thread[], projects: Project[], active:
         ? reconcileMessage(entry, receipt, v.id)
         : [queuedTarget(entry, target, v, lead, item)]));
     } catch (e) {
-      if (e instanceof PictureError) {
+      if (e instanceof PictureError || e instanceof DeliveryError) {
         q.change(items => items.map(entry => entry.id === item.id
           ? { ...entry, status: "unsent", error: e.message, folded: false, noticeRun: id } : entry));
       } else {
@@ -233,9 +234,10 @@ export function useDeliveryQueue(threads: Thread[], projects: Project[], active:
 
   const outbox: Outbox | undefined = room && address ? {
     items: room.items, target: address.target, change: room.change, busy: busy(room),
-    enqueue(text, imageIds, allowPlanner) {
+    enqueue(text, imageIds, allowPlanner, deliveryMode) {
       return room.change(items => [...items, {
         id: crypto.randomUUID(), time: Date.now(), text, imageIds,
+        ...(address.target.nextPlan && deliveryMode ? { deliveryMode } : {}),
         ...(imageIds?.length && allowPlanner ? { allowPlanner: true } : {}), ...address, status: "queued",
       }]);
     },

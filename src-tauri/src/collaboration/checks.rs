@@ -78,6 +78,9 @@ fn validate(w: &Workspace, diagnostic: bool) -> Res<String> {
             super::slides::verify(&a.bytes)?
         }
     }
+    if w.changes.is_empty() {
+        return Ok("无候选文件，未执行静态检查，也未执行项目代码。".into());
+    }
     Ok(format!(
         "已检查 {} 个候选文件。仅检查静态结构，未执行项目代码。",
         w.changes.len()
@@ -313,6 +316,7 @@ pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<Atom
     let names = m.requested.iter().map(|c|(super::review::key(c),c.case_name.clone())).collect::<Vec<_>>();
     let mut cases = Vec::new();
     let res = execute(case, m, &stop, &mut cases);
+    let skipped = case == "static" && file_count == 0 && res.is_ok();
     // A process error or a stack frame does not establish which writer
     // introduced a defect. Only host checks can name a path directly.
     let failure = res.as_ref().err().map(|error| {
@@ -326,7 +330,8 @@ pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<Atom
         stage,
         attempt,
         command: command_label(case).unwrap_or("未知检查").into(),
-        ok: res.is_ok(),
+        skipped,
+        ok: !skipped && res.is_ok(),
         text: res.unwrap_or_else(|e| e),
         elapsed: start.elapsed().as_millis() as u64,
         ..Default::default()

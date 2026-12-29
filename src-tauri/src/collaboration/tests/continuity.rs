@@ -12,6 +12,11 @@ use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use tokio::net::TcpListener;
 
+#[path = "deliverable_modes.rs"]
+mod deliverable_modes;
+#[path = "review_delivery.rs"]
+mod review_delivery;
+
 #[derive(Clone)]
 struct Call {
     model: String,

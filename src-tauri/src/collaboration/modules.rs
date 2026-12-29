@@ -221,7 +221,7 @@ pub fn context(v: &View, t: &Task) -> String {
     String::new()
 }
 
-fn valid<'a>(v: &View, c: &'a Cell) -> Option<&'a Stamp> {
+pub(super) fn valid<'a>(v: &View, c: &'a Cell) -> Option<&'a Stamp> {
     c.evidence.as_ref().filter(|e| {
         c.state == "done"
             && e.accepted

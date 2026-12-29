@@ -68,6 +68,14 @@ pub enum Kind {
     Review,
     Summary,
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryMode {
+    Auto,
+    Analysis,
+    Implement,
+    AnalyzeThenImplement,
+}
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Rule {
     pub path: String,
@@ -120,6 +128,14 @@ pub struct Stage {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
+    /// Missing on archived runs. Keep their original contract and evidence identity.
+    #[serde(default)]
+    pub delivery_mode: Option<DeliveryMode>,
+    #[serde(default)]
+    pub report_source_id: String,
+    /// Public reference material, never part of the goal, approvals or execution history.
+    #[serde(default)]
+    pub report_text: String,
     #[serde(default)]
     pub module_mode: bool,
     #[serde(default)]
@@ -177,6 +193,10 @@ impl Spec {
         Ok(t.access.map_or(cap, |task| cap.min(task)))
     }
     pub fn validate(&mut self) -> Res<()> {
+        self.validate_snapshot()?;
+        super::deliverable::check_planning(self)
+    }
+    pub(super) fn validate_snapshot(&mut self) -> Res<()> {
         if self.goal.trim().is_empty()
             || self.goal.chars().count() > 4000
             || self.title.trim().is_empty()
@@ -281,7 +301,7 @@ impl Spec {
         if super::checks::command_label(&self.test).is_none() {
             return Err("不支持此测试类型".into());
         }
-        Ok(())
+        super::deliverable::validate_spec(self)
     }
 }
 fn default_max_rollback() -> usize {
@@ -304,10 +324,16 @@ pub struct Counterexample {
 pub struct ReviewReport {
     pub decision: String,
     pub task_ids: Vec<String>,
+    /// Only the host may record a local correction. Never accepted from a model.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub original_task_ids: Vec<String>,
     pub paths: Vec<String>,
     pub repro: String,
     pub evidence_refs: Vec<String>,
     pub unverified: Vec<String>,
+    /// A pre-approval fact verified locally, kept verbatim for the audit trail.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_application: Vec<String>,
     pub independent: bool,
     pub correlated: bool,
     pub legacy: bool,
@@ -510,6 +536,8 @@ pub struct Stamp {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Proof {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
     #[serde(default)]
     pub evidence: Stamp,
     #[serde(default)]
@@ -572,6 +600,9 @@ pub struct Failure {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
+    /// Counts for plan review use only the visible index. No pre-approval file probes.
+    #[serde(default, skip_deserializing, skip_serializing_if = "HashMap::is_empty")]
+    pub planned_targets: HashMap<String, String>,
     #[serde(default,skip_deserializing)]
     pub modules: Vec<super::modules::Status>,
     #[serde(default,skip_deserializing)]

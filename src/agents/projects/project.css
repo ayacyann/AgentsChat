@@ -1201,6 +1201,93 @@
   gap: 5px;
   padding: 6px 7px;
 }
+.compose-project .delivery-tools {
+  flex-wrap: wrap;
+  row-gap: 5px;
+}
+.delivery-tools > .strong {
+  flex: none;
+  margin-inline-start: auto;
+}
+.shell .delivery-select {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--hint);
+  white-space: nowrap;
+  padding-inline-start: 6px;
+}
+.shell .delivery-select select {
+  appearance: none;
+  background: var(--paper);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 0;
+  padding: 5px 23px 5px 9px;
+  font: inherit;
+  min-height: 30px;
+  width: auto;
+  cursor: pointer;
+}
+.shell .delivery-select select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.shell .delivery-select select:disabled { cursor: default; }
+.shell .delivery-select select:hover:not(:disabled) { border-color: var(--accent); }
+.shell .delivery-select option { color: var(--text); background: var(--raised); }
+.delivery-select > svg { position: absolute; right: 7px; pointer-events: none; }
+.delivery-reference, .delivery-overview {
+  padding: 10px 13px;
+  border-radius: 12px;
+  margin-bottom: 9px;
+  color: var(--text);
+  border: 1px solid var(--line);
+  background: var(--raised);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.delivery-reference, .delivery-metrics, .delivery-metrics strong,
+.delivery-overview small[role="alert"], .shell .convert-report {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.delivery-metrics { flex-wrap: wrap; gap: 4px 18px; }
+.delivery-metrics span { white-space: nowrap; font-size: 12px; }
+.delivery-reference strong, .delivery-metrics strong { color: var(--accent); }
+.delivery-reference strong {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 8px;
+}
+.delivery-reference em {
+  color: var(--hint);
+  font-size: 12px;
+  font-weight: normal;
+  font-style: normal;
+  white-space: nowrap;
+}
+.delivery-metrics b { font-variant-numeric: tabular-nums; font-size: 13px; }
+.delivery-reference > div { flex: 1; min-width: 0; }
+.delivery-reference span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.delivery-reference small, .delivery-overview small {
+  display: block;
+  margin-top: 3px;
+  color: var(--hint);
+  font-size: 12px;
+}
+.delivery-overview small[role="alert"], .delivery-problem { color: var(--warning); }
+.delivery-overview small svg { flex: none; }
+.historical-round-body .convert-report { margin: 8px 0; }
 .compose-project footer {
   font-size: 12px;
   padding: 11px 0 15px;
@@ -2660,12 +2747,18 @@ aside.project-aside {
   white-space: nowrap;
 }
 .conversation-next-round {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex-wrap: wrap;
   margin: 0;
-  padding: 6px 8px;
+  padding: 2px 4px;
   color: var(--hint);
   font-size: 12px;
   line-height: 1.45;
 }
+.conversation-next-round > span { flex: 1 1 210px; min-width: 0; }
+.shell .conversation-next-round .delivery-select { padding-inline-start: 0; }
 .continuation-box > small,
 .continuation-box .inline small {
   color: var(--hint);
@@ -3082,12 +3175,31 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
   .run-tabs button svg {
     display: none;
   }
-  .quick-tools button svg {
+  .quick-tools button:not(.photo-add) svg {
     display: none;
   }
   .compose-project .input {
     padding-inline: 9px;
   }
+  .compose-project .input .delivery-tools {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    gap: 6px 3px;
+    align-items: center;
+  }
+  .compose-project .input .delivery-tools .quick-tools { display: contents; }
+  .delivery-tools .photo-picker { justify-self: center; }
+  .delivery-tools .delivery-select {
+    grid-column: 2 / -1;
+    padding-inline-start: 0;
+  }
+  .delivery-tools .delivery-select select { flex: 1; min-width: 0; }
+  .compose-project .input .quick-tools > button {
+    justify-self: start;
+    padding-inline: 5px;
+    white-space: nowrap;
+  }
+  .compose-project .delivery-tools > .strong { padding-inline: 10px; }
 }
 
 /* Claude carries its warm neutrals through the entire workspace. */

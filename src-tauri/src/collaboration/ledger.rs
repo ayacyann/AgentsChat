@@ -118,6 +118,24 @@ fn binding(db: &Connection, id: &str, project: &str, room: &str) -> Res<(String,
         .optional().map_err(db_error)?.ok_or_else(|| "原轮或会话无法核验，禁止改投其他任务".into())
 }
 
+/// An archived public report is a planning hint only. For ledger-era records
+/// also require the original room, folder and a terminal source. Old reports
+/// predate the ledger and carry no authority, test evidence or reusable grants.
+pub(super) fn check_report_source(spec: &Spec) -> Res<()> {
+    let room = scope(&spec.project_id, &spec.room_id)?;
+    transaction(|db| {
+        let record: Option<(String, String, bool)> = db.query_row(
+            "SELECT scope,root,ended FROM flow_runs WHERE id=?1",
+            [&spec.report_source_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional().map_err(db_error)?;
+        if record.is_some_and(|(s, root, ended)| s != room || root != digest(&spec.root) || !ended) {
+            return Err("来源报告不属于当前项目和会话，或原轮尚未结束。未发起规划。".into());
+        }
+        Ok(())
+    })
+}
+
 fn read(db: &Connection, id: &str) -> Res<Option<(AppendMessage,String)>> {
     let data: Option<(String,String,String,String)> = db.query_row(
         "SELECT receipt,content,owner,run FROM flow_receipts WHERE id=?1",[id],
