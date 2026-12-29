@@ -10,6 +10,7 @@ import {
 } from "@phosphor-icons/react";
 import {
   displayRouteTitle,
+  routeModelLabel,
   describeRoute,
   isMagpie,
   labels,
@@ -192,7 +193,7 @@ export function ModelPicker({
               <button
                 type="button"
                 className="model-select"
-                title={[title, r.model, description, status]
+                title={[title, routeModelLabel(r), description, status]
                   .filter(Boolean)
                   .join("\n")}
                 disabled={editing || !!status || !!full}

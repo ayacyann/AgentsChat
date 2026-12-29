@@ -6,6 +6,7 @@ import {
   monitorKey,
   validMonitor,
   projectPreview,
+  progressText,
   pulse,
 } from "../src/agents/monitorState.ts";
 
@@ -29,6 +30,26 @@ test("default reminder waits six minutes even with continuous check-ins", () => 
     pulse({ ...frame, mode: "http" }, 360001, defaults).label,
     /等待直连/,
   );
+});
+test("分段进度按当前请求计时，真实心跳、材料活动和正文互相独立", () => {
+  const progress = {phase:"extract",index:2,total:7,level:0,since:700000};
+  const frame = {mode:"cli", started:1, checked:0, outputAt:0, activity:0, progress};
+  assert.equal(progressText(frame), "正在提取第 2/7 段");
+  assert.equal(pulse(frame,711000,defaults).lagging,false);
+  assert.equal(pulse(frame,712501,defaults).lagging,true);
+  const checked = {...frame,checked:1060000};
+  assert.equal(pulse(checked,1060000,defaults).lagging,false);
+  assert.equal(pulse(checked,1060000,defaults).remind,true);
+  assert.equal(pulse({...checked,activity:1050000},1060000,defaults).quiet,10);
+  assert.match(progressText({...frame,progress:{...progress,phase:"reduce",level:1}}),/合并第 1 层 · 2\/7/);
+  assert.match(progressText({...frame,progress:{...progress,phase:"merge"}}),/7 段已核对，正在汇总/);
+  assert.match(progressText({...frame,progress:{...progress,phase:"reuse"}}),/复用已核对/);
+  const between = {...checked,progress:{...progress,settled:true}};
+  assert.equal(progressText(between),"已核对 2/7 段");
+  assert.equal(pulse(between,2500000,defaults).lagging,false);
+  assert.equal(pulse(between,2500000,defaults).remind,false);
+  assert.equal(progressText({...frame,mode:"finished"}),"");
+  assert.equal(progressText({...frame,progress:undefined}),"");
 });
 test("initial settings, damaged storage and custom reminder intervals", () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");

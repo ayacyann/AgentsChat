@@ -3,6 +3,7 @@ import { families, familyIds, type Family } from "./catalog";
 import { avatarFor, Portrait } from "./Portrait";
 import {
   displayRouteTitle,
+  routeModelLabel,
   describeRoute,
   type Preferences,
   type Route,
@@ -68,7 +69,7 @@ export function RouteAppearance({
             <Portrait route={{ ...r, ...draft[r.id] }} size={36} />
             <span>
               {describeRoute(r)} ·{" "}
-              {r.model === "@default" ? "客户端默认" : r.model}
+              {r.model === "@default" ? "客户端默认" : routeModelLabel(r)}
             </span>
             <button
               className="delete-route"

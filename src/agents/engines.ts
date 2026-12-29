@@ -213,7 +213,35 @@ export function portraitFamily(r?: PortraitRoute): Family | undefined {
   )
     return "hunyuan";
 }
+// One logical native mode. Old route IDs still identify saved seats, bindings
+// and conversation memory. Never match a gateway route by its display name.
+export const ORCHESTRATOR_ID = "@orchestrator";
+export const ORCHESTRATOR_TITLE = "编排模式（Orchestrator）";
+export const ORCHESTRATOR_HINT =
+  "主模型（规划）、子模型（执行）和各自的思考等级跟随 Antigravity 客户端。请在 agy 的 /model 中选择编排模式并调整。";
+export function isOrchestratorModel(model: string) {
+  return /^(?:@orchestrator|gemini-pro-orchestrator(?:-neon)?|Orchestrator \((?:Neon|Carbon)\))$/i.test(model);
+}
+export function clientModelId(engine: Client, model: string) {
+  return engine === "antigravity" && isOrchestratorModel(model) ? ORCHESTRATOR_ID : model;
+}
+export function isAntigravityOrchestrator(r: Route) {
+  return r.engine === "antigravity" && r.auth === "client" && isOrchestratorModel(r.model);
+}
+export function requestRoute(r: Route): Route {
+  return isAntigravityOrchestrator(r) && r.reasoning !== undefined
+    ? { ...r, reasoning: undefined }
+    : r;
+}
+export function orchestratorOptions(routes: Route[], selected?: Route) {
+  const preferred = selected && isAntigravityOrchestrator(selected)
+    ? routes.find((r) => r.id === selected.id && isAntigravityOrchestrator(r))
+    : undefined;
+  const keep = preferred ?? routes.find(isAntigravityOrchestrator);
+  return keep ? routes.filter((r) => r === keep || !isAntigravityOrchestrator(r)) : routes;
+}
 export function fromClient(engine: Client, model: string, id: string): Route {
+  model = clientModelId(engine, model);
   return {
     id,
     engine,
@@ -225,6 +253,7 @@ export function fromClient(engine: Client, model: string, id: string): Route {
   };
 }
 export function defaultTitle(r: Route) {
+  if (isAntigravityOrchestrator(r)) return ORCHESTRATOR_TITLE;
   return r.model === "@default"
     ? labels[r.engine] + " 默认"
     : defaultName(r.model);
@@ -242,14 +271,20 @@ export function hideAntigravityReasoning(value: string) {
 }
 export function displayRouteTitle(r: Route) {
   const value = r.displayName?.trim() || defaultTitle(r);
+  if (isAntigravityOrchestrator(r) && (isOrchestratorModel(value) || value === "Gemini Orchestrator"))
+    return ORCHESTRATOR_TITLE;
   return r.engine === "antigravity" ? hideAntigravityReasoning(value) : value;
+}
+export function routeModelLabel(r: Route) {
+  return isAntigravityOrchestrator(r) ? "跟随客户端配置" : r.model;
 }
 export function displayRouteModel(r: Route) {
   return r.engine === "antigravity"
-    ? hideAntigravityReasoning(r.model)
+    ? hideAntigravityReasoning(routeModelLabel(r))
     : r.model;
 }
 export function modelDisplayKey(r: Route) {
+  if (isAntigravityOrchestrator(r)) return ORCHESTRATOR_ID;
   if (r.engine !== "antigravity" || r.model === "@default") return r.id;
   return JSON.stringify([
     r.engine,
@@ -260,7 +295,7 @@ export function modelDisplayKey(r: Route) {
 }
 export type ModelDisplayEntry = { route: Route; selected?: boolean };
 /**
- * Collapse provider catalog variants that differ only by a reasoning suffix.
+ * Collapse native orchestration aliases and variants differing only in effort.
  * If the same visible model is both available and already selected, keep the
  * selected entry so removing it still targets the route the user sees.
  */
@@ -292,6 +327,9 @@ export function describeRoute(r: Route) {
 export function connectionKey(r: Route) {
   return JSON.stringify([r.engine, r.auth, r.model, r.base]);
 }
+export function catalogKey(r: Route) {
+  return isAntigravityOrchestrator(r) ? ORCHESTRATOR_ID : connectionKey(r);
+}
 export function sameConnection(a: Route, b: Route) {
   return (
     a.engine === b.engine &&
@@ -321,7 +359,7 @@ export function disabledReason(
       r.model !== "@default" &&
       (reports[r.engine]?.catalog ?? "account") === "account" &&
       list?.length &&
-      !list.some((m) => m.id === r.model)
+      !list.some((m) => m.id === r.model || (isAntigravityOrchestrator(r) && isOrchestratorModel(m.id)))
     )
       return "当前账号目录中没有此模型";
   }

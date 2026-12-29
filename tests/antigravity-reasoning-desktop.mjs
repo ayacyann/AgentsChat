@@ -29,17 +29,22 @@ try {
   }
   assert(browser, "desktop WebView debug endpoint must open");
   const page = browser.contexts()[0].pages()[0];
-  await page.waitForFunction(() => window.__TAURI_INTERNALS__?.invoke, { timeout: 15000 });
+  await page.waitForFunction(() => !!window.__TAURI_INTERNALS__?.invoke, null, { timeout: 15000 });
+  await page.locator("aside .recheck:enabled").first().waitFor({ timeout: 120000 });
   const result = await page.evaluate(async () => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     const output = {};
-    for (const model of ["gemini-4-neon-high", "gemini-helium-high", "claude-opus-5-5-high"]) {
+    for (const model of [
+      "gemini-4-neon-high", "gemini-helium-high", "claude-opus-5-5-high",
+      "@orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator",
+    ]) {
       const value = await invoke("cli_session_model_options", {
         runtimeKind: "antigravity",
         model,
       });
       output[model] = {
         model,
+        selected: value.selection?.model,
         reasoning: value.reasoning,
         editable: value.reasoningEditable,
         locked: value.reasoningLocked,
@@ -49,6 +54,15 @@ try {
     return output;
   });
   for (const [model, item] of Object.entries(result)) {
+    assert.deepEqual(item.models.filter((id) => id.includes("orchestrator")), ["@orchestrator"]);
+    if (model.includes("orchestrator")) {
+      assert.equal(item.selected, "@orchestrator");
+      assert.equal(item.editable, false);
+      assert.equal(item.locked, true);
+      assert.deepEqual(item.reasoning, []);
+      continue;
+    }
+    assert.equal(item.selected, model);
     const expected = model.startsWith("claude-opus")
       ? ["low", "medium", "high"]
       : ["low", "medium", "high", "xhigh"];
@@ -60,7 +74,7 @@ try {
   assert(result["gemini-4-neon-high"].models.includes("gemini-4-neon"));
   assert(result["gemini-helium-high"].models.includes("gemini-helium"));
   assert(result["claude-opus-5-5-high"].models.includes("claude-opus-5-5"));
-  console.log("PASS Antigravity Neon/Helium/Claude Opus live catalog reasoning options and raw route IDs");
+  console.log("PASS live catalog: one client-controlled Orchestrator and ordinary Neon/Helium/Claude Opus effort options");
 } finally {
   try { await browser?.close(); } catch {}
   try { app.kill(); } catch {}

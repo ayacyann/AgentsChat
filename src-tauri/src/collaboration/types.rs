@@ -139,6 +139,9 @@ pub struct Spec {
     pub order_mode: OrderMode,
     #[serde(default = "default_project_concurrency")]
     pub account_limit: usize,
+    /// Opt-in estimate for one model input. Missing on legacy projects.
+    #[serde(default)]
+    pub context_token_limit: Option<u32>,
     pub test: String,
     #[serde(default)]
     pub repair: bool,
@@ -175,6 +178,9 @@ impl Spec {
             || self.title.chars().count() > 60
         {
             return Err("请填写工作流名称和不超过 4000 字的任务目标".into());
+        }
+        if self.context_token_limit == Some(0) {
+            return Err("输入上下文 Token 上限须为正整数，留空可由客户端管理".into());
         }
         if !(1..=12).contains(&self.members.len())
             || !(1..=10).contains(&self.stages.len())
@@ -383,10 +389,14 @@ pub struct Cell {
     pub checkpoint_feedback: String,
     #[serde(skip)]
     pub repairing: bool,
+    #[serde(skip)]
+    pub(super) extraction: Option<super::context::VerifiedExtraction>,
     #[serde(default)]
     pub review: Option<ReviewReport>,
     pub actual: String,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
     #[serde(default)]
     pub responses: Vec<AgentResponse>,
     #[serde(default)]
@@ -424,6 +434,8 @@ pub struct AgentResponse {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationTurn {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_ids: Vec<String>,
     // Only scopes private trial history while two modules of this run are
     // active. Persisted room history stays complete and cannot inject a scope.
     #[serde(skip)]
@@ -569,6 +581,8 @@ pub struct View {
     #[serde(default)]
     pub source_run_id: String,
     #[serde(default)]
+    pub reusable_task_ids: Vec<String>,
+    #[serde(default)]
     pub spec_version: String,
     #[serde(default)]
     pub snapshot_id: String,
@@ -591,11 +605,20 @@ pub struct View {
     pub after_test: Vec<String>,
     pub started: u64,
     pub ended: u64,
+    /// Wall-clock timestamps stay available for history. Only time in an
+    /// executing phase contributes to the visible duration.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub active_since: u64,
     pub stage: usize,
     pub peak: usize,
     pub calls: usize,
     #[serde(default)]
     pub usage: Vec<super::accounting::Call>,
+    /// Current run only. Saved views never re-authorize a request on restore.
+    #[serde(default, skip_deserializing, skip_serializing_if = "HashMap::is_empty")]
+    pub reasoning_overrides: HashMap<String, Option<String>>,
     #[serde(default)]
     pub checkpoint_calls: usize,
     pub version: u32,
@@ -644,8 +667,19 @@ impl View {
             text: text.into(),
         })
     }
+    pub(super) fn transition_clock(&mut self, status: &str, time: u64) {
+        if self.active_since != 0 {
+            self.elapsed_ms = self.elapsed_ms.saturating_add(time.saturating_sub(self.active_since));
+        }
+        self.active_since = if matches!(status, "planning" | "working" | "applying") {
+            time
+        } else {
+            0
+        };
+    }
     pub fn set(&mut self, status: &str, msg: impl Into<String>) {
         let msg = msg.into();
+        self.transition_clock(status, now());
         self.status = status.into();
         self.message = msg.clone();
         self.version += 1;
@@ -657,7 +691,7 @@ impl View {
     pub fn terminal(&self) -> bool {
         matches!(
             self.status.as_str(),
-            "failed" | "cancelled" | "done" | "saved" | "interrupted"
+            "failed" | "partial" | "cancelled" | "done" | "saved" | "interrupted"
         )
     }
 }

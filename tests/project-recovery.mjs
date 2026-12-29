@@ -2,7 +2,7 @@
 // the previous application first when AGENTSCHAT_LEGACY_EXE is set.
 import { checkBreaks } from "./composer-keys.mjs";
 import { chromium } from "playwright";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import assert from "node:assert/strict";
 import { mkdir, writeFile, readFile, mkdtemp } from "node:fs/promises";
@@ -10,7 +10,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fromMagpie } from "../src/agents/engines.ts";
-import { initialConfig, presets } from "../src/agents/projects/schema.ts";
+import { agentContextKey, getSpec, initialConfig, presets } from "../src/agents/projects/schema.ts";
 import { models } from "../src/agents/workbuddy.ts";
 import { projectHost } from "./project-host.mjs";
 import { taskOnly } from "../src/agents/projects/recovery.ts";
@@ -155,6 +155,20 @@ async function close() {
     app.kill();
     await ended;
   }
+  // A child WebView2 can outlive its host. Opening the same temporary
+  // profile too early reuses the old browser (and its previous CDP port).
+  // Wait for this test's profile only and never stop a browser process.
+  if (process.platform === "win32") {
+    execFileSync("pwsh.exe",["-NoProfile","-NonInteractive","-Command",`
+      $ErrorActionPreference = 'Stop'
+      $limit = [DateTime]::UtcNow.AddSeconds(12)
+      while (Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:TEST_WEBVIEW_PROFILE,[StringComparison]::OrdinalIgnoreCase) }) {
+        if ([DateTime]::UtcNow -ge $limit) { throw 'The isolated WebView2 profile is still busy' }
+        Start-Sleep -Milliseconds 120
+      }
+    `],{windowsHide:true,env:{...process.env,TEST_WEBVIEW_PROFILE:profile},timeout:20000});
+  }
   app = undefined;
   p = undefined;
 }
@@ -200,6 +214,26 @@ async function restartEvidence() {
   const before=service.state.requests.length;
   service.state.version="BBBB";
   const restarted=await ipc("flow_resume",{spec,tasks:a.cells.map(taskOnly),previous:a});
+  // This path goes directly into execution. An unrelated pending message
+  // on the new run must stay actionable even as the old one disappears.
+  const record=(run,text)=>({
+    id:"local-"+run.id,time:Date.now(),text,status:"unknown",
+    target:{projectId:spec.projectId,roomId:spec.roomId,runId:run.id,nextPlan:false},
+  });
+  const noticeKey="agentschat.pending-project-messages."+spec.roomId;
+  const notices=[record(a,"历史本地留言"),record(restarted,"本轮本地留言")];
+  await p.evaluate(([k,v])=>localStorage.setItem(k,JSON.stringify(v)),[noticeKey,notices]);
+  await seed([{
+    ...room,id:spec.roomId,projectId:spec.projectId,jobHistory:[{spec,view:a}],
+    job:{spec,view:restarted,restoredFrom:a.id},
+  }],{...project,id:spec.projectId,path:dir});
+  const currentNotice=p.locator(".conversation-queue-item");
+  await currentNotice.filter({hasText:"本轮本地留言"}).waitFor();
+  assert.equal(await currentNotice.count(),1);
+  assert.doesNotMatch(await p.locator(".conversation-queue").innerText(),/历史本地留言|原轮追加/);
+  assert.equal(await p.locator(".historical-round .user-message").filter({hasText:"历史本地留言"}).count(),1);
+  await capture("pending-current-only");
+  console.log("PASS direct resume keeps only the current notice and moves the old message to history");
   const b=await until(restarted,"preview");
   assert.equal(b.sourceRunId,a.id);
   assert.deepEqual(a.cells.map(c=>c.taskId),b.cells.map(c=>c.taskId));
@@ -247,6 +281,282 @@ async function restartEvidence() {
   console.log("PASS durable original-plan and successor receipts after exit, no extra calls or writes");
 }
 
+// Eight read-only steps. Corrupt only the final seal of step 3. The first
+// two results must survive all attempts, even when the lead cannot fix it.
+async function verifyPaperRecovery() {
+  const flow=presets.find(f=>f.id==="paper");
+  const pr={...project,config:initialConfig(routes,flow.id)};
+  const spec=getSpec(pr,flow,"核对隔离样本中的三处代号",{},room.id);
+  const pad="The amber glass has eight sides and the bay has seven shells.\n".repeat(1400);
+  const material="LANTERN_938\n"+pad+"MINT_472\n"+pad+"SAIL_615\n";
+  await writeFile(path.join(root,"material.txt"),material);
+  const titles=["列清单","拟定规则","长文核对","检查说明","整理结果","列出风险","独立复核","最终汇总"];
+  const tasks=titles.map((title,i)=>({
+    title,stage:[1,2,2,3,4,4,5,6][i],model:i===7?1:2,reads:i===2?["material.txt"]:[],
+    writes:[],after:i?[i]:[],goal:"分析合成材料",accept:"附上依据",why:"只读",enabled:true,access:"read",
+  }));
+  service.state.mode="paper-repair";
+  for (const rejectLead of [false,true]) {
+    service.state.rejectLead=rejectLead;
+    const offset=service.state.requests.length;
+    const view=await ipc("flow_restore_plan",{spec,tasks});
+    await seed([{...room,workflow:flow,job:{spec,view}}],pr);
+    await state("plan");
+    await p.getByRole("button",{name:/批准并执行 8 项任务/}).click();
+    await state(rejectLead?"partial":"done");
+    const run=(await job()).view;
+    const calls=service.state.requests.slice(offset);
+    assert.equal(run.calls,calls.length);
+    assert.equal(run.rollbackCount,2);
+    assert(run.mainTakeover);
+    assert.deepEqual(run.cells.map(t=>t.attempt),[1,1,4,1,1,1,1,1]);
+    assert.deepEqual(run.cells.map(t=>t.model),[2,2,1,1,1,1,1,1]);
+    const merges=calls.filter(c=>c.title==="merge");
+    assert.deepEqual(merges.map(c=>c.model),[models[1],models[1],models[1],models[0]]);
+    for (const c of merges) assert.deepEqual(c.found,["LANTERN_938","MINT_472","SAIL_615"]);
+    assert.deepEqual(calls.filter(c=>c.title!=="part"&&c.title!=="merge").map(c=>c.title),
+      titles.filter((_,i)=>i!==2));
+    assert(calls.slice(calls.indexOf(merges[2])+1).every(c=>c.model===models[0]));
+    assert(!run.summary.includes("DISCARDED_MERGE")&&!service.state.leaked);
+    assert(!run.filesApplied);
+    assert.equal(await readFile(path.join(root,"material.txt"),"utf8"),material);
+    assert.match(run.summary,/最终汇总的合成结果/);
+    if (rejectLead) {
+      assert.equal(run.cells[2].state,"failed");
+      assert.match(run.summary,/列清单的合成结果/);
+      assert.match(run.summary,/未完成与待核验/);
+      await p.getByRole("region",{name:"阶段交付报告",exact:true}).waitFor();
+      await p.getByRole("button",{name:"继续执行",exact:true}).waitFor();
+      await p.getByRole("button",{name:"重新开始",exact:true}).waitFor();
+      const time=p.locator("[data-elapsed-ms]");
+      const stopped=await time.getAttribute("data-elapsed-ms");
+      await pause(1300);
+      assert.equal(await time.getAttribute("data-elapsed-ms"),stopped);
+      await capture("paper-partial");
+      // Restore only the verified prefix. Unverified downstream answers
+      // must be recomputed and may be reassigned by the user.
+      const before=service.state.requests.length;
+      service.state.rejectLead=false;
+      await click("继续执行");
+      assert(await p.getByLabel("恢复任务模型 2",{exact:true}).isDisabled());
+      await p.getByLabel("恢复任务模型 5",{exact:true}).selectOption("2");
+      await click("载入计划");
+      await state("plan");
+      assert.equal(service.state.requests.length,before);
+      await click("批准并执行 6 项任务");
+      await state("done");
+      const renewed=(await job()).view;
+      assert.equal(renewed.rollbackCount,2);
+      assert.equal(renewed.sourceRunId,view.id);
+      assert.equal(renewed.cells[2].output,"LANTERN_938 MINT_472 SAIL_615");
+      assert(renewed.cells.every(c=>c.state==="done"));
+      const follow=service.state.requests.slice(before);
+      assert(!follow.some(c=>titles.slice(0,2).includes(c.title)));
+      assert.deepEqual(follow.filter(c=>c.title===titles[4]).map(c=>c.model),[models[1]]);
+      assert(!service.state.leaked);
+      console.log("PASS partial to verified completion, six fresh tasks, explicit reassignment");
+    } else {
+      assert.equal(run.cells[2].output,"LANTERN_938 MINT_472 SAIL_615");
+      assert(run.cells.every(c=>c.state==="done"));
+    }
+    console.log("PASS 8-step paper, 2 repairs and lead dispatch, intact inputs,",run.status,calls.length);
+  }
+}
+
+// A stored terminal job has no live transport after a restart. Exercise that
+// path on a separate, synthetic copy without replaying any model operation.
+async function verifySavedReplies() {
+  const before=service.state.requests.length;
+  const saved=(await rooms()).find(r=>r.id===room.id);
+  const view=saved.job.view;
+  assert.equal(view.status,"done");
+  view.id=crypto.randomUUID();
+  const cell=view.cells[2];
+  const end=cell.ended;
+  const latest="第三次完整结论\n\n"+Array.from({length:34},(_,i)=>(i+1)+". 复核隔离记录").join("\n")+"\n\n完整结论末尾";
+  const make=(kind,attempt,text)=>({kind,attempt,time:end-3+attempt,model:"历史样本",text,accepted:false});
+  const replies=[
+    make("history",1,"首轮材料核对记录"),
+    make("reply",2,"第二次核对结果\n\n**保留的旧细节**"),
+    make("runtime",2,"模型通道曾暂停"),
+    {...make("reply",3,latest),evidence:cell.evidence,accepted:true},
+  ];
+  Object.assign(cell,{attempt:3,output:latest,responses:replies});
+  await seed([saved],{...project,config:initialConfig(routes,saved.workflow.id)});
+  await state("done");
+  await p.setViewportSize({width:820,height:620});
+  const card=p.locator('.task-card[data-task="2"]');
+  const past=card.locator(".agent-response-history");
+  const entries=past.locator(":scope > details");
+  const open=async()=>{
+    await p.locator(".run-tabs button").first().click();
+    if (!await card.evaluate(el=>el.open)) await card.locator(":scope > summary").click();
+    const out=card.locator(".saved-task-output .live-content-body");
+    await out.waitFor();
+    assert.match(await out.innerText(),/第三次完整结论[\s\S]*完整结论末尾/);
+    assert.ok(await out.evaluate(el=>el.scrollHeight>el.clientHeight));
+    assert.equal((await card.innerText()).split("第三次完整结论").length-1,1);
+    assert.equal(await entries.count(),2);
+    assert.match(await entries.first().innerText(),/第二次核对结果/);
+    assert.doesNotMatch(await past.textContent(),/第三次完整结论|模型通道曾暂停/);
+  };
+  await open();
+  await entries.first().locator("summary").press("Enter");
+  assert.equal(await entries.first().locator(".rendered-markdown strong").innerText(),"保留的旧细节");
+  await entries.last().locator("summary").click();
+  assert.equal(await entries.last().locator(".rendered-markdown").innerText(),"首轮材料核对记录");
+  await past.evaluate(el=>el.scrollIntoView({block:"center"}));
+  assert.ok(await past.evaluate(el=>[el,el.closest(".board")].every(n=>n.scrollWidth<=n.clientWidth+1)));
+  await capture("only-past-replies");
+  await card.locator(".task-execution-log > summary").click();
+  assert.match(await card.locator(".task-log-events").innerText(),/模型通道曾暂停/);
+  await p.reload();
+  await state("done");
+  await open();
+  assert.deepEqual((await job()).view.cells[2].responses,replies);
+  assert.equal(service.state.requests.length,before);
+  console.log("PASS WebView2 latest-only output, two expandable past replies and a separate execution event across reload");
+}
+
+async function verifyContinuity() {
+  service.state.mode="continuity";
+  const flow=presets.find(f=>f.id==="general");
+  const pr={...project,config:initialConfig(routes,flow.id)};
+  const context=Object.fromEntries(pr.config.members.slice(0,2).map((m,i)=>[
+    agentContextKey(m),[{time:100+i,role:"assistant",agent:m.label,model:m.route.model,
+      text:i?"MEMORY_B_ONLY":"MEMORY_A_ONLY"}],
+  ]));
+  const spec=getSpec(pr,flow,"隔离的资料汇总",context,room.id);
+  const tasks=["已核对项","资料整理","复审","定稿"].map((title,i)=>({
+    title,stage:[1,1,2,3][i],model:[1,2,2,1][i],reads:[],writes:[],after:i?[i]:[],
+    goal:"只读合成样本",accept:"给出结果",why:"已选模型",enabled:true,access:"read",
+  }));
+  const waitForApproval=async()=>p.getByRole("button",{name:/批准并执行/}).click();
+  const current=async()=> (await rooms())[0].job;
+  const elapsed=async()=>Number(await p.locator("[data-elapsed-ms]").getAttribute("data-elapsed-ms"));
+  for(const mode of ["switch","restart","offline","stale"]) {
+    const before=service.state.requests.length;
+    if(mode==="stale") {
+      await writeFile(path.join(root,"continue-guard.txt"), "BEFORE");
+      tasks[0].reads=["continue-guard.txt"];
+    }
+    service.state.outages=mode==="switch"?2:1;
+    const view=await ipc("flow_restore_plan",{spec,tasks});
+    await seed([{...room,workflow:flow,job:{spec,view}}],pr);
+    await state("plan");
+    await waitForApproval();
+    await state("needsAction");
+    const timer=await elapsed();
+    assert(timer>0);
+    await pause(1650);
+    assert.equal(await elapsed(),timer);
+    assert.equal(service.state.requests.length,before+2);
+    const report=p.getByRole("region",{name:"阶段交付报告",exact:true});
+    assert.match(await report.innerText(),/已核对项的合成结果/);
+    assert.match(await report.innerText(),/未完成与待核验/);
+    await report.locator("summary").click();
+    assert(!(await report.locator(".stage-report-content").isVisible()));
+    await report.locator("summary").click();
+    assert(!await p.locator(".live-chat-state").getByText("进行中",{exact:true}).count());
+    if(mode==="switch") {
+      await p.setViewportSize({width:820,height:620});
+      // Verify the copy action without altering the system clipboard.
+      await p.evaluate(()=>Object.defineProperty(navigator,"clipboard",{
+        configurable:true, value:{writeText:async t=>{window.testCopy=t;}},
+      }));
+      await click("复制报告");
+      assert.equal(await p.evaluate(()=>window.testCopy),(await current()).view.summary);
+      await p.locator(".board").evaluate(el=>el.scrollTo({top:1e7,behavior:"instant"}));
+      const footerAction=p.locator(".run-actions").getByRole("button",{name:"继续执行",exact:true});
+      assert(await footerAction.evaluate(e=>{
+        const r=e.getBoundingClientRect();
+        return r.bottom<=innerHeight && r.y>innerHeight/2 &&
+          e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      }));
+      await capture("bottom-action-820");
+      await click("继续执行");
+      const pick=p.getByLabel("继续任务模型 2",{exact:true});
+      const review=p.getByRole("dialog",{name:"继续执行 · 核对分工"});
+      const back=await review.getByRole("button",{name:"返回",exact:true}).boundingBox();
+      const confirm=await review.getByRole("button",{name:"确认继续执行",exact:true}).boundingBox();
+      assert(back.x+back.width<confirm.x && Math.abs(back.y+back.height/2-confirm.y-confirm.height/2)<1);
+      await pick.selectOption("1");
+      await click("返回");
+      await footerAction.click();
+      assert.equal(await pick.inputValue(),"2");
+      await p.keyboard.press("Escape");
+      await review.waitFor({state:"hidden"});
+      assert.equal(service.state.requests.length,before+2);
+      await footerAction.click();
+      assert.equal(await p.getByLabel("继续任务模型 1",{exact:true}).count(),0);
+      assert(await p.getByLabel("继续任务模型 4",{exact:true}).isDisabled());
+      await pick.selectOption("1");
+      await pick.scrollIntoViewIfNeeded();
+      assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+      await capture("continue-820");
+      await click("确认继续执行");
+      await p.waitForFunction(()=>JSON.parse(localStorage.getItem("agentschat.rooms.2"))[0].job.view.cells[1].attempt===2);
+      await state("needsAction");
+      assert((await elapsed())>=timer);
+      await click("继续执行");
+      await pick.selectOption("2");
+      await click("确认继续执行");
+      await state("done");
+      const calls=service.state.requests.slice(before);
+      assert.deepEqual(calls.slice(1,4),[
+        ["资料整理",models[1],false,true],["资料整理",models[0],true,false],["资料整理",models[1],false,true],
+      ]);
+      assert.equal(calls.length,6);
+      assert.equal((await current()).view.cells[0].attempt,1);
+      assert.equal(await report.count(),0);
+      await p.setViewportSize({width:1400,height:880});
+    } else if(mode==="restart") {
+      await click("重新开始");
+      await click("确认重新开始");
+      await p.getByLabel("恢复任务模型 2",{exact:true}).selectOption("1");
+      await click("载入计划");
+      await state("plan");
+      assert.equal(service.state.requests.length,before+2);
+      const newPlan=await current();
+      assert.notEqual(newPlan.view.id,view.id);
+      assert.equal(newPlan.view.cells[1].model,1);
+      assert.deepEqual(Object.keys(newPlan.view.agentContext).sort(),Object.keys(context).sort());
+      await waitForApproval();
+      await state("done");
+      assert.equal(service.state.requests.length,before+6);
+    } else {
+      await close();
+      await open(exe);
+      await state("interrupted");
+      assert.equal(await elapsed(),timer);
+      await click("继续执行");
+      assert(await p.getByLabel("恢复任务模型 1",{exact:true}).isDisabled());
+      await p.getByLabel("恢复任务模型 2",{exact:true}).selectOption("1");
+      await click("载入计划");
+      await state("plan");
+      assert.equal(service.state.requests.length,before+2);
+      await p.getByRole("button",{name:"批准并执行 3 项任务",exact:true}).waitFor();
+      if(mode==="stale") {
+        await writeFile(path.join(root,"continue-guard.txt"), "AFTER!");
+        await waitForApproval();
+        await p.getByRole("alert").filter({hasText:"未重复调用模型"}).waitFor();
+        assert.equal(service.state.requests.length,before+2);
+        await click("改为从头执行");
+        await p.getByRole("button",{name:"批准并执行 4 项任务",exact:true}).waitFor();
+        assert.equal(service.state.requests.length,before+2);
+      }
+      await waitForApproval();
+      await state("done");
+      assert.equal(service.state.requests.length,before+(mode==="stale"?6:5));
+      assert.equal(service.state.requests.slice(before).filter(q=>q[0]==="已核对项").length,mode==="stale"?2:1);
+      if(mode==="stale") assert.equal(await readFile(path.join(root,"continue-guard.txt"),"utf8"),"AFTER!");
+      assert.equal((await current()).view.sourceRunId,view.id);
+    }
+    assert(!service.state.leaked);
+    console.log("PASS WebView2 timing, report and recovery",mode);
+  }
+}
+
 try {
   await open(legacy);
   await seed([room]);
@@ -269,6 +579,19 @@ try {
   await close();
   await open(exe);
   await state("interrupted");
+  // A lost delivery receipt belongs to the original run even when its
+  // editable plan is restored in a new process. Never re-queue the text.
+  const pendingKey = "agentschat.pending-project-messages." + room.id;
+  const pending = {
+    id: "isolated-missing-receipt-" + initial.view.id,
+    text: "合成待核对指导", time: Date.now(), status: "unknown",
+    target: {runId:initial.view.id,projectId:project.id,roomId:room.id,nextPlan:false},
+  };
+  await p.evaluate(([key,entry]) => localStorage.setItem(key, JSON.stringify([entry])),[pendingKey,pending]);
+  await p.reload();
+  await state("interrupted");
+  const toggle = p.locator(".queue-disclosure");
+  assert.equal(await toggle.getAttribute("aria-expanded"),"true");
   await capture("recover");
   await p.locator(".action-wrap").screenshot({
     path: path.join(scratch, "action.png"),
@@ -278,6 +601,21 @@ try {
   await state("plan");
   const recovered = await job();
   assert.notEqual(recovered.view.id, initial.view.id);
+  assert.equal(await toggle.getAttribute("aria-expanded"),"false");
+  await toggle.click();
+  assert.match(await p.locator(".conversation-queue-item").innerText(),/原轮.*合成待核对指导/);
+  await click("核对状态");
+  await p.locator(".conversation-queue-item small").filter({hasText:/尚无可核验|原轮|离线/}).waitFor();
+  await toggle.press("Enter");
+  assert.equal(await toggle.getAttribute("aria-expanded"),"false");
+  const kept = await p.evaluate(key => JSON.parse(localStorage.getItem(key)),pendingKey);
+  assert.equal(kept.length,1);
+  assert.equal(kept[0].id,pending.id);
+  assert.equal(kept[0].target.runId,initial.view.id);
+  assert.equal(kept[0].status,"unknown");
+  assert.equal(service.state.requests.length,1);
+  await capture("pending-after-restore");
+  console.log("PASS restored plan folds original pending notice without dropping or replaying its message");
   assert.equal(recovered.view.calls, 0);
   assertRestoredPlan(recovered.view.cells, initial.view.cells);
   assert.equal(recovered.view.tests.length,0);
@@ -295,6 +633,7 @@ try {
   );
   await p.getByRole("button", { name: /批准并执行/ }).click();
   await p.locator(".scope-blocked").waitFor();
+  assert.equal(await toggle.count(), 1, "rejected approval must not consume the old notice");
   await click("移出读取清单");
   const first = p.locator('.task-card[data-task="0"]');
   await first.locator(".scope-editor summary").click();
@@ -318,8 +657,27 @@ try {
   assert.equal(service.state.requests.length, 1);
   assert.equal(finalPlan.view.calls, 0);
   assert.equal(finalPlan.draft, undefined);
+  const restoredToggle = p.locator(".queue-disclosure");
+  assert.equal(await restoredToggle.count(), 1, "restoring twice without executing still preserves the notice");
+  await restoredToggle.click();
+  assert.equal(await restoredToggle.getAttribute("aria-expanded"), "true");
+  const assertRetired = async () => {
+    assert.equal(await p.locator(".conversation-queue").count(), 0, "no folded bar after restart");
+    assert.equal(await p.getByRole("button", { name: "核对状态" }).count(), 0);
+    assert.equal(await p.locator(".board > .live-collaboration .user-message")
+      .filter({hasText:pending.text}).count(), 0, "old text is not a new turn");
+    assert.equal(await p.locator(".historical-round .user-message")
+      .filter({hasText:pending.text}).count(), 1, "unconfirmed text survives once in the original round");
+    const records = await p.evaluate(key => JSON.parse(localStorage.getItem(key)), pendingKey);
+    assert.deepEqual(records.map(m => [m.id,m.target.runId,m.status,m.text]),
+      [[pending.id,initial.view.id,"archived",pending.text]]);
+  };
   await p.getByRole("button", { name: /批准并执行/ }).click();
+  await state("working");
+  await assertRetired();
+  await capture("pending-cleared-working");
   await state("preview");
+  await assertRetired();
   assert(!existsSync(path.join(root, "index.html")));
   assert(!existsSync(path.join(root, "app.js")));
   assert.equal(service.state.requests.filter(([t]) => t === "plan").length, 1);
@@ -328,6 +686,7 @@ try {
   await p.getByRole("button", { name: /验收并应用/ }).click();
   await click("确认写入");
   await state("done");
+  await assertRetired();
   assert.match(
     await readFile(path.join(root, "index.html"), "utf8"),
     /Local fixture/,
@@ -341,6 +700,13 @@ try {
     "PASS protected file excluded, manual edits after restart, 6 tasks, separate final acceptance",
   );
   await capture("recovered-done");
+  await close();
+  await open(exe);
+  await state("done");
+  await assertRetired();
+  assert.equal(service.state.requests.length, 7);
+  await capture("pending-cleared-reopened");
+  console.log("PASS active restart removes the original notice, no replay or duplicate after preview, completion and relaunch");
 
   // A background tab can discover an expired lease before the user visits
   // it. Pre-0.5.4 sessions could put the main model in the second position.
@@ -548,6 +914,9 @@ try {
     );
   }
   await restartEvidence();
+  await verifyContinuity();
+  await verifyPaperRecovery();
+  await verifySavedReplies();
   assert.deepEqual(errors, []);
 } catch (e) {
   if (p && !p.isClosed()) {

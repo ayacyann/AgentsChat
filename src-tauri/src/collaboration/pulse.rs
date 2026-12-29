@@ -1,7 +1,7 @@
 //! A local tick never invents an event. Only an explicit request for a
 //! decision can enter this queue. Worker leases are dropped before review.
 use super::{evidence, limits, types::*, workspace, Run};
-use crate::workbuddy::Message;
+use super::context::Prompt;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
@@ -136,9 +136,15 @@ impl Queue {
             return Ok(vec![]);
         };
         let events = self.drain(&ready);
-        let prompt = format!("这是一次协作事件复核。仅根据已批准的目标与成员公开阻塞，给出可验证的后续建议。不能扩大权限、修改文件或代替正式审查。仅返回公开指导。\n目标 {}\n{}",
-            run.spec.goal,events.iter().map(|e|format!("任务 #{} · {} · {} · {}",
-                e.index+1,before.cells[e.index].task.title,e.kind,e.detail)).collect::<Vec<_>>().join("\n"));
+        let mut prompt = Prompt::new(format!("这是一次协作事件复核。仅根据已批准的目标与成员公开阻塞，给出可验证的后续建议。不能扩大权限、修改文件或代替正式审查。仅返回公开指导。\n目标 {}\n",
+            run.spec.goal));
+        prompt.query = prompt.text.clone();
+        for e in &events {
+            prompt.text.push_str(&format!("任务 #{} · {} · {} · ",e.index+1,before.cells[e.index].task.title,e.kind));
+            prompt.material(&format!("任务 #{} 的公开阻塞", e.index+1), &e.detail);
+            prompt.text.push('\n');
+        }
+        prompt.text.push_str(&super::dispatch::constrained_agent_request("", lead.response_limit));
         let fail = |reason: &str| {
             events
                 .iter()
@@ -146,10 +152,6 @@ impl Queue {
                 .collect::<Vec<_>>()
         };
         let targets: Vec<_> = events.iter().map(|e| e.index).collect();
-        if prompt.chars().count() > 18_800 {
-            run.rejected(run.spec.main, &targets, "checkpoint");
-            return Ok(fail("事件证据超出单次上下文上限，请拆分任务"));
-        }
         {
             let mut v = run.view.lock().unwrap();
             if !can_review(run, &v)
@@ -165,13 +167,10 @@ impl Queue {
                 run.spec.main,
                 &targets,
                 "checkpoint",
-                vec![Message {
-                    role: "user".into(),
-                    content: prompt,
-                }],
+                prompt,
                 crate::live::Live::default(),
             )
-            .await;
+            .await.map(|reply| reply.text);
         run.checkpoint()?;
         let mut v = run.view.lock().unwrap();
         if !can_review(run, &v)
@@ -183,10 +182,10 @@ impl Queue {
             return Ok(fail("复核期间任务暂停或输入变化，指导未采用"));
         }
         let answer = match reply {
-            Ok(text) if !text.trim().is_empty() && text.chars().count() <= lead.response_limit => {
+            Ok(text) if !text.trim().is_empty() => {
                 workspace::redact_full(&text)
             }
-            Ok(_) => return Ok(fail("主控复核答复为空或过长，未采用")),
+            Ok(_) => return Ok(fail("主控复核答复为空，未采用")),
             Err(e) => {
                 return Ok(events
                     .iter()
@@ -202,6 +201,7 @@ impl Queue {
             c.ended = 0;
         }
         v.conversation.push(ConversationTurn {
+            image_ids: Vec::new(),
             run_module: None,
             message_id: String::new(),
             time: now(),

@@ -199,12 +199,20 @@ pub fn contributed(v: &mut View, t: &Task, stamp: &Stamp, paths: &[String]) {
 pub fn requirements(v: &View, task: &Task) -> bool {
     task.independent_required
         || task.integration.is_some()
-        || v.main_takeover
+        || (v.main_takeover && v.cells.iter().any(|c| c.task.enabled && !c.task.writes.is_empty()))
         || v.cells.iter().any(|c| {
             c.task.enabled
                 && c.task.stage < task.stage
                 && (c.task.high_risk || c.task.independent_required)
         })
+}
+
+// A negative finding can finish a read-only investigation. It cannot
+// authorize a change or satisfy an independent or integration approval.
+pub(super) fn findings_allowed(v: &View, task: &Task) -> bool {
+    !requirements(v, task) && !task.high_risk && task.writes.is_empty()
+        && v.changes.is_empty()
+        && !v.cells.iter().any(|c| c.task.enabled && !c.task.writes.is_empty())
 }
 
 pub fn identity(spec: &Spec, v: &View, task: &Task) -> Res<(bool, bool)> {
@@ -236,6 +244,17 @@ pub fn identity(spec: &Spec, v: &View, task: &Task) -> Res<(bool, bool)> {
 
 pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> Res<ReviewReport> {
     (report.independent, report.correlated) = identity(spec, v, task)?;
+    // Older yes/no review replies lack task IDs. With a single text
+    // deliverable the target is unambiguous. Never guess among several.
+    if report.legacy && report.decision == "rework" && v.changes.is_empty() {
+        let mut answers = v.cells.iter().filter(|c| c.state == "done" && c.task.enabled &&
+            c.task.stage < task.stage && c.task.writes.is_empty() && !c.output.is_empty() &&
+            spec.stage(c.task.stage).is_ok_and(|s| matches!(s.kind, Kind::Build | Kind::Analysis)) &&
+            c.evidence.as_ref().is_some_and(|e| e.accepted && e.run_id == v.id && e.spec_version == v.spec_version));
+        if let (Some(only), None) = (answers.next(), answers.next()) {
+            report.task_ids.push(only.task.task_id.clone());
+        }
+    }
     let current = |id: &String| {
         v.tests.iter().any(|p| {
             p.current
@@ -258,7 +277,8 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
             !v.cells.iter().any(|c| {
                 &c.task.task_id == id
                     && c.state == "done"
-                    && !c.task.writes.is_empty()
+                    && (!c.task.writes.is_empty() || (!c.output.is_empty()
+                        && spec.stage(c.task.stage).is_ok_and(|s| matches!(s.kind,Kind::Build | Kind::Analysis))))
                     && c.task.stage < task.stage
             })
         });
@@ -269,7 +289,7 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
             .push("引用了过期证据或本轮范围外的任务、文件".into());
     } else if report.decision == "escalate" {
         report.blocker = Some(FailureKind::Clarify);
-    } else if report.decision == "pass" {
+    } else if matches!(report.decision.as_str(), "pass" | "findings") {
         let required = requirements(v, task);
         let missing = missing(v);
         if !missing.is_empty() {
@@ -281,6 +301,9 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
             report.blocker = Some(FailureKind::IndependentReview);
         } else if task.integration.is_some() && !super::modules::covers(v,&report) {
             report.unverified.push("集成结论缺少当前子交付的证据编号".into());
+            report.blocker = Some(FailureKind::Clarify);
+        } else if report.decision == "findings" && !findings_allowed(v, task) {
+            report.unverified.push("已保留审查发现，材料缺口不能替代本轮验收".into());
             report.blocker = Some(FailureKind::Clarify);
         } else if required
             && (report.legacy

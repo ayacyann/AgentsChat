@@ -78,19 +78,28 @@ async fn workbuddy_models_at(base: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Message {
     pub role: String,
     pub content: String,
 }
 
 pub fn check(messages: &[Message]) -> Result<(), String> {
+    check_envelope(messages)?;
+    if messages.iter().any(|m| m.content.chars().count() > 20000) {
+        return Err("消息无效或过长".into());
+    }
+    Ok(())
+}
+
+// Workflow inputs have a separate, optional token budget. The interactive
+// entry points retain their existing per-message limits.
+pub(crate) fn check_envelope(messages: &[Message]) -> Result<(), String> {
     if messages.is_empty()
         || messages.len() > 32
         || messages.iter().any(|m| {
             !matches!(m.role.as_str(), "system" | "user" | "assistant")
                 || m.content.trim().is_empty()
-                || m.content.chars().count() > 20000
         })
     {
         return Err("消息无效或过长".into());
@@ -139,6 +148,7 @@ pub fn run() {
             crate::collaboration::flow_restore_plan,
             crate::collaboration::flow_resume,
             crate::collaboration::flow_status,
+            crate::collaboration::flow_reasoning,
             crate::collaboration::flow_message,
             crate::collaboration::flow_receipt,
             crate::collaboration::flow_live,

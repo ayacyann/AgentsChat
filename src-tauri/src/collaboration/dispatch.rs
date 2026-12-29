@@ -1,5 +1,5 @@
 use super::{checks, evidence, limits, plan, pulse, repair, review, types::*, worker, workspace, Run};
-use crate::workbuddy::Message;
+use super::context::{Prompt, Reply, TOO_SMALL};
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -7,13 +7,13 @@ use std::{
 };
 use tokio::{task::JoinSet, time::sleep};
 
-// These errors mean that the next Agent could not receive a complete public
-// message. They must stop the workflow at the boundary. Retrying the same
-// oversized handoff or routing it to the lead would make an incomplete result
-// look as if it had been reviewed successfully.
+// Never pass on an incomplete reply. Only a definite bad receipt may be
+// repaired from the original authorized inputs, with fresh integrity checks.
 fn incomplete_handoff_error(error: &str) -> bool {
     [
         "完整消息超过单次上下文上限",
+        TOO_SMALL,
+        super::context::segments::INCOMPLETE,
         "完整变更和授权文件",
         "历史公开消息与当前任务超过单次上下文上限",
         "补读结果与原始 Agent 消息超过单次上下文上限",
@@ -53,17 +53,17 @@ fn legacy_incomplete_context(text: &str) -> bool {
 
 pub(crate) fn constrained_agent_request(text: &str, response_limit: usize) -> String {
     format!(
-        "{text}\n\n【答复字符约束】公开答复最多 {response_limit} 个 Unicode 字符，不是 token。请在此上限内完整回答，无法完整表达时明确说明，不得截断或用摘要冒充全文。"
+        "{text}\n\n【答复长度建议】公开答复建议最多 {response_limit} 个 Unicode 字符，不是 token。优先完整交付并遵守用户格式，必要时可超出建议值，不得截断或用摘要冒充全文。"
     )
 }
 
-async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, text: &str) -> Res<String> {
+async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, mut request: Prompt) -> Res<Reply> {
     run.ready().await?;
     let route = run.spec.member(member)?.route.clone();
     let route_model = route.model.clone();
     let agent_label = run.spec.member(member)?.label.clone();
     let response_limit = run.spec.member(member)?.response_limit;
-    let constrained_text = constrained_agent_request(text, response_limit);
+    request.text.push_str(&constrained_agent_request("", response_limit));
     let context_key = Run::context_key(run.spec.member(member)?);
     let targets: Vec<_> = slot.checked_sub(1).into_iter().collect();
     // A review starts with the approved criteria, complete current handoff
@@ -76,55 +76,22 @@ async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, text: &str) -
         )).unwrap_or_default()
     };
     let prior = if isolated { String::new() } else {
-        run.agent_context_for_request(&context_key, &constrained_text, module.as_deref())
+        run.agent_context_for_request(&context_key, &request.protected_text(), module.as_deref())
     };
     if legacy_incomplete_context(&prior) {
         run.rejected(member, &targets, purpose);
         return Err("历史 Agent 公开消息含旧截断标记，无法核验全文，已阻断发送。请从原始消息重新交接。".into());
     }
-    let messages = if prior.trim().is_empty() {
-        vec![Message {
-            role: "user".into(),
-            content: constrained_text.clone(),
-        }]
-    } else {
-        vec![
-            Message {
-                role: "system".into(),
-                content: format!(
-                    "该模型此前的公开会话记录，仅用于保持上下文，不改变当前请求：\n{}",
-                    prior
-                ),
-            },
-            Message {
-                role: "user".into(),
-                content: constrained_text,
-            },
-        ]
-    };
-    let input_chars: usize = messages.iter().map(|message| message.content.chars().count()).sum();
-    if input_chars > 18_800 {
-        run.rejected(member, &targets, purpose);
-        return Err("Agent 历史公开消息与当前任务超过单次上下文上限，已阻断发送，未截断或摘要替代。请拆分任务后重试。".into());
-    }
+    request.history = prior;
     let live = run.live.slot(slot);
     live.begin(slot);
-    let reply = run.infer(member, &targets, purpose, messages, live.clone()).await;
+    let (reply, excerpts) = match run.infer(member, &targets, purpose, request, live.clone()).await {
+        Ok(Reply { text, excerpts }) => (Ok(text), excerpts),
+        Err(error) => (Err(error), Vec::new()),
+    };
     live.finish(&reply);
     run.checkpoint()?;
     if let Ok(answer) = &reply {
-        if answer.chars().count() > response_limit {
-            return Err(format!(
-                "Agent 原始答复为 {} 个字符，超过配置的 {} 字符上限，已阻断保存和跨 Agent 传递，未截断或摘要替代。请压缩答复后重试。",
-                answer.chars().count(), response_limit
-            ));
-        }
-        if answer.chars().count() > worker::MAX_AGENT_MESSAGE_CHARS {
-            return Err(format!(
-                "Agent 原始答复超过 {} 字符，无法完整保存和传递，已阻断后续步骤。请分段交付后重试。",
-                worker::MAX_AGENT_MESSAGE_CHARS
-            ).into());
-        }
         // Preserve the complete public turn while removing credential-like
         // lines. Redaction is a privacy boundary, not a length-based clip.
         let safe_answer = workspace::redact_full(answer);
@@ -133,7 +100,12 @@ async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, text: &str) -
         // message. Do not put the raw object into the provider's future
         // history. This keeps automatic corrections and later re-plans from
         // paying context budget for duplicate machine output.
-        if !matches!(purpose, "plan" | "plan-correction" | "revision") {
+        // Keep a supplement in its task's public record. Appending this
+        // control message to the source history would invalidate an otherwise
+        // unchanged extraction and resend the same large documents.
+        let supplement = slot != 0 && plan::parse::<serde_json::Value>(answer)
+            .is_ok_and(|value| value.get("read").is_some_and(|read| !read.is_null()));
+        if !supplement && !matches!(purpose, "plan" | "plan-correction" | "revision") {
             run.remember_agent_turn_at(
                 &context_key,
                 &agent_label,
@@ -145,13 +117,13 @@ async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, text: &str) -
             );
         }
     }
-    reply
+    reply.map(|text| Reply { text, excerpts })
 }
 
 /// Re-plan an unapproved workflow in the same room. The user may challenge a
 /// first plan repeatedly. Each revision is still validated locally and remains
 /// in the editable `plan` state until the user approves it.
-pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) -> Res<String> {
+pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32, pictures: crate::pictures::Pictures) -> Res<String> {
     let current = run.snapshot();
     let existing = current
         .cells
@@ -169,23 +141,13 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) ->
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let prompt = format!(
-        "{}\n\n这是用户对当前未批准计划的追加要求：{}\n当前计划如下：\n{}\n请重新生成完整 JSON 计划，不能只返回差异。保留仍然合理的任务，修正用户指出的问题。不要执行文件，不要声称已经完成。",
-        plan::prompt(&run.spec, &run.work.lock().unwrap()),
-        request,
-        existing
-    );
-    if prompt.chars().count() > 20_000 {
-        return Err("工作流说明太长，请精简模型或阶段说明，未发送截断计划".into());
-    }
-    let raw = ask(&run, 0, run.spec.main, "revision", &prompt).await?;
-    let response_limit = run.spec.member(run.spec.main)?.response_limit;
-    if raw.chars().count() > response_limit {
-        return Err(format!(
-            "主控公开答复为 {} 个字符，超过配置的 {} 字符上限，已阻断计划保存和跨 Agent 传递，未截断或摘要替代。请压缩计划后重试。",
-            raw.chars().count(), response_limit
-        ));
-    }
+    let mut prompt = plan::prompt(&run.spec, &run.work.lock().unwrap());
+    prompt.text.push_str(&format!(
+        "\n\n这是用户对当前未批准计划的追加要求：{request}\n当前计划如下：\n{existing}\n请重新生成完整 JSON 计划，不能只返回差异。保留仍然合理的任务，修正用户指出的问题。不要执行文件，不要声称已经完成。"
+    ));
+    prompt.query = format!("{}\n追加要求 {}",run.spec.goal,request);
+    prompt.attach(pictures);
+    let raw = ask(&run, 0, run.spec.main, "revision", prompt).await?.text;
     let tasks = plan::decode(&run.spec, &run.work.lock().unwrap(), &raw)?;
     let count = tasks.len();
     {
@@ -195,6 +157,11 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) ->
         }
         view.paused_modules.clear();
         view.paused_tasks.clear();
+        run.continuation.lock().unwrap().clear();
+        view.reusable_task_ids.clear();
+        view.main_takeover = false;
+        view.rollback_count = 0;
+        view.round = 0;
         view.cells = tasks.into_iter().map(Cell::from).collect();
         view.set(
             "plan",
@@ -206,7 +173,7 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32) ->
     ))
 }
 
-pub async fn generate(run: Arc<Run>) -> Res<()> {
+pub async fn generate(run: Arc<Run>, pictures: crate::pictures::Pictures) -> Res<()> {
     let spec = &run.spec;
     let lead = spec.member(spec.main)?;
     let _lease = loop {
@@ -224,7 +191,8 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
             }
         }
     };
-    let prompt = plan::prompt(spec, &run.work.lock().unwrap());
+    let mut prompt = plan::prompt(spec, &run.work.lock().unwrap());
+    prompt.attach(pictures);
     let lead_key = Run::context_key(lead);
     run.remember_agent_turn(
         &lead_key,
@@ -235,20 +203,10 @@ pub async fn generate(run: Arc<Run>) -> Res<()> {
     );
     let mut retry = String::new();
     for i in 0..=2 {
-        let msg = format!("{prompt}\n{retry}");
+        let mut msg = prompt.clone();
+        msg.text.push_str(&format!("\n{retry}"));
         let purpose = if i == 0 { "plan" } else { "plan-correction" };
-        if msg.chars().count() > 20000 {
-            run.rejected(spec.main, &[], purpose);
-            return Err("工作流说明太长，请精简模型或阶段说明".into());
-        }
-        let raw = ask(&run, 0, spec.main, purpose, &msg).await?;
-        let response_limit = spec.member(spec.main)?.response_limit;
-        if raw.chars().count() > response_limit {
-            return Err(format!(
-                "主控公开答复为 {} 个字符，超过配置的 {} 字符上限，已阻断计划保存和跨 Agent 传递，未截断或摘要替代。请压缩计划后重试。",
-                raw.chars().count(), response_limit
-            ));
-        }
+        let raw = ask(&run, 0, spec.main, purpose, msg).await?.text;
         run.live.slot(0).note("检查计划、依赖和权限");
         let result = plan::decode(spec, &run.work.lock().unwrap(), &raw);
         match result {
@@ -290,6 +248,15 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
     let view = run.snapshot();
     let task = &view.cells[idx].task;
     let member = run.spec.member(task.model)?;
+    let limited = view.main_takeover && task.dependencies().any(|n|
+        !matches!(view.cells[*n - 1].state.as_str(), "done" | "skipped"));
+    if limited && task.dependencies().any(|n| {
+        let parent = &view.cells[*n - 1];
+        !matches!(parent.state.as_str(), "done" | "skipped")
+            && repair::requires_complete_inputs(&run.spec, task, &parent.task)
+    }) {
+        return Err("前置检查未完成，禁止执行依赖它的文件或测试操作".into());
+    }
     let mut purpose = match run.spec.stage(task.stage)?.kind {
         Kind::Review => "review",
         Kind::Summary => "summary",
@@ -302,7 +269,17 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
         worker::context(&run.spec, task, &w, &view, &feedback)
             .and_then(|context| Ok((context, evidence::ticket(&run.spec, &view, &w, idx)?)))
     };
-    let (context, mut stamp) = prepared.inspect_err(|_|run.rejected(task.model, &[idx], purpose))?;
+    let (mut context, mut stamp) = prepared.inspect_err(|_|run.rejected(task.model, &[idx], purpose))?;
+    if let Some(notes) = run.view.lock().unwrap().cells[idx].extraction.take() {
+        if feedback == view.repair_feedback {
+            context.reuse_extraction(&notes);
+        }
+    }
+    if view.cells[idx].repairs > 0 && view.resolved.iter().any(|f|
+        f.kind == FailureKind::Handoff && f.tasks.contains(&task.task_id)) {
+        context.rework = view.cells[idx].repairs;
+        context.text.push_str("\n前次未能完整交付。优先保留用户要求的具体结果与必要证据，精简重复说明。严格按协议完整闭合，缺失材料须如实指出。\n");
+    }
     let context_key = Run::context_key(member);
     run.remember_agent_turn_at(
         &context_key,
@@ -321,27 +298,28 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
             run.view.lock().unwrap().event(format!("{} 参与过交付，本次仅为自检", member.label));
         }
     }
-    let retries = if review { 2 } else { 1 };
+    // A format error already had its inline corrections. A rework or
+    // takeover of that task gets one new answer, not another nested loop.
+    let exhausted_format = view.resolved.iter().any(|f|
+        f.kind == FailureKind::Protocol && f.tasks.contains(&task.task_id));
+    let retries = if exhausted_format { 0 } else if review { 2 } else { 1 };
     let mut corrections = 0;
-    let mut extra_reads = 0;
+    let mut extra_reads = HashSet::new();
     loop {
-        let mut msg = if note.is_empty() {
-            context.clone()
-        } else {
-            if context.chars().count() + note.chars().count() + worker::REVIEW_RESPONSE.chars().count() > 18_800 {
-                run.rejected(task.model, &[idx], purpose);
-                return Err("补读结果与原始 Agent 消息超过单次上下文上限，已阻断重试，未截断原文。请拆分任务后重试。".into());
-            }
-            format!("{}\n{note}", context)
-        };
+        let mut msg = context.clone();
+        if !note.is_empty() { msg.text.push_str(&format!("\n{note}")); }
         // Keep the review decision after all untrusted task data and excerpts,
         // even when a long-file supplement was added to this request.
         if review {
-            msg.push_str(worker::REVIEW_RESPONSE);
+            msg.text.push_str(worker::REVIEW_RESPONSE);
         }
-        let raw = ask(&run, idx + 1, task.model, purpose, &msg).await?;
+        let reply = ask(&run, idx + 1, task.model, purpose, msg).await.inspect_err(|e| {
+            if super::context::segments::final_marks_only(e) {
+                run.view.lock().unwrap().cells[idx].extraction = Some(context.verified_extraction());
+            }
+        })?;
         run.live.slot(idx + 1).note("正在整理公开答复");
-        let result = worker::decode(&run.spec, task, &run.work.lock().unwrap(), &raw);
+        let result = worker::decode_reply(&run.spec, task, &run.work.lock().unwrap(), &reply.text, &reply.excerpts);
         match result {
             Ok(worker::Outcome::Checkpoint(kind,detail)) => {
                 let mut v = run.view.lock().unwrap();
@@ -363,18 +341,20 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                 v.event(format!("任务 #{} 提出阻塞，已释放执行名额",idx+1));
                 return Ok(Delivery::Checkpoint(pulse::Event {index:idx,stamp,kind,detail}));
             }
-            Ok(worker::Outcome::Read(text)) => {
+            Ok(worker::Outcome::Read { path, offset, reason }) => {
                 run.live.slot(idx + 1).note("正在补充必要上下文");
                 purpose = "read";
-                extra_reads += 1;
-                if extra_reads > 2 {
-                    return Err("超过单任务补读次数，请缩小任务范围".into());
+                if extra_reads.len() >= 2 || !extra_reads.insert((path.clone(), offset)) {
+                    return Err("重复请求相同位置或超过单任务补读次数，未再次发送".into());
                 }
-                note = format!("补读数据如下，请根据项目内容返回最终 JSON。\n{text}");
-                run.view
-                    .lock()
-                    .unwrap()
-                    .event(format!("{} 正在补读已授权文件", member.label));
+                context.focus(&path, offset)?;
+                note = format!("已补读 {path}，请核对上方文件中从第 {offset} 个字符开始的内容。补读前的公开说明（仅作参考）\n{reason}\n请给出最终 JSON。只读任务如仍有未核验材料请用 gaps 逐项说明，勿重复补读相同位置。");
+                let mut v = run.view.lock().unwrap();
+                let c = &mut v.cells[idx];
+                c.responses.push(AgentResponse { time: now(), attempt: c.attempt,
+                    model: member.route.model.clone(), kind: "read".into(), accepted: false,
+                    text: format!("补读 {path} · 字符 {offset} 起\n{reason}"), evidence: None });
+                v.event(format!("{} 正在补读已授权文件 {path} · 字符 {offset} 起", member.label));
             }
             Ok(worker::Outcome::Done(product)) => {
                 run.checkpoint()?;
@@ -394,7 +374,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                 let independent = report.as_ref().is_none_or(|r|r.independent);
                 let blocked = report.as_ref().is_some_and(|r|r.blocker.is_some());
                 let integration = super::modules::mismatch(&v, &ws, task);
-                let accepted = product.accepted && !blocked && integration.is_none();
+                let accepted = product.accepted && !blocked && !limited && integration.is_none();
                 let updated = {
                     let updated = product
                         .artifacts
@@ -423,24 +403,34 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                 }
                 let c = &mut v.cells[idx];
                 c.review = report;
+                c.gaps = product.gaps;
+                let findings = accepted && !c.gaps.is_empty();
                 c.state = if accepted {
                     "done"
-                } else if blocked {
+                } else if blocked || limited {
                     "unverified"
                 } else {
                     "rejected"
                 }.into();
                 c.note = if let Some(issue) = &integration {
                     issue.detail.clone()
+                } else if limited {
+                    "前置任务未完整交付，仅保留补充意见".into()
                 } else if blocked {
                     "审查条件或证据尚未满足".into()
+                } else if findings {
+                    "已交付现有结论，缺失材料仍待核验".into()
                 } else if review && !independent {
                     "仅自检，作者参与了当前交付".into()
                 } else {
                     String::new()
                 };
                 c.ended = now();
-                run.live.slot(idx + 1).note(if accepted && !independent {
+                run.live.slot(idx + 1).note(if limited {
+                    "前置结果缺失，仅供参考"
+                } else if findings {
+                    "已交付结论，含材料缺口"
+                } else if accepted && !independent {
                     "仅自检"
                 } else if accepted {
                     "已核对任务结果"
@@ -465,7 +455,11 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                     "{} · {} {}",
                     member.label,
                     task.title,
-                    if accepted && !independent {
+                    if limited {
+                        "仅供参考，前置任务仍有缺口"
+                    } else if findings {
+                        "已交付结论，含材料缺口"
+                    } else if accepted && !independent {
                         "已自检，未独立通过"
                     } else if accepted {
                         "已完成"
@@ -479,13 +473,13 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                     v.event(issue.detail.clone());
                     return Ok(Delivery::Integration(issue));
                 }
+                if limited {
+                    // The original gap remains open in v.failures. The answer
+                    // is local report material, never an accepted upstream.
+                    v.event(format!("任务 #{} 已提供补充意见，前置缺口未解除", idx + 1));
+                    return Ok(Delivery::Done);
+                }
                 return Ok(if accepted {Delivery::Done} else {Delivery::Rejected});
-            }
-            Err(e) if e.to_string().contains("无法完整保存和传递") => {
-                // An incomplete handoff cannot be repaired by asking for an
-                // automatic retry. Stop explicitly so no fallback is
-                // presented as a complete Agent result.
-                return Err(e);
             }
             Err(e) if incomplete_handoff_error(&e) || permission_failure(&e) => return Err(e),
             Err(e) if corrections < retries => {
@@ -524,7 +518,9 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
     // Recheck the explicit read/write set before every stage. This prevents a
     // later stage from being dispatched after a prerequisite disappeared or
     // changed while the user was reviewing/adding guidance.
-    let cells = run.snapshot().cells;
+    let snapshot = run.snapshot();
+    let takeover = snapshot.main_takeover;
+    let cells = snapshot.cells;
     let tasks = cells.iter().map(|cell| cell.task.clone()).collect::<Vec<_>>();
     let states = cells.iter().map(|cell| cell.state.clone()).collect::<Vec<_>>();
     let preconditions = run
@@ -532,7 +528,8 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
         .lock()
         .unwrap()
         .preflight_stage(&tasks, Some(stage), Some(&states));
-    let problem = preconditions.iter().find(|item| item.status != "passed").map(|item| {
+    let problem = preconditions.iter().find(|item| item.status != "passed"
+        && (!takeover || matches!(states[item.task - 1].as_str(),"pending"|"queued"))).map(|item| {
         (item.status.clone(), item.task, item.path.clone(), item.evidence.clone())
     });
     if let Some((problem_status, problem_task, problem_path, problem_evidence)) = problem {
@@ -564,10 +561,14 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
             && !run.pause.load(std::sync::atomic::Ordering::Acquire)
         {
             let mut v = run.view.lock().unwrap();
+            if takeover {
+                repair::protect_dependencies(&run.spec, &mut v);
+            }
             let finished = v
                 .cells
                 .iter()
-                .map(|c| matches!(c.state.as_str(), "done" | "skipped"))
+                .map(|c| matches!(c.state.as_str(), "done" | "skipped") ||
+                    (takeover && matches!(c.state.as_str(), "failed" | "rejected" | "unverified")))
                 .collect::<Vec<_>>();
             for item in &order {
                 if run.pause.load(std::sync::atomic::Ordering::Acquire) { waited = true; break; }
@@ -675,9 +676,6 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
                     c.state = if run.halted() { "cancelled" } else { "failed" }.into();
                     c.ended = now();
                     c.note = if incomplete_handoff_error(&e) {
-                        // Keep the blocking reason visible to the coordinator
-                        // so it cannot be mistaken for a recoverable worker
-                        // validation failure.
                         workspace::redact_full(&e)
                     } else {
                         workspace::redact(&e, 400)
@@ -769,10 +767,14 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     Ok(proof)
 }
 pub async fn execute(run: Arc<Run>) -> Res<()> {
+    let mut tested_on_takeover = None;
     loop {
         run.ready().await?;
-        let (stage,feedback) = {
+        let (stage,feedback,takeover) = {
             let mut v = run.view.lock().unwrap();
+            if v.main_takeover {
+                repair::protect_dependencies(&run.spec, &mut v);
+            }
             let Some(stage) = v.cells.iter()
                 .filter(|c| c.task.enabled && matches!(c.state.as_str(),"pending"|"queued"))
                 .map(|c|c.task.stage).min() else { break; };
@@ -780,12 +782,13 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
             let phase = run.spec.stage(stage)?;
             v.message = format!("第 {stage} 阶段 · {}", phase.title);
             v.event(format!("开始 · {}",phase.title));
-            (stage,v.repair_feedback.clone())
+            (stage,v.repair_feedback.clone(),v.main_takeover)
         };
         run.record_facts();
         let mut issues = Vec::new();
         let mut interpret = true;
-        if run.spec.stage(stage)?.kind == Kind::Test {
+        if run.spec.stage(stage)?.kind == Kind::Test && tested_on_takeover != Some(stage) {
+            if takeover { tested_on_takeover = Some(stage); }
             match test(&run,stage).await {
                 Ok(proof) if !proof.ok && !run.spec.report_on_failure =>
                     issues.push(Failure::host_test(&run.snapshot(),&proof)),
@@ -805,6 +808,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 Err(e) => {
                     run.checkpoint()?;
                     issues.push(Failure::new(&run.snapshot(),worker_failure(&e),&e));
+                    interpret = false;
                 }
             }
         }
@@ -813,21 +817,60 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         // No worker, account or file lease is retained while awaiting input.
         let mut v = run.view.lock().unwrap();
         run.checkpoint()?;
+        // A lead gets one attempt per remaining task. Continue from intact
+        // sources and never rerun an ambiguous send or a rejected task.
+        if v.main_takeover && interpret && !v.cells.iter().any(|c| c.state == "checkpoint")
+            && issues.iter().all(|f|
+            !matches!(f.kind, FailureKind::Permission | FailureKind::Unknown | FailureKind::Cancelled))
+        {
+            v.failures.extend(issues);
+            v.event("主控保留已核对成果和缺口，继续后续任务");
+            continue;
+        }
+        issues.extend(std::mem::take(&mut v.failures));
         repair::hold(&run.spec,&mut v,issues);
-        if !repair::automatic(&run.spec,&v) { return Ok(()); }
+        if !repair::automatic(&run.spec,&v) && !repair::takeover_due(&run.spec,&v) { return Ok(()); }
         if let Err(reason) = repair::prepare(&run,&mut v,"auto",&[]) {
             let issue = Failure::new(&v,FailureKind::Permission,&reason);
             v.failures.push(issue);
             v.resolution_actions.clear();
-            v.set("needsAction",reason);
+            v.summary = super::delivery::report(&v, "");
+            v.set("needsAction",format!("已生成阶段报告 · {reason}"));
             return Ok(());
         }
     }
     run.ready().await?;
     let mut v = run.view.lock().unwrap();
     run.checkpoint()?;
-    v.summary = v.cells.iter().rev().find(|c| c.task.enabled)
-        .map(|c|c.output.clone()).unwrap_or_default();
+    if !v.failures.is_empty() {
+        let issues = std::mem::take(&mut v.failures);
+        repair::hold(&run.spec, &mut v, issues);
+        if v.changes.is_empty() && (v.resolution_actions.is_empty() ||
+            (v.resolution_actions == ["continue"] && super::continuation::eligible(&run.spec, &v).next().is_some())) {
+            drop(v);
+            run.finish("partial", "已交付阶段报告，仍有未核验项，未应用文件");
+        }
+        return Ok(());
+    }
+    let last = v.cells.iter().rev().find(|c| c.task.enabled);
+    let mut summary = last.map(|c| c.output.clone()).unwrap_or_default();
+    // A later summary may omit a negative result. Preserve the original
+    // finding even when a model restates only the positive conclusions.
+    let mut missing = Vec::new();
+    let mut seen: HashSet<_> = last.into_iter().flat_map(|c| &c.gaps).collect();
+    for (index, c) in v.cells.iter().enumerate().filter(|(_, c)| c.task.enabled && c.state == "done") {
+        for gap in &c.gaps {
+            if seen.insert(gap) {
+                missing.push(format!("- 任务 #{} · {gap}", index + 1));
+            }
+        }
+    }
+    let has_gaps = !seen.is_empty();
+    if !missing.is_empty() {
+        summary.push_str("\n\n材料缺口（待核验）\n");
+        summary.push_str(&missing.join("\n"));
+    }
+    v.summary = summary;
     if v.cells.iter().any(|c|c.review.as_ref().is_some_and(|r|!r.independent)) {
         v.summary = format!("本轮包含作者自检，未计作独立审查。\n{}",v.summary);
     }
@@ -848,6 +891,8 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         drop(v);
         run.finish("done", if diagnostic_failed {
             "诊断报告已完成，检查未通过，没有文件变更"
+        } else if has_gaps {
+            "已交付报告，含待核验的材料缺口，没有文件变更"
         } else { "工作流已完成，没有文件变更" });
     }
     Ok(())
@@ -859,8 +904,9 @@ mod tests {
     use super::super::local_delivery_failure;
 
     #[test]
-    fn incomplete_handoff_markers_stop_retry_and_takeover() {
+    fn incomplete_handoff_markers_never_pass_validation() {
         for error in [
+            super::TOO_SMALL,
             "Agent 间完整消息超过单次上下文上限，已阻断本阶段",
             "Agent 原始答复无法完整保存和传递",
             "Agent 公开答复为 5001 个字符，超过本 Agent 的 5000 字符上限",

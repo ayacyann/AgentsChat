@@ -1,4 +1,4 @@
-import { isMagpie, type Route } from "./engines.ts";
+import { isAntigravityOrchestrator, isMagpie, type Route } from "./engines.ts";
 
 // Exclude an auto-discovered entry by its logical route. Magpie may restart
 // on a new port and the same model can appear as a shortcut or a catalog row.
@@ -30,6 +30,8 @@ export function includeInDiscovery(keys: string[], routes: Route[]) {
   return keys.filter((k) => !added.has(k));
 }
 export function matchesRemoval(r: Route, removed: Route) {
+  // Unchecking the one visible mode must not reveal a second saved alias.
+  if (isAntigravityOrchestrator(r) && isAntigravityOrchestrator(removed)) return true;
   const key = discoveryKey(removed);
   return r.id === removed.id || (!!key && discoveryKey(r) === key);
 }

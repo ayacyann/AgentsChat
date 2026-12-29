@@ -55,6 +55,7 @@ export function Acceptance({ task, cell, plan, kind, change }: {
     </p>)}
     {report && <div className="acceptance-editor">
       <strong>{report.independent ? "独立审查" : "仅自检"} · {report.blocker ? "待核验" :
+        report.decision === "findings" ? "已交付发现，材料待核验" :
         report.decision === "pass" ? "通过" : report.decision === "rework" ? "返工" : "需裁决"}</strong>
       {report.correlated && <p>使用相同模型，结论来源可能相关。</p>}
       {report.legacy && <p className="caption">旧版审查意见，未提供结构化证据引用。</p>}

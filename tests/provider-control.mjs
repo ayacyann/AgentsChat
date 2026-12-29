@@ -73,6 +73,9 @@ const seed = {
   "agentschat.rooms.2": [
     {
       id: "now",
+      // Keep this draft in storage while testing removal of an assigned
+      // channel. Intentionally empty shells are no longer persisted.
+      seed: "保留这条未发送的草稿",
       mode: "team",
       lead: models[0],
       slots: defaults,
@@ -268,7 +271,11 @@ async function init(
                   { id: "gemini-helium-xhigh", name: "Gemini Helium (XHigh)" },
                   {
                     id: "gemini-pro-orchestrator",
-                    name: "Gemini Orchestrator",
+                    name: "Orchestrator (Carbon)",
+                  },
+                  {
+                    id: "gemini-pro-orchestrator-neon",
+                    name: "Orchestrator (Neon)",
                   },
                   { id: "gemini-4-carbon-high", name: "Gemini Carbon (High)" },
                   {
@@ -382,7 +389,26 @@ async function launchAndPreview() {
   await settings("antigravity");
   const local = button("本机配置");
   assert.equal(await local.getAttribute("aria-pressed"), "true");
-  assert.equal(await page.locator(".model-choice").count(), 8);
+  // Verify actual card identities: two Helium efforts share one card, as do
+  // the two native orchestration selectors. Other models stay separate.
+  const visibleModels = () => page.locator(".model-choice").evaluateAll(
+    (cards) => cards.map((card) => card.dataset.model),
+  );
+  assert.deepEqual(await visibleModels(), [
+    "@default", "gemini-4-neon-high", "gemini-helium-high", "@orchestrator",
+    "gemini-4-carbon-high", "gemini-4-hydrogen-medium", "claude-opus-5-5-low",
+  ]);
+  const orchestrator = page.locator('.model-choice[data-model="@orchestrator"]');
+  assert.equal(await orchestrator.locator("b").innerText(), "编排模式（Orchestrator）");
+  assert.ok(await orchestrator.locator("b").evaluate((el) =>
+    el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight
+  ), "the full native orchestration label must fit its card");
+  assert.match(await orchestrator.innerText(), /跟随客户端配置/);
+  assert.match(await orchestrator.locator(".choice-identity").getAttribute("title"), /主模型.*子模型.*思考等级/);
+  await orchestrator.locator("input").check();
+  assert.deepEqual((await read("routes")).filter((r) => r.model.includes("orchestrator")).map((r) => r.model), ["@orchestrator"]);
+  await orchestrator.locator("input").uncheck();
+  assert.equal(await orchestrator.locator("input").isChecked(), false);
   const launch = page.locator(".launch");
   const openDetails = async () => {
     if (!(await launch.evaluate((el) => el.open)))
@@ -412,8 +438,10 @@ async function launchAndPreview() {
   }
   await cli("antigravity").click();
   const search = page.getByLabel("搜索当前模型");
+  await search.fill("编排模式");
+  assert.deepEqual(await visibleModels(), ["@default", "@orchestrator"]);
   await search.fill("helium");
-  assert.equal(await page.locator(".model-choice").count(), 3);
+  assert.deepEqual(await visibleModels(), ["@default", "gemini-helium-high"]);
   assert.equal(
     await page.locator(".model-choice").first().getAttribute("data-default"),
     "true",
@@ -463,6 +491,55 @@ async function launchAndPreview() {
     "PASS 21 short commands and engine-only console requests, default row, signed-in agy priority, filter, preview test + standalone chat unchanged pool after reload",
   );
 }
+async function legacyOrchestration() {
+  const aliases = ["Neon", "Carbon"].map((name, index) => ({
+    ...fromClient("antigravity", "@orchestrator", "old-" + name),
+    model: index ? "gemini-pro-orchestrator" : "gemini-pro-orchestrator-neon",
+    displayName: "Orchestrator (" + name + ")",
+    reasoning: "high",
+  }));
+  await init(1280, 900, true, {
+    hasAgy: true,
+    "agentschat.routes": aliases,
+    "agentschat.solo.1": aliases,
+    "agentschat.rooms.2": [{
+      id: "old-solo", mode: "primary", lead: "primary",
+      slots: { primary: aliases[1] }, rows: [{ text: "编排历史样本" }],
+    }],
+  }, ["antigravity"]);
+  await page.locator("aside .recheck:enabled").waitFor();
+  assert.equal(await page.locator(".solo-row").count(), 1);
+  assert.match(await page.locator(".solo-reasoning").innerText(), /主模型.*子模型.*思考等级.*客户端/);
+  assert.equal(await page.locator(".solo-reasoning select").count(), 0);
+  const input = page.getByLabel("输入消息", { exact: true });
+  await input.fill("离线编排追加样本");
+  await input.press("Enter");
+  await page.getByText("离线回复", { exact: true }).waitFor();
+  const calls = await page.evaluate(() => window.inferences);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].route.id, aliases[1].id);
+  assert.equal(calls[0].route.reasoning, undefined);
+  assert.deepEqual(calls[0].messages.map((m) => m.content), ["编排历史样本", "离线编排追加样本"]);
+  await page.reload();
+  await settings("antigravity");
+  const mode = page.locator(".model-choice").filter({ hasText: "编排模式" });
+  assert.equal(await mode.count(), 1);
+  assert.equal(await mode.locator("input").isChecked(), true);
+  accept = false;
+  await mode.locator("input").click();
+  assert.match(dialogs.at(-1), /Neon 和 Carbon/);
+  assert.equal((await read("routes")).length, 2);
+  accept = true;
+  await mode.locator("input").click();
+  assert.equal(await mode.locator("input").isChecked(), false);
+  assert.deepEqual(await read("routes"), []);
+  assert.deepEqual(await read("solo.1"), []);
+  assert.equal((await read("rooms.2"))[0].slots.primary.id, aliases[1].id);
+  assert.equal((await read("rooms.2"))[0].rows.at(-1).text, "离线回复");
+  await page.close();
+  console.log("PASS legacy aliases, one pin, original solo context and ID, no stale effort, cancel and remove");
+}
+
 async function workbuddyPortrait() {
   await init(1280, 900, true, {
     delayScan: true,
@@ -658,11 +735,14 @@ async function removals() {
   assert.equal(p1.config.members[0].route.id, wbGlm.id);
   assert.deepEqual(p1.config.bindings, { "software.2": wbGlm.id });
   assert.equal(p2.config.members.length, 0);
-  assert.equal((await read("rooms.2"))[1].rows[0].text, "历史内容保留");
-  assert.equal((await read("rooms.2"))[1].slots.primary.id, work.id);
+  const history = (await read("rooms.2")).find((room) => room.id === "past");
+  assert.equal(history.rows[0].text, "历史内容保留");
+  assert.equal(history.slots.primary.id, work.id);
   await remove(wbFlash.id);
   await remove("wb-0");
-  assert.equal((await read("rooms.2"))[0].extra.length, 0);
+  const draft = (await read("rooms.2")).find((room) => room.id === "now");
+  assert.equal(draft.seed, "保留这条未发送的草稿");
+  assert.equal(draft.extra.length, 0);
   assert.equal(
     (await read("routes")).some((r) => r.id === "wb-0"),
     false,
@@ -938,7 +1018,7 @@ async function emptyGateways() {
         .count(),
       0,
     );
-    await button("添加模型").click();
+    await button("配置/添加供应商").click();
     assert.equal(await page.locator(".model-choice").count(), catalog.length);
     assert.equal(
       await page
@@ -981,7 +1061,7 @@ async function cleanStart() {
       .evaluateAll((list) => list.map((s) => s.value)),
     ["", ""],
   );
-  assert.deepEqual((await read("rooms.2"))[0].slots, {});
+  assert.deepEqual(await read("rooms.2"), [], "an unused starter room must not be persisted");
   assert(!JSON.stringify(await read("rooms.2")).includes("workbuddy"));
   await settings("workbuddy");
   assert.equal(
@@ -1036,8 +1116,14 @@ async function cleanStart() {
   assert.equal(await page.locator(".solo-row").count(), 0);
   await page.locator("aside .card select").first().selectOption(added[0].id);
   await page.locator("aside .card select").last().selectOption(added[1].id);
-  await page.reload();
   await page.getByText("模型池 · 2/2").waitFor();
+  await page.reload();
+  await page.locator("aside .recheck:enabled").waitFor();
+  assert.deepEqual(await read("routes"), added, "selected providers survive reload");
+  assert.deepEqual(await read("rooms.2"), [], "choosing providers alone must not create a conversation");
+  for (const r of added) {
+    assert.equal(await page.locator('aside .card select option[value="' + r.id + '"]').count(), 2);
+  }
   await settings("direct");
   for (const r of added) await remove(r.id);
   await close();
@@ -1059,6 +1145,7 @@ async function cleanStart() {
 }
 try {
   await launchAndPreview();
+  await legacyOrchestration();
   await workbuddyPortrait();
   await placeholder();
   await removals();

@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect, useMemo, type CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { PictureStrip, usePictureComposer, type PictureDraft } from "./PictureComposer";
+import { imageArgs, imageIssue, pictureReferences, releasePictures } from "./pictures";
 import {
   ArrowUp,
   ArrowsClockwise,
@@ -14,6 +16,7 @@ import {
   ArrowsLeftRight,
   Stop,
   Copy,
+  Gear,
   SidebarSimple,
 } from "@phosphor-icons/react";
 import { MarkdownBody } from "../components/MarkdownBody";
@@ -29,6 +32,9 @@ import {
   quickRoutes,
   displayRouteTitle,
   displayRouteModel,
+  isAntigravityOrchestrator,
+  orchestratorOptions,
+  routeModelLabel,
   describeRoute,
   sameConnection,
 } from "./engines";
@@ -53,6 +59,8 @@ import {
 } from "@phosphor-icons/react";
 import { FolderList, FolderPicker, ProjectConfigSheet } from "./projects/Folders";
 import { SidebarResize } from "./SidebarResize";
+import { SettingsCenter, loadReading } from "./SettingsCenter";
+import { loadSchedulingDefaults } from "./projects/scheduling";
 import { Workspace } from "./projects/Workspace";
 import {
   WorkflowChoices,
@@ -86,6 +94,7 @@ import {
   workflowForRoom,
   ended,
   getSpec,
+  updateProjectReasoning,
   type DeliveryTarget,
   appendAgentContextForMembers,
   appendPublicAgentRepliesForMembers,
@@ -175,7 +184,7 @@ function initial(projects: Project[], templates: Flow[]): Thread[] {
         .map((t) => {
           const boundProjectId = threadProjectId(t);
           const project = boundProjectId && projects.find((p) => p.id === boundProjectId);
-          const legacyEmpty = !!t.projectId && !t.job && !t.jobHistory?.length && !t.rows.length && !t.seed?.trim();
+          const legacyEmpty = !!t.projectId && !t.job && !t.jobHistory?.length && !t.rows.length && !t.seed?.trim() && !t.pictureDraft?.ids.length;
           const normalized = project || !boundProjectId
             ? (legacyEmpty && project
               ? { ...t, projectId: undefined, draftProjectId: project.id }
@@ -204,6 +213,7 @@ function App() {
     readStorage("agentschat.workflows.1", []),
   );
   const [threads, setThreads] = useState(() => initial(projects, templates));
+  const savedPictures = useRef<Set<string>>(new Set());
   const [active, select] = useState(() => {
     const last = readStorage<string>(activeRoomKey, "");
     return threads.some((t) => t.id === last) ? last : threads[0].id;
@@ -372,8 +382,9 @@ function App() {
     return routeIssue(r);
   }
   const routeReady = (r: Route) => !reason(r);
-  const deliver = (r: Route, messages: Message[], signal?: AbortSignal) => {
+  const deliver = async (r: Route, messages: Message[], signal?: AbortSignal, imageIds?: string[]) => {
     if (!native) {
+      if (imageIds?.length) throw Error("请使用桌面版发送图片");
       const request = { messages, model: r.model as Model };
       validate(request);
       return api("chat", request, signal);
@@ -386,7 +397,10 @@ function App() {
         break;
       }
     }
-    return through(r, messages, requestId, signal).catch((err) => {
+    const request = imageIds?.length
+      ? through(r, messages, requestId, signal, await imageArgs(imageIds, r))
+      : through(r, messages, requestId, signal);
+    return request.catch((err) => {
       if (r.auth === "client" && /要求登录|请重新登录/.test(String(err)))
         markLogin(r.engine);
       throw err;
@@ -411,12 +425,15 @@ function App() {
     starting?: boolean;
     error?: string;
     retryText?: string;
+    retryImageIds?: string[];
   };
   const [runtimes, setRuntimes] = useState<Record<string, ThreadRuntime>>({});
   const [visibleRows, setVisibleRows] = useState(40);
   const probe = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
   const [pool, setPool] = useState(window.innerWidth >= 1080);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [reading, setReading] = useState(loadReading);
   const [navWidth, setNavWidth] = useState(() =>
     Math.max(180, Math.min(420, readStorage<number>("agentschat.nav-width.1", 230))),
   );
@@ -462,7 +479,7 @@ function App() {
   const requestId = runtime.requestId || "";
   useEffect(() => {
     setError(runtime.error || "");
-    if (runtime.retryText) setInput((current) => current || runtime.retryText || "");
+    if (runtime.retryText && !runtime.retryImageIds?.length) setInput((current) => current || runtime.retryText || "");
   }, [thread.id]);
   const bottom = useRef<HTMLDivElement>(null);
   const emptySelect = useRef<HTMLSelectElement>(null);
@@ -520,6 +537,13 @@ function App() {
   const identical =
     new Set(participating.map((r) => r.id)).size !== participating.length;
   const ready = !incomplete && !identical && participating.every(routeReady);
+  const onPictures = (pictureDraft?: PictureDraft) => change(t => ({ ...t, pictureDraft }), thread.id);
+  const pictures = usePictureComposer({
+    room: thread.id, text: input, setText: setInput, route: slots[team ? lead : mode],
+    pictureDraft: project ? undefined : thread.pictureDraft, onPictures,
+  });
+  const activeComposer = useRef({ id: thread.id, text: pictures.value });
+  activeComposer.current = { id: thread.id, text: pictures.value };
   function updatePool(routes: Route[], added: Route[]) {
     const keys = includeInDiscovery(excluded, added);
     writeProfile({ [routeStorage]: routes, [exclusionStorage]: keys });
@@ -545,6 +569,8 @@ function App() {
     );
     const pins = readStorage<Route[] | null>(pinStorage, null);
     const pinned = Array.isArray(pins) && pins.some(matches);
+    const multipleAliases = isAntigravityOrchestrator(r) &&
+      custom.filter(isAntigravityOrchestrator).length > 1;
     const inDraft = threads.some(
       (t) =>
         !t.rows.length &&
@@ -555,6 +581,7 @@ function App() {
       fromCheckbox &&
       !hasKey &&
       !affected.length &&
+      !multipleAliases &&
       !pinned &&
       !inDraft &&
       !prefs[r.id];
@@ -565,8 +592,9 @@ function App() {
           "从模型池删除「" + label + "」？",
           describeRoute(r) +
             " · " +
-            (r.model === "@default" ? "默认模型" : r.model),
+            (r.model === "@default" ? "默认模型" : routeModelLabel(r)),
           "将从常用列表和后续选择中移除。历史对话与已完成任务保留。",
+          multipleAliases ? "原有的 Neon 和 Carbon 编排入口已合并，本次将同时移除这两个编排入口。" : "",
           pinned ? "此通道也会从左栏的常用模型中移除。" : "",
           inDraft ? "未开始的对话会清空此通道。" : "",
           affected.length
@@ -589,6 +617,7 @@ function App() {
     const cleaned = { ...prefs };
     const removed = new Set([
       r.id,
+      ...custom.filter(matches).map((c) => c.id),
       ...catalog.filter(matches).map((c) => c.id),
     ]);
     if (r.auth === "client" && r.model === "@default")
@@ -928,13 +957,12 @@ function App() {
     const old = projects.find(
       (p) => p.path.toLowerCase() === path.toLowerCase(),
     );
-    const selected = participating
-      .filter((r) => inPool(r) && routeReady(r))
-      .map(withPref);
+    const selected = orchestratorOptions(
+      participating.filter((r) => inPool(r) && routeReady(r)),
+    ).map(withPref);
     const candidates = selected.length
       ? selected
-      : custom
-          .filter((r) => inPool(r) && routeReady(r))
+      : orchestratorOptions(custom.filter((r) => inPool(r) && routeReady(r)))
           .slice(0, 2)
           .map(withPref);
     const project = old || {
@@ -943,6 +971,7 @@ function App() {
       path,
       config: {
         ...initialConfig(candidates, picker || "develop"),
+        ...loadSchedulingDefaults(),
         permission: access || "read",
       },
     };
@@ -1057,11 +1086,12 @@ function App() {
     }
     change((t) => ({
       ...t, seed: undefined, draftError: undefined, job,
+      pictureDraft: t.job ? t.pictureDraft : undefined,
       jobHistory: job.restoredFrom && t.job?.view.id === job.restoredFrom && t.job.view.id !== job.view.id
         ? [...(t.jobHistory ?? []),t.job] : t.jobHistory,
     }));
   }
-  async function continueConversation(message: string, sentAt = Date.now(), messageId?: string, target?: DeliveryTarget): Promise<View | void> {
+  async function continueConversation(message: string, sentAt = Date.now(), messageId?: string, target?: DeliveryTarget, imageIds?: string[]): Promise<View | void> {
     const current = thread.job;
     if (!current || !project || !target || !messageId || target.runId !== current.view.id ||
         target.roomId !== thread.id || target.projectId !== project.id)
@@ -1070,9 +1100,10 @@ function App() {
     if (!target.nextPlan) {
       // A lost IPC reply can follow a completed provider call. Only query the
       // receipt from here on. Never resubmit through another transport.
+      const uploads = await imageArgs(imageIds, current.spec.members[current.spec.main - 1]?.route);
       const result = await invoke<View>("flow_message", {
         id: target.runId, projectId: target.projectId, roomId: target.roomId,
-        message, sentAt, messageId, retryOf: target.retryOf,
+        message, sentAt, messageId, retryOf: target.retryOf, ...uploads,
       });
       change((t) => t.job?.view.id === result.id && t.job.view.version <= result.version
         ? { ...t, job: updateView(t.job, result) } : t, target.roomId);
@@ -1111,9 +1142,10 @@ function App() {
     // used as an origin. A new explicit user message can still start the next
     // plan in this same room without replaying any old pending delivery.
     const legacyOrigin = !updated.projectId || !updated.roomId;
+    const uploads = await imageArgs(imageIds, nextSpec.members[nextSpec.main - 1]?.route);
     const nextView = await invoke<View>(
       "flow_plan",
-      legacyOrigin ? { spec: nextSpec } : { spec: nextSpec, origin },
+      { spec: nextSpec, ...(!legacyOrigin && { origin }), ...uploads },
     );
     const syntheticAppend = legacyOrigin
       ? [{
@@ -1131,7 +1163,7 @@ function App() {
         ...(updated.conversation || []),
         ...(nextView.conversation || []).filter(turn => turn.messageId === messageId),
         ...(legacyOrigin && !(nextView.conversation || []).some(turn => turn.messageId === messageId)
-          ? [{ time: sentAt, role: "user", text: message, messageId }]
+          ? [{ time: sentAt, role: "user", text: message, messageId, imageIds }]
           : []),
       ],
       agentContext: nextView.agentContext ?? nextSpec.agentContext,
@@ -1153,8 +1185,13 @@ function App() {
       // Project jobs are deliberately stored with their public agent replies
       // and test evidence. Raw prompts, credentials and hidden reasoning are
       // never part of the View model, so there is no lossy "reduced" copy.
-      localStorage.setItem(storage, JSON.stringify(retainProjectThreads(threads, active)));
+      const retained = retainProjectThreads(threads, active);
+      localStorage.setItem(storage, JSON.stringify(retained));
       localStorage.setItem(activeRoomKey, JSON.stringify(active));
+      const references = pictureReferences(retained);
+      const dropped = [...savedPictures.current].filter(id => !references.has(id));
+      savedPictures.current = references;
+      void releasePictures(dropped, storage, retained.map(t => t.id)).catch(() => { /* preserve data on storage errors */ });
       setUnsaved(false);
     } catch {
       setUnsaved(true);
@@ -1201,20 +1238,27 @@ function App() {
     ));
   }
   async function run(_authorized = false, suppliedTask?: string) {
-    const task = (suppliedTask ?? input).trim();
+    const task = (suppliedTask ?? pictures.message).trim();
     const threadId = thread.id;
+    const imageIds = suppliedTask ? runtime.retryImageIds : pictures.ids;
+    if (!suppliedTask && pictures.disabled) return;
+    if (imageIds?.length && imageIssue(slots[team ? lead : mode])) {
+      setError(imageIssue(slots[team ? lead : mode]));
+      return;
+    }
     if (!task || !ready || busy || abortByThread.current.has(threadId)) return;
     const control = new AbortController();
     abortByThread.current.set(threadId, control);
-    updateRuntime(threadId, { status: "正在准备", requestId: "", error: "", retryText: "" });
+    updateRuntime(threadId, { status: "正在准备", requestId: "", error: "", retryText: "", retryImageIds: undefined });
     const append = (r: Row) => change((t) => ({ ...t, rows: [...t.rows, { ...r, time: r.time || Date.now() }] }), threadId);
     change((t) => ({
       ...t,
       slots,
-      rows: [...t.rows, { id: crypto.randomUUID(), text: task, kind: "user", time: Date.now() }],
+      rows: [...t.rows, { id: crypto.randomUUID(), text: task, kind: "user", time: Date.now(),
+        imageIds: imageIds?.length ? imageIds : undefined }],
     }), threadId);
     setError("");
-    setInput("");
+    if (!suppliedTask || (pictures.message === task && pictures.ids.join() === (imageIds ?? []).join())) pictures.clear();
     let activeRunKey = "";
     try {
       if (team) {
@@ -1228,7 +1272,7 @@ function App() {
           past ? "本会话最近记录：\n" + past + "\n本轮请求：" + task : task,
           slots[lead]!,
           [slots[reviewer]!, ...extra],
-          deliver,
+          (route, messages, signal, stage) => deliver(route, messages, signal, stage === "起草" ? imageIds : undefined),
           (stage, r, reply, phaseStatus = reply ? "completed" : "running", detail) => {
             const slot = seats.find((m) => slots[m]?.id === r.id);
             const runKey = `${runId}:${stage}:${r.id}`;
@@ -1284,6 +1328,7 @@ function App() {
             }
           },
           control.signal,
+          !!imageIds?.length,
         );
       } else {
         updateRuntime(threadId, { status: name(mode) + " 正在回复" });
@@ -1309,6 +1354,7 @@ function App() {
           slots[mode]!,
           [...history, { role: "user", content: task }],
           control.signal,
+          imageIds,
         );
         if (!control.signal.aborted) {
           change((t) => ({
@@ -1334,10 +1380,17 @@ function App() {
             ),
           }), threadId);
         const message = String(e) + "。可修改后重新发送。";
-        updateRuntime(threadId, { error: message, retryText: task });
-        if (threadId === thread.id) {
+        updateRuntime(threadId, { error: message, retryText: task, retryImageIds: imageIds });
+        // Restore the full failed turn to its originating room even when the
+        // user has already switched away. Never replace a more recent draft.
+        if (imageIds?.length && (threadId !== activeComposer.current.id || !activeComposer.current.text)) {
+          change(t => t.pictureDraft ? t : { ...t, pictureDraft: { ids: imageIds, caption: task } }, threadId);
+        }
+        if (threadId === activeComposer.current.id) {
           setError(message);
-          setInput(task);
+          if (!activeComposer.current.text) {
+            setInput(current => current || task);
+          }
         }
       }
     } finally {
@@ -1366,8 +1419,11 @@ function App() {
         {
           "--tone": (appearance.style as Record<string, string> | undefined)?.["--tone"],
           "--tone2": (appearance.style as Record<string, string> | undefined)?.["--tone2"],
-          "--nav-width": `${navWidth}px`,
-          "--pool-width": `${poolWidth}px`,
+          // Preserve the preferred widths when the window shrinks. Leave space
+          // for the conversation, even if both rails were set to their maximum.
+          "--nav-width": pool ? `min(${navWidth}px, max(180px, 100vw - 640px))` : `${navWidth}px`,
+          "--pool-width": `min(${poolWidth}px, max(260px, 100vw - var(--nav-width) - 330px))`,
+          "--reply-preview-lines": reading.lines,
         } as CSSProperties
       }
       className={
@@ -1421,6 +1477,7 @@ function App() {
         <section>
           {native && (
             <FolderList
+              pageSize={reading.rooms}
               projects={projects}
               rooms={threads}
               workflows={workflows}
@@ -1482,10 +1539,12 @@ function App() {
             update={setTheme}
           />
         </div>
-        <footer>
-          本机保存 · {native ? "桌面版" : "Web 版"}
-          <br />
-          基于 CrewVela · MIT
+        <footer className="app-footer">
+          <span>本机保存 · {native ? "桌面版" : "Web 版"}<br />基于 CrewVela · MIT</span>
+          <button type="button" className="settings-entry" aria-label="设置" title="设置"
+            aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}>
+            <Gear size={20} />
+          </button>
         </footer>
         <SidebarResize
           side="left"
@@ -1495,6 +1554,31 @@ function App() {
           onResize={setNavWidth}
         />
       </nav>
+      {settingsOpen && <SettingsCenter
+        native={native}
+        projects={projects}
+        active={project}
+        job={thread.job}
+        workflow={workflow}
+        workflows={workflows}
+        custom={templates}
+        onCustom={setProjectTemplates}
+        routes={projectOptions}
+        routeIssue={routeIssue}
+        refresh={rescan}
+        checking={checking}
+        update={updateProject}
+        layout={{ nav: navWidth, pool: poolWidth, ...reading }}
+        resize={({ nav, pool, rooms, lines }) => {
+          setNavWidth(nav);
+          setPoolWidth(pool);
+          setReading({ rooms, lines });
+        }}
+        theme={() => paint(true)}
+        providers={() => show("codex")}
+        sort={() => sortFlows(true)}
+        close={() => setSettingsOpen(false)}
+      />}
       {native && <MonitorSettings />}
       {native && project && workflow ? (
         <Workspace
@@ -1506,6 +1590,8 @@ function App() {
           onBrief={brief => change(t => ({ ...t, brief }), thread.id)}
           history={thread.jobHistory || []}
           seed={thread.seed}
+          pictureDraft={thread.pictureDraft}
+          onPictures={onPictures}
           draftError={thread.draftError}
           agentContext={thread.agentContext ?? thread.job?.view.agentContext}
           userAvatar={userAvatar}
@@ -1518,6 +1604,9 @@ function App() {
           onWorkflow={(next) => switchWorkflow(thread.id, next)}
           onSort={() => sortFlows(true)}
           change={updateProject}
+          onReasoning={(route, value) => setProjects(prev => prev.map(p =>
+            p.id === project.id ? updateProjectReasoning(p, route, value) : p,
+          ))}
           onJob={saveJob}
           onSubmit={(goal) => submitProjectDraft(thread.id, goal)}
           onDraftError={(message) => {
@@ -1652,7 +1741,7 @@ function App() {
                         />
                         {required.map((seat) => {
                           const selected = slots[seat];
-                          const filtered = projectOptions.filter((route) => {
+                          const filtered = orchestratorOptions(projectOptions, selected).filter((route) => {
                             const query = channelSearch.trim().toLowerCase();
                             return route.id === selected?.id || !query || `${title(route)} ${route.provider} ${labels[route.engine]} ${route.model}`.toLowerCase().includes(query);
                           });
@@ -1822,6 +1911,11 @@ function App() {
                       </details>
                     </div>
                   </article>
+                ) : r.imageIds?.length ? (
+                  <div className="mine image-message" key={r.id || rowIndex}>
+                    <PictureStrip ids={r.imageIds} />
+                    <MarkdownBody className="rendered-markdown">{r.text}</MarkdownBody>
+                  </div>
                 ) : (
                   <MarkdownBody className="mine rendered-markdown" key={rowIndex}>
                     {r.text}
@@ -1841,27 +1935,29 @@ function App() {
                     <button
                       type="button"
                       className="soft compact-copy"
-                      onClick={() => { setInput(""); void run(false, runtime.retryText); }}
+                      onClick={() => void run(false, runtime.retryText)}
                     >
-                      重试上一条
+                      重试上一条{runtime.retryImageIds?.length ? `（含 ${runtime.retryImageIds.length} 张图）` : ""}
                     </button>
                   )}
                 </p>
               )}
               <div ref={bottom} hidden={!rows.length && !status && !error} />
             </section>
-            <div className="input">
+            <div className="input" {...pictures.handlers}>
+              {pictures.tray}
               <textarea
                 aria-label="输入消息"
                 placeholder="输入消息，Enter 发送，Shift / Ctrl + Enter 换行"
                 aria-keyshortcuts="Enter Shift+Enter Control+Enter"
                 maxLength={8000}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => composerKey(e, setInput, () => void run())}
+                value={pictures.value}
+                onChange={(e) => pictures.update(e.target.value)}
+                onKeyDown={(e) => composerKey(e, pictures.update, () => void run())}
               />
               <div>
-                <small>
+                {native && pictures.button}
+                <small className="photo-compose-note">
                   {incomplete
                     ? team
                       ? "请先选择起草和审查模型"
@@ -1875,7 +1971,7 @@ function App() {
                           : team
                             ? "本轮最多 " + (3 + extra.length) + " 次调用"
                             : "本轮 1 次调用"}{" "}
-                  · 仅文本
+                  {native && !imageIssue(slots[team ? lead : mode]) ? (team ? "· 原图仅随起草发送" : "") : "· 仅文本"}
                 </small>
                 {status ? (
                   <button
@@ -1891,7 +1987,7 @@ function App() {
                   <button
                     aria-label="发送"
                     className="send"
-                    disabled={busy || !input.trim() || !ready}
+                    disabled={busy || pictures.disabled || !ready}
                     onClick={() => void run()}
                   >
                     <ArrowUp weight="bold" size={21} />
@@ -1962,7 +2058,7 @@ function App() {
                 <b>成员与执行通道</b>
                 <small>
                   {rows.length
-                    ? "本会话已锁定，新建后可切换"
+                    ? team ? "本会话已锁定，新建后可切换" : "通道已锁定，空闲时可调整支持的思考等级"
                     : "选择供应商、模型和执行方式"}
                 </small>
               </div>
@@ -2030,7 +2126,7 @@ function App() {
                       </option>
                     )}
                     {native && <option value="add-model">＋ 添加模型…</option>}
-                    {projectOptions.map((o) => (
+                    {orchestratorOptions(projectOptions, slots[m]).map((o) => (
                       <option key={o.id} value={o.id}>
                         {labels[o.engine]} ·{" "}
                         {o.model === "@default" ? "默认" : title(o)}
@@ -2041,6 +2137,8 @@ function App() {
                   </select>
                   {!team && !emptySeat(m) && (() => {
                     const route = slots[m]!;
+                    if (isAntigravityOrchestrator(route))
+                      return <small className="solo-reasoning">{reasoningHint(undefined, route)}</small>;
                     const meta = reasoningMetaFor(route, soloReasoningMeta[route.id]);
                     const choices = reasoningChoices(meta);
                     const value = reasoningValue(meta, route.reasoning, route);
@@ -2053,7 +2151,7 @@ function App() {
                         <select
                           aria-label="单聊思考等级"
                           value={value}
-                          disabled={busy || !!rows.length || soloReasoningMeta[route.id]?.locked === true || (!meta && !!reasoningRuntime(route))}
+                          disabled={busy || soloReasoningMeta[route.id]?.locked === true || (!meta && !!reasoningRuntime(route))}
                           title={soloReasoningMeta[route.id]?.locked
                             ? "当前模型来源已公布思考等级，无法手动调整"
                             : meta?.source === "unavailable"
@@ -2125,7 +2223,7 @@ function App() {
                     <option value="" disabled>
                       ＋ 增加审查成员
                     </option>
-                    {options
+                    {orchestratorOptions(options, participating.find(isAntigravityOrchestrator))
                       .filter((o) => !participating.some((r) => r.id === o.id))
                       .map((o) => (
                         <option key={o.id} value={o.id}>

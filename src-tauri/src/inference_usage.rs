@@ -166,6 +166,15 @@ impl Meter {
         }
     }
 
+    pub fn acp(&mut self, usage: &Value) {
+        self.client = Tokens::read(&serde_json::json!({
+            "input_tokens":usage["inputTokens"],"output_tokens":usage["outputTokens"],
+            "cache_read_input_tokens":usage["cachedReadTokens"],
+            "cache_creation_input_tokens":usage["cachedWriteTokens"],
+            "reasoning_tokens":usage["thoughtTokens"],"total_tokens":usage["totalTokens"]
+        }), false);
+    }
+
     pub fn thread(&mut self, id: &str, result: &Value) {
         self.model(result);
         self.baseline =

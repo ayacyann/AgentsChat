@@ -15,13 +15,13 @@ import {
   UsersThree,
 } from "@phosphor-icons/react";
 import { Portrait } from "../Portrait";
-import { describeRoute, modelDisplayKey, type Route, labels } from "../engines";
+import { describeRoute, isAntigravityOrchestrator, modelDisplayKey, routeModelLabel, type Route, labels } from "../engines";
 import { Sheet, mark } from "./Theme";
+import { MAX_ROLLBACK, parseScheduling, schedulingDraft, type SchedulingDraft } from "./scheduling";
 import { ModelPicker } from "../ModelPicker";
 import { MemberGrip } from "./OrderGrip";
 import { RateFields } from "./UsagePanel";
 import {
-  DEFAULT_REASONING,
   clearReasoningMetaCache,
   loadReasoningMeta,
   reasoningChoices,
@@ -34,6 +34,7 @@ import {
 } from "./reasoning";
 import {
   type Config,
+  memberTitle,
   type Flow,
   type Access,
   type Stage,
@@ -54,6 +55,7 @@ import {
   DEFAULT_AGENT_RESPONSE_LIMIT,
   normalizeAgentResponseLimit,
   parseAgentResponseLimitDraft,
+  parseContextTokenLimit,
   MIN_PROJECT_CONCURRENCY,
   MAX_PROJECT_CONCURRENCY,
 } from "./schema";
@@ -312,7 +314,100 @@ export function FlowEditor({
   </>;
 }
 
-type Tab = "members" | "access" | "routing";
+export function SchedulingFields({ draft, edit, diagnostic = false, accounts }: {
+  draft: SchedulingDraft;
+  edit: (next: SchedulingDraft) => void;
+  diagnostic?: boolean;
+  accounts?: number;
+}) {
+  const patch = (values: Partial<SchedulingDraft>) => edit({ ...draft, ...values });
+  const invalid = (text: string, min: number, max: number) =>
+    !/^\d+$/.test(text) || Number(text) < min || Number(text) > max;
+  return <div className="scheduling-fields">
+    {!diagnostic && <section>
+      <div className="schedule-row">
+        <label className="check-field">
+          <input type="checkbox" checked={draft.repair}
+            onChange={e => patch({ repair: e.target.checked })} />
+          允许自动返工及主控接管剩余任务
+        </label>
+        <label className="rollback-field">
+          最大回退次数
+          <input aria-label="最大回退次数" type="number" inputMode="numeric"
+            min={0} max={MAX_ROLLBACK} step={1} value={draft.maxRollback}
+            aria-invalid={invalid(draft.maxRollback, 0, MAX_ROLLBACK)}
+            onChange={e => patch({ maxRollback: e.target.value })} />
+        </label>
+      </div>
+      <p className="caption">
+        默认 2 次，可设 0–{MAX_ROLLBACK} 次。同一批返工只计一次。
+        {draft.repair
+          ? "达到上限后主控接管剩余任务，设为 0 时直接接管。接管仍受权限、模型绑定和独立审查限制，可能增加费用。"
+          : "自动返工与主控接管已关闭。次数会保留，重新开启后生效。"}
+      </p>
+    </section>}
+    {diagnostic && <p className="caption">此流程只诊断问题，不改文件。测试失败后继续汇总报告，并保留未通过状态。</p>}
+    <section>
+      <div className="capacity-fields">
+        <label>
+          项目并发上限
+          <input type="number" inputMode="numeric" aria-label="项目并发上限"
+            min={MIN_PROJECT_CONCURRENCY} max={MAX_PROJECT_CONCURRENCY} step={1}
+            aria-invalid={invalid(draft.parallel, MIN_PROJECT_CONCURRENCY, MAX_PROJECT_CONCURRENCY)}
+            value={draft.parallel} onChange={e => patch({ parallel: e.target.value })} />
+        </label>
+        <label>
+          同一账号并发上限
+          <div className="capacity-controls">
+            <input type="number" inputMode="numeric" aria-label="自定义账号并发上限"
+              min={MIN_PROJECT_CONCURRENCY} max={MAX_PROJECT_CONCURRENCY} step={1}
+              aria-invalid={invalid(draft.accountLimit, MIN_PROJECT_CONCURRENCY, MAX_PROJECT_CONCURRENCY)}
+              value={draft.accountLimit} onChange={e => patch({ accountLimit: e.target.value })} />
+            <select aria-label="同一账号并发" value=""
+              onChange={e => patch({ accountLimit: e.target.value })}>
+              <option value="" disabled>快捷选择</option>
+              {Array.from({ length: MAX_PROJECT_CONCURRENCY }, (_, i) => i + 1).map(n =>
+                <option value={n} key={n}>{n}</option>)}
+            </select>
+          </div>
+        </label>
+        <label>成员执行顺序
+          <select aria-label="成员执行顺序" value={draft.orderMode}
+            onChange={e => patch({ orderMode: e.target.value as keyof typeof orderModes })}>
+            {Object.entries(orderModes).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+        </label>
+      </div>
+      <p className="caption">
+        两项并发均可设 {MIN_PROJECT_CONCURRENCY}–{MAX_PROJECT_CONCURRENCY}，默认 2。
+        {draft.orderMode === "specialty"
+          ? "同一阶段按分组或专长依次执行，不同组可并行。"
+          : draft.orderMode === "serial" ? "同一阶段按成员顺序逐项执行。" : "按成员顺序派发就绪任务，有空位就并行。"}
+        阶段约束、任务依赖和文件锁优先。{accounts !== undefined && <>当前共 {accounts} 个账号组。</>}
+      </p>
+      <label>每次请求的 Token 上限（可选）
+        <input type="text" inputMode="numeric" aria-label="输入上下文 Token 上限"
+          placeholder="留空，不设 Token 上限" value={draft.contextTokenLimit}
+          aria-invalid={!!parseContextTokenLimit(draft.contextTokenLimit).error}
+          onChange={e => patch({ contextTokenLimit: e.target.value })} />
+      </label>
+      <p className="caption">
+        按 o200k_base 估算每次输入，包括分段请求。Codex 默认完整发送，Antigravity 单包按 144 KiB 控制。
+        超过所设上限或通道限制时分段核对后汇总，可能增加调用和费用。实际用量以供应商为准。
+      </p>
+    </section>
+    {!diagnostic && <section>
+      <label className="check-field">
+        <input type="checkbox" checked={draft.moduleMode}
+          onChange={e => patch({ moduleMode: e.target.checked })} />
+        允许一层模块负责人和独立集成审查
+      </label>
+      <p className="caption">多模块交付适用于需要核对接口的任务。负责人核对、子任务和审查共享 16 项任务上限，分组和集成范围在批准前确认。</p>
+    </section>}
+  </div>;
+}
+
+export type Tab = "members" | "access" | "routing";
 export function Settings({
   draft,
   edit,
@@ -339,12 +434,10 @@ export function Settings({
   checking: boolean;
 }) {
   const [panel, go] = useState<Tab>(tab === "add" ? "members" : tab);
+  const [schedule, editSchedule] = useState(() => schedulingDraft(draft));
+  const scheduling = parseScheduling(schedule);
   const [responseDrafts, setResponseDrafts] = useState<Record<string, string>>({});
   const [responseErrors, setResponseErrors] = useState<Record<string, string>>({});
-  const [capacityDrafts, setCapacityDrafts] = useState({
-    parallel: String(draft.parallel),
-    accountLimit: String(draft.accountLimit),
-  });
   const [reasoningMeta, setReasoningMeta] = useState<Record<string, ReasoningMeta>>({});
   const reasoningRequested = useRef(new Set<string>());
   const jump = useRef<HTMLHeadingElement>(null);
@@ -392,15 +485,9 @@ export function Settings({
       return next;
     });
   }, [members]);
-  useEffect(() => {
-    setCapacityDrafts({
-      parallel: String(draft.parallel),
-      accountLimit: String(draft.accountLimit),
-    });
-  }, [draft.parallel, draft.accountLimit]);
   const move = (from: number, to: number) =>
     edit(reorderMembers(draft, from, to));
-  const orderMode = draft.orderMode ?? "parallel";
+  const orderMode = schedule.orderMode;
   const updateMember = (
     idx: number,
     props: Partial<(typeof members)[number]>,
@@ -433,15 +520,6 @@ export function Settings({
       responseLimit: values[member.route.id],
     }));
   }
-  function commitCapacity(key: "parallel" | "accountLimit") {
-    const text = capacityDrafts[key].trim();
-    const value = Number(text);
-    if (Number.isInteger(value) && value >= MIN_PROJECT_CONCURRENCY && value <= MAX_PROJECT_CONCURRENCY) {
-      patch(key === "parallel" ? { parallel: value } : { accountLimit: value });
-      return;
-    }
-    setCapacityDrafts((current) => ({ ...current, [key]: String(draft[key]) }));
-  }
   const modifyRule = (idx: number, r: Partial<Rule>) =>
     patch({
       rules: draft.rules.map((rule, i) =>
@@ -458,18 +536,19 @@ export function Settings({
       onClose={close}
       footer={
         <>
-          {warning && <small className="problem">{warning}</small>}
+          {(scheduling.error || warning) && <small className="problem">{scheduling.error || warning}</small>}
           <button onClick={close}>取消</button>
           <button
             className="strong"
             disabled={
-              !members.length || draft.rules.some((r) => !r.path.trim()) || Object.keys(responseErrors).length > 0
+              !scheduling.value || !members.length || draft.rules.some((r) => !r.path.trim()) || Object.keys(responseErrors).length > 0
             }
             onClick={() => {
               const committedMembers = commitResponseLimits();
-              if (!committedMembers) return;
+              if (!committedMembers || !scheduling.value) return;
               save({
                 ...draft,
+                ...scheduling.value,
                 members: committedMembers,
                 rules: draft.rules.map((r) => ({ ...r, path: r.path.trim() })),
               });
@@ -545,9 +624,9 @@ export function Settings({
                   />
                   <Portrait route={m.route} size={38} />
                   <div className="flex-text">
-                    <strong>{m.label}</strong>
+                    <strong>{memberTitle(m)}</strong>
                     <small>
-                      {describeRoute(m.route)} · {m.route.model}
+                      {describeRoute(m.route)} · {routeModelLabel(m.route)}
                     </small>
                     {issue(m.route) && (
                       <small className="problem">{issue(m.route)}</small>
@@ -606,14 +685,14 @@ export function Settings({
                     />
                   </label>
                   <label className="member-response-limit">
-                    答复上限（字符）
+                    建议答复上限（字符）
                     <input
                       aria-label={`答复上限 ${m.label}`}
                       type="text"
                       inputMode="numeric"
                       list="agent-response-limits"
                       value={responseDrafts[m.route.id] ?? String(normalizeAgentResponseLimit(m.responseLimit))}
-                      title="按 Unicode 字符计算，不是 token。默认 5000，可填 10000 或自定义值。"
+                      title="仅提示模型控制篇幅。按 Unicode 字符计算，默认 5000，可填 10000 或自定义值。"
                       onChange={(e) => {
                         const value = e.target.value;
                         setResponseDrafts((current) => ({ ...current, [m.route.id]: value }));
@@ -640,11 +719,14 @@ export function Settings({
                         setResponseDrafts((current) => ({ ...current, [m.route.id]: String(parsed.value) }));
                       }}
                     />
+                    <small>仅提示模型，超出仍完整接收</small>
                     {responseErrors[m.route.id] && (
                       <small className="problem" role="alert">{responseErrors[m.route.id]}</small>
                     )}
                   </label>
                   {(() => {
+                    if (isAntigravityOrchestrator(m.route))
+                      return <small className="member-orchestrator">{reasoningHint(undefined, m.route)}</small>;
                     const meta = reasoningMetaFor(m.route, reasoningMeta[m.route.id]);
                     const choices = reasoningChoices(meta);
                     const value = reasoningValue(meta, m.reasoning, m.route);
@@ -772,7 +854,7 @@ export function Settings({
             <div className="permission-row" key={m.route.id}>
               <Portrait route={m.route} size={27} />
               <span className="flex-text">
-                {m.label}
+                {memberTitle(m)}
                 <small>{describeRoute(m.route)}</small>
               </span>
               <Level
@@ -861,123 +943,9 @@ export function Settings({
       )}
       {panel === "routing" && (
         <>
-          <h3>成员执行顺序</h3>
-          <select
-            aria-label="成员执行顺序"
-            value={orderMode}
-            onChange={(e) =>
-              patch({ orderMode: e.target.value as keyof typeof orderModes })
-            }
-          >
-            {Object.entries(orderModes).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
-          </select>
-          <p className="caption">
-            {orderMode === "specialty"
-              ? "同一阶段内，已有分组和相同专长的成员按列表顺序依次执行，不同组可以并行。"
-              : orderMode === "serial"
-                ? "同一阶段按成员顺序一次执行一个任务，适合需要逐个处理的工作。"
-                : "按成员顺序派发已就绪的任务，有空位就并行，不等待同组成员完成。"}{" "}
-            阶段约束、任务依赖和文件锁始终优先。排序不会更换主控或指定的执行者。
-          </p>
-          {!isDiagnostic(flow) && <>
-            <h3>多模块交付</h3>
-            <label className="check-field">
-              <input type="checkbox" checked={!!draft.moduleMode}
-                onChange={e=>patch({moduleMode:e.target.checked})} />
-              允许一层模块负责人和独立集成审查
-            </label>
-            <p className="caption">
-              适用于多份交付需要核对接口的任务。单项任务仍可直派，分组和集成范围在批准前确认。
-              负责人核对、子任务和审查共享 16 项任务上限，仍受现有顺序、并发和权限限制。
-            </p>
-          </>}
           <h3>并发与修订</h3>
-          <div className="form-row">
-            <label>
-              项目并发上限
-              <input
-                type="number"
-                min={MIN_PROJECT_CONCURRENCY}
-                max={MAX_PROJECT_CONCURRENCY}
-                step={1}
-                aria-label="项目并发上限"
-                value={capacityDrafts.parallel}
-                onChange={(e) => setCapacityDrafts((current) => ({ ...current, parallel: e.target.value }))}
-                onBlur={() => commitCapacity("parallel")}
-              />
-              <small>1–{MAX_PROJECT_CONCURRENCY} 个任务，默认 2</small>
-            </label>
-            <label>
-              同一账号并发上限
-              <div className="capacity-controls">
-                <input
-                  type="number"
-                  min={MIN_PROJECT_CONCURRENCY}
-                  max={MAX_PROJECT_CONCURRENCY}
-                  step={1}
-                  aria-label="自定义账号并发上限"
-                  value={capacityDrafts.accountLimit}
-                  onChange={(e) => setCapacityDrafts((current) => ({ ...current, accountLimit: e.target.value }))}
-                  onBlur={() => commitCapacity("accountLimit")}
-                />
-                <select
-                  aria-label="同一账号并发"
-                  value={draft.accountLimit}
-                  onChange={(e) => patch({ accountLimit: Number(e.target.value) })}
-                >
-                  {Array.from({ length: MAX_PROJECT_CONCURRENCY }, (_, index) => index + 1).map((value) => (
-                    <option key={value} value={value}>{value} 个</option>
-                  ))}
-                </select>
-              </div>
-              <small>允许同一账号下多个独立任务，默认 2</small>
-            </label>
-          </div>
-          <p className="caption">
-            同一模型可以在不同任务中并发使用，每个任务保留独立上下文和任务编号。Magpie
-            按模型所属供应商分组，直连接口按地址分组。本轮有{" "}
-            {new Set(members.map((m) => owner(m.route))).size}{" "}
-            个账号组。只有文件范围和依赖互不冲突时才并行。
-          </p>
-          {isDiagnostic(flow) ? (
-            <p className="caption">
-              此流程只诊断问题，不改文件。测试失败后继续汇总报告，并保留未通过状态。
-            </p>
-          ) : (
-            <>
-              <label className="check-field">
-                <input
-                  type="checkbox"
-                  checked={draft.repair}
-                  onChange={(e) => patch({ repair: e.target.checked })}
-                />
-                测试或审查未通过时，允许按回退次数修订并复验
-              </label>
-              <label>
-                最大回退次数
-                <input
-                  type="number"
-                  min={0}
-                  max={8}
-                  value={draft.maxRollback ?? 2}
-                  disabled={!draft.repair}
-                  onChange={(e) =>
-                    patch({
-                      maxRollback: Math.max(
-                        0,
-                        Math.min(8, Number(e.target.value) || 0),
-                      ),
-                    })
-                  }
-                />
-                <small>默认 2 次，按自动修订批次计数。关闭、设为 0 或用尽后等待人工处理，代写需要另行授权。</small>
-              </label>
-            </>
-          )}
+          <SchedulingFields draft={schedule} edit={editSchedule} diagnostic={isDiagnostic(flow)}
+            accounts={new Set(members.map((m) => owner(m.route))).size} />
           <h3>阶段绑定 · {flow.title}</h3>
           {flow.stages.map((s, i) => {
             const k = flow.id + "." + i;
@@ -1007,9 +975,10 @@ export function Settings({
                   }
                 >
                   <option value="">主控自动挑选</option>
-                  {members.map((m) => (
+                  {members.map((m, index) => (
                     <option key={m.route.id} value={m.route.id}>
-                      {m.label} · {labels[m.route.engine]}
+                      {isAntigravityOrchestrator(m.route) && "#" + (index + 1) + " "}
+                      {memberTitle(m)} · {labels[m.route.engine]}
                     </option>
                   ))}
                 </select>

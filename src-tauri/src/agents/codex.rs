@@ -1,96 +1,16 @@
 //! True Codex text deltas via an isolated, ephemeral stdio thread.
 //! Compatibility fallback is only possible BEFORE sending turn/start.
-use super::{process::Managed, response, TEXT};
+use super::{response, stdio_rpc::Session, TEXT};
 use crate::{live::Live, routes::Route};
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{ChildStdin, Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
-    },
-    thread,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
-struct Session {
-    process: Managed,
-    stdin: ChildStdin,
-    messages: Receiver<Value>,
-}
 impl Session {
-    fn start(cmd: &mut Command) -> Result<Self, String> {
-        cmd.args(["app-server", "--listen", "stdio://"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut process = Managed::new(cmd)?;
-        let stdin = process.child.stdin.take().ok_or("无法连接 Codex 输入")?;
-        let stdout = process.child.stdout.take().ok_or("无法连接 Codex 输出")?;
-        let (tx, messages) = mpsc::sync_channel(32);
-        thread::spawn(move || {
-            for line in BufReader::new(stdout.take(32 * 1024 * 1024))
-                .lines()
-                .map_while(Result::ok)
-            {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        Ok(Self {
-            process,
-            stdin,
-            messages,
-        })
-    }
-    fn send(&mut self, v: Value) -> Result<(), String> {
-        writeln!(self.stdin, "{v}")
-            .and_then(|_| self.stdin.flush())
-            .map_err(|_| "无法发送 Codex 请求".into())
-    }
-    fn next(
-        &mut self,
-        stop: &AtomicBool,
-        live: &Live,
-        handshake: Option<Instant>,
-    ) -> Result<Value, String> {
-        loop {
-            if stop.load(Ordering::Acquire) {
-                return Err("已取消".into());
-            }
-            if handshake.is_some_and(|d| Instant::now() > d) {
-                return Err("此 Codex 未提供隔离会话".into());
-            }
-            if self
-                .process
-                .child
-                .try_wait()
-                .map_err(|_| "无法读取进程状态")?
-                .is_none()
-            {
-                live.probe();
-            }
-            match self.messages.recv_timeout(Duration::from_millis(80)) {
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err("Codex 会话已断开，未重新发送本次请求".into())
-                }
-                Ok(v) => {
-                    if v["method"].is_string() && !v["id"].is_null() {
-                        // This channel has no permission to approve tools or credentials.
-                        self.send(json!({"id":v["id"],"error":{"code":-32601,"message":"Unavailable in text-only session"}}))?;
-                        continue;
-                    }
-                    return Ok(v);
-                }
-            }
-        }
-    }
     fn ready(
         &mut self,
         route: &Route,
@@ -143,6 +63,7 @@ impl Session {
         &mut self,
         id: &str,
         prompt: &str,
+        pictures: &crate::pictures::Pictures,
         native: bool,
         stop: &AtomicBool,
         live: &Live,
@@ -151,7 +72,7 @@ impl Session {
             return Err("已取消".into());
         }
         let mut params =
-            json!({"threadId":id,"input":[{"type":"text","text":prompt,"text_elements":[]}]});
+            json!({"threadId":id,"input":pictures.codex(prompt)});
         if native {
             params["summary"] = json!("concise");
         }
@@ -231,13 +152,15 @@ pub fn try_stream(
     route: &Route,
     task: &Path,
     prompt: &str,
+    pictures: &crate::pictures::Pictures,
     stop: &AtomicBool,
     live: &Live,
 ) -> Option<Result<String, String>> {
-    let mut session = Session::start(cmd).ok()?;
+    cmd.args(["app-server", "--listen", "stdio://"]);
+    let mut session = Session::start(cmd, "Codex").ok()?;
     live.connected(true);
     let id = session.ready(route, task, stop, live).ok()?;
-    Some(session.turn(&id, prompt, route.native(), stop, live))
+    Some(session.turn(&id, prompt, pictures, route.native(), stop, live))
 }
 
 #[cfg(test)]

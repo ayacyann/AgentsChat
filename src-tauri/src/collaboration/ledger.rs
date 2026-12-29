@@ -18,8 +18,21 @@ pub struct Origin {
     pub message_id: String,
     pub sent_at: u64,
     pub message: String,
+    // Always filled by the host from validated bytes, never from the IPC origin.
+    #[serde(skip)]
+    pub image_ids: Vec<String>,
     #[serde(default)]
     pub retry_of: Option<String>,
+}
+
+impl Origin {
+    fn fingerprint(&self) -> String {
+        if self.image_ids.is_empty() {
+            return digest(&self.message);
+        }
+        // Keep legacy text receipts valid, including retries after an upgrade.
+        digest(serde_json::to_vec(&("picture-message-v1", &self.message, &self.image_ids)).unwrap())
+    }
 }
 
 fn db_error(_: rusqlite::Error) -> String {
@@ -43,6 +56,9 @@ fn init(db: &Connection) -> Res<()> {
         CREATE INDEX IF NOT EXISTS notes_project ON project_notes(project,policy);
         CREATE TABLE IF NOT EXISTS task_facts(
             run TEXT PRIMARY KEY, project TEXT NOT NULL, room TEXT NOT NULL, policy TEXT NOT NULL,
+            payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS flow_readonly_receipts(
+            run TEXT PRIMARY KEY,
             payload TEXT NOT NULL);").map_err(db_error)
 }
 
@@ -162,7 +178,7 @@ fn claim_in(db: &Connection, origin: &Origin, project: &str, room: &str, version
         || origin.message.chars().count() > 4000 {
         return Err("消息标识、时间或正文无效".into());
     }
-    let fingerprint = digest(&origin.message);
+    let fingerprint = origin.fingerprint();
     if let Some((old,hash)) = read(db,&origin.message_id)? {
         if hash != fingerprint || old.run_id != origin.run_id || old.retry_of != origin.retry_of {
             return Err("同一消息 ID 的正文或目标冲突，已拒绝重复投递".into());
@@ -228,7 +244,7 @@ pub fn successor(spec: &Spec, root: &str, origin: &Origin, target: Option<&str>)
             if record.successor.is_some() { return Err("已存在后继计划，请核对原轮".into()); }
             record.successor = Some(target.to_owned());
             record.updated = now();
-            store(db,&record,&digest(&origin.message))?;
+            store(db,&record,&origin.fingerprint())?;
         }
         Ok(record)
     })
@@ -240,7 +256,22 @@ mod tests {
 
     fn request(run: &str, n: usize) -> Origin {
         Origin { run_id: run.into(), message_id: format!("{run}-{n}"), sent_at: 77,
-            message: "same private prompt".into(), retry_of: None }
+            message: "same private prompt".into(), image_ids: Vec::new(), retry_of: None }
+    }
+
+    #[test]
+    fn image_intentions_are_bound_to_original_bytes_and_order() {
+        let id = Uuid::new_v4().to_string();
+        register(&View { id:id.clone(), project_id:"p".into(), room_id:"r".into(), ..Default::default() },"root").unwrap();
+        let mut item = request(&id,0);
+        assert_eq!(item.fingerprint(), digest(&item.message));
+        item.image_ids = vec![digest("first"),digest("second")];
+        assert!(claim(&item,"p","r",1).unwrap().1);
+        assert!(!claim(&item,"p","r",1).unwrap().1);
+        item.image_ids.reverse();
+        assert!(claim(&item,"p","r",1).is_err());
+        item.image_ids.clear();
+        assert!(claim(&item,"p","r",1).is_err());
     }
 
     #[test]

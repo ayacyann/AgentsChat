@@ -134,6 +134,13 @@ pub fn blockers(spec: &Spec, v: &View) -> Vec<String> {
     }
     let last_write = v.cells.iter().filter(|c| c.task.enabled && !c.task.writes.is_empty())
         .map(|c| c.task.stage).max().unwrap_or_default();
+    if v.main_takeover && last_write > 0 && !v.cells.iter().any(|c|
+        c.task.enabled && c.task.stage > last_write && c.state == "done"
+            && c.review.as_ref().is_some_and(|r| r.independent && r.decision == "pass" && r.blocker.is_none())
+            && super::review::identity(spec, v, &c.task).is_ok_and(|pair| pair.0))
+    {
+        issues.push("主控接管后的文件交付仍需独立审查".into());
+    }
     for (i, c) in v.cells.iter().enumerate().filter(|(_, c)| c.task.enabled) {
         let t = &c.task;
         let Ok(stage) = spec.stage(t.stage) else {
@@ -153,9 +160,16 @@ pub fn blockers(spec: &Spec, v: &View) -> Vec<String> {
         }) {
             issues.push(format!("任务 #{}「{}」缺少当前有效交付", i + 1, t.title));
         }
-        if stage.kind == Kind::Review && (!c.review.as_ref().is_some_and(|r|
-            r.decision=="pass" && r.blocker.is_none() && (!super::review::requirements(v,t) ||
-                (r.independent && !r.legacy && super::review::identity(spec,v,t).is_ok_and(|pair|pair.0))))) {
+        if !c.gaps.is_empty() && (!v.changes.is_empty() || last_write > 0) {
+            issues.push(format!("任务 #{} 仍有材料缺口，不能据此批准写入", i + 1));
+        }
+        if stage.kind == Kind::Review && !c.review.as_ref().is_some_and(|r| {
+            let findings = r.decision == "findings" && !c.gaps.is_empty()
+                && super::review::findings_allowed(v, t);
+            let approved = r.decision == "pass" && (!super::review::requirements(v,t) ||
+                (r.independent && !r.legacy && super::review::identity(spec,v,t).is_ok_and(|pair|pair.0)));
+            r.blocker.is_none() && (approved || findings)
+        }) {
             issues.push(format!("第 {} 阶段尚未满足审查条件",t.stage));
         }
         if stage.kind == Kind::Test {

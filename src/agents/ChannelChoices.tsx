@@ -7,6 +7,8 @@ import {
   uniqueModelEntries,
   describeRoute,
   isMagpie,
+  isAntigravityOrchestrator,
+  ORCHESTRATOR_HINT,
   labels,
   type Engine,
   type Route,
@@ -90,6 +92,7 @@ export function ChannelChoices({
           const { route: r, selected, reason, linked } = card;
           const id = prefix + "-" + r.id;
           const name = displayRouteTitle(r);
+          const orchestrator = isAntigravityOrchestrator(r);
           const result = trials[r.id];
           const pending = testing === r.id;
           const detail = isDefault(r)
@@ -104,7 +107,7 @@ export function ChannelChoices({
             " · " +
             describeRoute(r) +
             " · " +
-            (isDefault(r) ? "客户端默认" : displayRouteModel(r));
+            (isDefault(r) ? "客户端默认" : orchestrator ? ORCHESTRATOR_HINT : displayRouteModel(r));
           return (
             <div
               className="model-choice"
@@ -118,7 +121,7 @@ export function ChannelChoices({
               <label className="choice-identity" htmlFor={id} title={title}>
                 <Portrait route={r} size={32} />
                 <span className="choice-name">
-                  <b>{name}</b>
+                  <b className={orchestrator ? "orchestrator-name" : undefined}>{name}</b>
                   <small>
                     {isDefault(r) && (
                       <PushPin weight="fill" size={11} aria-hidden="true" />
@@ -154,7 +157,7 @@ export function ChannelChoices({
                 id={id}
                 type="checkbox"
                 aria-label={
-                  "选择 " + (isDefault(r) ? labels[engine] + " 默认" : r.model)
+                  "选择 " + (isDefault(r) ? labels[engine] + " 默认" : orchestrator ? name : r.model)
                 }
                 title={selected ? "取消勾选，从模型池移除" : "勾选并加入模型池"}
                 disabled={busy || (!selected && !!reason && !isDefault(r))}

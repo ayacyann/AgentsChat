@@ -110,6 +110,18 @@
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+.live-segment {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 10px 14px;
+  color: var(--hint);
+}
+.live-segment strong {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
 .live-head,
 .live-foot,
 .live-head strong,
@@ -229,18 +241,18 @@
   color: var(--accent);
   box-shadow: var(--shadow);
 }
-.task-live ol {
+.task-execution-log > ol {
   padding: 0 12px;
   margin: 0 0 10px;
   list-style: none;
   max-height: 180px;
   overflow: auto;
 }
-.task-live li {
+.task-execution-log > ol > li {
   font-size: 12px;
   margin: 2px 0;
 }
-.task-live li time {
+.task-execution-log > ol > li time {
   font-variant-numeric: tabular-nums;
   margin-right: 14px;
   color: var(--hint);

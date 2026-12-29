@@ -1,0 +1,164 @@
+.shell nav .app-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding-inline: 6px 0;
+  container: app-footer / inline-size;
+}
+.shell nav .app-footer .settings-entry {
+  display: grid;
+  place-items: center;
+  justify-content: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  background: var(--control);
+  border: 1px solid var(--line);
+  color: var(--hint);
+  border-radius: 10px;
+}
+.shell nav .app-footer .settings-entry:is(:hover, :focus-visible) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--tint);
+}
+@container app-footer (max-width: 155px) {
+  .app-footer > span { font-size: 11px; }
+}
+.studio-sheet .settings-scope {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .85fr);
+  gap: 12px;
+  align-items: center;
+  padding-block: 4px 8px;
+}
+.studio-sheet .settings-scope label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.studio-sheet .settings-scope label select {
+  margin-top: 0;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.settings-center small,
+.settings-center .scope-note,
+.studio-sheet .scheduling-fields p.caption {
+  font-size: 12px;
+  color: var(--hint);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.settings-center .scope-note {
+  margin: 1px 0 12px;
+}
+.settings-center .setting-links,
+.studio-sheet .scheduling-fields {
+  display: grid;
+  gap: 10px;
+}
+.studio-sheet .scheduling-fields section,
+.settings-center .layout-fields label,
+.settings-center .setting-links .setting-link {
+  min-width: 0;
+  padding: 14px 16px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.studio-sheet .scheduling-fields section:has(.rollback-field) {
+  background: color-mix(in oklab, var(--accent) 5%, var(--raised));
+  border-color: color-mix(in oklab, var(--accent) 30%, var(--line));
+}
+.studio-sheet .scheduling-fields :is(label, input, select),
+.studio-sheet .layout-fields :is(label, input) {
+  color: var(--text);
+}
+.studio-sheet .scheduling-fields label:not(.check-field, .rollback-field),
+.settings-center .layout-fields label {
+  display: block;
+}
+.studio-sheet .scheduling-fields p.caption:last-child { margin-bottom: 0; }
+.studio-sheet .scheduling-fields .schedule-row,
+.studio-sheet .scheduling-fields .rollback-field {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+.studio-sheet .scheduling-fields .schedule-row { flex-wrap: wrap; }
+.studio-sheet .scheduling-fields .rollback-field {
+  font-weight: 650;
+  color: var(--accent);
+}
+.studio-sheet .scheduling-fields .rollback-field input {
+  width: 76px;
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.studio-sheet .capacity-fields,
+.settings-center .layout-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1.1fr);
+  gap: 12px;
+}
+.studio-sheet .scheduling-fields .capacity-controls {
+  margin-top: 5px;
+  grid-template-columns: minmax(0, 1fr) 96px;
+}
+.studio-sheet .scheduling-fields :is(input:not([type="checkbox"]), select),
+.settings-center .layout-fields input {
+  min-width: 0;
+  height: 37px;
+}
+.studio-sheet .scheduling-fields section:not(:has(.rollback-field)) :is(input:not([type="checkbox"]), select),
+.settings-center .layout-fields input { width: 100%; }
+.studio-sheet :is(.scheduling-fields, .layout-fields) input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.settings-center .layout-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.settings-center .layout-fields small {
+  display: block;
+  margin-top: 6px;
+}
+.settings-center .setting-links .setting-link {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  text-align: left;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text);
+  width: 100%;
+}
+.settings-center .setting-link > svg:first-child {
+  width: 36px;
+  height: 36px;
+  padding: 8px;
+  color: var(--accent);
+  border-radius: 10px;
+  background: var(--tint);
+}
+.settings-center .setting-links .setting-link:is(:hover, :focus-visible) {
+  border-color: var(--accent);
+}
+.settings-center .setting-link small { display: block; }
+.sheet-actions .reset-preferences { margin-right: auto; }
+.studio-sheet:has(.settings-center) .sheet-actions [role="alert"] { color: var(--danger); }
+
+@media (max-width: 680px) {
+  .studio-sheet .settings-scope,
+  .studio-sheet .capacity-fields,
+  .settings-center .layout-fields { grid-template-columns: minmax(0, 1fr); }
+  .studio-sheet:has(.settings-center) .segments { display: grid; grid-template-columns: repeat(2, 1fr); }
+  .studio-sheet:has(.settings-center) .sheet-actions { flex-wrap: wrap; }
+}

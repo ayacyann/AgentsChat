@@ -236,6 +236,12 @@
   font-size: 13px;
   font-weight: 600;
 }
+.shell .choice-name b.orchestrator-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.4;
+}
 .shell .choice-name small {
   color: var(--hint);
   font-size: 11px;

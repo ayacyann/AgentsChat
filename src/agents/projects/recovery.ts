@@ -15,12 +15,49 @@ export function taskOnly(t: Task): Task {
   return { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria, module, integration };
 }
 
+function lastRunTime(v: View) {
+  return Math.max(v.started || 0, v.activeSince || 0, v.events?.[v.events.length - 1]?.time || 0,
+    ...v.cells.map(c => c.ended || c.started || 0));
+}
+
+export function elapsedTime(v: View, now: number) {
+  const active = ["planning", "working", "applying"].includes(v.status) && !v.ended;
+  if (v.elapsedMs != null) {
+    return v.elapsedMs + (active && v.activeSince ? Math.max(0, now - v.activeSince) : 0);
+  }
+  // Legacy runs have no phase clock. Never add idle time on reopening.
+  return Math.max(0, (v.ended || (active ? now : lastRunTime(v))) - v.started);
+}
+
+// A saved job from an older host may have useful task answers but no
+// overall report. This display-only reconstruction never mutates the job
+// or promotes its contents to evidence for a later run.
+export function archivedReport(v: View): string {
+  if (v.summary || !["interrupted", "saved", "failed"].includes(v.status) ||
+      !v.cells.some(c => c.attempt > 0 || c.state === "failed")) return "";
+  const results: string[] = [];
+  const gaps: string[] = [];
+  v.cells.forEach((c, i) => {
+    if (c.enabled === false || c.state === "skipped") return;
+    const title = "#" + (i + 1) + " " + c.title;
+    if (c.state === "done" && c.output) results.push("### " + title + "\n\n" + c.output);
+    else gaps.push("- " + title + " · " + (c.note || (c.attempt ? "结果未核验" : "尚未执行")));
+  });
+  return ["## 阶段交付报告", "根据本机会话记录整理，未重新调用模型，未通过本轮完整验收。",
+    "## 历史阶段成果", results.join("\n\n") || "暂无可核对的完整答复。",
+    "## 未完成与待核验", gaps.join("\n") || "仍需重新核对整轮结果。",
+    ...(v.failures || []).map(issue => issue.detail)].join("\n\n");
+}
+
 export function interrupt(view: View): View {
+  const stopped = view.ended || lastRunTime(view) || Date.now();
   return {
     ...view,
     offlineFrom: view.offlineFrom ?? view.status,
     status: "interrupted",
-    ended: view.ended || Date.now(),
+    ended: stopped,
+    elapsedMs: elapsedTime(view, stopped),
+    activeSince: 0,
     message: "原执行进程已结束。",
   };
 }
@@ -44,16 +81,13 @@ export function updateView(job: Job, view: View): Job {
 // Old saves already marked "interrupted" have no offlineFrom field. Only a
 // completely untouched checklist can replace its original room in place.
 export function recoveryMode(v: View) {
-  // Earlier clients killed active jobs at a fixed deadline. A replay
-  // creates a new plan and requires fresh authorization, never an implicit retry.
-  if (
-    v.status === "failed" &&
-    v.cells.some(
-      (c) =>
-        c.state === "failed" && /客户端\s*\d+\s*秒未完成|请求超时/.test(c.note),
-    )
-  )
-    return "restart";
+  if (v.previewWritten && !v.filesApplied) return null;
+  // Legacy, unversioned records sometimes flag a test verdict as a worker
+  // failure. Only offer a replay for a known invocation or a client error.
+  if (v.cells.length && v.status === "partial") return "restart";
+  if (v.status === "failed" && v.cells.some(c =>
+    c.attempt > 0 || (c.state === "failed" &&
+      (v.snapshotId || /客户端|请求超时|供应商|模型调用|分段完整性/.test(c.note))))) return "restart";
   if (
     (v.status !== "interrupted" && v.status !== "saved") ||
     !v.cells.length ||
@@ -61,7 +95,6 @@ export function recoveryMode(v: View) {
     v.offlineFrom === "stopping"
   )
     return null;
-  if (v.previewWritten && !v.filesApplied) return null;
   // An unresolved or deliberately saved failure always returns to editable
   // approval, never straight back to model dispatch on a restart.
   if (v.status === "saved" || v.offlineFrom === "needsAction" || v.failures?.length) return "plan";
@@ -112,6 +145,7 @@ export function recoverAssignments(project: Project, flow: Flow, job: Job,
     },
     old.goal, {}, roomId, brief,
   );
+  if (!spec.brief?.compact) spec.agentContext = job.view.agentContext ?? old.agentContext ?? {};
   const tasks = (job.draft ?? job.view.cells).map(taskOnly);
   const positions = old.members.map(
     (m) =>

@@ -668,7 +668,7 @@ mod tests {
         let check = |v: &View, index| {
             let stamp = evidence::ticket(&run.spec, v, &w, index).unwrap();
             let prompt =
-                super::super::worker::context(&run.spec, &v.cells[index].task, &w, v, "").unwrap();
+                super::super::worker::context(&run.spec, &v.cells[index].task, &w, v, "").unwrap().text;
             (stamp.upstream, prompt)
         };
         let (ids, prompt) = check(&v, 2);

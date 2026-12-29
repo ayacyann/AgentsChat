@@ -212,6 +212,35 @@
   }
 }
 
+/* Keep adjacent reorder handles reachable in a short desktop window. */
+@media (min-width: 780px) and (max-height: 640px) {
+  .sheet-content:has(.member-stack) {
+    scroll-padding-top: 68px;
+  }
+  .studio-sheet .member-stack .participant {
+    padding-block: 8px;
+  }
+  .studio-sheet .member-stack .participant :is(label, .caption) {
+    line-height: 1.4;
+  }
+  .member-stack .participant .member-details:has(input[list]) {
+    grid-template-columns: minmax(0, 2fr) minmax(150px, 1fr) minmax(180px, 1fr);
+  }
+  .member-stack .participant .member-skill {
+    grid-column: span 2;
+  }
+  .member-stack .participant .member-details > label {
+    gap: 4px;
+  }
+  .member-stack .participant .member-details .member-response-limit small {
+    font-size: 11px;
+  }
+  .member-stack .participant .member-details :is(input, select) {
+    min-height: 32px;
+    height: 32px;
+  }
+}
+
 .workflow-order {
   display: grid;
   gap: 6px;

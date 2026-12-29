@@ -18,7 +18,7 @@ import {
   Lightning,
   UsersThree,
 } from "@phosphor-icons/react";
-import { type Route, describeRoute, sameConnection } from "../engines";
+import { type Route, describeRoute, isAntigravityOrchestrator, sameConnection } from "../engines";
 import { Portrait } from "../Portrait";
 import { mark } from "./Theme";
 import { FlowEditor, Settings, Level } from "./Editors";
@@ -28,6 +28,8 @@ import { WorkflowChoices, SortWorkflows } from "./Workflows";
 import { RunPanel } from "./RunPanel";
 import { MarkdownBody } from "../../components/MarkdownBody";
 import { composerKey } from "../composer";
+import { usePictureComposer, type PictureProps } from "../PictureComposer";
+import { imageArgs, withImagePrompt } from "../pictures";
 import { RecoverySheet } from "./RecoverySheet";
 import { BriefSheet } from "./BriefSheet";
 import {
@@ -46,6 +48,7 @@ import { recoverAssignments, recoveryMode } from "./recovery";
 import {
   type Task,
   type Config,
+  memberTitle,
   type Project,
   type Flow,
   type Access,
@@ -53,6 +56,8 @@ import {
   type View,
   type ConversationTurn,
   ended,
+  phases,
+  reasoningInProgress,
   levels,
   checks,
   projectDefault,
@@ -88,7 +93,7 @@ const samples: Record<string, string> = {
 };
 const visibleProjectText = (text: string) =>
   text.replace(/\r?\n主控模型建议：[\s\S]*$/u, "").trim();
-type Props = {
+type Props = PictureProps & {
   project: Project;
   job?: Job;
   history?: Job[];
@@ -102,13 +107,14 @@ type Props = {
   onWorkflow: (f: Flow) => void;
   onSort: () => void;
   change: (p: Project) => void;
+  onReasoning: (route: Route, value?: string) => void;
   onJob: (j: Job, separate?: boolean) => void;
   onSubmit?: (goal: string) => void;
   onDraftError?: (error: string) => void;
   onView: (view: View) => void;
   onCustom: (flows: Flow[]) => void;
   again: (s: string, chosen?: Flow) => void;
-  continueConversation: (message: string, sentAt?: number, messageId?: string, target?: import("./schema").DeliveryTarget) => Promise<View | void>;
+  continueConversation: (message: string, sentAt?: number, messageId?: string, target?: import("./schema").DeliveryTarget, imageIds?: string[]) => Promise<View | void>;
   queueKey?: string;
   brief?: Selection;
   onBrief: (v?: Selection) => void;
@@ -132,6 +138,8 @@ export function Workspace({
   job,
   history = [],
   seed,
+  pictureDraft,
+  onPictures,
   draftError,
   setGoal,
   options,
@@ -141,6 +149,7 @@ export function Workspace({
   onWorkflow,
   onSort,
   change,
+  onReasoning,
   onJob,
   onSubmit,
   onDraftError,
@@ -168,6 +177,8 @@ export function Workspace({
 }: Props) {
   const goal = seed || "";
   const [busy, wait] = useState(false);
+  const [runBusy, setRunBusy] = useState(false);
+  const [savingReasoning, setSavingReasoning] = useState(false);
   const [error, report] = useState(draftError || "");
   const starting = useRef(false);
   const [reasoningMeta, setReasoningMeta] = useState<Record<string, ReasoningMeta>>({});
@@ -197,7 +208,7 @@ export function Workspace({
   const current = getSpec(
     { ...project, config: cfg },
     flow,
-    goal,
+    withImagePrompt(goal, !job ? pictureDraft?.ids : undefined),
     inheritedAgentContext,
     queueKey,
     brief,
@@ -212,6 +223,11 @@ export function Workspace({
   const inUse = !!job && !ended(job.view);
   const spec = inUse && job ? job.spec : current;
   const lead = spec.members[spec.main - 1];
+  const pictures = usePictureComposer({
+    pictureDraft: job ? undefined : pictureDraft, onPictures,
+    route: lead?.route, text: goal, setText: setGoal, room: queueKey || project.id,
+    initial: true, locked: busy,
+  });
   // A pre-0.5.4 job can have a lead other than #1. Reorder only the
   // sidebar indices to keep task assignment, authors and history intact.
   const seatOrder = moveInList(
@@ -221,6 +237,29 @@ export function Workspace({
   );
   const old = !!job;
   const canEditPool = !inUse;
+  const reasoningBusy = busy || runBusy || savingReasoning || reasoningInProgress(job?.view);
+  async function changeReasoning(index: number, value: string) {
+    if (reasoningBusy) return;
+    const route = spec.members[index].route;
+    const reasoning = value || undefined;
+    report("");
+    if (inUse && job) {
+      setSavingReasoning(true);
+      try {
+        const view = await invoke<View>("flow_reasoning", {
+          id: job.view.id, version: job.view.version, member: index + 1,
+          routeId: route.id, reasoning: reasoning ?? null,
+        });
+        onView(view);
+      } catch (e) {
+        report(String(e));
+        return;
+      } finally {
+        setSavingReasoning(false);
+      }
+    }
+    onReasoning(route, reasoning);
+  }
   function save(patch: Partial<Config>) {
     change({ ...project, config: { ...cfg, ...patch } });
     report("");
@@ -272,15 +311,17 @@ export function Workspace({
     for (const member of spec.members) loadSeatReasoning(member.route);
   }, [spec.members]);
   const why = checkSettings(cfg, flow, reason);
+  const [intent, setIntent] = useState<"continue" | "restart" | undefined>();
   const mode = job && recoveryMode(job.view);
   const recovery = mode && job ? recoverAssignments(project, flow, job, queueKey, brief) : null;
-  async function restore(tasks?: Task[]) {
+  async function restore(tasks?: Task[], choice?: "continue" | "restart") {
     if (!job || !recovery || busy) return;
     report("");
     if (
       !tasks &&
-      (mode === "restart" || recovery.problem || recovery.changed)
+      (choice || mode === "restart" || recovery.problem || recovery.changed)
     ) {
+      setIntent(choice);
       show("recover");
       return;
     }
@@ -294,16 +335,21 @@ export function Workspace({
           ...task,
           model: previous,
         }));
-      const boundSpec = { ...recovery.spec, projectId: project.id, roomId: queueKey };
+      const boundSpec = { ...recovery.spec, projectId: project.id, roomId: queueKey,
+        agentContext: recovery.spec.brief?.compact ? {} : inheritedAgentContext };
       // Changed assignments, permissions and decision versions require a new
       // approval. A previous run never grants access to the new recipients.
-      const resume = mode === "restart" && !recovery.changed &&
+      const resume = !choice && mode === "restart" && !recovery.changed &&
         restoredTasks.every((t,i) => t.model === recovery.entries[i].previous);
+      // A saved continuation plan has no proof of its own until approval.
+      const source = choice !== "continue" ? null : job.view.snapshotId ? job.view :
+        history.find(item => item.view.id === job.view.sourceRunId)?.view;
+      if (choice === "continue" && !source) throw Error("找不到原轮核验记录，请选择重新开始。");
       const view = await invoke<View>(
         resume ? "flow_resume" : "flow_restore_plan",
         resume
           ? { spec: boundSpec, tasks: restoredTasks, previous: job.view }
-          : { spec: boundSpec, tasks: restoredTasks },
+          : { spec: boundSpec, tasks: restoredTasks, previous: source },
       );
       onJob(
         { spec: boundSpec, view, restoredFrom: job.view.id },
@@ -318,15 +364,16 @@ export function Workspace({
     }
   }
   async function begin() {
-    if (busy || starting.current || !current.goal || why || job) return;
+    if (busy || starting.current || !current.goal || pictures.disabled || why || job) return;
     starting.current = true;
     wait(true);
     lock(true);
     report("");
     show(null);
-    onSubmit?.(current.goal);
     try {
-      const view = await invoke<View>("flow_plan", { spec: current });
+      const uploads = await imageArgs(pictures.ids, lead?.route);
+      onSubmit?.(current.goal);
+      const view = await invoke<View>("flow_plan", { spec: current, ...uploads });
       onJob({ spec: current, view });
       onDraftError?.("");
     } catch (e) {
@@ -412,12 +459,22 @@ export function Workspace({
         {job ? (
           <RunPanel
             job={job}
+            pictureDraft={pictureDraft}
+            onPictures={onPictures}
+            pictureRoute={lead?.route}
             projectId={project.id}
             queueKey={queueKey}
             onUpdate={onView}
             onDraft={(draft) => onJob({ ...job, draft })}
-            onRestore={() => void restore()}
+            onRestore={choice => {
+              if (choice === "restart" && job.view.status === "needsAction") {
+                setIntent("restart");
+                show("recover");
+              } else void restore(undefined, choice);
+            }}
             restoring={busy}
+            savingReasoning={savingReasoning}
+            onActivity={setRunBusy}
             unsaved={unsaved}
             routeProblem={(id) => {
               const m = spec.members[id - 1];
@@ -450,7 +507,7 @@ export function Workspace({
                           <details key={item.view.id} className="project-history-item">
                             <summary>
                               <span title={item.spec.title || item.spec.goal}>{item.spec.title || item.spec.goal}</span>
-                              <em>{ended(item.view) ? "已完成" : "未完成"}</em>
+                              <em>{phases[item.view.status] || "未完成"}</em>
                             </summary>
                             <MarkdownBody className="rendered-markdown">
                               {visibleProjectText(item.view.summary || item.spec.goal)}
@@ -492,7 +549,7 @@ export function Workspace({
                   </div>
                   <div>
                     <small className="eyebrow">
-                      {lead ? "主控 · " + lead.label : "选择项目成员"}
+                      {lead ? "主控 · " + memberTitle(lead) : "选择项目成员"}
                     </small>
                     <h1>这个项目要完成什么？</h1>
                   </div>
@@ -553,9 +610,11 @@ export function Workspace({
                   <ArrowRight />
                 </button>
               )}
-              <div className="input">
+              <div className="input" {...pictures.handlers}>
+                {pictures.tray}
                 <textarea
                   maxLength={4000}
+                  disabled={busy}
                   aria-label="项目目标"
                   value={goal}
                   placeholder="描述目标、涉及的文件和验收标准。Enter 生成计划，Shift / Ctrl + Enter 换行"
@@ -563,12 +622,13 @@ export function Workspace({
                   onChange={(e) => setGoal(e.target.value)}
                   onKeyDown={(e) =>
                     composerKey(e, setGoal, () => {
-                      if (goal.trim() && !why && !busy) void begin();
+                      if (!pictures.disabled && !why) void begin();
                     })
                   }
                 />
                 <div>
                   <div className="inline quick-tools">
+                    {pictures.button}
                     <button title="权限与测试" onClick={() => show("access")}>
                       <ShieldCheck />
                       {levels[cfg.permission]}
@@ -590,7 +650,7 @@ export function Workspace({
                   </div>
                   <button
                     className="strong"
-                    disabled={!goal.trim() || !!why || busy}
+                    disabled={pictures.disabled || !!why}
                     onClick={() => void begin()}
                   >
                     {busy ? "准备中" : "生成计划"}
@@ -708,7 +768,10 @@ export function Workspace({
               )}
             </div>
             <small>
-              {inUse ? "本轮使用的授权快照" : "主控固定首位 · 成员可拖动排序"}
+              {!inUse ? "主控固定首位 · 成员可拖动排序"
+                : savingReasoning ? "正在核对并保存思考等级…"
+                : reasoningBusy ? "本轮授权已固定 · 任务进行中，思考等级已锁定"
+                : "本轮授权已固定 · 调整思考等级对后续请求生效"}
             </small>
           </div>
           <div className="seat-stack" data-order-list>
@@ -735,7 +798,7 @@ export function Workspace({
                     )}
                     <Portrait route={m.route} size={36} />
                     <div className="flex-text">
-                      <b>{m.label}</b>
+                      <b>{memberTitle(m)}</b>
                       <small>{describeRoute(m.route)}</small>
                     </div>
                     {canEditPool && !busy && !main ? (
@@ -761,9 +824,14 @@ export function Workspace({
                     )}
                   </div>
                   {(() => {
+                    if (isAntigravityOrchestrator(m.route))
+                      return <small className="seat-reasoning">{reasoningHint(undefined, m.route)}</small>;
                     const meta = reasoningMetaFor(m.route, reasoningMeta[m.route.id]);
                     const choices = reasoningChoices(meta);
-                    const value = reasoningValue(meta, m.reasoning, m.route);
+                    const overrides = inUse && job?.view.reasoningOverrides;
+                    const effort = overrides && Object.prototype.hasOwnProperty.call(overrides, m.route.id)
+                      ? overrides[m.route.id] ?? undefined : m.reasoning;
+                    const value = reasoningValue(meta, effort, m.route);
                     const selected = value && !choices.some((choice) => choice.value === value)
                       ? [{ value, label: reasoningLabel(value) }, ...choices]
                       : choices;
@@ -773,18 +841,14 @@ export function Workspace({
                         <select
                           aria-label={`思考等级 ${m.label}`}
                           value={value}
-                          disabled={!canEditPool || busy || reasoningMeta[m.route.id]?.locked === true || (!meta && !!reasoningRuntime(m.route))}
+                          disabled={reasoningBusy || meta?.locked === true || (!meta && !!reasoningRuntime(m.route))}
                           onFocus={() => loadSeatReasoning(m.route)}
                           title={reasoningMeta[m.route.id]?.locked
                             ? "当前模型来源已公布思考等级，无法手动调整"
                             : meta?.source === "unavailable"
                               ? "未读取到思考等级，使用模型默认值"
                               : "思考等级按项目成员单独保存"}
-                          onChange={(e) => save({
-                            members: cfg.members.map((other, n) =>
-                              n === i ? { ...other, reasoning: e.target.value || undefined } : other,
-                            ),
-                          })}
+                          onChange={(e) => void changeReasoning(i, e.target.value)}
                         >
                           {selected.map((choice) => (
                             <option key={choice.value || "default"} value={choice.value}>{choice.label}</option>
@@ -907,14 +971,17 @@ export function Workspace({
                 <strong>{owners.size}</strong>账号组
               </div>
             </div>
+            <small>输入上下文 · {spec.contextTokenLimit
+              ? "每次最多约 " + spec.contextTokenLimit.toLocaleString() + " Token"
+              : "不设 Token 上限"} · 超出通道或所设上限时分段</small>
             <small>
               {orderModes[spec.orderMode ?? "parallel"]}
               。同一文件的读写冲突会排队。
               {spec.reportOnFailure
                 ? "测试未通过时仍汇总缺陷，不改文件。"
-                : spec.repair && (spec.maxRollback ?? 2) > 0
-                  ? `已定位的缺陷最多自动修订 ${spec.maxRollback ?? 2} 次。用尽后等待处理，主控代写需另行授权。`
-                  : "自动修订已关闭。发现缺陷后保留候选，等待你决定下一步。"}
+                : spec.repair
+                  ? `可修复问题最多自动返工 ${spec.maxRollback ?? 2} 次。达到上限后，主控接管授权范围内的剩余任务。返工和接管可能增加费用。`
+                  : "自动返工与接管已关闭。遇到问题将保留阶段报告，等待你处理。"}
             </small>
           </div>
           {inUse && (
@@ -938,7 +1005,8 @@ export function Workspace({
         <RecoverySheet
           plan={recovery}
           busy={busy}
-          reviewFirst={mode !== "restart" || recovery.changed}
+          reviewFirst={!!intent || mode !== "restart" || recovery.changed}
+          reuse={intent === "continue" ? job?.view.reusableTaskIds : undefined}
           error={error}
           close={() => {
             report("");
@@ -948,7 +1016,7 @@ export function Workspace({
             report("");
             show("members");
           }}
-          confirm={(tasks) => void restore(tasks)}
+          confirm={(tasks) => void restore(tasks, intent)}
         />
       )}
       {(dialog === "members" ||

@@ -213,13 +213,16 @@ pub async fn route_chat(
     route: Route,
     messages: Vec<Message>,
     request_id: Option<String>,
+    images: Option<Vec<crate::pictures::Upload>>,
 ) -> Result<String, String> {
     let _guard = crate::collaboration::limits::chat(
         &crate::collaboration::limits::account(&route),
         &route.model,
     )?;
     let chat = crate::live::Chat::register(request_id)?;
-    infer(route, messages, chat.stop.clone(), chat.live.clone()).await
+    check(&messages)?;
+    let pictures = crate::pictures::Pictures::prepare(&route, images).await?;
+    infer(route, messages, chat.stop.clone(), chat.live.clone(), pictures).await
 }
 
 // Every project inference already holds a scheduler lease. Interactive chat
@@ -229,6 +232,7 @@ pub(crate) async fn infer(
     messages: Vec<Message>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     live: crate::live::Live,
+    pictures: crate::pictures::Pictures,
 ) -> Result<String, String> {
     let pending = async {
         loop {
@@ -244,7 +248,7 @@ pub(crate) async fn infer(
         key = prepare(&route, &messages, &stop) => key?,
     };
     let answer = if route.engine == "direct" {
-        let request = crate::generation::generate(&route, &messages, &key, &live);
+        let request = crate::generation::generate(&route, &messages, &key, &live, &pictures);
         tokio::pin!(request);
         loop {
             if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -259,7 +263,7 @@ pub(crate) async fn infer(
     } else {
         // Wait for the managed process tree to be reaped before dropping its lease.
         tauri::async_runtime::spawn_blocking(move || {
-            agents::launch(route, messages, key, stop, live)
+            agents::launch(route, messages, key, stop, live, pictures)
         })
         .await
         .map_err(|_| "执行 Agent 异常退出")??
@@ -276,7 +280,7 @@ async fn prepare(
     messages: &[Message],
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
-    check(messages)?;
+    crate::workbuddy::check_envelope(messages)?;
     route.verify()?;
     if route.magpie() {
         let mut current = agents::proxy::inspect_magpie().await?;

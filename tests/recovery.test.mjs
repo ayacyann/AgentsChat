@@ -9,6 +9,8 @@ import {
   reorderMembers,
 } from "../src/agents/projects/schema.ts";
 import {
+  archivedReport,
+  elapsedTime,
   interrupt,
   offlineMessage,
   recoveryMode,
@@ -16,6 +18,44 @@ import {
   taskOnly,
   updateView,
 } from "../src/agents/projects/recovery.ts";
+
+test("idle and interrupted runs never include time spent awaiting a decision or offline", () => {
+  const base = { started: 100, ended: 0, events: [{time: 750}], cells: [], elapsedMs: 260, activeSince: 500 };
+  assert.equal(elapsedTime({...base, status:"working"},1000),760);
+  for (const status of ["plan","needsAction","testApproval","paused","stopping","preview","failed","partial","interrupted"]) {
+    assert.equal(elapsedTime({...base, status},50000),260,status);
+  }
+  const offline = interrupt({...base,status:"working"});
+  assert.equal(elapsedTime(offline,90000),510);
+  assert.equal(offline.activeSince,0);
+  const legacy = {started:100, cells:[], events:base.events, status:"needsAction"};
+  assert.equal(elapsedTime(legacy,99000),650);
+  assert.equal(elapsedTime(interrupt(legacy),99000),650);
+});
+
+test("reassigning an interrupted task preserves both member memories in separate contexts", () => {
+  const {project, job} = scenario();
+  const keys=job.spec.members.slice(0,2).map(m=>m.label+"::"+m.route.id);
+  job.view.agentContext=Object.fromEntries(keys.map((k,i)=>[k,[{text:"private-"+i}]]));
+  job.view.status="partial";
+  assert.equal(recoveryMode(job.view),"restart");
+  const recovered=recoverAssignments(project,page,job);
+  assert.equal(recovered.spec.agentContext[keys[1]][0].text,"private-1");
+  assert.equal(recovered.spec.agentContext[keys[0]][0].text,"private-0");
+  assert.equal(recoveryMode({...job.view,previewWritten:true,filesApplied:false}),null);
+});
+
+test("old interrupted records expose usable work without trusting rejected output", () => {
+  const { job: {view} } = scenario();
+  Object.assign(view, {status:"interrupted",offlineFrom:"needsAction"});
+  Object.assign(view.cells[0], {state:"done",attempt:1,output:"KEEP"});
+  Object.assign(view.cells[1], {state:"failed",attempt:1,output:"NEVER TRUST",note:"回执缺失"});
+  const report=archivedReport(view);
+  assert.match(report,/KEEP/);
+  assert.match(report,/回执缺失/);
+  assert.doesNotMatch(report,/NEVER TRUST/);
+  assert.equal(view.summary,undefined);
+});
 
 const page = presets.find((f) => f.id === "html-page");
 function scenario() {

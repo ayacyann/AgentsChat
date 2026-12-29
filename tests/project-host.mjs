@@ -38,6 +38,36 @@ export async function projectHost() {
     if (state.mode==="brief") (state.briefs??=[]).push(messages.map(m=>m.content).join("\n"));
     if (/NEVER_SHARE_THIS|personal-notes\.txt/.test(prompt))
       state.leaked = true;
+    if (state.mode === "paper-repair") {
+      const input = messages.map(m=>m.content).join("\n");
+      const markers = ["LANTERN_938","MINT_472","SAIL_615"];
+      const found = markers.filter(m=>input.includes(m));
+      const part = input.includes("【分段提取】");
+      const merge = input.includes("【分段汇总】");
+      const task = input.split("\n").find(line=>line.startsWith("本次任务 "));
+      const title = part ? "part" : merge ? "merge" : task && JSON.parse(task.slice(5)).title;
+      const checks = ["START","MID","END"].map(k=>input.split("<AC-"+k+":")[1]?.split(">")[0]);
+      const reject = merge && (state.rejectLead || model!==models[0]);
+      if (reject) checks[2]="incorrect";
+      if (input.includes("DISCARDED_MERGE")) state.leaked=true;
+      state.requests.push({title,model,found});
+      const result = part ? {checks,complete:true,answer:"本段记录 "+found.join(" ")} :
+        merge ? {checks,complete:found.length===3,answer:{summary:reject?"DISCARDED_MERGE":found.join(" ")}} :
+        {summary:title+"的合成结果",...(title==="独立复核"?{approved:true}:{})};
+      return reply(200,{model,choices:[{message:{role:"assistant",content:JSON.stringify(result)},finish_reason:"stop"}]});
+    }
+    if (state.mode === "continuity") {
+      const current = JSON.parse(prompt.split("\n").find(s=>s.startsWith("本次任务 ")).slice("本次任务 ".length));
+      const input = messages.map(message=>message.content).join("\n");
+      state.requests.push([current.title,model,input.includes("MEMORY_A_ONLY"),input.includes("MEMORY_B_ONLY")]);
+      if (current.title === "资料整理" && state.outages > 0) {
+        state.outages--;
+        return reply(503,{});
+      }
+      const result = {summary: current.title + "的合成结果", ...(current.stage === 2 ? {approved:true} : {})};
+      await sleep(200);
+      return reply(200, {model,choices:[{message:{role:"assistant",content:JSON.stringify(result)},finish_reason:"stop"}]});
+    }
     if (state.mode === "keyboard") {
       state.requests.push([
         "message",

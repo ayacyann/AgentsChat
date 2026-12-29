@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { hasDeliveryIdentity, reconcileMessage, restoreMessages, sameTarget } from "../src/agents/projects/delivery.ts";
+import { hasDeliveryIdentity, noticeExpanded, reconcileMessage, restoreMessages, sameTarget, retirePriorMessages } from "../src/agents/projects/delivery.ts";
 import { mergeAppendMessages } from "../src/agents/projects/schema.ts";
 
 const target = { projectId:"p",roomId:"a",runId:"r",nextPlan:false };
@@ -34,10 +34,70 @@ test("no replay on lost response, receipt for another run or timestamp", () => {
   assert.equal(reconcileMessage(next,{...receipt,needsPlan:true},"r")[0].status,"nextPlan");
   assert.deepEqual(reconcileMessage(next,{...receipt,needsPlan:true,successor:"s"},"s"),[]);
 });
+test("folding a receipt is reversible across reloads, isolated by run, and never replays", () => {
+  const unknown = { ...item, status:"unknown" };
+  assert.ok(noticeExpanded([unknown], "r"));
+  const folded = restoreMessages([{...unknown, folded:true, noticeRun:"r"}],target);
+  assert.ok(!noticeExpanded(folded, "r"));
+  assert.equal(folded[0].text, item.text);
+  assert.equal(folded[0].status, "unknown");
+  const restored = restoreMessages([unknown], {...target,runId:"restored"});
+  assert.ok(!noticeExpanded(restored, "restored"));
+  assert.equal(restored[0].status, "unknown");
+  assert.ok(noticeExpanded([{...restored[0],folded:false,noticeRun:"restored"}], "restored"));
+  assert.ok(noticeExpanded([...folded,{...item,id:"2",status:"queued"}],"r"));
+  assert.deepEqual(reconcileMessage(folded[0],receipt,"r"),[]);
+});
 test("late receipt cannot reverse terminal status or guidance adoption", () => {
   const started = {...receipt,guidance:"queued"};
   const adopted = {...receipt,guidance:"adopted",updated:5};
   assert.deepEqual(mergeAppendMessages([started],[adopted],[started],[{...receipt,status:"failed"}]),[adopted]);
+});
+test("an actual restart retires only older deliveries in this room, even after multiple plan restores", () => {
+  const original = {...item,status:"unknown",noticeRun:"new",folded:false};
+  const current = {...target,runId:"new"};
+  const history = [{view:{id:"r"}},{view:{id:"second"}}];
+  const queue = [
+    original,
+    {...item,id:"2",target:{...target,runId:"second"},status:"queued"},
+    {...item,id:"3",target:current,status:"unknown"},
+    {...item,id:"4",target:current,status:"queued"},
+    {...item,id:"5",target:{...target,roomId:"b"}},
+    {...item,id:"6",target:{...target,projectId:"other"}},
+    {...item,id:"7",target:undefined},
+  ];
+  for (const status of ["planning","plan","interrupted","saved","cancelled","failed"]) {
+    assert.deepEqual(retirePriorMessages(queue,current,{id:"new",status,calls:1},history),queue);
+  }
+  const retired = retirePriorMessages(queue,current,{id:"new",status:"working"},history);
+  assert.deepEqual(retired.slice(2),queue.slice(2));
+  assert.deepEqual(retired.slice(0,2).map(m => m.status),["archived","archived"]);
+  assert.equal(retired[0].text,original.text);
+  assert.equal(retired[0].target.runId,"r");
+  assert.ok(!noticeExpanded(retired.slice(0,2),"new"));
+  assert.ok(noticeExpanded(retired,"new"));
+  assert.equal(restoreMessages(JSON.parse(JSON.stringify(retired)),current)[0].status,"archived");
+  assert.deepEqual(reconcileMessage(retired[0],undefined,"new"),[retired[0]]);
+  assert.deepEqual(retirePriorMessages(retired,current,{id:"new",status:"working"},history),retired);
+});
+test("background completion, direct resume and old saves retire stale notices without inferring execution from a plan", () => {
+  const old = {...item,status:"unknown"};
+  const current = {...target,runId:"new"};
+  for (const view of [
+    {status:"working",sourceRunId:"r"},
+    {status:"paused"},
+    {status:"preview"},
+    {status:"done"},
+    {status:"interrupted",offlineFrom:"working"},
+    {status:"failed",snapshotId:"confirmed-snapshot"},
+    {status:"cancelled",stage:1},
+  ]) {
+    const records = retirePriorMessages([old],current,{...view,id:"new"},view.sourceRunId ? [] : [{view:{id:"r"}}]);
+    assert.equal(records[0].status,"archived",view.status);
+  }
+  const previous = {view:{id:"r",conversation:[{messageId:old.id,role:"user",text:old.text}]}};
+  assert.deepEqual(retirePriorMessages([old],current,{id:"new",status:"working"},[previous]),[]);
+  assert.deepEqual(retirePriorMessages([old],current,{id:"new",status:"working"},[]),[old]);
 });
 test("deterministic replan failure is terminal and exposes a safe retry path", () => {
   const failed = reconcileMessage(item, {

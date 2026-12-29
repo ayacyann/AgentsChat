@@ -7,6 +7,7 @@ import type { recoverAssignments } from "./recovery";
 export function RecoverySheet({
   plan,
   reviewFirst,
+  reuse,
   busy,
   close,
   confirm,
@@ -15,6 +16,7 @@ export function RecoverySheet({
 }: {
   plan: ReturnType<typeof recoverAssignments>;
   reviewFirst: boolean;
+  reuse?: string[];
   busy: boolean;
   close: () => void;
   settings: () => void;
@@ -29,7 +31,7 @@ export function RecoverySheet({
       ...task,
       model,
       why:
-        model === previous
+        model === previous || reuse
           ? task.why
           : pinned
             ? "恢复时按当前阶段绑定指定"
@@ -40,7 +42,7 @@ export function RecoverySheet({
   const approval = reviewFirst || tasks.some((t, i) => t.model !== entries[i].previous);
   return (
     <Sheet
-      title={approval ? "核对变更并载入计划" : "核对恢复范围"}
+      title={reuse ? "继续执行 · 核对分工" : approval ? "核对变更并载入计划" : "核对恢复范围"}
       hint={
         approval
           ? "只载入计划，批准前不会调用模型、执行测试或改写项目文件。"
@@ -71,6 +73,10 @@ export function RecoverySheet({
         {spec.title} · {entries.length} 项任务
       </strong>
       <div className="caption mono-path">{spec.root}</div>
+      <p className="caption">改派后使用所选模型在本会话中的记忆，原模型记忆会保留。{spec.brief?.compact && "本轮启用了短交接，不会传入历史记忆。"}</p>
+      {reuse && <p className="recovery-hint">
+        将重新核对 {reuse.length} 项只读成果。未核验任务、文件候选、测试和审查会重新执行，可能再次计费。若原请求回执不明，请先核对供应商记录。若材料或权限变化，请选择重新开始。
+      </p>}
       {approval && (
         <p className="recovery-hint">
           原轮记录保留在本房间历史中。请核对本次成员、权限、交接版本和文件范围，再批准新一轮任务。
@@ -98,7 +104,7 @@ export function RecoverySheet({
           {entries.map(({ i, task, original, pinned, previous }) => (
             <label key={i} className="recovery-entry">
               <b>
-                #{i + 1}　{task.title}
+                #{i + 1}　{task.title}{reuse?.includes(task.taskId || "") && " · 待核对复用"}
               </b>
               {(!previous || tasks[i].model !== previous) && (
                 <small>
@@ -107,7 +113,7 @@ export function RecoverySheet({
               )}
               <select
                 aria-label={"恢复任务模型 " + (i + 1)}
-                disabled={!!pinned || busy}
+                disabled={!!pinned || busy || reuse?.includes(task.taskId || "")}
                 value={tasks[i].model}
                 onChange={(e) =>
                   choose({ ...choices, [i]: Number(e.target.value) })

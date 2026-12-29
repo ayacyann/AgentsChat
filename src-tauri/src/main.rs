@@ -6,6 +6,7 @@ mod agents;
 mod collaboration;
 mod generation;
 mod live;
+mod pictures;
 mod routes;
 mod inference_usage;
 mod workbuddy;

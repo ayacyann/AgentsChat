@@ -254,19 +254,43 @@ async function exerciseRepairs(base) {
     const result = await until(await action(plan,"approve"),auto ? "preview" : "needsAction");
     assert.equal(result.rollbackCount,auto ? 1 : 0);
     assert.equal(result.cells[0].attempt,mode === "shared" ? 2 : 1);
-    assert.equal(result.cells[1].attempt,auto ? 2 : 1);
-    assert.equal(result.tests.length,auto ? 2 : 1);
-    assert(!result.mainTakeover);
+    const taken = mode === "zero";
+    assert.equal(result.cells[1].attempt,auto || taken ? 2 : 1);
+    assert.equal(result.tests.length,auto || taken ? 2 : 1);
+    assert.equal(result.mainTakeover,taken);
+    if (taken) {
+      assert(result.cells.slice(1).every(cell => cell.model === spec.main));
+      assert.equal(result.cells.at(-1).attempt,1);
+      assert.equal(result.cells.find(cell=>cell.stage===3).review.independent,false);
+      assert(result.failures.some(f => f.kind === "independentReview"));
+      assert(result.resolutionActions.includes("reviewer-2"));
+      assert(result.summary.includes("阶段交付报告"));
+      assert(!result.filesApplied);
+    }
     if (mode === "shared") {
       assert.equal((await call("flow_diff",{id:plan.id,path:"draft.md"})).after,"V2-FINAL");
     }
     if (!auto) {
-      assert(result.resolutionActions.includes("repair"));
+      if (!taken) assert(result.resolutionActions.includes("repair"));
       await assert.rejects(call("flow_plan",{spec}),/已有任务/);
       assert((await call("flow_diff",{id:plan.id,path:"src/add.mjs"})).after);
-      await assert.rejects(action(result,"apply"),/任务|交付|修订|缺陷|核对|当前/);
+      if (taken) {
+        await assert.rejects(action(result,"apply"),/另选无贡献记录且获授权的审查者/);
+      } else {
+        await assert.rejects(action(result,"apply"),/任务|交付|修订|缺陷|核对|当前/);
+      }
     }
-    if (mode === "disabled") {
+    if (taken) {
+      fixture.state.mode="independent";
+      const reviewed=await until(await call("flow_resolve", {id:result.id,version:result.version,
+        snapshotId:result.snapshotId,action:"reviewer-2",taskIds:[]}),"preview");
+      assert(reviewed.cells.find(c=>c.stage===3).review.independent);
+      assert.equal(reviewed.tests.length,2);
+      assert.equal(reviewed.snapshotId,result.snapshotId);
+      assert.equal(reviewed.cells.at(-1).model,1);
+      assert(!reviewed.filesApplied);
+      await action(reviewed,"cancel");
+    } else if (mode === "disabled") {
       const again = await until(await call("flow_resolve", {id:result.id,version:result.version,
         snapshotId:result.snapshotId,action:"retest",taskIds:[]}),"preview");
       assert.equal(again.tests.length,2);
@@ -306,9 +330,13 @@ async function exerciseModules(base) {
   assert.equal(await panel.locator(".module-group").count(),2);
   const {view:plan,spec}=await record();
   assert(spec.moduleMode);
-  await p.getByText(/已定位的缺陷最多自动修订 1 次/).waitFor();
-  await p.getByText(/相关上游消息全文/).waitFor();
-  assert.equal(await p.getByText(/超出后由主控继续/).count(),0);
+  assert.equal(spec.maxRollback,1);
+  assert.equal(spec.repair,true);
+  const notice=await p.locator(".board .callout").filter({hasText:"批准后按分工"}).innerText();
+  assert.match(notice,/可修复问题最多返工 1 次，达到上限后由主控在已授权范围内接管剩余任务/);
+  assert.match(notice,/文件正文、相关上游消息和变更/);
+  assert.match(notice,/长输入将分段核对后汇总，可能增加模型调用和费用/);
+  assert.match(notice,/写入项目仍需单独确认/);
   assert.deepEqual(plan.cells[1].moduleAfter,[1]);
   assert.deepEqual(plan.cells[1].after,[]);
   assert.deepEqual(plan.cells[4].moduleAfter,[1,2,3]);
@@ -529,8 +557,8 @@ async function exerciseBoundaries(spec) {
     do {
       const current = await call("flow_status", { id: v.id });
       if (current.status === status) return current;
-      if (["failed", "done", "cancelled"].includes(current.status))
-        throw Error(current.status + " " + current.message);
+      if (["failed", "done", "cancelled","partial","needsAction"].includes(current.status))
+        throw Error(current.status + " " + current.message+" "+JSON.stringify(current.failures));
       await pause(100);
     } while (Date.now() < deadline);
     throw Error("didn't reach " + status);
@@ -790,7 +818,7 @@ async function exerciseBoundaries(spec) {
     ],
   };
   const unapproved = await waitFor(
-    await call("flow_plan", { spec: undecided }),
+    await call("flow_plan", { spec:{...undecided,repair:false} }),
     "plan",
   );
   const reject = await waitFor(await advance(unapproved, "approve"), "needsAction");
@@ -800,6 +828,21 @@ async function exerciseBoundaries(spec) {
   assert(!reject.mainTakeover);
   await advance(reject,"cancel");
   assert.equal(reject.calls, 4);
+  // A pinned reviewer must stay pinned even after the automatic budget.
+  // Initial plan + review + 2 format corrections + 2 rework attempts.
+  const enabled=await waitFor(await call("flow_plan",{
+    spec:{...undecided,repair:true,maxRollback:2},
+  }),"plan");
+  const capped=await waitFor(await advance(enabled,"approve"),"partial");
+  assert.equal(capped.rollbackCount,2);
+  assert.equal(capped.calls,6);
+  assert.equal(capped.cells[0].corrections,2);
+  assert.equal(capped.cells[0].model,2);
+  assert.equal(capped.cells[0].state,"unverified");
+  assert(capped.resolved.some(f=>f.kind==="protocol" && f.detail.includes("approved")));
+  assert(capped.failures.some(f=>f.kind==="permission"));
+  assert(!capped.filesApplied && !capped.cells[0].evidence?.accepted);
+  assert.match(capped.summary,/阶段交付报告/);
   console.log(
     "PASS missing approval retries and persistent omission blocks acceptance",
   );
@@ -1237,6 +1280,7 @@ try {
   }
   await click("阶段与调度");
   await p.getByLabel("同一账号并发").selectOption("2");
+  if (sequenced) await p.getByLabel("成员执行顺序").selectOption("specialty");
   if (diagnostic)
     await p.getByLabel("固定模型 定位缺陷").selectOption(savedRoutes[1].id);
   if (web) {
@@ -1245,6 +1289,16 @@ try {
   }
   await click("保存设置");
   if (sequenced) {
+    // Explicitly supply a legacy group in this disposable profile. New
+    // projects start in parallel mode and don't manufacture old groups.
+    await p.evaluate(() => {
+      const key="agentschat.projects.1";
+      const projects=JSON.parse(localStorage.getItem(key));
+      for (const m of projects[0].config.members) m.group="开发";
+      localStorage.setItem(key,JSON.stringify(projects));
+    });
+    await p.reload();
+    await p.locator(".start-page").waitFor();
     if (!(await p.locator(".project-aside").isVisible()))
       await click("切换模型池");
     const leadRow = p.locator(".project-seat").first();
@@ -1339,6 +1393,7 @@ try {
   );
   if (sequenced) {
     assert.equal(spec.main, 1);
+    assert.equal(spec.orderMode,"specialty");
     assert.equal(spec.stages.at(-1).pinned, 1);
     assert(
       spec.members.every((m) => m.group === "开发" && m.access === "full"),

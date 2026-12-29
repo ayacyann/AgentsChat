@@ -33,8 +33,11 @@ import {
   fromMagpie,
   nativeOnlyDefault,
   isMagpie,
-  sameConnection,
-  connectionKey,
+  catalogKey,
+  isAntigravityOrchestrator,
+  isOrchestratorModel,
+  orchestratorOptions,
+  requestRoute,
   accountLabel,
   installed,
   isGoogle,
@@ -291,12 +294,13 @@ export function Routes({
       !routeIssue(r),
   );
   const listedModels = new Set(choices.map((c) => c.id));
+  const listsOrchestrator = engine === "antigravity" && choices.some((c) => isOrchestratorModel(c.id));
   const candidates =
     source === "magpie"
       ? gatewayRows
       : source === "client"
         ? nativeList.filter(
-            (r) => r.model !== "@default" && listedModels.has(r.model),
+            (r) => r.model !== "@default" && (listedModels.has(r.model) || (listsOrchestrator && isAntigravityOrchestrator(r))),
           )
         : [];
   const cards: ModelCard[] = [];
@@ -330,11 +334,11 @@ export function Routes({
           : r.auth !== "client" && !isMagpie(r)),
   );
   const savedByConnection = new Map(
-    savedHere.map((r) => [connectionKey(r), r]),
+    orchestratorOptions(savedHere).map((r) => [catalogKey(r), r]),
   );
   const shown = new Set<string>();
   for (const preview of candidates) {
-    const known = savedByConnection.get(connectionKey(preview));
+    const known = savedByConnection.get(catalogKey(preview));
     if (known) shown.add(known.id);
     describe(known ?? preview, !!known, true);
   }
@@ -377,7 +381,7 @@ export function Routes({
       return fail("请填写供应商名称、基址和所需密钥。");
     }
     const route = make(id);
-    if (source !== "api" && current.some((r) => sameConnection(r, route)))
+    if (source !== "api" && current.some((r) => catalogKey(r) === catalogKey(route)))
       return fail("此型号已在模型池中。");
     const secret = !["client", "none"].includes(route.auth);
     lock(true);
@@ -482,7 +486,7 @@ export function Routes({
         </header>
         {tab === "appearance" ? (
           <RouteAppearance
-            routes={options}
+            routes={orchestratorOptions(options)}
             busy={busy}
             draft={draft}
             edit={edit}
@@ -1014,11 +1018,13 @@ export function Routes({
   );
 }
 export async function through(
-  route: Route,
+  selected: Route,
   messages: Message[],
   requestId: string,
   signal?: AbortSignal,
+  uploads?: { images?: import("./pictures").ImageUpload[] },
 ) {
+  const route = requestRoute(selected);
   const start = Date.now();
   signal?.throwIfAborted();
   let text: string;
@@ -1033,7 +1039,9 @@ export async function through(
   };
   signal?.addEventListener("abort", cancel, { once: true });
   try {
-    text = await invoke<string>("route_chat", { route, messages, requestId });
+    text = uploads?.images?.length
+      ? await invoke<string>("route_chat", { route, messages, requestId, images: uploads.images })
+      : await invoke<string>("route_chat", { route, messages, requestId });
     signal?.throwIfAborted();
   } finally {
     finished = true;

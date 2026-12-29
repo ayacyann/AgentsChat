@@ -32,6 +32,7 @@ export function defaultAgentRooms<T extends { projectId?: string | null; draftPr
 }
 
 export type Row = {
+  imageIds?: string[];
   /** Stable identity for per-message UI state and history restoration. */
   id?: string;
   text: string;
@@ -49,6 +50,7 @@ export type Row = {
   runKey?: string;
 };
 export type Thread = {
+  pictureDraft?: import("./PictureComposer").PictureDraft;
   brief?: import("./projects/brief").Selection;
   projectId?: string;
   /** Folder selected for a project draft before the first real submission. */
@@ -179,6 +181,7 @@ export function threadActivity(thread: ThreadActivityInput): ThreadActivity {
   if (thread.job) {
     const status = thread.job.view.status;
     if (status === "done") return { state: "completed", label: phases.done };
+    if (status === "partial") return { state: "failed", label: "部分交付，未全部验收" };
     if (status === "failed") return { state: "failed", label: phases.failed };
     if (stoppedProjectStatuses.has(status)) return { state: "stopped", label: phases[status as keyof typeof phases] || "已停止" };
     if (runningProjectStatuses.has(status)) return { state: "running", label: phases[status as keyof typeof phases] || "正在执行" };
@@ -202,10 +205,10 @@ export function fresh(
 }
 
 /** A project task exists only after a job, history, message, goal or failure exists. */
-export function threadHasProjectContent(thread: Pick<Thread, "projectId" | "job" | "jobHistory" | "rows" | "seed" | "brief" | "draftError">) {
+export function threadHasProjectContent(thread: Pick<Thread, "projectId" | "job" | "jobHistory" | "rows" | "seed" | "brief" | "draftError" | "pictureDraft">) {
   return !!thread.projectId || !!thread.job || !!thread.jobHistory?.length ||
     !!thread.rows.length || !!thread.seed?.trim() || !!thread.draftError?.trim() ||
-    !!thread.brief?.refs?.length;
+    !!thread.brief?.refs?.length || !!thread.pictureDraft?.ids.length;
 }
 
 /** Keep meaningful drafts and historical rooms while dropping unused new-task shells. */

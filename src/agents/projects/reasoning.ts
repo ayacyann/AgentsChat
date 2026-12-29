@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Route } from "../engines";
+import { isAntigravityOrchestrator, ORCHESTRATOR_HINT, type Route } from "../engines.ts";
 
 export type ReasoningChoice = { value: string; label: string };
 export type ReasoningMeta = {
@@ -74,6 +74,7 @@ const KNOWN_REASONING_VALUES: Record<string, readonly string[]> = {
 };
 
 export function reasoningRuntime(route: Route) {
+  if (isAntigravityOrchestrator(route)) return null;
   if (route.engine === "codex") return "codex";
   if (route.auth !== "client") return null;
   return ({
@@ -119,6 +120,7 @@ export function reasoningChoices(meta?: ReasoningMeta): ReasoningChoice[] {
  * of being silently presented as supported.
  */
 export function reasoningHint(meta?: ReasoningMeta, route?: Route): string {
+  if (route && isAntigravityOrchestrator(route)) return ORCHESTRATOR_HINT;
   if (!meta) return "正在读取来源能力…";
   if (meta.source === "unavailable") return "未读取到来源能力，当前只保留模型默认值";
   if (meta.source === "manual") return "使用客户端已验证的思考等级";
@@ -135,6 +137,7 @@ export function reasoningHint(meta?: ReasoningMeta, route?: Route): string {
 }
 
 export function reasoningValue(meta: ReasoningMeta | undefined, configured?: string, route?: Route) {
+  if (route && isAntigravityOrchestrator(route)) return "";
   if (meta?.source === "unavailable") {
     const runtime = route && reasoningRuntime(route);
     return runtime && configured && KNOWN_REASONING_VALUES[runtime]?.includes(configured)

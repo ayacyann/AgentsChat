@@ -11,6 +11,10 @@ impl Failure {
             FailureKind::Clarify => ("用户", "核对实际与期望，选择需要修订的任务或重新规划"),
             FailureKind::Protocol => ("执行成员", "格式补交次数已用尽，请调整计划或输出要求"),
             FailureKind::Permission => ("用户", "检查权限、文件和目录后重新规划"),
+            FailureKind::Handoff if detail.contains(super::context::TOO_SMALL) =>
+                ("用户", "保留报告后，在项目设置中提高或清空输入上下文 Token 上限，再重新规划"),
+            FailureKind::Handoff if detail.contains(super::context::segments::INCOMPLETE) =>
+                ("执行成员", "分段或汇总未通过完整性核对，未采用该答复。请根据缺口补充材料或缩小范围"),
             FailureKind::Handoff => ("用户", "拆分过长的任务或补齐原文后重新规划"),
             FailureKind::Unknown => ("用户", "核对原调用，可能已执行或计费，未自动重发"),
             FailureKind::Cancelled => ("用户", "本轮已停止"),
@@ -45,6 +49,7 @@ impl Failure {
     pub fn worker(v: &View, index: usize, kind: FailureKind, detail: &str) -> Self {
         let c = &v.cells[index];
         let mut issue = Self::new(v, kind, detail);
+        issue.stage = c.task.stage;
         issue.tasks.push(c.task.task_id.clone());
         issue.paths = c.task.writes.clone();
         issue.evidence_id = c
@@ -69,7 +74,7 @@ impl Failure {
                 }
                 return issue;
             }
-            if !r.legacy {
+            if !r.legacy || !r.task_ids.is_empty() {
                 let mut ids = writers(v, &r.paths);
                 ids.extend(r.task_ids.clone());
                 ids.sort();
@@ -171,18 +176,91 @@ fn repairable(v: &View) -> bool {
             .all(|e| matches!(e.kind, FailureKind::Defect | FailureKind::Clarify))
 }
 
-pub fn automatic(spec: &Spec, v: &View) -> bool {
+/// Only retry a task with a definite, rejected response. An uncertain
+/// transport, missing permission or impossible token budget is not a retry.
+pub fn can_rework(issue: &Failure) -> bool {
+    !issue.tasks.is_empty() && match issue.kind {
+        FailureKind::Defect | FailureKind::Protocol => true,
+        FailureKind::Handoff => super::context::segments::can_reextract(&issue.detail),
+        _ => false,
+    }
+}
+
+fn recoverable(spec: &Spec, v: &View) -> bool {
     spec.repair
-        && spec.max_rollback > v.rollback_count
         && !v.main_takeover
-        && repairable(v)
-        && v.failures
-            .iter()
-            .all(|e| e.kind == FailureKind::Defect && !e.tasks.is_empty())
+        && !v.failures.is_empty()
+        && v.failures.iter().all(can_rework)
+        && v.calls < super::context::segments::CALL_LIMIT
+}
+
+pub fn automatic(spec: &Spec, v: &View) -> bool {
+    recoverable(spec, v) && v.rollback_count < spec.max_rollback
+}
+
+pub fn takeover_due(spec: &Spec, v: &View) -> bool {
+    recoverable(spec, v) && v.rollback_count >= spec.max_rollback
+}
+
+fn transfer_problem(spec: &Spec, task: &Task) -> Res<Option<&'static str>> {
+    let stage = spec.stage(task.stage)?;
+    if stage.pinned != 0 && stage.pinned != spec.main {
+        return Ok(Some("阶段固定了其他模型，主控未获改派授权"));
+    }
+    let level = spec.permitted(&Task { model: spec.main, ..task.clone() })?;
+    if (!task.writes.is_empty() && level < Access::Write)
+        || (stage.kind == Kind::Test && spec.test != "static" && level < Access::Full)
+    {
+        return Ok(Some("主控未获此任务所需权限"));
+    }
+    Ok(None)
+}
+
+/// Static inspection describes the surviving candidate only. It runs no
+/// project command, and its explanation cannot validate the missing input.
+pub fn requires_complete_inputs(spec: &Spec, task: &Task, parent: &Task) -> bool {
+    !task.writes.is_empty()
+        || (spec.test != "static" && spec.stage(task.stage).is_ok_and(|s| s.kind == Kind::Test))
+        || task.reads.iter().any(|p| parent.writes.contains(p))
+}
+
+/// Walk the approved DAG. Do not write, run an external test, or read
+/// the old version of a file that a missing predecessor was meant to supply.
+pub fn protect_dependencies(spec: &Spec, v: &mut View) {
+    for i in 0..v.cells.len() {
+        let c = &v.cells[i];
+        if !c.task.enabled || !matches!(c.state.as_str(), "pending" | "queued") {
+            continue;
+        }
+        let blocked = c.task.dependencies().copied().find(|&n| {
+            let parent = &v.cells[n - 1];
+            matches!(parent.state.as_str(), "failed" | "unverified" | "rejected")
+                && requires_complete_inputs(spec, &c.task, &parent.task)
+        });
+        if let Some(n) = blocked {
+            let reason = format!("前置任务 #{n} 未通过核验，未执行依赖它的文件或测试操作");
+            let c = &mut v.cells[i];
+            c.state = "unverified".into();
+            c.note = reason.clone();
+            c.ended = now();
+            v.failures.push(Failure::worker(v, i, FailureKind::Clarify, &reason));
+        }
+    }
 }
 
 fn actions(spec: &Spec, v: &View) -> Vec<String> {
     let mut result = vec![];
+    // A deliberate retry is distinct from automatic repair. In particular,
+    // a transport error may already have incurred a charge.
+    if v.calls < super::context::segments::CALL_LIMIT
+        && v.failures.iter().any(|f| !f.tasks.is_empty() &&
+            matches!(f.kind, FailureKind::Unknown | FailureKind::Handoff | FailureKind::Protocol))
+        && v.failures.iter().all(|f| matches!(f.kind,
+            FailureKind::Unknown | FailureKind::Handoff | FailureKind::Protocol | FailureKind::Clarify))
+        && v.cells.iter().any(|c| c.task.enabled && c.state == "failed")
+    {
+        result.push("continue".into());
+    }
     if !v.failures.is_empty()
         && v.failures
             .iter()
@@ -257,12 +335,7 @@ pub fn hold(spec: &Spec, v: &mut View, issues: Vec<Failure>) {
     v.failures = issues;
     v.resolution_actions = actions(spec, v);
     v.blockers = v.failures.iter().map(|e| e.next.clone()).collect();
-    v.summary = v
-        .failures
-        .iter()
-        .map(|e| format!("第 {} 阶段 · {}\n{}", e.stage, e.detail, e.next))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    v.summary = super::delivery::report(v, "");
     let mut why = v
         .failures
         .first()
@@ -275,18 +348,30 @@ pub fn hold(spec: &Spec, v: &mut View, issues: Vec<Failure>) {
             why.push_str(" · 自动修订额度已用尽");
         }
     }
-    v.set("needsAction", why);
+    v.set("needsAction", format!("阶段报告已生成 · {why}"));
 }
 
 /// Validate every proposed change before withdrawing a preview or discarding
 /// overlay bytes. The caller serializes this with cancellation and approval.
 pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Res<()> {
+    prepare_assigned(run, v, action, selected, &Default::default())
+}
+
+pub fn prepare_assigned(
+    run: &Run, v: &mut View, action: &str, selected: &[String],
+    assignments: &std::collections::HashMap<String, usize>,
+) -> Res<()> {
     run.checkpoint()?;
     let spec = &run.spec;
     let auto = action == "auto";
+    let continuing = action == "continue";
+    if !continuing && !assignments.is_empty() {
+        return Err("只有手动继续执行时可以改派未完成任务".into());
+    }
+    let take_remaining = auto && takeover_due(spec, v);
     if v.status != "needsAction"
         || !(if auto {
-            automatic(spec, v)
+            automatic(spec, v) || take_remaining
         } else {
             v.resolution_actions.iter().any(|s| s == action)
         })
@@ -297,7 +382,10 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
     let reviewer = action
         .strip_prefix("reviewer-")
         .and_then(|s| s.parse::<usize>().ok());
-    if reviewer.is_some() {
+    if continuing {
+        seeds.extend(v.cells.iter().enumerate().filter_map(|(i,c)|
+            (c.task.enabled && matches!(c.state.as_str(), "failed" | "rejected" | "unverified" | "checkpoint")).then_some(i)));
+    } else if reviewer.is_some() {
         for id in v.failures.iter().flat_map(|f| &f.tasks) {
             seeds.insert(
                 v.cells
@@ -338,22 +426,45 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
                     &c.task.task_id == id
                         && c.task.enabled
                         && c.attempt > 0
-                        && !c.task.writes.is_empty()
+                        && (auto || !c.task.writes.is_empty())
                 })
-                .ok_or("修订目标不属于当前已交付的可写任务")?;
+                .ok_or("修订目标不属于本轮可返工的任务")?;
             seeds.insert(pos);
         }
     }
     if seeds.is_empty() {
         return Err("请先明确需要修订的交付任务".into());
     }
-    let affected = closure(spec, v, seeds.clone());
+    let mut affected = closure(spec, v, seeds.clone());
+    if take_remaining {
+        affected.extend(v.cells.iter().enumerate().filter_map(|(i,c)|
+            (c.task.enabled && c.state != "done").then_some(i)));
+    }
     let first = affected
         .iter()
         .map(|i| v.cells[*i].task.stage)
         .min()
         .unwrap();
     let mut tasks: Vec<_> = v.cells.iter().map(|c| c.task.clone()).collect();
+    let mut restricted = Vec::new();
+    for (id, &model) in assignments {
+        let Some(i) = v.cells.iter().position(|c| c.task.task_id == *id && c.task.enabled
+            && matches!(c.state.as_str(), "failed" | "unverified" | "rejected" | "checkpoint" | "pending" | "queued")) else {
+                return Err("只允许改派本轮尚未完成的任务".into());
+            };
+        spec.member(model)?;
+        tasks[i].model = model;
+        affected.insert(i);
+    }
+    if take_remaining {
+        for &i in &affected {
+            if let Some(reason) = transfer_problem(spec, &tasks[i])? {
+                restricted.push((i, reason));
+            } else {
+                tasks[i].model = spec.main;
+            }
+        }
+    }
     if let Some(model) = reviewer {
         for i in &seeds {
             tasks[*i].model = model;
@@ -396,27 +507,38 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
             return Err(format!("基线已变化，请核对并重新规划 · {p}"));
         }
     }
+    let problems = v.failures.iter()
+        .map(|issue| format!("第 {} 阶段 · {}", issue.stage, issue.detail))
+        .collect::<Vec<_>>().join("\n");
     v.repair_feedback = if action == "retest" || reviewer.is_some() {
         String::new()
+    } else if continuing {
+        format!("用户确认从中断处继续。使用当前模型自己的会话记录和本次已核对材料，不得假定上次未确认的请求已成功。\n{problems}")
+    } else if take_remaining {
+        format!("返工次数已用尽。你作为主控接管失败项与其余任务，依照各项原授权重新交付。只使用已核对的材料，明确未核验项，不采纳失败的回复。\n{problems}")
     } else {
         format!(
-            "这是第 {} 次修订。原文件已恢复至冻结基线，按当前输入重交所有授权文件。\n{}",
+            "这是第 {} 次修订。按当前完整输入和原授权重新交付。不要沿用未通过核对的结果。只读任务只交付文字。\n{}",
             v.rollback_count + 1,
-            v.summary
+            problems
         )
     };
     let mut names = Vec::new();
     for &i in &affected {
         let c = &mut v.cells[i];
+        if !auto || c.task.model != tasks[i].model || v.failures.len() != 1 || !seeds.contains(&i) {
+            c.extraction = None;
+        }
         names.push(format!("#{}", i + 1));
         for path in &c.task.writes {
             w.changes.remove(path);
         }
         c.task = tasks[i].clone();
-        c.repairing = !c.task.writes.is_empty() && c.attempt > 0;
+        c.repairing = c.attempt > 0 && (!c.task.writes.is_empty() || seeds.contains(&i));
         c.state = "pending".into();
         c.note.clear();
         c.output.clear();
+        c.gaps.clear();
         c.actual.clear();
         c.started = 0;
         c.ended = 0;
@@ -431,8 +553,8 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
     }
     v.resolved.append(&mut v.failures);
     v.resolution_actions.clear();
-    v.main_takeover |= action == "takeover";
-    v.auto_batch = auto;
+    v.main_takeover |= action == "takeover" || take_remaining;
+    v.auto_batch = auto && !take_remaining;
     v.stage = first;
     v.summary.clear();
     v.blockers.clear();
@@ -443,10 +565,25 @@ pub fn prepare(run: &Run, v: &mut View, action: &str, selected: &[String]) -> Re
         }
     }
     evidence::refresh(v, &w);
+    for (i, reason) in restricted {
+        v.cells[i].state = "unverified".into();
+        v.cells[i].note = reason.into();
+        v.cells[i].ended = now();
+        v.failures.push(Failure::worker(v,i,FailureKind::Permission,reason));
+    }
+    let event = if continuing {
+        "已按用户确认的分工继续，保留各模型独立记忆".into()
+    } else if take_remaining {
+        format!("已用尽 {} 次返工额度，主控接管后续可执行任务", v.rollback_count)
+    } else if auto {
+        format!("准备第 {}/{} 次返工", v.rollback_count + 1, spec.max_rollback)
+    } else {
+        "重新核验".into()
+    };
     v.set(
         "working",
         format!(
-            "从第 {first} 阶段重验 · 关联任务 {}，其余有效交付保留",
+            "{event} · 从第 {first} 阶段重验 · 关联任务 {}，其余有效交付保留",
             names.join("、")
         ),
     );
@@ -500,6 +637,24 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn incomplete_input_allows_only_static_inspection_without_missing_files() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, mut v) = graph(d.path());
+        v.cells[0].state = "failed".into();
+        v.cells[2].state = "pending".into();
+        v.cells[2].task.after = vec![1];
+        let mut external = v.clone();
+        protect_dependencies(&s, &mut external);
+        assert_eq!(external.cells[2].state, "unverified");
+        s.test = "static".into();
+        protect_dependencies(&s, &mut v);
+        assert_eq!(v.cells[2].state, "pending");
+        v.cells[2].task.reads.push("a.txt".into());
+        protect_dependencies(&s, &mut v);
+        assert_eq!(v.cells[2].state, "unverified");
     }
 
     #[test]

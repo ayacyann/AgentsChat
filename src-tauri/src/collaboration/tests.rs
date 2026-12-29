@@ -4,6 +4,7 @@ use crate::{
     workbuddy::MODELS,
 };
 use std::{fs, path::Path};
+mod continuity;
 fn member(n: usize) -> Member {
     Member {
         rate: None,
@@ -52,6 +53,7 @@ pub(super) fn spec(dir: &Path) -> Spec {
         main: 1,
         parallel: 2,
         account_limit: 2,
+        context_token_limit: None,
         order_mode: OrderMode::Specialty,
         permission: Access::Full,
         members: vec![member(0), member(1)],
@@ -166,7 +168,7 @@ fn candidate_handoff_labels_memory_overlay_without_claiming_disk_presence() {
     let mut second = Cell::from(tasks[1].clone());
     second.state = "busy".into();
     let view = View { cells: vec![first, second], ..View::default() };
-    let context = worker::context(&spec, &tasks[1], &work, &view, "").unwrap();
+    let context = worker::context(&spec, &tasks[1], &work, &view, "").unwrap().text;
     assert!(context.contains("宿主内存中的上游候选全文"));
     assert!(context.contains("苹果\n书签\n测试完成"));
     assert!(context.contains("尚未写入项目磁盘"));
@@ -306,6 +308,7 @@ fn failed_revision_saves_report_releases_lock_and_invalidates_old_plan() {
     let run = Run::restore_plan(s.clone(), tasks).unwrap();
     let original = register(&run).unwrap();
     let origin = ledger::Origin {
+        image_ids: Vec::new(),
         run_id: original.id.clone(),
         message_id: "failed-revision-message".into(),
         sent_at: 42,
@@ -362,6 +365,7 @@ fn append_receipts_are_monotonic_and_cancellation_cannot_become_success() {
     assert!(!run.append_status("missing", "processing", 1, ""));
     for id in ["message","cancelled"] {
         let origin = ledger::Origin {
+            image_ids: Vec::new(),
             run_id:v.id.clone(), message_id:id.into(), sent_at:42, message:"测试".into(), retry_of:None,
         };
         assert!(ledger::claim(&origin,&v.project_id,&v.room_id,1).unwrap().1);
@@ -508,6 +512,7 @@ fn conversation_and_agent_context_survive_resume() {
     let original = Run::restore_plan(s.clone(), tasks.clone()).unwrap();
     let mut previous = original.snapshot();
     previous.conversation.push(ConversationTurn {
+        image_ids: Vec::new(),
         run_module: None,
         message_id: String::new(),
         time: 1,
@@ -519,6 +524,7 @@ fn conversation_and_agent_context_survive_resume() {
     previous.agent_context.insert(
         "主控::lead".into(),
         vec![ConversationTurn {
+            image_ids: Vec::new(),
             run_module: None,
             message_id: String::new(),
             time: 2,
@@ -997,7 +1003,7 @@ async fn magpie_live_project() {
     let mut cfg = spec(d.path());
     cfg.goal="第一阶段将两个互相独立的抄录任务并行分给不同模型。只读 north.md 按说明生成 north.txt，只读 south.md 按说明生成 south.txt。两份内容之间没有依赖，不修改原文或测试。第二阶段用已有 scores.test.mjs 核对分数和为 42，其后审查并汇总。".into();
     let run = Run::new(cfg).unwrap();
-    dispatch::generate(run.clone()).await.unwrap();
+    dispatch::generate(run.clone(), Default::default()).await.unwrap();
     let view = run.snapshot();
     for c in &view.cells {
         println!(
@@ -1099,7 +1105,7 @@ fn privacy_and_long_file_diff() {
             access: Access::Read,
         },
     ];
-    let text = plan::prompt(&s, &w);
+    let text = plan::prompt(&s, &w).text;
     assert!(!text.contains("excluded"));
     assert!(!text.contains("…（已截断）"), "规划输入不得把截断片段当作完整文件清单");
     assert!(!workspace::sensitive(
@@ -1118,10 +1124,16 @@ fn privacy_and_long_file_diff() {
     s.stages.push(stage(Kind::Review, "验收"));
     let mut reviewer = task(2, 2, &[]);
     reviewer.reads = vec!["a.txt".into()];
-    let error = worker::context(&s, &reviewer, &w, &View::default(), "")
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("完整变更") && error.contains("阻断"));
+    let mut review = worker::context(&s, &reviewer, &w, &View::default(), "").unwrap();
+    review.text.push_str(worker::REVIEW_RESPONSE);
+    let full = review.clone().prepare(vec![], true, None).unwrap();
+    let request = &full.messages.last().unwrap().content;
+    assert!(request.contains(&format!("{prefix}old_end\n")));
+    assert!(request.contains(&format!("{prefix}new_end\n")));
+    assert!(request.ends_with(worker::REVIEW_RESPONSE));
+    // Neither half of the actual diff may be dropped to meet a tiny budget.
+    let error = review.prepare(vec![], true, Some(1500)).err().unwrap();
+    assert!(error.contains("审查证据") && error.contains("未发送"));
     assert!(worker::decode(
         &s,
         &reviewer,
@@ -1143,7 +1155,7 @@ fn upstream_agent_messages_are_complete_and_ordered_or_explicitly_blocked() {
     let mut second_cell = Cell::from(second.clone());
     second_cell.state = "busy".into();
     let view = View { cells: vec![first_cell, second_cell], ..View::default() };
-    let context = worker::context(&s, &second, &w, &view, "").unwrap();
+    let context = worker::context(&s, &second, &w, &view, "").unwrap().text;
     assert!(context.contains("消息开头") && context.contains("消息结尾"));
     assert!(!context.contains("已截断"));
     let oversized = View {
@@ -1154,8 +1166,13 @@ fn upstream_agent_messages_are_complete_and_ordered_or_explicitly_blocked() {
         }, view.cells[1].clone()],
         ..View::default()
     };
-    let error = worker::context(&s, &second, &w, &oversized, "").unwrap_err().to_string();
-    assert!(error.contains("完整消息") && error.contains("阻断"));
+    let request = worker::context(&s, &second, &w, &oversized, "").unwrap();
+    let full = request.clone().prepare(vec![], false, None).unwrap();
+    assert!(full.messages[0].content.contains(&oversized.cells[0].output));
+    assert!(crate::workbuddy::check_envelope(&full.messages).is_ok());
+    assert!(crate::workbuddy::check(&full.messages).is_err());
+    let error = request.prepare(vec![], false, Some(1000)).err().unwrap();
+    assert!(error.contains("未发送") && error.contains("Token"));
     let marked = View {
         cells: vec![Cell {
             state: "done".into(),
@@ -1180,7 +1197,7 @@ fn chinese_upstream_handoff_preserves_exact_unicode_text_and_utf8_payload() {
     first_cell.state = "done".into();
     first_cell.output = body.clone();
     let view = View { cells: vec![first_cell, Cell::from(second.clone())], ..View::default() };
-    let context = worker::context(&s, &second, &w, &view, "").unwrap();
+    let context = worker::context(&s, &second, &w, &view, "").unwrap().text;
     assert!(context.contains(&body[.."汉字交接资料。".len()]));
     assert!(context.contains("尾部校验"));
     assert_eq!(context.matches(&body).count(), 1);
@@ -1188,49 +1205,37 @@ fn chinese_upstream_handoff_preserves_exact_unicode_text_and_utf8_payload() {
 }
 
 #[test]
-fn oversized_agent_summary_is_rejected_before_persistence() {
-    let (_d, mut s, w) = setup();
-    s.members[0].response_limit = MAX_AGENT_RESPONSE_LIMIT;
-    let t = task(1, 1, &[]);
-    let raw = serde_json::json!({ "summary": "长".repeat(worker::MAX_AGENT_MESSAGE_CHARS + 1) }).to_string();
-    let error = match worker::decode(&s, &t, &w, &raw) {
-        Ok(_) => panic!("超长 Agent 答复不应被保存"),
-        Err(error) => error.to_string(),
-    };
-    assert!(error.contains("超过本 Agent") && error.contains("阻断"));
-}
-
-#[test]
-fn agent_response_limit_defaults_and_counts_unicode_characters() {
-    let (_d, mut s, w) = setup();
+fn complete_replies_over_the_guideline_reach_history_and_next_agent_verbatim() {
+    let (d, mut s, w) = setup();
+    s.stages.push(stage(Kind::Analysis, "核对原文"));
     let t = task(1, 1, &[]);
     assert_eq!(s.members[0].response_limit, DEFAULT_AGENT_RESPONSE_LIMIT);
-    let exact = serde_json::json!({ "summary": "界".repeat(DEFAULT_AGENT_RESPONSE_LIMIT) }).to_string();
-    assert!(worker::decode(&s, &t, &w, &exact).is_ok());
-    let over = serde_json::json!({ "summary": "界".repeat(DEFAULT_AGENT_RESPONSE_LIMIT + 1) }).to_string();
-    let error = match worker::decode(&s, &t, &w, &over) {
-        Ok(_) => panic!("超限答复不应被保存"),
-        Err(error) => error.to_string(),
-    };
-    assert!(error.contains("超过本 Agent") && error.contains("未截断"));
-
-    s.members[0].response_limit = 10_000;
-    let ten_k = serde_json::json!({ "summary": "界".repeat(10_000) }).to_string();
-    assert!(worker::decode(&s, &t, &w, &ten_k).is_ok());
-    s.members[0].response_limit = 7_777;
-    assert!(worker::decode(
-        &s,
-        &t,
-        &w,
-        &serde_json::json!({ "summary": "界".repeat(7_778) }).to_string()
-    )
-    .is_err());
+    for (limit, count) in [(5000, 5000), (5000, 6307), (7777, 7778), (10_000, 10_001),
+                           (MAX_AGENT_RESPONSE_LIMIT, 65_537), (5000, 360_000)] {
+        s.members[0].response_limit = limit;
+        let original = format!("首\n{}\n尾", "界".repeat(count - 4));
+        let raw = serde_json::json!({ "summary": original }).to_string();
+        let worker::Outcome::Done(product) = worker::decode(&s, &t, &w, &raw).unwrap()
+            else { panic!("complete report must be accepted") };
+        assert_eq!(product.summary, original);
+        let run = Run::new(spec(d.path())).unwrap();
+        run.remember_agent_turn("key", "agent", "assistant", "m", &product.summary);
+        assert_eq!(run.snapshot().agent_context["key"][0].text, original);
+        let view = View { cells: vec![Cell { state:"done".into(), output:product.summary, ..Cell::from(t.clone()) }],
+            ..View::default() };
+        let next = worker::context(&s, &task(2, 2, &[]), &w, &view, "").unwrap();
+        assert!(next.text.contains(&original));
+        // A broken frame must still fail even with a long, valid prefix.
+        assert!(worker::decode(&s, &t, &w, &raw[..raw.len()-1]).is_err());
+    }
 }
+
 #[test]
 fn agent_request_carries_the_configured_unicode_limit_instruction() {
     let request = super::dispatch::constrained_agent_request("任务正文", 10_000);
     assert!(request.contains("任务正文"));
-    assert!(request.contains("最多 10000 个 Unicode 字符"));
+    assert!(request.contains("建议最多 10000 个 Unicode 字符"));
+    assert!(request.contains("必要时可超出建议值"));
     assert!(request.contains("不是 token"));
     assert!(request.contains("不得截断或用摘要冒充全文"));
 }
@@ -1299,7 +1304,7 @@ fn diagnostic_tests_check_only_explicit_reads_and_cannot_write() {
         tests: vec![Proof { current: true, ..failed }],
         ..View::default()
     };
-    let message = worker::context(&s, &tasks[2], &w, &view, "").unwrap();
+    let message = worker::context(&s, &tasks[2], &w, &view, "").unwrap().text;
     assert!(
         message.contains("测试报告") && message.contains("未通过") && message.contains("合并冲突")
     );
@@ -1415,7 +1420,7 @@ fn order_modes_are_backwards_compatible_and_groups_are_local() {
     for m in &mut spec.members {
         m.group = "PRIVATE-GROUP".to_string();
     }
-    let msg = plan::prompt(&spec, &w);
+    let msg = plan::prompt(&spec, &w).text;
     assert!(!msg.contains("PRIVATE-GROUP"));
     assert!(msg.contains("\"orderGroup\":1"));
     assert!(msg.contains("\"orderMode\":\"specialty\""));
@@ -1452,7 +1457,7 @@ fn resume_rebuilds_writes_review_and_summary_even_with_identical_titles() {
     assert!(!b.tests[0].current);
     assert!(evidence::confirm(&b,Some(&a.snapshot_id),true).is_err());
     assert!(!evidence::blockers(&s, &b).is_empty());
-    assert!(!worker::context(&s, &tasks[1], &w, &b, "").unwrap().contains("旧版已通过"));
+    assert!(!worker::context(&s, &tasks[1], &w, &b, "").unwrap().text.contains("旧版已通过"));
     drop(w);
     drop(resumed);
     a.preview_written = true;
@@ -1697,6 +1702,7 @@ fn an_evicted_active_receipt_is_finalized_through_its_original_identity() {
     let v = run.snapshot();
     ledger::register(&v, &run.spec.root).unwrap();
     let original = ledger::Origin {
+        image_ids: Vec::new(),
         run_id: v.id.clone(), message_id: uuid::Uuid::new_v4().to_string(), sent_at: 77,
         message: "原始请求".into(), retry_of: None,
     };

@@ -124,6 +124,17 @@ pub(super) fn valid_result(value: &Value) -> bool {
         )
 }
 
+// Trust structured client status only. The user's files and the returned
+// prose can legitimately discuss truncation and must never trigger this.
+fn truncated(record: &Value) -> bool {
+    ["truncated", "input_truncated", "output_truncated", "context_truncated", "inputTruncated", "outputTruncated"]
+        .iter().any(|key| record[*key] == true)
+        || ["finish_reason", "stop_reason", "finishReason", "stopReason"]
+            .iter().filter_map(|key| record[*key].as_str())
+            .any(|value| matches!(value.to_ascii_lowercase().as_str(),
+                "length" | "max_tokens" | "model_context_window_exceeded" | "context_length_exceeded" | "truncated"))
+}
+
 pub fn parse(engine: &str, out: &str, native: bool) -> Result<String, String> {
     let invalid = || "客户端未返回完整的最终答复，已停止本轮协作。".to_owned();
     let text = match engine {
@@ -204,6 +215,12 @@ pub fn parse(engine: &str, out: &str, native: bool) -> Result<String, String> {
                 .find(|r| r["event"] == "result")
                 .ok_or_else(invalid)?;
             let result = &last["result"];
+            if list.iter().any(|event| {
+                matches!(event["event"].as_str(), Some("input_truncated" | "output_truncated" | "context_truncated"))
+                    || truncated(event) || truncated(&event["step_update"]) || truncated(&event["result"])
+            }) {
+                return Err("Antigravity 报告输入或回复被截断，未采用不完整的结果。".into());
+            }
             if result["status"] != "SUCCESS" && result["status"] != "OK" {
                 return Err(failure(&result.to_string(), native));
             }
@@ -270,14 +287,24 @@ pub fn parse(engine: &str, out: &str, native: bool) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err(invalid());
     }
-    if trimmed.len() > 512_000 {
-        return Err("客户端回复过长。请缩小问题范围。".into());
-    }
+    // The subprocess stream is bounded separately. Accept its complete answer.
     Ok(trimmed.to_owned())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agy_explicit_truncation_beats_success_and_complete_long_text_survives() {
+        let original = format!("truncated 123 bytes\n{}\n尾", "字".repeat(180_000));
+        let mut ok = serde_json::json!({"event":"result","result":{"status":"SUCCESS","response":original}});
+        assert_eq!(parse("antigravity",&ok.to_string(),true).unwrap(),original);
+        for key in ["input_truncated","output_truncated","context_truncated"] {
+            let stream = format!("{}\n{ok}",serde_json::json!({"event":key}));
+            assert!(parse("antigravity",&stream,true).unwrap_err().contains("被截断"));
+        }
+        ok["result"]["finish_reason"] = "MAX_TOKENS".into();
+        assert!(parse("antigravity",&ok.to_string(),true).is_err());
+    }
     #[test]
     fn final_only() {
         let a = r#"[{"type":"system","secret":"unused"},{"type":"result","subtype":"success","result":"OK"}]"#;

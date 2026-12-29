@@ -1,4 +1,5 @@
 import { checkBreaks } from "./composer-keys.mjs";
+import { verifyProjectPreferences } from "./project-preferences-ui.mjs";
 import { readFileSync } from "node:fs";
 import { preview } from "vite";
 import { chromium } from "playwright";
@@ -146,8 +147,11 @@ assert.match(schemaSource, /parseAgentResponseLimitDraft/);
 assert.match(schemaSource, /responseLimit/);
 assert.match(editorSource, /答复上限（字符）/);
 assert.match(collaborationTypesSource, /default_agent_response_limit/);
-assert.match(collaborationDispatchSource, /未截断或摘要替代/);
-assert.match(collaborationWorkerSource, /Unicode 字符/);
+assert.match(editorSource, /仅提示模型，超出仍完整接收/);
+assert.match(collaborationDispatchSource, /必要时可超出建议值/);
+assert.doesNotMatch(collaborationDispatchSource, /chars\(\)\.count\(\) > response_limit/);
+assert.match(collaborationDispatchSource, /建议最多 \{response_limit\} 个 Unicode 字符/);
+assert.doesNotMatch(collaborationWorkerSource, /summary\.chars\(\)\.count\(\) > response_limit/);
 assert.match(collaborationWorkerSource, /宿主内存中的上游候选全文/);
 assert.match(collaborationCoreSource, /测试工作流需要在读取清单/);
 assert.match(collaborationCoreSource, /local_delivery_failure/);
@@ -433,6 +437,7 @@ try {
     await p.addInitScript(
       ({ models, ids }) => {
         window.isTauri = true;
+        window.agyModelQueries = [];
         window.__TAURI_INTERNALS__ = {
           async invoke(method, args) {
             if (method === "available_agents")
@@ -455,6 +460,7 @@ try {
             if (method === "credential_status") return {};
             if (method === "cli_session_model_options" && args.runtimeKind === "antigravity") {
               const model = String(args.model || "");
+              window.agyModelQueries.push(model);
               const values = model.includes("claude-opus-5-5")
                 ? ["low", "medium", "high"]
                 : ["low", "medium", "high", "xhigh"];
@@ -660,16 +666,20 @@ try {
     if (width === 1440) {
       const helium = fromClient("antigravity", "gemini-helium-high", "agy-helium-high");
       const opus = fromClient("antigravity", "claude-opus-5-5-high", "agy-opus-high");
-      await p.evaluate(({ helium, opus }) => {
+      const legacy = {
+        ...fromClient("antigravity", "@orchestrator", "legacy-orch"),
+        model: "gemini-pro-orchestrator-neon", displayName: "Orchestrator (Neon)", reasoning: "high",
+      };
+      await p.evaluate(({ helium, opus, legacy }) => {
         const projects = JSON.parse(localStorage.getItem("agentschat.projects.1"));
         const routes = JSON.parse(localStorage.getItem("agentschat.routes"));
         const project = projects[0];
-        for (const route of [helium, opus]) {
+        for (const route of [helium, opus, legacy]) {
           if (!routes.some((item) => item.id === route.id)) routes.push(route);
           if (!project.config.members.some((item) => item.route.id === route.id)) {
             project.config.members.push({
               route,
-              label: route.model.startsWith("gemini") ? "Gemini Helium" : "Claude Opus 5.5",
+              label: route.displayName || (route.model.startsWith("gemini") ? "Gemini Helium" : "Claude Opus 5.5"),
               access: "full",
               skill: "通用分析、实现与核对",
               priority: 3,
@@ -680,7 +690,7 @@ try {
         }
         localStorage.setItem("agentschat.routes", JSON.stringify(routes));
         localStorage.setItem("agentschat.projects.1", JSON.stringify(projects));
-      }, { helium, opus });
+      }, { helium, opus, legacy });
       await p.reload();
       await p.locator(".start-page").waitFor();
     }
@@ -688,6 +698,11 @@ try {
     await grab("members");
     await fits("members");
     if (width === 1440) {
+      const orchestration = p.locator(".participant").filter({ has: p.locator(".member-orchestrator") });
+      assert.equal(await orchestration.count(), 1);
+      assert.match(await orchestration.innerText(), /编排模式（Orchestrator）/);
+      assert.match(await orchestration.locator(".member-orchestrator").innerText(), /主模型.*子模型.*思考等级.*客户端/);
+      assert.equal(await orchestration.locator('select[aria-label^="思考等级"]').count(), 0);
       const heliumReasoning = p.locator('.member-reasoning select[aria-label="思考等级 Gemini Helium"]');
       const opusReasoning = p.locator('.member-reasoning select[aria-label="思考等级 Claude Opus 5.5"]');
       await p.waitForFunction(() => {
@@ -705,6 +720,11 @@ try {
         return Object.fromEntries(project.config.members.filter((item) => item.route.engine === "antigravity").map((item) => [item.route.id, item.reasoning]));
       });
       assert.equal(persistedReasoning["agy-helium-high"], "xhigh");
+      assert.equal(persistedReasoning["legacy-orch"], undefined);
+      assert.equal(await p.evaluate(() => window.agyModelQueries.some((id) => id.includes("orchestrator"))), false);
+      const seat = p.locator('[data-order-item="legacy-orch"].project-seat');
+      assert.match(await seat.locator(".seat-reasoning").innerText(), /主模型.*子模型.*思考等级.*客户端/);
+      assert.equal(await seat.locator(".seat-reasoning select").count(), 0);
       await click("项目设置");
       assert.equal(await p.locator('.member-reasoning select[aria-label="思考等级 Gemini Helium"]').inputValue(), "xhigh");
       assert.match(await p.getByText(/当前模型不支持：XHigh/).last().innerText(), /Max/);
@@ -725,6 +745,12 @@ try {
     await click("阶段与调度");
     const projectConcurrency = p.getByLabel("项目并发上限");
     const accountConcurrency = p.getByLabel("自定义账号并发上限");
+    const contextTokens = p.getByLabel("输入上下文 Token 上限");
+    assert.equal(await contextTokens.inputValue(), "");
+    await contextTokens.fill("0");
+    assert.equal(await p.getByRole("button", {name:"保存设置", exact:true}).isDisabled(), true);
+    await contextTokens.fill("32768");
+    assert.equal(await contextTokens.getAttribute("aria-invalid"), "false");
     await projectConcurrency.fill("");
     assert.equal(await projectConcurrency.inputValue(), "");
     await projectConcurrency.fill("3");
@@ -739,6 +765,7 @@ try {
     );
     assert.equal(savedScheduling.parallel, 3);
     assert.equal(savedScheduling.accountLimit, 4);
+    assert.equal(savedScheduling.contextTokenLimit, 32768);
     await click("外观与配色");
     assert.equal(await p.locator(".paint-item").count(), 40);
     if (width === 1440) {
@@ -1192,6 +1219,7 @@ try {
       "folders, all ten ordered workflows on both screens, independent saved drafts, sidebar defaults, reorder, custom editor, per-member/module permissions, scheduling, 40 theme choices, persistence, overflow",
     );
   }
+  await verifyProjectPreferences(browser, origin, shots);
   assert.deepEqual(errors, []);
 } catch (e) {
   if (p && !p.isClosed()) await p.screenshot({ path: shots + "/failed.png" });

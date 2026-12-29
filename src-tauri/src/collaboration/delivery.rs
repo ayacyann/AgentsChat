@@ -1,0 +1,84 @@
+//! A result is always available, even without another provider call. This
+//! report is for the user only; it never grants acceptance or feeds the DAG.
+use super::{types::*, workspace};
+use std::fmt::Write;
+
+pub fn report(v: &View, reason: &str) -> String {
+    let mut out = String::from("## 阶段交付报告\n\n");
+    if !reason.is_empty() {
+        let _ = writeln!(out, "{}\n", workspace::redact_full(reason));
+    }
+    let _ = writeln!(
+        out,
+        "本轮未通过全部验收，未批准写入。已返工 {} 次{}。\n",
+        v.rollback_count,
+        if v.main_takeover {
+            "，主控已接管"
+        } else {
+            ""
+        }
+    );
+    let mut results = String::new();
+    let mut gaps = String::new();
+    let mut notes = String::new();
+    for (i, cell) in v.cells.iter().enumerate().filter(|(_, c)| c.task.enabled) {
+        let label = format!("#{} {}", i + 1, cell.task.title);
+        let current = cell.evidence.as_ref().is_some_and(|e| {
+            e.run_id == v.id
+                && e.task_id == cell.task.task_id
+                && e.spec_version == v.spec_version
+                && e.attempt == cell.attempt
+        });
+        if current && cell.state == "done" && cell.evidence.as_ref().is_some_and(|e| e.accepted) {
+            let _ = writeln!(results, "### {label}\n\n{}\n", cell.output);
+            continue;
+        }
+        let detail = if !cell.note.is_empty() {
+            &cell.note
+        } else if cell.attempt == 0 {
+            "尚未执行"
+        } else {
+            "未取得可验收的结果"
+        };
+        let _ = writeln!(gaps, "- {label} · {detail}");
+        // Never include raw transport errors as model output, or an answer
+        // for which the host did not validate the envelope and task version.
+        if current && !cell.output.is_empty() {
+            let _ = writeln!(notes, "### {label}\n\n{}\n", cell.output);
+        }
+    }
+    if results.is_empty() {
+        out.push_str("尚无通过本轮核对的任务产出。\n\n");
+    } else {
+        let _ = writeln!(out, "## 已取得的阶段成果\n\n{results}");
+    }
+    if !notes.is_empty() {
+        let _ = writeln!(out, "## 补充意见（未通过验收）\n\n{notes}");
+    }
+    out.push_str("## 未完成与待核验\n\n");
+    out.push_str(&gaps);
+    for issue in &v.failures {
+        let _ = writeln!(
+            out,
+            "- 第 {} 阶段 · {}\n  {}",
+            issue.stage, issue.detail, issue.next
+        );
+    }
+    for test in v
+        .tests
+        .iter()
+        .filter(|p| p.current && p.evidence.run_id == v.id)
+    {
+        let verdict = if test.ok { "通过" } else { "未通过" };
+        let _ = writeln!(out, "- 宿主检查 {} · {verdict}", test.command);
+    }
+    if !v.changes.is_empty() {
+        let files = v
+            .changes
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect::<Vec<_>>();
+        let _ = writeln!(out, "\n未验收的候选文件 · {}", files.join("、"));
+    }
+    workspace::redact_full(out.trim_end())
+}

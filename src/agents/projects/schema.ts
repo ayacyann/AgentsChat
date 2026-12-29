@@ -1,7 +1,13 @@
 import {
   displayRouteTitle,
   type Route,
-  connectionKey,
+  catalogKey,
+  isAntigravityOrchestrator,
+  isOrchestratorModel,
+  clientModelId,
+  orchestratorOptions,
+  requestRoute,
+  sameConnection,
   isMagpie,
   clientIds,
   type Reports,
@@ -24,6 +30,14 @@ export const MIN_AGENT_RESPONSE_LIMIT = 256;
 export const MAX_AGENT_RESPONSE_LIMIT = 64 * 1024;
 export const MIN_PROJECT_CONCURRENCY = 1;
 export const MAX_PROJECT_CONCURRENCY = 16;
+export function parseContextTokenLimit(value: string): { value?: number; error?: string } {
+  const text = value.trim();
+  if (!text) return {};
+  const limit = Number(text);
+  if (!/^\d+$/.test(text) || limit < 1 || limit > 0xffff_ffff)
+    return { error: "上下文上限请填 1–4294967295 之间的整数，或留空" };
+  return { value: limit };
+}
 export function normalizeAgentResponseLimit(value: unknown): number {
   const number = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : DEFAULT_AGENT_RESPONSE_LIMIT;
   return number >= MIN_AGENT_RESPONSE_LIMIT && number <= MAX_AGENT_RESPONSE_LIMIT
@@ -91,7 +105,7 @@ const PROJECT_REASONING_ENGINES = new Set([
   "pi",
 ]);
 export function supportsProjectReasoning(route: Route) {
-  return PROJECT_REASONING_ENGINES.has(route.engine);
+  return PROJECT_REASONING_ENGINES.has(route.engine) && !isAntigravityOrchestrator(route);
 }
 export const orderModes = {
   specialty: "专长分组依次执行",
@@ -120,11 +134,12 @@ export type Config = {
   main: number;
   parallel: number;
   accountLimit: number;
+  contextTokenLimit?: number;
   permission: Access;
   rules: Rule[];
   test: keyof typeof checks;
   repair: boolean;
-  /** Automatic repair batches. A takeover always needs separate approval. */
+  /** Automatic repair batches before eligible tasks pass to the lead. */
   maxRollback: number;
   flowId: string;
   bindings: Record<string, string>;
@@ -155,7 +170,7 @@ export type Counterexample = {
   required: boolean;
 };
 export type ReviewReport = {
-  decision: "pass" | "rework" | "escalate";
+  decision: "pass" | "findings" | "rework" | "escalate";
   taskIds: string[];
   paths: string[];
   repro: string;
@@ -199,6 +214,7 @@ export type Cell = Task & {
   checkpoints?: number;
   actual: string;
   output: string;
+  gaps?: string[];
   responses?: AgentResponse[];
   evidence?: Stamp;
 };
@@ -225,6 +241,7 @@ export type AgentResponse = {
   accepted?: boolean;
 };
 export type ConversationTurn = {
+  imageIds?: string[];
   messageId?: string;
   time: number;
   role: "user" | "assistant" | string;
@@ -428,6 +445,7 @@ export const phases = {
   applying: "应用中",
   stopping: "停止中",
   done: "已完成",
+  partial: "部分交付",
   cancelled: "已取消",
   failed: "未通过",
   interrupted: "已中断",
@@ -466,10 +484,13 @@ export type View = {
   afterTest?: string[];
   started: number;
   ended: number;
+  elapsedMs?: number;
+  activeSince?: number;
   stage: number;
   peak: number;
   calls: number;
   usage?: import("./usage").Call[];
+  reasoningOverrides?: Record<string, string | null>;
   checkpointCalls?: number;
   version: number;
   round: number;
@@ -478,6 +499,7 @@ export type View = {
   mainTakeover?: boolean;
   previewWritten?: boolean;
   sourceRunId?: string;
+  reusableTaskIds?: string[];
   contributions?: {path: string; member: number; actor: string; current: boolean;
     taskId: string; evidenceId: string; snapshotId: string}[];
   snapshotId?: string;
@@ -498,7 +520,26 @@ export type Job = {
   restoredFrom?: string;
 };
 export const ended = (v: View) =>
-  ["done", "cancelled", "failed", "interrupted", "saved"].includes(v.status);
+  ["done", "partial", "cancelled", "failed", "interrupted", "saved"].includes(v.status);
+
+export function reasoningInProgress(v?: View) {
+  // Restored terminal snapshots may still contain the last in-flight cells.
+  if (!v || ended(v)) return false;
+  return !["plan", "paused", "needsAction", "testApproval", "preview"].includes(v.status) ||
+    v.cells.some(cell => cell.state === "busy") ||
+    !!v.usage?.some(call => call.result === "pending") ||
+    !!v.appendMessages?.some(msg => msg.status === "queued" || msg.status === "processing");
+}
+
+export function updateProjectReasoning(project: Project, route: Route, reasoning?: string): Project {
+  // A live membership snapshot and today's project defaults can differ in
+  // both order and membership. Never apply an old row index to a new member.
+  const current = project.config.members.find(m => m.route.id === route.id &&
+    sameConnection(m.route, route) && !!isMagpie(m.route) === !!isMagpie(route));
+  if (!current || !supportsProjectReasoning(route) || current.reasoning === reasoning) return project;
+  const members = project.config.members.map(m => m === current ? { ...m, reasoning } : m);
+  return { ...project, config: { ...project.config, members } };
+}
 export const stage = (
   kind: Kind,
   title = kinds[kind] as string,
@@ -875,7 +916,7 @@ export const defaultSkills = (r: Route) => {
   );
 };
 export const member = (route: Route): Member => ({
-  route,
+  route: requestRoute(route),
   label: displayRouteTitle(route),
   access: "full",
   skill: defaultSkills(route),
@@ -883,6 +924,14 @@ export const member = (route: Route): Member => ({
   responseLimit: DEFAULT_AGENT_RESPONSE_LIMIT,
   reasoning: supportsProjectReasoning(route) ? DEFAULT_PROJECT_REASONING : undefined,
 });
+// A historical member's label is part of its memory key. Only translate
+// auto-generated labels for display, never rename a seat during restoration.
+export function memberTitle(item: Member) {
+  return isAntigravityOrchestrator(item.route) &&
+    (isOrchestratorModel(item.label) || item.label === item.route.displayName)
+    ? displayRouteTitle(item.route)
+    : item.label;
+}
 export function moveInList<T>(items: T[], from: number, to: number) {
   if (
     from === to ||
@@ -913,6 +962,7 @@ export function promoteMember(cfg: Config, index: number): Config {
 export function restoreProject(project: Project): Project {
   const cfg = project.config;
   const normalizedMembers = cfg.members.map((item) => {
+    const route = requestRoute(item.route);
     const responseLimit = normalizeAgentResponseLimit(item.responseLimit);
     const reasoning = supportsProjectReasoning(item.route)
       ? (typeof item.reasoning === "string" && item.reasoning
@@ -921,12 +971,13 @@ export function restoreProject(project: Project): Project {
       : undefined;
     const generatedAntigravityLabel =
       item.route.engine === "antigravity" &&
+      !isAntigravityOrchestrator(item.route) &&
       (item.label === item.route.displayName?.trim() || item.label === item.route.model)
         ? displayRouteTitle(item.route)
         : item.label;
-    return item.responseLimit === responseLimit && generatedAntigravityLabel === item.label && reasoning === item.reasoning
+    return route === item.route && item.responseLimit === responseLimit && generatedAntigravityLabel === item.label && reasoning === item.reasoning
       ? item
-      : { ...item, responseLimit, label: generatedAntigravityLabel, reasoning };
+      : { ...item, route, responseLimit, label: generatedAntigravityLabel, reasoning };
   });
   const members = normalizedMembers.some((item, index) => item !== cfg.members[index])
     ? normalizedMembers
@@ -1012,19 +1063,16 @@ export function initialConfig(routes: Route[], flowId: string): Config {
   };
 }
 export function projectRoutes(routes: Route[], reports: Reports = {}) {
-  const expanded = [...routes];
-  const seen = new Set(routes.map(connectionKey));
+  const expanded = [...orchestratorOptions(routes)];
+  const seen = new Set(routes.map(catalogKey));
   for (const engine of clientIds) {
     if (!installed(reports, engine) || nativeOnlyDefault(engine)) continue;
     for (const model of reports[engine]?.models || []) {
       if (!model.id || model.id === "@default") continue;
-      const r = fromClient(
-        engine,
-        model.id,
-        "catalog-" + engine + "-" + hash(model.id),
-      );
-      if (model.name && model.name !== model.id) r.displayName = model.name;
-      const key = connectionKey(r);
+      const id = clientModelId(engine, model.id);
+      const r = fromClient(engine, id, "catalog-" + engine + "-" + hash(id));
+      if (model.name && model.name !== model.id && !isAntigravityOrchestrator(r)) r.displayName = model.name;
+      const key = catalogKey(r);
       if (seen.has(key)) continue;
       seen.add(key);
       expanded.push(r);
@@ -1055,6 +1103,7 @@ export function getSpec(
   const { flowId, bindings, ...c } = p.config;
   const members = c.members.map((item) => ({
     ...item,
+    route: requestRoute(item.route),
     // Keep a visible project-level default for every member, while only
     // passing a reasoning override to runtimes with a verified request path.
     reasoning: supportsProjectReasoning(item.route) ? item.reasoning : undefined,

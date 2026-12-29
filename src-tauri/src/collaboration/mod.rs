@@ -3,6 +3,9 @@
 mod accounting;
 pub(crate) mod brief;
 mod checks;
+mod context;
+mod continuation;
+mod delivery;
 mod dispatch;
 mod evidence;
 mod ledger;
@@ -18,7 +21,7 @@ mod types;
 mod worker;
 mod workspace;
 
-use crate::workbuddy::Message;
+use context::Prompt;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -53,6 +56,7 @@ fn verbatim_turn_present(current: &str, turn: &str) -> bool {
 static RUNS: LazyLock<Mutex<HashMap<String, Arc<Run>>>> = LazyLock::new(Default::default);
 struct Run {
     fact_key: Mutex<String>,
+    continuation: Mutex<continuation::Verified>,
     spec: Spec,
     view: Mutex<View>,
     live: crate::live::Board,
@@ -108,6 +112,7 @@ impl Run {
         }
         Ok(Arc::new(Self {
             fact_key: Default::default(),
+            continuation: Default::default(),
             spec,
             view: Mutex::new(view),
             live: Default::default(),
@@ -201,7 +206,20 @@ impl Run {
         evidence::begin(&run.spec, &mut view, &run.work.lock().unwrap());
         view.preconditions = preconditions;
         view.conversation = previous.conversation;
-        if !run.spec.brief.compact { view.agent_context = previous.agent_context; }
+        if !run.spec.brief.compact {
+            // A restored room can contain earlier, inactive members as well.
+            // Never overwrite that merged context with the last run alone.
+            for (key, history) in previous.agent_context {
+                let turns = view.agent_context.entry(key).or_default();
+                for item in history {
+                    if !turns.iter().any(|turn| turn.time == item.time && turn.role == item.role
+                        && turn.text == item.text && turn.model == item.model && turn.agent == item.agent) {
+                        turns.push(item);
+                    }
+                }
+                turns.sort_by_key(|turn| turn.time);
+            }
+        }
         view.set("working", "已恢复原计划，历史答复仅供参考，重新生成候选并核验全部启用任务");
         drop(view);
         Ok(run)
@@ -279,12 +297,12 @@ impl Run {
         let mut view = self.view.lock().unwrap();
         let history = view.agent_context.entry(key.to_owned()).or_default();
         history.push(ConversationTurn {
+            image_ids: Vec::new(),
             run_module: module.map(str::to_owned),
             message_id: String::new(),
             time,
             role: role.into(),
-            // Keep the complete public turn. The dispatch layer rejects an
-            // oversized provider response before it reaches this store.
+            // The writing guideline never clips the stored public turn.
             text: text.to_owned(),
             model: model.to_owned(),
             agent: agent.to_owned(),
@@ -414,6 +432,10 @@ impl Run {
             if v.terminal() {
                 return;
             }
+            let reason = reason.into();
+            if status == "failed" || (status == "cancelled" && !v.snapshot_id.is_empty()) {
+                v.summary = delivery::report(&v, &reason);
+            }
             v.set(status, reason);
             for c in &mut v.cells {
                 if matches!(c.state.as_str(), "busy" | "queued" | "pending" | "checkpoint") {
@@ -424,7 +446,7 @@ impl Run {
         }
         let rollback = {
             let mut work = self.work.lock().unwrap();
-            if matches!(status, "cancelled" | "failed" | "interrupted") {
+            if matches!(status, "cancelled" | "failed" | "partial" | "interrupted") {
                 work.rollback_preview()
             } else {
                 work.keep_preview();
@@ -499,13 +521,13 @@ impl Run {
             self.finish("failed", workspace::redact(&e, 1200))
         }
     }
-    fn start(self: &Arc<Self>, planning: bool) {
+    fn start(self: &Arc<Self>, planning: Option<crate::pictures::Pictures>) {
         let owner = self.clone();
         tauri::async_runtime::spawn(async move {
             let run = owner.clone();
             let job = tokio::spawn(async move {
-                if planning {
-                    dispatch::generate(run).await
+                if let Some(pictures) = planning {
+                    dispatch::generate(run, pictures).await
                 } else {
                     dispatch::execute(run).await
                 }
@@ -548,10 +570,19 @@ impl Run {
             ));
             return Err(format!("关键前置检查未通过 · {problem_evidence}").into());
         }
-        view.preconditions = preconditions;
-        view.cells = tasks.into_iter().map(Cell::from).collect();
-        evidence::begin(&self.spec, &mut view, &work);
-        view.set("working", "计划已确认，按依赖准备执行");
+        let mut next = view.clone();
+        next.preconditions = preconditions;
+        next.cells = tasks.into_iter().map(Cell::from).collect();
+        evidence::begin(&self.spec, &mut next, &work);
+        let mut prior = self.continuation.lock().unwrap();
+        if prior.is_empty() {
+            next.set("working", "计划已确认，按依赖准备执行");
+        } else {
+            continuation::reuse(&self.spec, &mut next, &work, &prior)?;
+            next.set("working", format!("已重新核验并沿用 {} 项只读成果，继续剩余任务", prior.len()));
+            prior.clear();
+        }
+        *view = next;
         Ok(())
     }
     fn commit(&self) -> Res<()> {
@@ -682,7 +713,13 @@ fn register(run: &Arc<Run>) -> Res<View> {
     Ok(view)
 }
 #[tauri::command]
-pub async fn flow_plan(spec: Spec, origin: Option<ledger::Origin>) -> Res<View> {
+pub async fn flow_plan(
+    spec: Spec, mut origin: Option<ledger::Origin>, images: Option<Vec<crate::pictures::Upload>>,
+) -> Res<View> {
+    let pictures = crate::pictures::Pictures::prepare(&spec.member(spec.main)?.route, images).await?;
+    if let Some(source) = &mut origin {
+        source.image_ids = pictures.ids();
+    }
     if let Some(source) = &origin {
         let root = workspace::display_root(&workspace::root(&spec.root)?);
         let record = ledger::successor(&spec, &root, source, None)?;
@@ -707,19 +744,32 @@ pub async fn flow_plan(spec: Spec, origin: Option<ledger::Origin>) -> Res<View> 
         v.source_run_id = source.run_id.clone();
         v.conversation = prior.map(|p| p.conversation).unwrap_or_default();
         v.conversation.push(ConversationTurn {
+            image_ids: source.image_ids,
             run_module: None,
             message_id: source.message_id, time: record.sent_at, role: "user".into(),
             text: source.message, model: String::new(), agent: "用户".into(),
         });
         Run::publish(&mut v,record);
+    } else if !pictures.is_empty() {
+        run.view.lock().unwrap().conversation.push(ConversationTurn {
+            image_ids: pictures.ids(), run_module: None,
+            message_id: view.id.clone(), time: view.started, role: "user".into(),
+            text: run.spec.goal.clone(), model: String::new(), agent: "用户".into(),
+        });
     }
     let view = run.snapshot();
-    run.start(true);
+    run.start(Some(pictures));
     Ok(view)
 }
 #[tauri::command]
-pub async fn flow_restore_plan(spec: Spec, tasks: Vec<Task>) -> Res<View> {
-    let run = tauri::async_runtime::spawn_blocking(move || Run::restore_plan(spec, tasks))
+pub async fn flow_restore_plan(spec: Spec, tasks: Vec<Task>, previous: Option<View>) -> Res<View> {
+    let run = tauri::async_runtime::spawn_blocking(move || {
+        let run = Run::restore_plan(spec, tasks)?;
+        if let Some(old) = previous {
+            continuation::attach(&run, old)?;
+        }
+        Ok::<_, String>(run)
+    })
         .await
         .map_err(|_| "无法重新检查项目目录，请确认目录仍然可用")??;
     register(&run)
@@ -730,7 +780,7 @@ pub async fn flow_resume(spec: Spec, tasks: Vec<Task>, previous: View) -> Res<Vi
         .await
         .map_err(|_| "无法继续检查项目目录，请确认目录仍然可用")??;
     let view = register(&run)?;
-    run.start(false);
+    run.start(None);
     Ok(view)
 }
 #[tauri::command]
@@ -742,6 +792,17 @@ pub async fn flow_live(id: String, known: Vec<u64>) -> Res<Vec<crate::live::Fram
 pub async fn flow_status(id: String) -> Res<View> {
     Ok(find(&id)?.public_snapshot())
 }
+
+#[tauri::command]
+pub async fn flow_reasoning(
+    id: String, version: u32, member: usize, route_id: String, reasoning: Option<String>,
+) -> Res<View> {
+    let run = find(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        run.set_reasoning(version, member, &route_id, reasoning)
+    }).await.map_err(|_| "无法核对思考等级")?
+}
+
 #[tauri::command]
 pub async fn flow_receipt(id: String, project_id: String, room_id: String, message_id: String) -> Res<AppendMessage> {
     ledger::receipt(&id,&project_id,&room_id,&message_id)
@@ -752,11 +813,13 @@ pub async fn flow_receipt(id: String, project_id: String, room_id: String, messa
 pub async fn flow_message(
     id: String, message: String, sent_at: u64, message_id: String,
     project_id: String, room_id: String, retry_of: Option<String>,
+    images: Option<Vec<crate::pictures::Upload>>,
 ) -> Res<View> {
     let run = find(&id)?;
+    let pictures = crate::pictures::Pictures::prepare(&run.spec.member(run.spec.main)?.route, images).await?;
     let append_id = message_id.clone();
     let text = message.trim().to_owned();
-    let origin = ledger::Origin { run_id: id, message_id, sent_at, message, retry_of };
+    let origin = ledger::Origin { run_id: id, message_id, sent_at, message, retry_of, image_ids: pictures.ids() };
     let before = run.snapshot();
     let (receipt, first) = ledger::claim(&origin,&project_id,&room_id,before.version)?;
     if !first {
@@ -804,6 +867,7 @@ pub async fn flow_message(
             return Err(error.into());
         }
         view.conversation.push(ConversationTurn {
+            image_ids: pictures.ids(),
             run_module: None,
             message_id: append_id.clone(),
             // Keep the original send time instead of the time spent waiting
@@ -829,7 +893,7 @@ pub async fn flow_message(
             let mut view = run.view.lock().unwrap();
             view.event("追加消息处理中 · 主控正在分析当前计划");
         }
-        let answer = match dispatch::revise_plan(run.clone(), &text, before.version).await {
+        let answer = match dispatch::revise_plan(run.clone(), &text, before.version, pictures).await {
             Ok(answer) => answer,
             Err(error) => {
                 let status = delivery_failure(&run,&error);
@@ -861,6 +925,7 @@ pub async fn flow_message(
             return Err(error.into());
         }
         view.conversation.push(ConversationTurn {
+            image_ids: Vec::new(),
             run_module: None,
             message_id: String::new(),
             time: now(),
@@ -895,16 +960,15 @@ pub async fn flow_message(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let prompt = format!(
-        "你是当前项目的主控模型。用户正在同一会话中追加指导。请先理解用户意图，再给出可以交给尚未完成任务执行者的具体、可验证指导。不要声称已经修改文件，不要输出隐藏思维过程。当前工作流状态：{}。当前目标：{}。任务状态：\n{}\n\n这个主控模型此前的公开会话记录：\n{}\n\n用户追加消息：\n{}\n\n只返回公开答复和后续执行建议。",
-        before.status, run.spec.goal, tasks, previous_context, text
-    );
-    if prompt.chars().count() > 18_700 {
-        run.rejected(run.spec.main, &[], "guidance");
-        let reason = "追加消息与完整上下文超出限制，未发送";
-        run.append_status(&append_id,"failed",before.version,reason);
-        return Err(reason.into());
-    }
+    let mut prompt = Prompt::new(format!(
+        "你是当前项目的主控模型。用户正在同一会话中追加指导。请先理解用户意图，再给出可以交给尚未完成任务执行者的具体、可验证指导。不要声称已经修改文件，不要输出隐藏思维过程。当前工作流状态：{}。当前目标：{}。任务状态：\n{}\n\n用户追加消息：\n{}\n\n只返回公开答复和后续执行建议。",
+        before.status, run.spec.goal, tasks, text
+    ));
+    prompt.system = "你是项目主控，只输出用户可见的公开答复。".into();
+    prompt.history = previous_context;
+    prompt.attach(pictures);
+    prompt.query = format!("{}\n用户追加消息 {}", run.spec.goal, text);
+    prompt.text.push_str(&dispatch::constrained_agent_request("", lead_member.response_limit));
     let _lease = loop {
         match limits::job(&lead,run.spec.account_limit,&run.spec.root,&Task::default()) {
             Ok(lease) => break lease,
@@ -932,16 +996,7 @@ pub async fn flow_message(
     }
     let answer = run.infer(
         run.spec.main, &[], "guidance",
-        vec![
-            Message {
-                role: "system".into(),
-                content: "你是项目主控，只输出用户可见的公开答复。".into(),
-            },
-            Message {
-                role: "user".into(),
-                content: prompt,
-            },
-        ],
+        prompt,
         crate::live::Live::default(),
     )
     .await
@@ -953,19 +1008,15 @@ pub async fn flow_message(
         }
         error
     })?;
-    let answer = workspace::redact_full(&answer);
+    let answer = workspace::redact_full(&answer.text);
     let mut view = run.view.lock().unwrap();
     if run.halted() || view.terminal() || view.status == "stopping" {
         drop(view);
         run.append_status(&append_id,"stopped",before.version,"原轮已结束，迟到的指导未投递");
         return Err("原轮已结束，迟到的指导未投递".into());
     }
-    if answer.chars().count() > lead_member.response_limit {
-        drop(view);
-        run.append_status(&append_id,"failed",before.version,"主控答复超出限制，未采用");
-        return Err("主控答复超出限制，未采用".into());
-    }
     let turn = ConversationTurn {
+        image_ids: Vec::new(),
         run_module: None,
         message_id: append_id.clone(), time: now(), role: "assistant".into(), text: answer.clone(),
         model: lead.model.clone(), agent: lead_member.label.clone(),
@@ -1024,6 +1075,7 @@ pub async fn flow_diff(id: String, path: String) -> Res<Diff> {
 #[tauri::command]
 pub async fn flow_resolve(
     id: String, version: u32, snapshot_id: String, action: String, task_ids: Vec<String>,
+    assignments: Option<HashMap<String, usize>>,
 ) -> Res<View> {
     let run = find(&id)?;
     if run.append_busy.load(Ordering::Acquire) { return Err("主控仍在处理追加消息".into()); }
@@ -1034,9 +1086,9 @@ pub async fn flow_resolve(
             return Err("当前处理条件已变化，请刷新后核对".into());
         }
         evidence::confirm(&v, Some(&snapshot_id), false)?;
-        repair::prepare(&child, &mut v, &action, &task_ids)
+        repair::prepare_assigned(&child, &mut v, &action, &task_ids, &assignments.unwrap_or_default())
     }).await.map_err(|_| "无法重新核对候选文件")??;
-    run.start(false);
+    run.start(None);
     Ok(run.public_snapshot())
 }
 
@@ -1052,7 +1104,7 @@ pub async fn flow_action(
     if run.append_busy.load(Ordering::Acquire)
         && matches!(
             action.as_str(),
-            "approve" | "resume" | "pause" | "apply" | "preview_write" | "save" | "test"
+            "approve" | "resume" | "pause" | "apply" | "preview_write" | "save" | "test" | "from_start"
         )
     {
         return Err("追加消息正在处理，当前计划版本暂不能批准、恢复或应用，请等待完成或取消".into());
@@ -1072,6 +1124,14 @@ pub async fn flow_action(
         let old = view.status.clone();
         match (old.as_str(), action.as_str()) {
             ("plan", "approve") => (),
+            ("plan", "from_start") if !view.reusable_task_ids.is_empty() => {
+                run.continuation.lock().unwrap().clear();
+                view.reusable_task_ids.clear();
+                view.main_takeover = false;
+                view.rollback_count = 0;
+                view.round = 0;
+                view.set("plan", "已改为从头执行，原轮记录保留。请重新核对分工和范围，批准后才发起调用。");
+            }
             // The local conversation owns the edited checklist. A saved
             // plan releases the directory and cannot be approved by old id.
             ("needsAction", "save") => {
@@ -1130,7 +1190,7 @@ pub async fn flow_action(
         tauri::async_runtime::spawn_blocking(move || r.decide(tasks))
             .await
             .map_err(|_| "无法确认计划")??;
-        run.start(false);
+        run.start(None);
     } else if action == "apply" {
         let r = run.clone();
         tauri::async_runtime::spawn_blocking(move || r.commit())

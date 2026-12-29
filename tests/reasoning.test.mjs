@@ -3,10 +3,16 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_PROJECT_REASONING,
   getSpec,
+  parseContextTokenLimit,
   initialConfig,
   member,
+  memberTitle,
+  agentContextKey,
+  projectRoutes,
   presets,
   restoreProject,
+  reasoningInProgress,
+  updateProjectReasoning,
   appendPublicAgentRepliesForMembers,
 } from "../src/agents/projects/schema.ts";
 import {
@@ -23,10 +29,16 @@ import {
 import {
   displayRouteModel,
   displayRouteTitle,
+  disabledReason,
+  isAntigravityOrchestrator,
+  orchestratorOptions,
+  requestRoute,
+  sameConnection,
   uniqueModelEntries,
   uniqueModelRoutes,
 } from "../src/agents/engines.ts";
 import { restoreThread } from "../src/agents/sessions.ts";
+import { matchesRemoval } from "../src/agents/pool.ts";
 
 const route = (engine, id = engine, auth = "client") => ({
   id,
@@ -35,6 +47,53 @@ const route = (engine, id = engine, auth = "client") => ({
   model: "model-" + engine,
   base: "",
   auth,
+});
+
+test("effort unlocks on waiting and terminal views but not while a call is draining", () => {
+  assert.equal(reasoningInProgress(), false);
+  for (const status of ["plan", "paused", "testApproval", "needsAction", "preview"]) {
+    const view = { status, cells: [] };
+    assert.equal(reasoningInProgress(view), false, status);
+    assert.equal(reasoningInProgress({ ...view, cells: [{state:"busy"}] }), true);
+    assert.equal(reasoningInProgress({ ...view, usage: [{result:"pending"}] }), true);
+    assert.equal(reasoningInProgress({ ...view, appendMessages: [{status:"processing"}] }), true);
+  }
+  for (const status of ["working", "planning", "applying", "stopping"])
+    assert.equal(reasoningInProgress({ status, cells: [] }), true);
+  for (const status of ["cancelled", "done", "failed", "interrupted", "saved"])
+    assert.equal(reasoningInProgress({ status, cells: [{state:"busy"}] }), false);
+});
+
+test("an old plan changes only a matching route after project reorder, even across reload", () => {
+  const a = route("codex", "first"), b = route("codex", "second");
+  const project = { id: "p", path: "D:/fixture", name: "p", config: {
+    ...initialConfig([], "general"), members: [member(b), member(a)],
+  }};
+  const changed = updateProjectReasoning(project, a, "xhigh");
+  assert.equal(changed.config.members[0], project.config.members[0]);
+  assert.equal(project.config.members[1].reasoning, "high");
+  assert.deepEqual(changed.config.members[1], { ...member(a), reasoning:"xhigh" });
+  assert.equal(agentContextKey(changed.config.members[1]), agentContextKey(member(a)));
+  const restored = restoreProject(JSON.parse(JSON.stringify(changed)));
+  assert.deepEqual(getSpec(restored, presets[0], "继续").members.map(m => m.reasoning), ["high", "xhigh"]);
+  assert.equal(updateProjectReasoning(changed, { ...a, model:"other" }, "low"), changed);
+  assert.equal(updateProjectReasoning(changed, { ...a, id:"removed" }, "low"), changed);
+});
+
+test("optional token budgets survive restore and remain separate from the output length", () => {
+  assert.deepEqual(parseContextTokenLimit(" "), {});
+  for (const text of ["0", "-5", "3.14", "1e3", "NaN", "4294967296"]) {
+    assert.match(parseContextTokenLimit(text).error, /上下文上限/);
+  }
+  const project = { id:"p", name:"p", path:"D:/p", config:initialConfig([route("codex")], "general") };
+  const next = () => getSpec(restoreProject(JSON.parse(JSON.stringify(project))), presets[0], "核对");
+  assert.equal(next().contextTokenLimit, undefined);
+  const first = next().members[0].responseLimit;
+  project.config.contextTokenLimit = parseContextTokenLimit(" 32768 ").value;
+  assert.equal(next().contextTokenLimit, 32768);
+  assert.equal(next().members[0].responseLimit, first);
+  project.config.contextTokenLimit = parseContextTokenLimit("").value;
+  assert.equal(next().contextTokenLimit, undefined);
 });
 
 test("supported project members expose High and unsupported routes stay unset", () => {
@@ -116,7 +175,8 @@ test("Antigravity provider labels hide effort suffixes without changing route id
     model: "gemini-pro-orchestrator-neon",
     displayName: "Orchestrator (Neon)",
   };
-  assert.equal(displayRouteTitle(orchestrator), "Orchestrator (Neon)");
+  assert.equal(displayRouteTitle(orchestrator), "编排模式（Orchestrator）");
+  assert.equal(orchestrator.model, "gemini-pro-orchestrator-neon");
   assert.equal(uniqueModelRoutes([
     antigravityRoute,
     {
@@ -126,6 +186,96 @@ test("Antigravity provider labels hide effort suffixes without changing route id
       displayName: "Gemini Neon (Low)",
     },
   ]).length, 1);
+});
+
+const neonOrch = {
+  ...route("antigravity", "legacy-neon"),
+  model: "gemini-pro-orchestrator-neon", displayName: "Orchestrator (Neon)", reasoning: "high",
+};
+const carbonOrch = {
+  ...route("antigravity", "legacy-carbon"),
+  model: "gemini-pro-orchestrator", displayName: "Orchestrator (Carbon)", reasoning: "high",
+};
+const orchReport = (...routes) => ({
+  antigravity: {
+    status: "authorized", catalog: "account",
+    models: routes.map((r) => ({ id: r.model, name: r.displayName })),
+  },
+});
+
+test("native agy has a single stable orchestration choice across catalogs and saved seats", () => {
+  const [fresh] = projectRoutes([], orchReport(neonOrch, carbonOrch));
+  assert.equal(fresh.model, "@orchestrator");
+  for (const models of [[neonOrch, carbonOrch], [carbonOrch, neonOrch], [carbonOrch], [neonOrch], [fresh]]) {
+    const report = orchReport(...models);
+    assert.deepEqual(projectRoutes([], report), [fresh]);
+    assert.deepEqual(projectRoutes([carbonOrch], report), [carbonOrch]);
+    for (const r of [neonOrch, carbonOrch, fresh]) assert.equal(disabledReason(r, report), "");
+  }
+  assert.match(disabledReason(fresh, orchReport(route("antigravity"))), /没有此模型/);
+  assert.equal(sameConnection(neonOrch, carbonOrch), false);
+  assert.deepEqual(projectRoutes([carbonOrch, neonOrch], orchReport(fresh)), [carbonOrch]);
+  assert.ok(matchesRemoval(neonOrch, fresh));
+  assert.ok(matchesRemoval(carbonOrch, fresh));
+  const selected = { route: carbonOrch, selected: true };
+  assert.deepEqual(uniqueModelEntries([{ route: fresh }, selected, { route: neonOrch }]), [selected]);
+  assert.deepEqual(orchestratorOptions([neonOrch, carbonOrch], carbonOrch), [carbonOrch]);
+  assert.equal(displayRouteModel(carbonOrch), "跟随客户端配置");
+  assert.equal(displayRouteTitle({ ...neonOrch, displayName: "我的编排" }), "我的编排");
+});
+
+test("orchestration restoration removes both effort overrides but preserves bindings and memory keys", () => {
+  const flow = presets[0];
+  const original = initialConfig([neonOrch, carbonOrch], flow.id);
+  original.members = [neonOrch, carbonOrch].map((r) => ({
+    ...member(r), route: r, label: r.displayName, reasoning: "high",
+  }));
+  original.bindings[flow.id + ".0"] = carbonOrch.id;
+  const project = { id: "p", name: "兼容", path: "D:/p", config: original };
+  const restored = restoreProject(JSON.parse(JSON.stringify(project)));
+  const keys = original.members.map(agentContextKey);
+  assert.deepEqual(restored.config.members.map(agentContextKey), keys);
+  assert.deepEqual(restored.config.bindings, original.bindings);
+  assert.equal(restoreProject(restored), restored);
+  for (const source of [project, restored]) {
+    const messages = { [keys[1]]: [{ role: "user", text: "old" }] };
+    const spec = getSpec(source, flow, "续聊", messages, "room");
+    assert.equal(spec.stages[0].pinned, 2);
+    assert.deepEqual(spec.agentContext, messages);
+    for (const m of spec.members) {
+      assert.equal(memberTitle(m), "编排模式（Orchestrator）");
+      assert.equal(m.reasoning, undefined);
+      assert.equal(m.route.reasoning, undefined);
+      assert.equal(reasoningRuntime(m.route), null);
+      assert.equal(reasoningValue(undefined, "high", m.route), "");
+      assert.match(reasoningHint(undefined, m.route), /主模型.*子模型.*思考等级.*客户端.*\/model/);
+    }
+  }
+  assert.equal(requestRoute(neonOrch).reasoning, undefined);
+  assert.equal(neonOrch.reasoning, "high");
+  assert.equal(original.members[0].reasoning, "high");
+  assert.equal(memberTitle({ ...original.members[0], label: "审批人" }), "审批人");
+});
+
+test("only native Orchestrator IDs and legacy labels inherit the client", () => {
+  for (const r of [neonOrch, carbonOrch]) {
+    assert.ok(isAntigravityOrchestrator({ ...r, model: r.displayName }));
+    assert.equal(member(r).reasoning, undefined);
+  }
+  for (const r of [
+    { ...neonOrch, auth: "gemini" },
+    { ...neonOrch, auth: "none", viaMagpie: true },
+    { ...neonOrch, engine: "codex" },
+    { ...neonOrch, model: "@default" },
+    { ...neonOrch, model: "gemini-4-neon-xhigh" },
+    { ...neonOrch, model: "gemini-pro-orchestrator-preview" },
+  ]) {
+    assert.equal(isAntigravityOrchestrator(r), false);
+    assert.equal(matchesRemoval({ ...r, id: "other-route" }, neonOrch), false);
+    assert.equal(requestRoute(r), r);
+    assert.equal(member(r).reasoning, "high");
+    assert.equal(uniqueModelRoutes([neonOrch, carbonOrch, r]).length, 2);
+  }
 });
 
 test("Antigravity effort variants query ACP with the canonical base model", () => {

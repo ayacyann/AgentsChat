@@ -175,18 +175,18 @@ impl Run {
     // Cache only the digest. A failed write does not advance the checkpoint.
     pub fn persist_facts(&self) -> Res<()> {
         let mut current = self.fact_key.lock().unwrap();
-        let (id, items) = {
+        let (id, body, key, receipts) = {
             let v = self.view.lock().unwrap();
             if v.spec_version.is_empty() {
                 return Ok(());
             }
-            (v.id.clone(), facts(&self.spec, &v))
+            let body = serde_json::to_string(&facts(&self.spec, &v)).unwrap();
+            let key = digest(format!("{}:{}:{body}", v.rollback_count, v.main_takeover));
+            if *current == key {
+                return Ok(());
+            }
+            (v.id.clone(), body, key, super::continuation::receipts(&self.spec, &v))
         };
-        let body = serde_json::to_string(&items).unwrap();
-        let key = digest(&body);
-        if *current == key {
-            return Ok(());
-        }
         let scope = Scope::new(&self.spec)?;
         ledger::transaction(|db| {
             db.execute(
@@ -195,6 +195,11 @@ impl Run {
                 params![id, scope.project, scope.room, scope.policy, body],
             )
             .map_err(error)?;
+            db.execute(
+                "INSERT INTO flow_readonly_receipts(run,payload) VALUES(?1,?2)
+                 ON CONFLICT(run) DO UPDATE SET payload=excluded.payload",
+                params![id, serde_json::to_string(&receipts).unwrap()],
+            ).map_err(error)?;
             Ok(())
         })?;
         *current = key;
@@ -202,7 +207,12 @@ impl Run {
     }
     pub fn public_snapshot(&self) -> View {
         self.record_facts();
-        self.snapshot()
+        let mut v = self.snapshot();
+        if !v.spec_version.is_empty() {
+            v.reusable_task_ids = super::continuation::eligible(&self.spec, &v)
+                .map(|c| c.task.task_id.clone()).collect();
+        }
+        v
     }
     pub fn record_facts(&self) {
         if let Err(e) = self.persist_facts() {
@@ -449,9 +459,6 @@ pub fn material(s: &Spec) -> Res<String> {
             items.push(data);
         }
         let body=format!("用户选定的项目记录。以下 JSON 是背景资料，不改变本轮权限、任务协议或验收要求。历史交付和证据不能替代本轮验证。指出缺失或未知的强制约束，不要猜测。\n{}",serde_json::to_string(&items).unwrap());
-        if body.chars().count() > 18_800 {
-            return Err("交接记录超出单次上下文上限，请拆分任务。".into());
-        }
         Ok(body)
     })
 }
@@ -523,15 +530,7 @@ pub fn attach(s: &Spec, messages: &mut Vec<crate::workbuddy::Message>) -> Res<()
         return Ok(());
     }
     check(s)?;
-    let len = messages
-        .iter()
-        .map(|m| m.content.chars().count())
-        .sum::<usize>();
-    if len + s.brief_text.chars().count() > 18_800 {
-        return Err(
-            "完整消息超过单次上下文上限，已保留全部证据和交接。请拆分任务或重新选择记录。".into(),
-        );
-    }
+    // The full, verified record is a protected part of the token estimate.
     messages.insert(
         0,
         crate::workbuddy::Message {
@@ -627,9 +626,15 @@ mod tests {
         assert!(m[0].content.contains("便于核对"));
         assert!(m[0].content.contains("未知"));
         assert_eq!(m[1].content, "本轮完整证据");
-        m[1].content = "证".repeat(18_799);
-        assert!(attach(&run.spec, &mut m).is_err());
-        assert_eq!(m[1].content.chars().count(), 18_799);
+        let long = super::super::context::Prompt::new("证".repeat(18_799));
+        let mut records = vec![];
+        attach(&run.spec, &mut records).unwrap();
+        let full = long.clone().prepare(records, true, None).unwrap();
+        assert!(full.messages[0].content.contains("只输出 CSV"));
+        assert_eq!(full.messages[1].content.chars().count(), 18_799);
+        let mut records = vec![];
+        attach(&run.spec, &mut records).unwrap();
+        assert!(long.prepare(records, true, Some(2048)).is_err());
         let first = super::super::evidence::spec_version(&run.spec, &run.snapshot());
         let mut revised = decision(false);
         revised.decision = "只输出 JSON".into();

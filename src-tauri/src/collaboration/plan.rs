@@ -1,4 +1,5 @@
 use super::{
+    context::Prompt,
     limits,
     types::*,
     workspace::{self, Workspace},
@@ -26,7 +27,7 @@ pub fn forbids_file_io(goal: &str) -> bool {
     files && commands && network
 }
 
-pub fn prompt(spec: &Spec, work: &Workspace) -> String {
+pub fn prompt(spec: &Spec, work: &Workspace) -> Prompt {
     let mut accounts = Vec::new();
     let groups = super::order::groups(spec);
     let pool=spec.members.iter().enumerate().map(|(i,m)|{
@@ -54,18 +55,14 @@ pub fn prompt(spec: &Spec, work: &Workspace) -> String {
     let boundary = if forbids_file_io(&spec.goal) {
         "\n用户明确要求本轮纯文字，不得读取或写入任何文件、执行命令或联网。所有 tasks 的 reads 和 writes 必须为空。若当前工作流要求实际文件或命令测试，必须明确返回无法表示该计划，不能填入默认文件路径。\n"
     } else { "" };
-    let prompt=format!("{SKILL}{module_guide}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。read 只能读，write 可读写，full 还允许运行用户批准的测试。deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。reportOnFailure 为 true 时检查现有项目，至少将一份相关文件填入 reads，所有 writes 为空。文件按相关性列出，数量较多时仅展示部分。每个 Agent 的 responseLimit 是公开答复的 Unicode 字符上限，不是 token，生成计划时也必须遵守对应主控上限。超过上限或无法完整交付时必须报错，不得截断。{boundary}\n{info}\n文件清单（共 {} 项）\n",work.index.files.len());
-    // Keep the bounded, relevance-ranked inventory intact. If the complete
-    // planning request no longer fits the provider budget, dispatch rejects
-    // it explicitly instead of clipping the file list and letting the model
-    // plan against an incomplete constraint set.
-    format!("{}{}", prompt, work.index.shortlist(&spec.goal))
+    let prompt=format!("{SKILL}{module_guide}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。read 只能读，write 可读写，full 还允许运行用户批准的测试。deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。reportOnFailure 为 true 时检查现有项目，至少将一份相关文件填入 reads，所有 writes 为空。文件按相关性列出，数量较多时仅展示部分。responseLimit 为公开答复的建议字符数。优先交付完整计划，必要时可以超出，不得截断。{boundary}\n{info}\n文件清单（共 {} 项）\n",work.index.files.len());
+    let mut request = Prompt::new(prompt);
+    request.inventory(&work.index.shortlist(&spec.goal));
+    request
 }
 
 pub fn parse<T: DeserializeOwned>(raw: &str) -> Res<T> {
-    if raw.len() > 1024 * 1024 {
-        return Err("单次结构化回复过长".into());
-    }
+    // The transport already checks framing and size. A complete reply may exceed the writing guideline.
     // Models occasionally wrap the object in a markdown fence or a short
     // preamble.  Do not use `find('{')..rfind('}')` here.  That range makes a
     // second object, a brace in prose, or a brace inside a quoted string part

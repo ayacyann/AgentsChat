@@ -18,6 +18,8 @@ export type Call = {
   purpose: string;
   channel: string;
   requestedModel: string;
+  estimatedInputTokens?: number;
+  beforeCompression?: number;
   actualModel?: string | null;
   started: number;
   elapsedMs: number;
@@ -31,7 +33,7 @@ export type Call = {
 export const purposes: Record<string, string> = {
   plan: "规划", revision: "修订计划", correction: "格式补交", read: "补读",
   execute: "执行", repair: "返工", test: "测试分析", review: "审查",
-  summary: "汇总", checkpoint: "主控复核", guidance: "追加指导",
+  segment: "分段提取", reduce: "合并分段", summary: "汇总", checkpoint: "主控复核", guidance: "追加指导",
 };
 
 export function coverage(rows: Call[]) {

@@ -36,6 +36,9 @@ test("project status distinguishes running, waiting, completed, failed and stopp
   }
   assert.equal(threadActivity(room("done", { job: { view: view("done") } })).state, "completed");
   assert.equal(threadActivity(room("failed", { job: { view: view("failed") } })).state, "failed");
+  assert.deepEqual(threadActivity(room("partial", { job: { view: view("partial") } })), {
+    state: "failed", label: "部分交付，未全部验收",
+  });
   for (const status of ["cancelled", "interrupted", "saved"]) {
     assert.equal(threadActivity(room(status, { job: { view: view(status) } })).state, "stopped");
   }

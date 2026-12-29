@@ -1,5 +1,6 @@
 import {
   createContext,
+  memo,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -19,11 +20,13 @@ import {
 } from "@phosphor-icons/react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Sheet } from "./projects/Theme";
+import { taskDisplay } from "./projects/taskOutputs";
 import { MarkdownBody } from "../components/MarkdownBody";
 import {
   defaults,
   loadMonitor,
   monitorKey,
+  progressText,
   pulse,
   validMonitor,
   projectPreview,
@@ -113,6 +116,10 @@ export function MonitorProvider({ children }: { children: ReactNode }) {
       )}
     </MonitorContext.Provider>
   );
+}
+export function useMonitorSettings() {
+  const { configure, options } = useContext(MonitorContext);
+  return { configure, options };
 }
 export function MonitorButton({ compact = false }: { compact?: boolean }) {
   const { options, configure } = useContext(MonitorContext);
@@ -349,50 +356,20 @@ export function OutputHint({ frame, now }: { frame?: Frame; now: number }) {
       {" · "}
       {status.lagging
         ? "心跳待确认"
-        : status.remind
-          ? status.quiet + " 秒无新输出"
-          : frame.chars
-            ? frame.chars + " 字"
-            : "等待正文"}
+        : frame.progress
+          ? progressText(frame)
+          : status.remind
+            ? status.quiet + " 秒无新输出"
+            : frame.chars
+              ? frame.chars + " 字"
+              : "等待正文"}
     </span>
   );
 }
 
-export function TaskOutput({
-  frame,
-  now,
-  chat = false,
-  outcome,
-  publicOnly = false,
-}: {
-  frame: Frame;
-  now: number;
-  chat?: boolean;
-  outcome?: string;
-  publicOnly?: boolean;
-}) {
-  const { options, configure } = useContext(MonitorContext);
-  const { active, lagging, quiet, remind, label } = pulse(frame, now, options);
-  const incomplete =
-    !active &&
-    !!outcome &&
-    ["failed", "cancelled", "rejected"].includes(outcome);
-  const heading = active
-    ? "实时输出"
-    : incomplete
-      ? "未采纳的输出"
-      : "本次输出";
+export const OutputBody = memo(function OutputBody({ body }: { body: string }) {
   const box = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
-  const [log, showLog] = useState(false);
-  const body = useMemo(() => {
-    if (publicOnly) {
-      // The public summary is rendered above. Keep the body for actual model
-      // text only, so an empty body does not repeat the final progress event.
-      return frame.text ? publicFramePreview(frame.text) : "";
-    }
-    return !frame.text || chat ? frame.text : projectPreview(frame.text);
-  }, [frame.mode, frame.text, frame.summary, frame.steps, chat, publicOnly]);
   useLayoutEffect(() => {
     const element = box.current;
     if (!element || !follow) return;
@@ -405,26 +382,104 @@ export function TaskOutput({
     return () => parent?.removeEventListener("toggle", end);
   }, [body, follow]);
   return (
+    <div className="live-content">
+      <div
+        className="live-content-body rendered-markdown"
+        ref={box}
+        tabIndex={0}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          if (el.clientHeight)
+            setFollow(
+              el.scrollHeight - el.scrollTop - el.clientHeight < 24,
+            );
+        }}
+      >
+        <MarkdownBody
+          components={{
+            img: () => null,
+            a: ({ children }) => <span>{children}</span>,
+          }}
+        >
+          {body}
+        </MarkdownBody>
+      </div>
+      {!follow && (
+        <button className="follow" onClick={() => setFollow(true)}>
+          <ArrowDown /> 回到最新
+        </button>
+      )}
+    </div>
+  );
+});
+
+export function TaskOutput({
+  frame,
+  now,
+  chat = false,
+  outcome,
+  publicOnly = false,
+  result = "",
+  records,
+}: {
+  frame: Frame;
+  now: number;
+  chat?: boolean;
+  outcome?: string;
+  publicOnly?: boolean;
+  result?: string;
+  records?: ReactNode;
+}) {
+  const { options, configure } = useContext(MonitorContext);
+  const { active, lagging, quiet, remind, label } = pulse(frame, now, options);
+  const incomplete =
+    !active &&
+    !!outcome &&
+    ["failed", "cancelled", "rejected", "unverified"].includes(outcome);
+  const findings = !active && outcome === "findings";
+  const heading = active
+    ? "实时输出"
+    : incomplete
+      ? "未采纳的输出"
+      : "本次输出";
+  const [log, showLog] = useState(false);
+  const preview = useMemo(() => {
+    if (publicOnly) {
+      // The public summary is rendered above. Keep the body for actual model
+      // text only, so an empty body does not repeat the final progress event.
+      return frame.text ? publicFramePreview(frame.text) : "";
+    }
+    return !frame.text || chat ? frame.text : projectPreview(frame.text);
+  }, [frame.text, chat, publicOnly]);
+  const { body, alternate } = useMemo(() => taskDisplay(preview, result, frame.clipped),
+    [preview, result, frame.clipped]);
+  const progress = useMemo(() => {
+    if (!frame.summary) return "";
+    const summary = cleanPublicProgress(frame.summary);
+    if (publicOnly && [result, body].some(text => text && text.trim() === frame.summary.trim())) return "";
+    return summary;
+  }, [frame.summary, publicOnly, result, body]);
+  return (
     <section
       className="task-live"
       aria-label={heading}
       data-mode={frame.mode}
-      data-quiet={remind || lagging || incomplete}
+      data-quiet={remind || lagging || incomplete || findings}
     >
       <div className="live-head">
         <strong>
           {active ? (
             <Pulse size={17} />
-          ) : incomplete ? (
+          ) : incomplete || findings ? (
             <WarningCircle size={16} />
           ) : (
             <CheckCircle size={16} />
           )}{" "}
           {heading}
         </strong>
-        {frame.round > 1 && <span>第 {frame.round} 次请求</span>}
+        {frame.round > 1 && <span>第 {frame.round} 次{frame.progress ? "处理" : "请求"}</span>}
         <span>{active ? label : frame.steps[frame.steps.length - 1]?.[1]}</span>
-        {active && (
+        {active && !frame.progress?.settled && (
           <button
             onClick={configure}
             title={
@@ -439,55 +494,35 @@ export function TaskOutput({
             {frame.checked ? "心跳 " + time(frame.checked) : "等待心跳"}
           </button>
         )}
-        {!active && <span>{frame.chars} 字</span>}
+        {!active && <span>{result ? result.length : frame.chars} 字</span>}
       </div>
       {(remind || lagging) && (
         <p className="live-warning" role="status">
           <WarningCircle size={16} />
           {lagging
             ? "尚未收到新的心跳，正在查询本机状态。"
-            : quiet + " 秒没有新输出，仍在等待。可继续等待或手动停止。"}
+            : quiet + (frame.progress ? " 秒没有新活动。" : " 秒没有新输出。") + "可继续等待或手动停止。"}
         </p>
       )}
-      {!!frame.summary && (
+      {!!progress && (
         <div className="live-abstract">
           <b>公开摘要</b>
           <MarkdownBody className="rendered-markdown">
-            {cleanPublicProgress(frame.summary)}
+            {progress}
           </MarkdownBody>
         </div>
       )}
       {body ? (
-        <div className="live-content">
-          <div
-            className="live-content-body rendered-markdown"
-            ref={box}
-            tabIndex={0}
-            onScroll={(e) => {
-              const el = e.currentTarget;
-              if (el.clientHeight)
-                setFollow(
-                  el.scrollHeight - el.scrollTop - el.clientHeight < 24,
-                );
-            }}
-          >
-            <MarkdownBody
-              components={{
-                img: () => null,
-                a: ({ children }) => <span>{children}</span>,
-              }}
-            >
-              {body}
-            </MarkdownBody>
-          </div>
-          {!follow && (
-            <button className="follow" onClick={() => setFollow(true)}>
-              <ArrowDown /> 回到最新
-            </button>
-          )}
-        </div>
+        <OutputBody body={body} />
       ) : (
-        active && (
+        active && frame.progress ? (
+          <div className="live-segment" role="status" aria-atomic="true">
+            <strong>{progressText(frame)}</strong>
+            <span>{frame.progress.settled
+              ? "本次请求已结束，派发下一次请求时继续检测心跳。"
+              : "核对完成后显示答复。心跳仅反映本机状态。"}</span>
+          </div>
+        ) : active && (
           <p className="live-empty">
             {frame.mode === "cli"
               ? "等待客户端返回正文。部分 CLI 在整段生成后才提供文字。"
@@ -501,7 +536,7 @@ export function TaskOutput({
         </button>
         {active && (
           <span>
-            {frame.chars} 字
+            {frame.progress ? (frame.progress.settled ? "本包已核对" : "分段处理中") : frame.chars + " 字"}
             {frame.outputAt
               ? " · 最近输出 " + time(frame.outputAt)
               : frame.activity
@@ -509,10 +544,12 @@ export function TaskOutput({
                 : ""}
           </span>
         )}
-        {frame.clipped && <span>仅显示节选</span>}
+        {frame.clipped && !result && <span>仅显示节选</span>}
+        {result && <button type="button" className="copy-task-result"
+          onClick={() => void navigator.clipboard?.writeText(result)}>复制原文</button>}
         {active && !!body && !chat && <span>待校验</span>}
       </div>
-      {log && (
+      {log && <div className="task-execution-log">
         <ol>
           {frame.steps.map(([t, step], index) => (
             <li key={index}>
@@ -521,7 +558,12 @@ export function TaskOutput({
             </li>
           ))}
         </ol>
-      )}
+        {alternate && <details className="request-preview">
+          <summary>查看本次请求输出{frame.clipped ? "（仅显示节选）" : ""}</summary>
+          <OutputBody body={alternate} />
+        </details>}
+        {records}
+      </div>}
     </section>
   );
 }

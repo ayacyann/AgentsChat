@@ -16,6 +16,7 @@ pub async fn generate(
     messages: &[Message],
     key: &str,
     live: &Live,
+    pictures: &crate::pictures::Pictures,
 ) -> Result<String, String> {
     let mut req = generation_client()?.post(format!("{}/chat/completions", route.base));
     if !key.is_empty() {
@@ -24,6 +25,7 @@ pub async fn generate(
         req = crate::workbuddy::magpie_auth(req);
     }
     let stream = live::stream_enabled();
+    let messages = pictures.chat(messages)?;
     live.connected(false);
     live.measure(|m| m.sent = true);
     let mut response = req
@@ -32,6 +34,9 @@ pub async fn generate(
         .await
         .map_err(|_| "无法连接供应商，请检查基址和网络")?;
     if !response.status().is_success() {
+        if !pictures.is_empty() {
+            return Err(format!("供应商 HTTP {}，图片请求未成功。请核对模型是否支持图片和大小限制，未转为纯文字重发", response.status()));
+        }
         let hint = if stream && matches!(response.status().as_u16(), 400 | 406 | 415 | 422) {
             "。若接口不支持流式响应，可在「心跳与输出」中关闭直连流式输出后手动重试"
         } else {
@@ -171,9 +176,8 @@ impl Decoder {
             delta["content"].as_str().unwrap_or_default()
         };
         if !text.is_empty() {
-            if self.body.len() + text.len() > 512_000 {
-                return Err(LIMIT.into());
-            }
+            // The stream and individual frames already have transport bounds.
+            // A complete answer must not be rejected by the preview length.
             self.body.push_str(text);
             // Do not publish bytes until the provider confirms the model.
             if self.verified {
@@ -254,6 +258,17 @@ mod tests {
         }
         parser.finish(&route, &live)
     }
+    #[test]
+    fn complete_large_direct_reply_outlives_the_live_preview() {
+        let text = format!("开头{}\n末尾", "内容".repeat(90_000));
+        let data = serde_json::json!({"model":"lab/a","choices":[{"message":{"content":text},"finish_reason":"stop"}]}).to_string();
+        let mut parser = Decoder::default();
+        let live = Live::default();
+        let route = target();
+        parser.push(data.as_bytes(), &route, &live).unwrap();
+        assert_eq!(parser.finish(&route, &live).unwrap(),text);
+    }
+
     #[test]
     fn split_utf8_multiline_crlf_and_approved_summary_only() {
         let board = Board::default();

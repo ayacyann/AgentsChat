@@ -1,11 +1,10 @@
 //! Project calls share a single budget and one per-invocation usage channel.
 //! Keep all request/response bodies and credentials outside the records.
-use super::{types::*, Run};
+use super::{context::{segments::{Dispatch, Seal, CALL_LIMIT, INCOMPLETE}, Prepared, Prompt, Reply}, types::*, Run};
 use crate::{
     inference_usage::{Meter, Tokens},
-    live::Live,
+    live::{Live, Segment},
     routes,
-    workbuddy::Message,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -83,6 +82,10 @@ pub struct Call {
     purpose: String,
     channel: String,
     requested_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    estimated_input_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_compression: Option<usize>,
     actual_model: Option<String>,
     started: u64,
     elapsed_ms: u64,
@@ -95,6 +98,7 @@ pub struct Call {
 
 struct Pending<'a> {
     run: &'a Run,
+    reasoning: Option<String>,
     start: Instant,
     id: String,
     meter: Arc<Mutex<Meter>>,
@@ -151,6 +155,47 @@ impl Drop for Pending<'_> {
 }
 
 impl Run {
+    // The scheduler and the selector serialize on the same view. A paused
+    // run can still have an in-flight call, including an append or checkpoint.
+    fn check_idle(&self, v: &View, version: u32) -> Res<()> {
+        if v.version != version {
+            return Err("任务状态已变化，请核对当前计划后再调整思考等级".into());
+        }
+        if !matches!(v.status.as_str(), "plan" | "paused" | "needsAction" | "testApproval" | "preview")
+            || self.halted()
+            || self.append_busy.load(std::sync::atomic::Ordering::Acquire)
+            || v.cells.iter().any(|c| c.state == "busy")
+            || v.usage.iter().any(|call| call.result == "pending")
+        {
+            return Err("任务正在进行或已结束，无法修改本轮思考等级".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_reasoning(
+        &self, version: u32, member: usize, route_id: &str, reasoning: Option<String>,
+    ) -> Res<View> {
+        let m = self.spec.member(member)?;
+        if m.route.id != route_id {
+            return Err("模型位置已变化，请核对成员后重试".into());
+        }
+        self.check_idle(&self.view.lock().unwrap(), version)?;
+        let mut route = m.route.clone();
+        route.reasoning = reasoning;
+        // The native model catalog can take time. Never hold the scheduler
+        // lock during discovery, and recheck the lease before committing.
+        crate::agents::check_effort_change(&route)?;
+        {
+            let mut v = self.view.lock().unwrap();
+            self.check_idle(&v, version)?;
+            v.event(format!("{} · 后续请求思考等级调整为 {}", m.label,
+                route.reasoning.as_deref().unwrap_or("模型默认")));
+            v.reasoning_overrides.insert(route.id, route.reasoning);
+            v.version += 1;
+        }
+        Ok(self.snapshot())
+    }
+
     fn reserve_call(&self, member: usize, tasks: &[usize], purpose: &str) -> Res<Pending<'_>> {
         let m = self.spec.member(member)?;
         let mut v = self.view.lock().unwrap();
@@ -163,7 +208,7 @@ impl Run {
                 attempt: c.attempt,
             })
             .collect();
-        let allowed = v.calls + v.usage.iter().filter(|r| r.result == "pending").count() < 64;
+        let allowed = v.calls + v.usage.iter().filter(|r| r.result == "pending").count() < CALL_LIMIT;
         let row = Call {
             call_id: id.clone(),
             run_id: v.id.clone(),
@@ -184,6 +229,7 @@ impl Run {
         }
         Ok(Pending {
             run: self,
+            reasoning: v.reasoning_overrides.get(&m.route.id).unwrap_or(&m.reasoning).clone(),
             start: Instant::now(),
             id,
             meter: Arc::default(),
@@ -195,28 +241,139 @@ impl Run {
         drop(self.reserve_call(member, tasks, purpose));
     }
 
+    fn available_calls(&self) -> usize {
+        let v = self.view.lock().unwrap();
+        CALL_LIMIT.saturating_sub(v.calls + v.usage.iter().filter(|r| r.result == "pending").count())
+    }
+
+    // Every physical request, including extraction and reduction, owns its
+    // original member, reasoning lease, call slot, meter and cancel token.
+    async fn send_input(
+        &self, mut pending: Pending<'_>, member: usize, input: Prepared,
+        live: Live, purpose: &str, packet: Option<(Seal, Segment, usize, usize, usize)>,
+        pictures: crate::pictures::Pictures,
+    ) -> Res<Reply> {
+        let member_config = self.spec.member(member)?;
+        let mut route = member_config.route.clone();
+        route.reasoning = pending.reasoning.take();
+        self.checkpoint()?;
+        {
+            let mut v = self.view.lock().unwrap();
+            let compressed = input.original > input.tokens;
+            if let Some(row) = v.usage.iter_mut().find(|row| row.call_id == pending.id) {
+                row.purpose = purpose.into();
+                row.estimated_input_tokens = Some(input.tokens);
+                row.before_compression = compressed.then_some(input.original);
+            }
+            if compressed {
+                v.event(format!("{} · 输入上下文已自动压缩，汇总请求估算 {} → {} Token，原始记录保留",
+                    member_config.label, input.original, input.tokens));
+            }
+        }
+        if !self.spec.brief.refs.is_empty() { super::brief::check(&self.spec)?; }
+        // Intermediate notes and unverified envelopes must never appear as
+        // normal assistant turns or leak into another member's history.
+        let (channel, seal) = match packet {
+            Some((seal, phase, index, total, level)) =>
+                (live.segment(phase, index, total, level), Some(seal)),
+            None => (live, None),
+        };
+        let raw = routes::infer(
+            route, input.messages, self.stop.clone(), channel.measured(pending.meter.clone()), pictures,
+        ).await?;
+        self.checkpoint()?;
+        let text = match seal {
+            Some(check) => check.verify_and_report(&raw, |reason| {
+                self.view.lock().unwrap().event(format!(
+                    "{} · 传输未确认，模型报告（未核验） · {reason}", member_config.label
+                ));
+            })?,
+            None => raw,
+        };
+        if matches!(purpose, "segment" | "reduce") {
+            channel.packet_checked();
+        }
+        pending.succeeded = true;
+        Ok(Reply { text, excerpts: input.excerpts })
+    }
+
     pub async fn infer(
         &self,
         member: usize,
         tasks: &[usize],
         purpose: &str,
-        mut messages: Vec<Message>,
+        mut request: Prompt,
         live: Live,
-    ) -> Res<String> {
-        let mut pending = self.reserve_call(member, tasks, purpose)?;
-        super::brief::attach(&self.spec, &mut messages)?;
-        let member_config = self.spec.member(member)?;
-        let mut route = member_config.route.clone();
-        route.reasoning = member_config.reasoning.clone();
-        let answer = routes::infer(
-            route,
-            messages,
-            self.stop.clone(),
-            live.measured(pending.meter.clone()),
-        )
-        .await;
-        pending.succeeded = answer.is_ok();
-        answer
+    ) -> Res<Reply> {
+        // Attach to the lead's actual answer only. Intermediate extractions,
+        // other workers and subsequent tasks never inherit this upload.
+        let pictures = std::mem::take(&mut request.pictures);
+        if !pictures.is_empty() && (member != self.spec.main ||
+            !matches!(purpose, "plan" | "plan-correction" | "revision" | "guidance")) {
+            return Err("图片只能随当前用户消息发送给主控".into());
+        }
+        let pending = self.reserve_call(member, tasks, purpose)?;
+        let mut records = Vec::new();
+        super::brief::attach(&self.spec, &mut records)?;
+        let config = self.spec.member(member)?;
+        let engine = config.route.engine.clone();
+        let limit = self.spec.context_token_limit;
+        let available = self.available_calls() + 1;
+        if request.query.is_empty() { request.query = self.spec.goal.clone(); }
+        let plan = tokio::task::spawn_blocking(move || request.dispatch(records, &engine, limit, available))
+            .await.map_err(|_| "输入上下文计算失败，未发送请求")??;
+        let mut series = match plan {
+            Dispatch::Single(input) => return self.send_input(pending, member, input, live, purpose, None, pictures).await,
+            Dispatch::Reuse(packet) => {
+                self.view.lock().unwrap().event(format!("{} · 同一任务复用已核对的分段记录，重新核对本次汇总", config.label));
+                return self.send_input(pending, member, packet.input, live, purpose,
+                    Some((packet.seal,Segment::Reuse,1,1,0)), pictures).await
+                    .map_err(|e| format!("分段汇总 · {e}"));
+            }
+            Dispatch::Split(series) => series,
+        };
+        let mut first = Some(pending);
+        let plain = matches!(purpose, "guidance" | "checkpoint");
+        let total = series.batches.len();
+        let description = format!("{} · {} 份材料共 {} 字节", config.label, series.sources, series.source_bytes);
+        self.view.lock().unwrap().event(format!(
+            "{description}，分为 {total} 段提取后汇总，按实际请求计入用量"));
+        loop {
+            let count = series.batches.len();
+            let mut notes = Vec::with_capacity(count);
+            let segment_purpose = if series.level == 0 { "segment" } else { "reduce" };
+            for i in 1..=count {
+                if !plain { self.ready().await?; }
+                let pending = match first.take() {
+                    Some(slot) => slot,
+                    None => self.reserve_call(member, tasks, segment_purpose)?,
+                };
+                let packet = series.batches.pop_front().ok_or(INCOMPLETE)?;
+                let label = if series.level == 0 { format!("分段 {i}/{count}") }
+                    else { format!("合并第 {} 层 {i}/{count}",series.level) };
+                let phase = if series.level == 0 { Segment::Extract } else { Segment::Reduce };
+                let partial = self.send_input(pending, member, packet.input, live.clone(), segment_purpose,
+                    Some((packet.seal,phase,i,count,series.level)), Default::default())
+                    .await.map_err(|e| format!("{label} · {e}"))?;
+                notes.push(super::workspace::redact_full(&partial.text));
+                self.view.lock().unwrap().event(format!("{label} · 标记已核对 · {}",packet.coverage));
+            }
+            self.checkpoint()?;
+            let available = self.available_calls();
+            let (next, packet) = tokio::task::spawn_blocking(move || {
+                let packet = series.combine(notes, plain, available)?;
+                Ok::<_,String>((series,packet))
+            }).await.map_err(|_| format!("{INCOMPLETE} · 未能合并分段"))??;
+            series = next;
+            let Some(packet) = packet else { continue; };
+            if !plain { self.ready().await?; }
+            let pending = self.reserve_call(member, tasks, purpose)?;
+            let reply = self.send_input(pending, member, packet.input, live, purpose,
+                Some((packet.seal,Segment::Merge,total,total,series.level)), pictures)
+                .await.map_err(|e| format!("分段汇总 · {e}"))?;
+            self.view.lock().unwrap().event(format!("{description} · 分段 {total}/{total} 与汇总标记均已核对"));
+            return Ok(reply);
+        }
     }
 }
 
@@ -225,6 +382,74 @@ mod tests {
     use super::super::tests::{spec, task};
     use super::*;
     use serde_json::json;
+
+    fn effort_run(dir: &std::path::Path) -> Arc<Run> {
+        let mut s = spec(dir);
+        s.stages.truncate(1);
+        for m in &mut s.members {
+            m.route.engine = "codex".into();
+            m.route.auth = "client".into();
+            m.route.base.clear();
+            m.route.via_magpie = false;
+            m.route.model = "gpt-test".into();
+            m.reasoning = Some("high".into());
+        }
+        Run::restore_plan(s, vec![task(1, 2, &[])]).unwrap()
+    }
+
+    #[test]
+    fn idle_effort_change_only_affects_future_calls_for_the_exact_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = effort_run(temp.path());
+        let m = &run.spec.members[1];
+        let key = Run::context_key(m);
+        run.remember_agent_turn(&key, &m.label, "assistant", "gpt-test", "保留此轮记忆");
+        let before = run.snapshot();
+        let change = |member, value: &str| run.set_reasoning(
+            before.version, member, &m.route.id, Some(value.into()));
+        assert!(change(1, "low").is_err());
+        assert!(change(2, "unsupported").is_err());
+        let after = change(2, "xhigh").unwrap();
+        assert!(change(2, "none").is_err(), "A stale write must not win");
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.status, "plan");
+        assert_eq!(after.version, before.version + 1);
+        assert_eq!(after.snapshot_id, before.snapshot_id);
+        assert_eq!(after.agent_context[&key][0].text, "保留此轮记忆");
+        assert_eq!(json!(after.cells), json!(before.cells));
+        assert_eq!(m.reasoning.as_deref(), Some("high"));
+        assert_eq!(run.reserve_call(1, &[], "revision").unwrap().reasoning.as_deref(), Some("high"));
+        run.decide(None).unwrap();
+        assert_eq!(run.reserve_call(2, &[0], "execute").unwrap().reasoning.as_deref(), Some("xhigh"));
+        assert_eq!(run.reserve_call(2, &[0], "read").unwrap().reasoning.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn effort_guard_covers_idle_transitions_and_inflight_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = effort_run(temp.path());
+        let change = || run.set_reasoning(run.snapshot().version, 1, &run.spec.members[0].route.id, Some("low".into()));
+        for status in ["working","planning","applying","stopping","done","cancelled","failed","saved"] {
+            run.view.lock().unwrap().status = status.into();
+            assert!(change().is_err(), "{status}");
+        }
+        for status in ["plan","paused","testApproval","needsAction","preview"] {
+            run.view.lock().unwrap().status = status.into();
+            assert!(change().is_ok(), "{status}");
+        }
+        run.view.lock().unwrap().status = "paused".into();
+        let pending = run.reserve_call(1, &[], "checkpoint").unwrap();
+        assert!(change().is_err());
+        drop(pending);
+        run.append_busy.store(true, std::sync::atomic::Ordering::Release);
+        assert!(change().is_err());
+        run.append_busy.store(false, std::sync::atomic::Ordering::Release);
+        run.view.lock().unwrap().cells[0].state = "busy".into();
+        assert!(change().is_err());
+        run.view.lock().unwrap().cells[0].state = "done".into();
+        assert!(change().is_ok());
+    }
+
     #[test]
     fn failed_calls_keep_usage_local_rejections_dont_spend_budget() {
         let temp = tempfile::tempdir().unwrap();

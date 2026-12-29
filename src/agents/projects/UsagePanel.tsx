@@ -48,6 +48,10 @@ export function UsagePanel({ view }: { view: View }) {
         <b>{row.label} · {purposes[row.purpose] || row.purpose} · {result[row.result]} · {row.elapsedMs} ms</b>
         {row.targets.map(t => <span key={t.taskId}>任务 {t.taskId.slice(0,8)} · 第 {t.attempt} 次尝试</span>)}
         <span>{row.channel} · 请求 {row.requestedModel} · 实际 {row.actualModel || "未知"} · {source[row.source]}</span>
+        {row.estimatedInputTokens != null && <span>
+          输入估算（o200k_base） {row.beforeCompression != null && "自动压缩 " + num(row.beforeCompression) + " → "}
+          {num(row.estimatedInputTokens)} Token
+        </span>}
         {row.sent && <span>总量 {num(row.tokens?.total)} · 输入 {num(row.tokens?.input)} · 非缓存输入 {num(row.tokens?.nonCached)}
           {" · 缓存读 "}{num(row.tokens?.cached)} · 缓存写 {num(row.tokens?.cacheWrite)}
           {" · 输出 "}{num(row.tokens?.output)} · 推理 {num(row.tokens?.reasoning)}</span>}

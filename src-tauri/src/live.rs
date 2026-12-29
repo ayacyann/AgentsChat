@@ -42,6 +42,29 @@ pub fn report_interval() -> Option<Duration> {
     }
 }
 
+/// Public progress for a single physical request. Never expose its input,
+/// generated notes, receipt, or model deltas before validation.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Segment {
+    Extract,
+    Reduce,
+    Merge,
+    Reuse,
+}
+
+#[derive(Clone, Serialize)]
+struct Progress {
+    phase: Segment,
+    index: usize,
+    total: usize,
+    level: usize,
+    since: u64,
+    settled: bool,
+    #[serde(skip)]
+    token: u64,
+}
+
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Frame {
@@ -59,6 +82,8 @@ pub struct Frame {
     text: String,
     summary: String,
     clipped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<Progress>,
 }
 #[derive(Default)]
 struct State {
@@ -143,10 +168,49 @@ pub fn public_text(s: &str) -> String {
 }
 
 #[derive(Clone, Default)]
-pub struct Live(Arc<Mutex<State>>, Option<Arc<Mutex<crate::inference_usage::Meter>>>);
+pub struct Live(Arc<Mutex<State>>, Option<Arc<Mutex<crate::inference_usage::Meter>>>, Option<u64>);
 impl Live {
     pub fn measured(&self, meter: Arc<Mutex<crate::inference_usage::Meter>>) -> Self {
-        Self(self.0.clone(), Some(meter))
+        Self(self.0.clone(), Some(meter), self.2)
+    }
+    /// Share real local probes with the task's slot, never the packet body.
+    /// A late callback from an older packet cannot update a newer one.
+    pub fn segment(&self, phase: Segment, index: usize, total: usize, level: usize) -> Self {
+        let mut s = self.0.lock().unwrap();
+        s.last_check = None;
+        s.frame.mode = "opening";
+        s.frame.checked = 0;
+        s.frame.activity = 0;
+        s.frame.revision += 1;
+        let token = s.frame.revision;
+        s.frame.progress = Some(Progress { phase, index, total, level, since: now(), settled: false, token });
+        s.note(match phase {
+            Segment::Extract => "正在提取并核对分段",
+            Segment::Reduce => "正在合并分段记录",
+            Segment::Merge => "正在汇总已核对的分段",
+            Segment::Reuse => "正在复用分段记录重新汇总",
+        });
+        Self(self.0.clone(), self.1.clone(), Some(token))
+    }
+    // Dispatch may be paused between physical requests. No client process
+    // is running then; keep the verified count without inventing heartbeats.
+    pub fn packet_checked(&self) {
+        let Some(mut s) = self.current() else { return };
+        if let Some(progress) = &mut s.frame.progress {
+            if self.2 == Some(progress.token) {
+                progress.settled = true;
+                s.frame.revision += 1;
+            }
+        }
+    }
+    fn current(&self) -> Option<std::sync::MutexGuard<'_, State>> {
+        let s = self.0.lock().unwrap();
+        if let Some(token) = self.2 {
+            if !s.frame.progress.as_ref().is_some_and(|p| p.token == token && !p.settled) {
+                return None;
+            }
+        }
+        Some(s)
     }
     pub fn measure(&self, update: impl FnOnce(&mut crate::inference_usage::Meter)) {
         if let Some(meter) = &self.1 {
@@ -174,10 +238,10 @@ impl Live {
         });
     }
     pub fn note(&self, label: &'static str) {
-        self.0.lock().unwrap().note(label);
+        if let Some(mut s) = self.current() { s.note(label); }
     }
     pub fn connected(&self, cli: bool) {
-        let mut s = self.0.lock().unwrap();
+        let Some(mut s) = self.current() else { return };
         s.frame.mode = if cli { "cli" } else { "http" };
         s.last_check = None;
         s.frame.checked = 0;
@@ -190,7 +254,7 @@ impl Live {
     /// A probe observes the *local* process/request, never remote model health.
     /// It cannot change the last activity timestamp or initiate a second POST.
     pub fn probe(&self) {
-        let mut s = self.0.lock().unwrap();
+        let Some(mut s) = self.current() else { return };
         if s.last_check
             .is_none_or(|i| i.elapsed() >= Duration::from_secs(INTERVAL.load(Relaxed)))
         {
@@ -201,7 +265,7 @@ impl Live {
         }
     }
     pub fn activity(&self) {
-        let mut s = self.0.lock().unwrap();
+        let Some(mut s) = self.current() else { return };
         s.frame.activity = now();
         s.frame.revision += 1;
     }
@@ -218,7 +282,12 @@ impl Live {
         if text.is_empty() {
             return;
         }
-        let mut s = self.0.lock().unwrap();
+        let Some(mut s) = self.current() else { return };
+        if self.2.is_some() {
+            s.frame.activity = now();
+            s.frame.revision += 1;
+            return;
+        }
         if replace && s.body.trim() == text.trim() {
             return;
         }
@@ -250,10 +319,12 @@ impl Live {
         s.frame.revision += 1;
     }
     pub fn finish(&self, result: &Result<String, String>) {
+        if self.2.is_some() { return; }
         if let Ok(answer) = result {
             self.replace(answer);
         }
         let mut s = self.0.lock().unwrap();
+        s.frame.progress = None;
         s.note(if result.is_ok() {
             "已收到最终答复"
         } else {
@@ -330,6 +401,65 @@ pub fn route_cancel(id: String) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packet_heartbeats_reach_the_task_but_private_deltas_and_late_callbacks_do_not() {
+        let board = Board::default();
+        let outer = board.slot(3);
+        outer.begin(3);
+        let first = outer.segment(Segment::Extract, 1, 2, 0)
+            .measured(Arc::new(Mutex::new(Default::default())));
+        first.connected(true);
+        first.probe();
+        let start = board.frames(&[]).remove(0);
+        assert_eq!((start.mode, start.checks, start.round), ("cli", 1, 1));
+        assert!(start.checked > 0 && start.activity == 0);
+        first.delta("PRIVATE_NOTE");
+        first.summary("SECRET_SUMMARY");
+        first.replace("RAW_ENVELOPE");
+        let current = board.frames(&[]).remove(0);
+        let json = serde_json::to_value(&current).unwrap();
+        assert_eq!(json["progress"]["phase"], "extract");
+        assert_eq!(json["progress"]["index"], 1);
+        assert!(json["progress"].get("token").is_none());
+        assert!(current.revision > start.revision && current.activity > 0);
+        assert_eq!((current.chars, current.output_at), (0,0));
+        assert!(current.text.is_empty() && current.summary.is_empty());
+        first.packet_checked();
+        let settled = board.frames(&[]).remove(0);
+        assert!(settled.progress.unwrap().settled);
+        first.activity();
+        first.probe();
+        assert!(board.frames(&[0,0,0,settled.revision]).is_empty());
+        let second = outer.segment(Segment::Extract, 2, 2, 0);
+        let before = board.frames(&[]).remove(0);
+        assert_eq!((before.checked, before.activity), (0,0));
+        first.probe();
+        first.connected(true);
+        first.activity();
+        first.delta("LATE");
+        assert!(board.frames(&[0,0,0,before.revision]).is_empty());
+        second.connected(false);
+        second.probe();
+        let next = board.frames(&[]).remove(0);
+        assert_eq!((next.checks, next.mode, next.round), (2,"http",1));
+        assert_eq!(next.progress.unwrap().index, 2);
+        let merge = outer.segment(Segment::Merge, 2, 2, 0);
+        merge.delta("PRIVATE_CHECKS");
+        outer.finish(&Ok("最终交付".into()));
+        merge.activity();
+        merge.delta("LATE_CHECKS");
+        let done = board.frames(&[]).remove(0);
+        assert!(done.progress.is_none());
+        assert_eq!((done.mode, done.text.as_str()), ("finished","最终交付"));
+        outer.begin(3);
+        let retry = outer.segment(Segment::Reuse, 1, 1, 0);
+        retry.replace("WRONG_MARKS");
+        outer.finish(&Err("拒绝".into()));
+        let failed = board.frames(&[]).remove(0);
+        assert!(failed.progress.is_none() && failed.text.is_empty());
+        assert_eq!((failed.round, failed.chars), (2,0));
+    }
+
     #[test]
     fn probes_are_not_output_or_lease_changes() {
         let board = Board::default();

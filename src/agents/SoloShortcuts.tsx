@@ -7,7 +7,7 @@ import {
   PushPin,
   X,
 } from "@phosphor-icons/react";
-import { describeRoute, labels, sameConnection, type Route } from "./engines";
+import { describeRoute, isAntigravityOrchestrator, labels, orchestratorOptions, routeModelLabel, sameConnection, type Route } from "./engines";
 import { ModelPicker, routeName } from "./ModelPicker";
 import { Portrait } from "./Portrait";
 import { Sheet } from "./projects/Theme";
@@ -15,7 +15,8 @@ import { readStorage, moveInList } from "./projects/schema";
 import { OrderGrip } from "./projects/OrderGrip";
 
 import { pinStorage as key } from "./pool";
-const matches = (a: Route, b: Route) => a.id === b.id && sameConnection(a, b);
+const matches = (a: Route, b: Route) =>
+  (a.id === b.id && sameConnection(a, b)) || (isAntigravityOrchestrator(a) && isAntigravityOrchestrator(b));
 function load() {
   const stored = readStorage<unknown>(key, null);
   if (!Array.isArray(stored)) return null;
@@ -65,8 +66,8 @@ export function SoloShortcuts({
   const [error, warn] = useState("");
   const heading = useRef<HTMLDivElement>(null);
   // Pins belong to the user. A gateway scan must not create shortcuts.
-  const pins = (saved ?? []).map(
-    (r) => routes.find((entry) => matches(entry, r)) ?? r,
+  const pins = orchestratorOptions(saved ?? []).map(
+    (r) => routes.find((entry) => entry.id === r.id && sameConnection(entry, r)) ?? r,
   );
   const save = (values: Route[]) => {
     if (editing) return false;
@@ -150,7 +151,7 @@ export function SoloShortcuts({
                   type="button"
                   className="solo-start"
                   disabled={disabled}
-                  title={[label, describeRoute(r), r.model, why]
+                  title={[label, describeRoute(r), routeModelLabel(r), why]
                     .filter(Boolean)
                     .join("\n")}
                   aria-label={"单聊 " + label + " · " + describeRoute(r)}

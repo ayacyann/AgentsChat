@@ -90,7 +90,7 @@ pub(super) fn parse_agy(text: &str) -> Vec<Choice> {
     for raw in clean(text).lines() {
         let line = unmark(raw);
         // agy 1.6.4 returns ID<TAB>label. Helium and Orchestrator IDs
-        // need not contain a digit. Only the ID goes to --model.
+        // need not contain a digit. Keep original IDs until both streams merge.
         if let Some((id, name)) = columns(line) {
             if valid_id(id, false)
                 && !id.eq_ignore_ascii_case("id")
@@ -151,6 +151,7 @@ pub(super) fn antigravity(r: &mut Report, probe: &Probe<'_>) {
                     r.models.push(choice);
                 }
             }
+            super::orchestrator::merge_catalog(&mut r.models);
             if !r.models.is_empty() {
                 r.status = "authorized".into();
                 r.catalog = Some("account");

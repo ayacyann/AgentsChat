@@ -48,14 +48,41 @@ export type Frame = {
   text: string;
   summary: string;
   clipped: boolean;
+  progress?: {
+    phase: "extract" | "reduce" | "merge" | "reuse";
+    index: number;
+    total: number;
+    level: number;
+    since: number;
+    settled?: boolean;
+  };
 };
+
+export function progressText(frame: Frame) {
+  const p = frame.progress;
+  if (!p || frame.mode === "finished") return "";
+  if (p.settled) return p.phase === "reduce"
+    ? '合并第 ' + p.level + ' 层 · 已核对 ' + p.index + '/' + p.total + ' 组'
+    : '已核对 ' + p.index + '/' + p.total + ' 段';
+  switch (p.phase) {
+    case "extract": return `正在提取第 ${p.index}/${p.total} 段`;
+    case "reduce": return `正在合并第 ${p.level} 层 · ${p.index}/${p.total} 组`;
+    case "merge": return `${p.total} 段已核对，正在汇总`;
+    case "reuse": return "正在复用已核对的分段记录重新汇总";
+  }
+}
 
 export function pulse(frame: Frame, now: number, options: MonitorOptions) {
   const { mode, checked, outputAt, started } = frame;
   const active = mode !== "finished";
+  if (active && frame.progress?.settled) {
+    return { active, lagging: false, quiet: 0, remind: false, label: "等待下一步" };
+  }
+  const since = frame.progress?.since || started;
   const lagging =
-    active && now - (checked || started) > options.interval * 1000 + 2500;
-  const quiet = Math.max(0, Math.floor((now - (outputAt || started)) / 1000));
+    active && now - (checked || since) > options.interval * 1000 + 2500;
+  const last = frame.progress ? frame.activity || since : outputAt || started;
+  const quiet = Math.max(0, Math.floor((now - last) / 1000));
   const remind = active && !!options.remind && quiet >= options.remind;
   const label = lagging
     ? "待确认运行状态"

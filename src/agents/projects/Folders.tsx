@@ -154,6 +154,7 @@ export function ProjectConfigSheet({
 }
 
 export type Room = {
+  pictureDraft?: { ids: string[] };
   id: string;
   projectId?: string;
   draftProjectId?: string;
@@ -331,6 +332,15 @@ function positionProjectMenu(menu: HTMLDivElement, anchor: HTMLElement, point?: 
   menu.style.top = `${Math.round(Math.max(topEdge, Math.min(top, bottomEdge - menu.getBoundingClientRect().height)))}px`;
 }
 
+// Portals keep the menu above the scroll pane but outside the themed shell.
+function inheritProjectPalette(menu: HTMLElement, anchor: HTMLElement) {
+  const palette = getComputedStyle(anchor);
+  for (const name of ["--text", "--hint", "--control", "--raised", "--line", "--line2", "--tint", "--accent", "--danger"]) {
+    menu.style.setProperty(name, palette.getPropertyValue(name));
+  }
+  menu.style.colorScheme = palette.colorScheme;
+}
+
 function ProjectMenu({
   anchor,
   point,
@@ -369,6 +379,7 @@ function ProjectMenu({
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu || !anchor?.isConnected) return;
+    inheritProjectPalette(menu, anchor);
     const list = anchor.closest("section");
     const place = () => {
       if (!anchor.isConnected) { onClose(); return; }
@@ -409,6 +420,7 @@ function ProjectMenu({
   }, [onClose]);
 
   const navigate = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.target instanceof HTMLSelectElement && event.key !== "Tab") return;
     const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>("button[role='menuitem'], select") ?? []);
     if (!items.length) return;
     const current = items.indexOf(document.activeElement as HTMLElement);
@@ -473,6 +485,7 @@ function DefaultProjectMenu({
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu || !anchor?.isConnected) return;
+    inheritProjectPalette(menu, anchor);
     const list = anchor.closest("section");
     const place = () => {
       if (!anchor.isConnected) { onClose(); return; }
@@ -520,6 +533,7 @@ function DefaultProjectMenu({
 export function FolderList({
   projects,
   rooms,
+  pageSize = 5,
   workflows,
   onWorkflow,
   onDefault,
@@ -541,6 +555,7 @@ export function FolderList({
 }: {
   projects: Project[];
   rooms: Room[];
+  pageSize?: number;
   workflows: Flow[];
   onWorkflow: (id: string, flow: Flow) => void;
   onDefault: (p: Project, flow: Flow) => void;
@@ -567,6 +582,7 @@ export function FolderList({
     readStorage<boolean>(DEFAULT_PROJECT_FOLDED_STORAGE_KEY, false) === true,
   );
   const [visibleRoomCounts, setVisibleRoomCounts] = useState<Record<string, number>>({});
+  useEffect(() => { setVisibleRoomCounts({}); }, [pageSize]);
   const selectedRoom = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setMenu("");
@@ -639,13 +655,13 @@ export function FolderList({
   const showMoreRooms = (id: string, total: number) => {
     setVisibleRoomCounts((current) => ({
       ...current,
-      [id]: Math.min(total, (current[id] ?? 5) + 5),
+      [id]: Math.min(total, (current[id] ?? pageSize) + pageSize),
     }));
   };
   const projectIds = new Set(projects.map((project) => project.id));
   const defaultRooms = defaultAgentRooms(rooms, projectIds);
   const defaultProjectMenu = menu === "default-project:context";
-  const defaultVisibleCount = visibleRoomCounts[DEFAULT_AGENT_PROJECT_ID] ?? 5;
+  const defaultVisibleCount = visibleRoomCounts[DEFAULT_AGENT_PROJECT_ID] ?? pageSize;
   const visibleDefaultRooms = defaultFolded ? [] : defaultRooms.slice(0, defaultVisibleCount);
   const defaultHasMore = !defaultFolded && defaultRooms.length > defaultVisibleCount;
   const defaultProjectBusy = defaultRooms.some((room) =>
@@ -681,9 +697,9 @@ export function FolderList({
     {projects.map((project) => {
       const items = sortProjectThreads(rooms.filter((room) =>
         threadProjectId(room) === project.id &&
-        (room.id === active || room.projectId || room.job || room.rows?.length || room.seed?.trim() || room.draftError?.trim() || room.title?.trim()),
+        (room.id === active || room.projectId || room.job || room.rows?.length || room.seed?.trim() || room.pictureDraft?.ids.length || room.draftError?.trim() || room.title?.trim()),
       ));
-      const visibleCount = visibleRoomCounts[project.id] ?? 5;
+      const visibleCount = visibleRoomCounts[project.id] ?? pageSize;
       const visibleItems = project.folded ? [] : items.slice(0, visibleCount);
       const hasMore = !project.folded && items.length > visibleCount;
       const defaultFlow = projectDefault(project, workflows);
@@ -708,7 +724,8 @@ export function FolderList({
           const activeRoom = room.id === active;
           const roomMenu = menu === `room:${room.id}`;
           const goalLine = room.job?.spec.goal.split(/\r?\n/).find((line) => line.trim())?.trim();
-          const label = room.title?.trim() || goalLine || (room.seed?.trim() ? `草稿 · ${room.seed.trim()}` : "新项目任务");
+          const label = room.title?.trim() || goalLine || (room.seed?.trim() ? `草稿 · ${room.seed.trim()}`
+            : room.pictureDraft?.ids.length ? `草稿 · ${room.pictureDraft.ids.length} 张图片` : "新项目任务");
           const current = activeRoom && room.workflow ? workflowForRoom(room.workflow, workflows, room.id) : room.workflow || defaultFlow;
           const recover = room.job && recoveryMode(room.job.view);
           const caption = (room.job?.spec.title || current.title) + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
@@ -729,11 +746,11 @@ export function FolderList({
           <button
             type="button"
             className="project-show-more"
-            aria-label={`展开显示 ${Math.min(5, items.length - visibleCount)} 个会话`}
+            aria-label={`展开显示 ${Math.min(pageSize, items.length - visibleCount)} 个会话`}
             onClick={() => showMoreRooms(project.id, items.length)}
           >
             <CaretDown size={14} />
-            展开显示（再显示 {Math.min(5, items.length - visibleCount)} 个）
+            展开显示 {Math.min(pageSize, items.length - visibleCount)} 个
           </button>
         )}
       </div>;
@@ -767,11 +784,11 @@ export function FolderList({
           <button
             type="button"
             className="project-show-more"
-            aria-label={`展开显示 ${Math.min(5, defaultRooms.length - defaultVisibleCount)} 个会话`}
+            aria-label={`展开显示 ${Math.min(pageSize, defaultRooms.length - defaultVisibleCount)} 个会话`}
             onClick={() => showMoreRooms(DEFAULT_AGENT_PROJECT_ID, defaultRooms.length)}
           >
             <CaretDown size={14} />
-            展开显示（再显示 {Math.min(5, defaultRooms.length - defaultVisibleCount)} 个）
+            展开显示 {Math.min(pageSize, defaultRooms.length - defaultVisibleCount)} 个
           </button>
         )}
       </div>
