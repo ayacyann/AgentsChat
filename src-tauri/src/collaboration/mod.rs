@@ -8,7 +8,9 @@ mod continuation;
 mod delivery;
 mod dispatch;
 mod evidence;
+mod external;
 mod ledger;
+mod local_command;
 pub(crate) mod modules;
 pub(crate) mod limits;
 mod order;
@@ -61,6 +63,7 @@ struct Run {
     view: Mutex<View>,
     live: crate::live::Board,
     work: Mutex<Workspace>,
+    command_gate: tokio::sync::Mutex<()>,
     locks: Mutex<Vec<File>>,
     stop: Arc<AtomicBool>,
     pause: AtomicBool,
@@ -117,6 +120,7 @@ impl Run {
             view: Mutex::new(view),
             live: Default::default(),
             work: Mutex::new(Workspace::new(dir, index)),
+            command_gate: Default::default(),
             locks: Mutex::new(locks),
             stop: Default::default(),
             pause: AtomicBool::new(false),
@@ -127,9 +131,17 @@ impl Run {
     // A historical task is untrusted input, never an execution lease.
     // Reacquire the directory and use a new id with no prior approvals,
     // file contents, test results, counters or model output.
-    fn restore_plan(spec: Spec, tasks: Vec<Task>) -> Res<Arc<Self>> {
+    fn restore_plan(spec: Spec, mut tasks: Vec<Task>) -> Res<Arc<Self>> {
         let run = Self::new(spec)?;
         plan::check_layout(&run.spec, &tasks)?;
+        // Allocate once even when the draft still needs path corrections.
+        // Old clients may supply no task id. The two steps of a command
+        // confirmation must bind the exact same task on both submissions.
+        for task in &mut tasks {
+            if uuid::Uuid::parse_str(&task.task_id).is_err() {
+                task.task_id = uuid::Uuid::new_v4().to_string();
+            }
+        }
         let mut checked = tasks.clone();
         let validation = plan::validate(&run.spec, &run.work.lock().unwrap(), &mut checked);
         let mut view = run.view.lock().unwrap();
@@ -157,6 +169,11 @@ impl Run {
     /// current project, so an old View is only a checkpoint for scheduling and
     /// display, never a permission grant.
     fn resume(spec: Spec, tasks: Vec<Task>, previous: View) -> Res<Arc<Self>> {
+        if tasks.iter().any(|t| t.enabled && external::requested(t))
+            || previous.cells.iter().any(|c| !c.external_reads.is_empty() || !c.command_results.is_empty())
+        {
+            return Err("包含外部路径或本机命令，须恢复计划后重新批准，不会自动执行".into());
+        }
         if previous.preview_written && !previous.files_applied {
             return Err("原预览备份已离线，请人工核对项目文件后重新规划。不会自动覆盖或回滚。".into());
         }
@@ -168,7 +185,7 @@ impl Run {
             let mut work = run.work.lock().unwrap();
             plan::validate(&run.spec, &work, &mut checked)?;
             review::validate(&run.spec,&mut checked)?;
-            work.freeze(&checked).map_err(ActionError::into_message)?;
+            work.freeze_approved(&run.spec, &checked).map_err(ActionError::into_message)?;
             preconditions = work.preflight(&checked);
         }
         let mut view = run.view.lock().unwrap();
@@ -255,6 +272,7 @@ impl Run {
         record.status = status.into();
         record.version = version;
         record.error = error.into();
+        record.image_not_sent = status == "failed" && crate::agents::is_image_preflight_error(&record.error);
         Self::settle(&mut view, record);
         view.append_messages.iter().any(|r| r.id == id && r.status == status)
     }
@@ -263,6 +281,7 @@ impl Run {
             Ok(canonical) => record = canonical,
             Err(error) => {
                 record.status = "unknown".into();
+                record.image_not_sent = false;
                 record.error = error;
             }
         }
@@ -432,7 +451,12 @@ impl Run {
             if v.terminal() {
                 return;
             }
-            let reason = reason.into();
+            let mut reason = reason.into();
+            if matches!(status, "failed" | "cancelled" | "partial" | "interrupted")
+                && v.cells.iter().any(|c| !c.task.commands.is_empty()) && !v.snapshot_id.is_empty()
+            {
+                reason.push_str("。已执行的本机命令可能改变真实文件，其影响不能自动撤销。");
+            }
             if status == "failed" || (status == "cancelled" && !v.snapshot_id.is_empty()) {
                 v.summary = delivery::report(&v, &reason);
             }
@@ -490,6 +514,10 @@ impl Run {
         self.release_locks();
     }
     fn release_locks(&self) {
+        let mut work = self.work.lock().unwrap();
+        work.external_locks.clear();
+        work.approved_commands.clear();
+        drop(work);
         self.locks.lock().unwrap().clear();
     }
     /// A failed revision must invalidate the old, unapproved checklist.
@@ -540,7 +568,11 @@ impl Run {
             }
         });
     }
+    #[cfg(test)]
     fn decide(&self, tasks: Option<Vec<Task>>) -> Result<(), ActionError> {
+        self.decide_approved(tasks, None)
+    }
+    fn decide_approved(&self, tasks: Option<Vec<Task>>, grant: Option<&str>) -> Result<(), ActionError> {
         brief::check(&self.spec)?;
         let mut view = self.view.lock().unwrap();
         if view.status != "plan" {
@@ -548,11 +580,17 @@ impl Run {
         }
         let mut tasks =
             tasks.unwrap_or_else(|| view.cells.iter().map(|c| c.task.clone()).collect());
+        for (task, cell) in tasks.iter_mut().zip(&view.cells) {
+            if uuid::Uuid::parse_str(&task.task_id).is_err() {
+                task.task_id = cell.task.task_id.clone();
+            }
+        }
         let mut work = self.work.lock().unwrap();
         plan::validate(&self.spec, &work, &mut tasks)?;
         modules::check_holds(&view, &tasks)?;
         review::validate(&self.spec,&mut tasks)?;
-        work.freeze(&tasks)?;
+        let commands = external::approve(&self.spec, &view, &tasks, grant)?;
+        work.freeze_approved(&self.spec, &tasks)?;
         let preconditions = work.preflight(&tasks);
         // A `candidate` is an explicitly declared output of an earlier task.
         // It is allowed at approval time because the producer has not run yet.
@@ -582,6 +620,7 @@ impl Run {
             next.set("working", format!("已重新核验并沿用 {} 项只读成果，继续剩余任务", prior.len()));
             prior.clear();
         }
+        work.approved_commands = commands;
         *view = next;
         Ok(())
     }
@@ -608,6 +647,9 @@ impl Run {
                 return Err("候选内容或验收条件已变化，请重新核验".into());
             }
             let tasks: Vec<_> = v.cells.iter().map(|c| c.task.clone()).collect();
+            for cell in &v.cells {
+                external::verify(&self.spec, &w, cell)?;
+            }
             let states: Vec<_> = v.cells.iter().map(|c| c.state.clone()).collect();
             v.preconditions = w.preflight_stage(&tasks, None, Some(&states));
             if let Some(problem) = v.preconditions.iter().find(|item| item.status != "passed") {
@@ -643,7 +685,8 @@ impl Run {
         drop(w);
         drop(v);
         if result.is_ok() && !preview {
-            self.finish("done", "已验收并写入项目目录");
+            let outside = self.view.lock().unwrap().changes.iter().any(|c| external::absolute(&c.path));
+            self.finish("done", if outside { "已验收并写入所列位置，含项目外部文件" } else { "已验收并写入项目目录" });
         }
         result
     }
@@ -881,7 +924,12 @@ pub async fn flow_message(
         });
         view.event("追加消息已入队 · 等待主控回应");
     }
-    run.remember_user_turn_for_members(&text, user_time);
+    // A rejected image prompt must not turn into a text-only instruction
+    // through the next member's conversation history.
+    let with_pictures = !pictures.is_empty();
+    if !with_pictures {
+        run.remember_user_turn_for_members(&text, user_time);
+    }
     if before.status == "plan" {
         if run.halted() {
             let error = "当前任务已停止，追加消息未应用";
@@ -902,6 +950,12 @@ pub async fn flow_message(
                     .lock()
                     .unwrap()
                     .event(&format!("追加消息处理失败 · {}", error));
+                if with_pictures && crate::agents::is_image_preflight_error(&error) {
+                    // No revision was submitted. Keep the editable plan and
+                    // its lease so the next queued message has a valid target.
+                    run.view.lock().unwrap().event("图片未发送 · 原计划未修改，可继续追加或修改图片设置");
+                    return Err(error);
+                }
                 // A failed re-plan must not leave the previous checklist
                 // executable under the newly rejected constraints. Keep the
                 // failure report as a saved terminal checkpoint and release
@@ -910,6 +964,9 @@ pub async fn flow_message(
                 return Err(error);
             }
         };
+        if with_pictures {
+            run.remember_user_turn_for_members(&text, user_time);
+        }
         run.remember_agent_turn(
             &lead_key,
             &lead_member.label,
@@ -1009,6 +1066,9 @@ pub async fn flow_message(
         error
     })?;
     let answer = workspace::redact_full(&answer.text);
+    if with_pictures {
+        run.remember_user_turn_for_members(&text, user_time);
+    }
     let mut view = run.view.lock().unwrap();
     if run.halted() || view.terminal() || view.status == "stopping" {
         drop(view);
@@ -1183,11 +1243,11 @@ pub async fn flow_action(
         }
     }
     if close {
-        run.finish("cancelled", "已放弃本轮候选修改，源文件未变")
+        run.finish("cancelled", "已放弃本轮候选修改")
     }
     if action == "approve" {
         let r = run.clone();
-        tauri::async_runtime::spawn_blocking(move || r.decide(tasks))
+        tauri::async_runtime::spawn_blocking(move || r.decide_approved(tasks, snapshot_id.as_deref()))
             .await
             .map_err(|_| "无法确认计划")??;
         run.start(None);

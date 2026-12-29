@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { describeRoute } from "../engines";
 import { Sheet } from "./Theme";
-import { levels, checks, taskAccess, type Task } from "./schema";
+import { levels, checks, taskAccess, needsFullAccess, type Task } from "./schema";
 import type { recoverAssignments } from "./recovery";
 
 export function RecoverySheet({
@@ -123,7 +123,8 @@ export function RecoverySheet({
                   选择执行者
                 </option>
                 {spec.members.map((m, n) => (
-                  <option value={n + 1} key={m.route.id}>
+                  <option value={n + 1} key={m.route.id}
+                    disabled={needsFullAccess(task) && taskAccess(spec, { ...task, access: undefined }, m) !== "full"}>
                     {m.label} · {describeRoute(m.route)} · 上限
                     {levels[taskAccess(spec, task, m)]}
                   </option>

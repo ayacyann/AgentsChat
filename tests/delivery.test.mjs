@@ -1,11 +1,54 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { hasDeliveryIdentity, noticeExpanded, reconcileMessage, restoreMessages, sameTarget, retirePriorMessages } from "../src/agents/projects/delivery.ts";
+import { hasDeliveryIdentity, noticeExpanded, reconcileMessage, restoreMessages, sameTarget, retirePriorMessages, queuedTarget } from "../src/agents/projects/delivery.ts";
 import { mergeAppendMessages } from "../src/agents/projects/schema.ts";
 
 const target = { projectId:"p",roomId:"a",runId:"r",nextPlan:false };
 const item = { id:"1", text:"重复要求", target, time:1, status:"processing" };
 const receipt = { id:"1", time:3, sentAt:1, runId:"r", status:"applied" };
+
+test("only unsent siblings of the confirmed origin follow a plan successor", () => {
+  const first = {...item,target:{...target,nextPlan:true}};
+  const sibling = {...first,id:"2",time:2,lead:"lead",status:"queued",imageIds:["pic"],allowPlanner:true};
+  const next = {...target,runId:"next"};
+  const ack = {...receipt,needsPlan:true,successor:next.runId};
+  const view = {id:next.runId,projectId:"p",roomId:"a",sourceRunId:"r",status:"planning",appendMessages:[ack]};
+  const forward = (options={}) => queuedTarget(options.item || sibling,options.target || next,
+    {...view,...options.view},options.lead || "lead",options.first || first);
+  assert.deepEqual(forward(),{...sibling,target:next,noticeRun:"next"});
+  for (const status of ["processing","failed","unsent","unknown","stopped","nextPlan","archived"]) {
+    const existing = {...sibling,status};
+    assert.equal(forward({item:existing}),existing);
+  }
+  for (const diff of [{lead:"other"},{view:{roomId:"b"}},{view:{projectId:"other"}},
+    {view:{sourceRunId:"different"}},{view:{appendMessages:[]}},{first:{...first,id:"other"}},
+    {item:{...sibling,target:{...sibling.target,retryOf:"expired"}}},
+    ...[{sentAt:2},{runId:"bad"},{id:"other"},{status:"unknown"},{needsPlan:false},{successor:"x"}]
+      .map(overrides=>({view:{appendMessages:[{...ack,...overrides}]}}))]) {
+    const held = forward(diff);
+    assert.equal(held.status,"unsent");
+    assert.deepEqual(held.imageIds,["pic"]);
+    assert.equal(held.id,sibling.id);
+  }
+});
+test("waiting messages survive natural completion but never start a run after a stop or changed lead", () => {
+  const waiting = {...item,lead:"lead",status:"queued"};
+  const destination = {...target,nextPlan:true};
+  for (const status of ["done","partial","cancelled","interrupted","saved","failed"]) {
+    const result = queuedTarget(waiting,destination,{id:"r",status},"lead");
+    assert.equal(result.status,["done","partial"].includes(status) ? "queued" : "unsent");
+  }
+  assert.equal(queuedTarget(waiting,target,{id:"r",status:"working"},"another").status,"unsent");
+});
+test("only a bound preflight rejection can return pictures to the composer", () => {
+  const picture = {...item,imageIds:["sample"]};
+  const blocked = {...receipt,status:"failed",imageNotSent:true};
+  assert.equal(reconcileMessage(picture,blocked,"r")[0].status,"unsent");
+  assert.equal(reconcileMessage(item,blocked,"r")[0].status,"failed");
+  for (const diff of [{status:"unknown"},{sentAt:2},{id:"lost"},{runId:"wrong"}]) {
+    assert.equal(reconcileMessage(picture,{...blocked,...diff},"r")[0].status,"unknown");
+  }
+});
 
 test("elapsed time, missing target and switching rooms never requeue an intent", () => {
   assert.equal(restoreMessages([item],target)[0].status,"unknown");

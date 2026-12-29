@@ -25,6 +25,37 @@ const entry = (stage, model, title, reads) => ({
 async function answer(text, protocol, model, effort) {
   const messages = JSON.parse(text.slice(text.indexOf("\n") + 1));
   const body = messages.at(-1).content;
+  if (body.includes("AC_LOCAL_SCOPE") && fs.existsSync(local("local-scope.json"))) {
+    const {base,source,dest,cmd} = JSON.parse(fs.readFileSync(local("local-scope.json"),"utf8"));
+    const planner = body.includes("本次计划输入如下");
+    const raw = body.split("\n").find(line => line.startsWith("本次任务 "));
+    const stage = planner ? 0 : JSON.parse(raw.slice("本次任务 ".length)).stage;
+    const facts = {
+      stage, model, listed:body.includes("额外依据.md"), source:body.includes("AC_SOURCE_OK"),
+      external:body.includes("AC_EXTRA_OK"), command:body.includes("RECEIPT=AC_SOURCE_OK"),
+      full:body.includes("你本人在此任务有完全权限"),
+      candidate:body.includes("AC_CANDIDATE_OK"),
+    };
+    fs.appendFileSync(local("requests.jsonl"), JSON.stringify(facts)+"\n");
+    if (body.includes("LEAD_DISCOVERY")) {
+      if (planner) return {tasks:[entry(1,1,"主控核对外部资料",[])]};
+      if (!facts.source) return {summary:"需要补读指定文件",read:{path:source}};
+      return {summary:"已核对主控外部资料"};
+    }
+    if (planner) return {tasks:[
+      {...entry(1,2,"查阅外部资料并生成候选",[source]),writes:[dest],commands:[cmd]},
+      entry(2,3,"复核候选",[]),
+      entry(3,1,"汇总交付",[]),
+    ]};
+    if (stage === 1) {
+      if (!facts.source || !facts.full || !facts.command) process.exit(3);
+      if (!facts.listed) return {summary:"核对目录",read:{path:base,offset:0}};
+      if (!facts.external) return {summary:"核对额外依据",read:{path:base+"/额外依据.md",offset:0}};
+      return {summary:"已核对资料并生成候选",files:[{path:dest,content:"AC_CANDIDATE_OK"}]};
+    }
+    if (stage === 2) return {summary:"已复核",decision:"pass"};
+    return {summary:"已整理核对结论"};
+  }
   if (pictureMode && body.includes("用户正在同一会话中追加指导")) return "已核对追加图片。";
   if (pictureMode && body === "PICTURE_ONLY_WIRE") return "TEST_WIRE_OK";
   const codes = [...body.matchAll(/<AC-(?:START|MID|END):([0-9a-f]{12})>/g)].map(m => m[1]);
@@ -104,6 +135,7 @@ async function taskAnswer(messages,body,protocol,model,effort) {
     continuation:body.includes("AC_REVISION_FIXTURE"),
   }) + "\n");
   if (planner) {
+    if (pictureMode && body.includes("AC_BLOCKED_PICTURE") && !body.includes("这是用户对当前未批准计划的追加要求：AC_BLOCKED_PICTURE")) process.exit(20);
     await delay(1050);
     return {tasks:[
       entry(1,2,"读取九份资料",docs),
@@ -136,15 +168,49 @@ else if (args.includes("models")) {
   if (!args.includes("--sandbox") || !JSON.parse(arg("--settings")).permissions.deny.includes("read_file(*)")) process.exit(10);
   const sessionId="local-synthetic";
   const mode=fs.readFileSync(local("picture-mode"),"utf8");
-  const config={model:mode==="orchestrator" ? "gemini-pro-orchestrator-neon" : "default",thought_level:"low"};
-  const current=()=>({sessionId,configOptions:Object.entries(config).map(([id,currentValue])=>({id,currentValue}))});
+  const orch="gemini-pro-orchestrator-neon";
+  const planner="gemini-4-neon";
+  const syntheticPlanner=mode.startsWith("planner");
+  const config={model:mode==="orchestrator" ? orch : syntheticPlanner ? planner : "default",
+    thought_level:syntheticPlanner ? "high" : "low"};
+  const offered=mode==="offer-orchestrator" || mode==="refuse-orchestrator";
+  const current=()=>({
+    sessionId,configOptions:Object.entries(config).map(([id,currentValue])=>({id,currentValue,
+      options:id==="model" ? [{value:planner},...(offered ? [{value:orch,name:"Orchestrator (Neon)"}] : [])]
+        : [{value:"medium"},{value:"high"},{value:"xhigh"}],
+    })),
+  });
+  const catalog={availableModels:[
+    {modelId:planner+"-high",name:"Gemini 4 Neon (High)"},
+    {modelId:planner+"-xhigh",name:"Gemini 4 Neon (XHigh)"},
+    {modelId:"gemini-4-hydrogen-medium",name:"Gemini 4 Hydrogen (Medium)"},
+    ...(mode==="legacy-orchestrator" ? [{modelId:orch,name:"Orchestrator (Neon)"}]:[]),
+  ]};
   for await (const line of readline.createInterface({input:process.stdin})) {
     const {id,method,params}=JSON.parse(line);
     if (method==="initialize") send({id,result:{protocolVersion:1,agentCapabilities:{promptCapabilities:{image:mode!=="no-image"}}}});
-    if (method==="session/new") send({id,result:current()});
+    if (method==="session/new") {
+      if (mode==="planner-project") {
+        for (let i=0;i<100 && fs.existsSync(local("hold-picture"));i++) await delay(100);
+      }
+      if (mode==="planner-change") {
+        fs.writeFileSync(local("home/.gemini/antigravity-cli/settings.json"),JSON.stringify({
+          model:"Orchestrator (Neon)",orchestrator:{planner:"Gemini 4 Neon (High)"},
+        }));
+      }
+      send({id,result:{...current(),models:{...catalog,currentModelId:syntheticPlanner?planner+"-high":config.model}}});
+    }
     if (method==="session/set_config_option" && mode!=="orchestrator") {
-      if (mode!=="wrong-model") config[params.configId]=params.value;
+      if (offered && (params.configId!=="model" || params.value!==orch)) process.exit(14);
+      if (syntheticPlanner && (params.configId!=="thought_level" || params.value!=="xhigh")) process.exit(15);
+      if (!["wrong-model","refuse-orchestrator","planner-refuse"].includes(mode)) config[params.configId]=params.value;
       send({id,result:current()});
+    }
+    if (method==="session/set_model" && mode==="legacy-orchestrator") {
+      if (params.sessionId!==sessionId || params.modelId!==orch) process.exit(16);
+      config.model=params.modelId;
+      send({id,result:{}});
+      send({method:"session/update",params:{sessionId,update:{sessionUpdate:"config_option_update",configOptions:current().configOptions}}});
     }
     if (method==="session/prompt") {
       if (params.sessionId!==sessionId || params.prompt[0].type!=="text") process.exit(11);
@@ -152,7 +218,10 @@ else if (args.includes("models")) {
         if (p.type!=="image" || !p.mimeType.startsWith("image/")) process.exit(12);
         return Buffer.from(p.data,"base64");
       }),config);
-      send({method:"session/update",params:{sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"TEST_WIRE_OK"}}}});
+      const text=mode==="planner-project"
+        ? JSON.stringify(await answer(params.prompt[0].text,"antigravity-acp",config.model,config.thought_level))
+        : "TEST_WIRE_OK";
+      send({method:"session/update",params:{sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}});
       send({id,result:{stopReason:mode==="truncated"?"max_tokens":"end_turn",usage:{inputTokens:42,outputTokens:3,totalTokens:45}}});
     }
   }

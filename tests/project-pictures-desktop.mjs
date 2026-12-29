@@ -5,12 +5,102 @@ import {createHash,randomUUID} from "node:crypto";
 import {createServer} from "node:http";
 import fs from "node:fs";
 import {fromClient} from "../src/agents/engines.ts";
-import {sampleImage,pasteOrDrop,inspectPreview,menuPalette,button,checkImageAlignment} from "./project-pictures-ui.mjs";
+import {sampleImage,pasteOrDrop,inspectPreview,menuPalette,button,checkImageAlignment,checkCompactTray,plannerSettings} from "./project-pictures-ui.mjs";
 
 const wire = ({buffer,mimeType})=>({id:createHash("sha256").update(buffer).digest("hex"),mime:mimeType,data:buffer.toString("base64")});
 const thumbs = p=>p.locator(".photo-strip.editing .photo-thumb:enabled");
 const feed = p=>p.locator(".live-collaboration:not(.historical-live-collaboration)");
 const more = p=>p.getByLabel("继续与主控对话",{exact:true});
+
+// Match the reported sequence: an unsupported orchestrator picture, another
+// instruction queued during negotiation, then a photo after restoring defaults.
+async function verifyQueuedPictures(p,h,samples) {
+  const {project,routes,room,phase,local,readRequests,stored,call,capture}=h;
+  const copy=structuredClone(project);
+  const lead=fromClient("antigravity","@orchestrator","fixture-orchestrator");
+  copy.id=randomUUID();
+  copy.config.members[0]={...copy.config.members[0],route:lead,reasoning:undefined};
+  const draft={...room,id:randomUUID(),draftProjectId:copy.id};
+  const key="pending-project-messages."+draft.id;
+  const job=async()=>(await stored(p,"rooms.2")).find(t=>t.id===draft.id).job;
+  const settings=local("home/.gemini/antigravity-cli/settings.json");
+  const configured=JSON.stringify({model:"Orchestrator (Neon)",
+    orchestrator:{planner:"Gemini 4 Neon (XHigh)",executor:"Gemini 4 Hydrogen (Medium)"}});
+  fs.writeFileSync(settings,configured);
+  fs.writeFileSync(local("picture-mode"),"planner-project");
+  await p.evaluate(({copy,routes,draft})=>{
+    for (const [k,v] of Object.entries({"projects.1":[copy],routes,"rooms.2":[draft],"active-room.1":draft.id}))
+      localStorage.setItem("agentschat."+k,JSON.stringify(v));
+  },{copy,routes:[lead,...routes.slice(1)],draft});
+  await p.reload();
+  await p.locator(".project-aside .recheck:enabled").waitFor();
+  const {option,dialog}=await plannerSettings(p,false);
+  await button(dialog,"取消").click();
+  const goal=p.getByLabel("项目目标");
+  await goal.fill("AC_OFFLINE_FIXTURE 排队图片协议检查，只读");
+  await button(p,"生成计划").click();
+  await phase(p,"plan");
+  const original=(await job()).view;
+  const follow=more(p);
+  const before=readRequests().length;
+  const posted=()=>readRequests().slice(before).filter(r=>r.stage==="pictures");
+  fs.writeFileSync(local("hold-picture"),"1");
+  try {
+    await pasteOrDrop(follow,samples[0]);
+    await checkCompactTray(p);
+    await follow.fill("AC_BLOCKED_PICTURE 合成未授权的图文");
+    await follow.press("Enter");
+    await button(p,"继续发送").waitFor();
+    await follow.fill("AC_REVISION_FIXTURE 首条预检结束后处理此条");
+    await button(p,"继续发送").click();
+    await follow.fill("本条取消排队");
+    await follow.press("Enter");
+    await button(p.locator(".conversation-queue-item").filter({hasText:"本条取消排队"}),"取消排队").click();
+    assert.deepEqual((await stored(p,key)).map(r=>r.status),["processing","queued"]);
+    assert.equal(await button(p,"核对状态").count(),0);
+    await capture(p,"desktop-picture-queue");
+  } finally {fs.unlinkSync(local("hold-picture"));}
+  await button(p,"放回输入框").waitFor();
+  await p.waitForFunction(k=>JSON.parse(localStorage.getItem("agentschat."+k))?.length===1,key);
+  const first=(await stored(p,key))[0];
+  assert.equal(first.status,"unsent");
+  assert.equal(posted().length,0,"planner disabled: the photo must stay local");
+  const ack=await call(p,"flow_receipt",{id:original.id,roomId:draft.id,projectId:copy.id,messageId:first.id});
+  assert.ok(ack.imageNotSent && ack.status==="failed");
+  const after=(await job()).view;
+  assert.equal(after.id,original.id);
+  assert.equal(after.status,"plan");
+  assert.ok(after.version>original.version);
+  assert.deepEqual(after.appendMessages.map(r=>r.status),["failed","applied"]);
+  assert.ok(!JSON.stringify(after.agentContext).includes("AC_BLOCKED_PICTURE"));
+  await button(p,"放回输入框").click();
+  await checkCompactTray(p);
+  await plannerSettings(p,false);
+  await button(dialog,"恢复默认").click();
+  assert.equal(await option.isChecked(),true);
+  await capture(p,"desktop-image-settings");
+  await button(dialog,"保存设置").click();
+  await checkCompactTray(p);
+  assert.equal(await follow.inputValue(),first.text);
+  await follow.fill("AC_REVISION_FIXTURE 改用已授权的合成示意图");
+  await capture(p,"desktop-picture-role");
+  await follow.press("Enter");
+  await button(p,"继续发送").waitFor();
+  await pasteOrDrop(follow,samples[1]);
+  await checkCompactTray(p);
+  await follow.fill("留在输入框，不属于前一条");
+  await p.locator(".conversation-queue").waitFor({state:"detached"});
+  assert.equal(await follow.inputValue(),"留在输入框，不属于前一条");
+  assert.deepEqual(posted().map(row=>[row.protocol,row.model,row.ids]),[
+    ["antigravity-acp",{model:"gemini-4-neon",thought_level:"xhigh"},[wire(samples[0]).id]]]);
+  assert.equal(fs.readFileSync(settings,"utf8"),configured);
+  assert.equal((await job()).view.id,original.id);
+  assert.deepEqual((await job()).view.appendMessages.map(r=>r.status),["failed","applied","applied"]);
+  await button(p,"放弃").click();
+  await button(p,"确认放弃").click();
+  await phase(p,"cancelled");
+  console.log("PASS same plan, blocked upload, queued revision, cancellation, saved image settings, exact planner and image");
+}
 
 async function verifyTransports(p, {call, readRequests, local}, samples) {
   const images=samples.map(wire);
@@ -76,6 +166,44 @@ async function verifyTransports(p, {call, readRequests, local}, samples) {
   mode("truncated");
   await assert.rejects(ask(agy),/未返回完整/);
   assert.equal(readRequests().length,count+2);
+  const settingsFile=local("home/.gemini/antigravity-cli/settings.json");
+  const old=fs.readFileSync(settingsFile);
+  const configured=JSON.stringify({model:"Orchestrator (Neon)",
+    orchestrator:{planner:"Gemini 4 Neon (XHigh)",executor:"Gemini 4 Hydrogen (Medium)"}});
+  const authorized=images.map(image=>({...image,allowPlanner:true}));
+  const unchanged=()=>assert.equal(fs.readFileSync(settingsFile,"utf8"),configured);
+  try {
+    fs.writeFileSync(settingsFile,configured);
+    for (const wireMode of ["offer-orchestrator","legacy-orchestrator"]) {
+      mode(wireMode);
+      const before=readRequests().length;
+      assert.equal(await ask(orch,authorized),"TEST_WIRE_OK");
+      assert.equal(readRequests().length,before+1);
+      assert.equal(readRequests().at(-1).model.model,"gemini-pro-orchestrator-neon");
+      unchanged();
+    }
+    const before=readRequests().length;
+    mode("refuse-orchestrator");
+    await assert.rejects(ask(orch,authorized),/未发送图片.*未确认/);
+    mode("planner-only");
+    await assert.rejects(ask(orch),/未发送图片.*编排模式/);
+    await assert.rejects(ask(orch,[images[0],...authorized.slice(1)]),/未发送图片/);
+    mode("planner-refuse");
+    await assert.rejects(ask(orch,authorized),/未发送图片.*未确认/);
+    assert.equal(readRequests().length,before,"disabled/ambiguous routes never send attachments");
+    mode("planner-only");
+    assert.equal(await ask(orch,authorized),"TEST_WIRE_OK");
+    assert.deepEqual(readRequests().at(-1).model,{model:"gemini-4-neon",thought_level:"xhigh"});
+    assert.deepEqual(readRequests().at(-1).ids,ids);
+    unchanged();
+    await assert.rejects(ask(orch),/未发送图片.*编排模式/);
+    mode("planner-change");
+    await assert.rejects(ask(orch,authorized),/未发送图片.*配置不一致/);
+    assert.equal(readRequests().length,before+1,"consent is per message and selection must remain current");
+    console.log("PASS native orchestrator first, scoped planner consent, exact effort and unchanged settings");
+  } finally {
+    fs.writeFileSync(settingsFile,old);
+  }
   mode("fixture");
   console.log("PASS loopback exact payload, refusals, ACP mode/role guard, interrupted reply, no silent replay");
 }
@@ -109,6 +237,9 @@ export async function verifyDesktopPictures(h) {
     await goal.fill("AC_OFFLINE_FIXTURE 对照附图检查合成清单，只读");
     await inspectPreview(p,p.locator(".photo-tray"),()=>capture(p,"desktop-image-preview"));
     await capture(p,"desktop-draft");
+    const {option,dialog}=await plannerSettings(p,true);
+    await option.uncheck();
+    await button(dialog,"保存设置").click();
     const draft=(await stored(p,"rooms.2"))[0];
     assert.equal(draft.projectId,undefined);
     assert.deepEqual(draft.pictureDraft.ids,ids.slice(0,2));
@@ -117,6 +248,8 @@ export async function verifyDesktopPictures(h) {
   });
   await launch(async p=>{
     await thumbs(p).nth(1).waitFor();
+    const {dialog}=await plannerSettings(p,false);
+    await button(dialog,"取消").click();
     assert.equal(readRequests().length,0,"restart must not send a draft");
     await button(p,"生成计划").click();
     await phase(p,"plan");
@@ -194,5 +327,6 @@ export async function verifyDesktopPictures(h) {
     await phase(p,"cancelled");
     console.log("PASS restart, retained historical thumbnails, next round sends only new image");
     await verifyTransports(p,h,samples);
+    await verifyQueuedPictures(p,h,samples);
   });
 }

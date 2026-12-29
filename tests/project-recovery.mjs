@@ -604,7 +604,7 @@ try {
   assert.equal(await toggle.getAttribute("aria-expanded"),"false");
   await toggle.click();
   assert.match(await p.locator(".conversation-queue-item").innerText(),/原轮.*合成待核对指导/);
-  await click("核对状态");
+  assert.equal(await p.getByRole("button", { name: "核对状态" }).count(), 0);
   await p.locator(".conversation-queue-item small").filter({hasText:/尚无可核验|原轮|离线/}).waitFor();
   await toggle.press("Enter");
   assert.equal(await toggle.getAttribute("aria-expanded"),"false");

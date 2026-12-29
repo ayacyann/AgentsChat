@@ -517,7 +517,7 @@ async function receiptNotices(page) {
   await phase(page,"cancelled");
   assert.equal(await toggle.getAttribute("aria-expanded"),"false");
   await toggle.press("Enter");
-  await button(page,"核对状态").click();
+  assert.equal(await button(page,"核对状态").count(),0);
   await page.waitForFunction(key => !!JSON.parse(localStorage.getItem("agentschat."+key))[0].error,key);
   assert.equal((await stored(page,key))[0].status,"unknown");
   await capture(page,"queue-unknown");
@@ -703,7 +703,10 @@ async function partialWrite(page) {
 }
 
 try {
-  if (pictures) {
+  if (process.argv.includes("--external")) {
+    const { verifyExternal } = await import("./project-external-desktop.mjs");
+    await verifyExternal({launch,call,project,routes,room,local,stored,phase,capture,readRequests,button,runState});
+  } else if (pictures) {
     const { verifyDesktopPictures } = await import("./project-pictures-desktop.mjs");
     await verifyDesktopPictures({launch,call,project,routes,room,local,stored,phase,capture,readRequests});
   } else {

@@ -1,4 +1,4 @@
-//! No model-selected commands. External tests run only after the user has
+//! Test recipes are independent of reviewed task commands. Tests run only after the user has
 //! inspected the current proposal and approved the selected test recipe.
 use super::{
     evidence::Manifest,
@@ -176,7 +176,9 @@ fn collect(spec: &Spec, w: &Workspace, stop: &AtomicBool, copy_files: bool) -> R
         }
     }
     for a in w.changes.values() {
-        copy(&a.path, &a.bytes)?
+        // Never join an absolute name to the test root. It would write to
+        // the user's original file before the final confirmation.
+        if !super::external::absolute(&a.path) { copy(&a.path, &a.bytes)?; }
     }
     result.id = manifest.finish();
     result.snapshot = dir;
@@ -283,7 +285,7 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool, cases: &mut Vec<Strin
                 .lines()
                 .any(|s| s.starts_with("test result: ok.") && !s.contains(" 0 passed;")));
     let text = format!(
-        "测试副本含 {} 份文件。{}\n{}",
+            "测试副本含 {} 份文件，仅覆盖项目内文件。{}\n{}",
         proof.total,
         if no_tests {
             "没有实际通过的测试"

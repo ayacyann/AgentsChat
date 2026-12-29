@@ -1,7 +1,8 @@
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import type { Element, Root } from "hast";
 import { UsagePanel } from "./UsagePanel";
 import { ModulePanel } from "./ModulePanel";
+import { AccessConfirmation, CommandEditor, LocalOperations, scopeFromError, type ExternalScope } from "./LocalAccess";
 import { prerequisites } from "./modules";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -31,6 +32,8 @@ import { Sheet, mark } from "./Theme";
 import { archivedReport, elapsedTime, interrupt, offlineMessage, recoveryMode, taskOnly } from "./recovery";
 import {
   commands,
+  needsFullAccess,
+  absolutePath,
   taskAccess,
   phases,
   ended,
@@ -42,7 +45,6 @@ import {
   type Diff,
   type AgentResponse,
   type PreconditionEvidence,
-  type AppendMessage,
   type ConversationTurn,
   mergeAgentContexts,
 } from "./schema";
@@ -59,8 +61,14 @@ function isScopeBlock(e: unknown): e is ScopeBlock {
   );
 }
 
+const deliveryLabels: Record<PendingUserMessage["status"], string> = {
+  unsent: "本机未发送", unknown: "回执未知", nextPlan: "待接续计划", processing: "处理中",
+  failed: "失败", stopped: "已停止", queued: "已入队，等待主控", archived: "已归档",
+};
+
 type LiveChatItem = {
   imageIds?: string[];
+  deliveryNote?: string;
   time: number;
   side: "left" | "right";
   label: string;
@@ -74,10 +82,9 @@ type LiveChatItem = {
   final?: boolean;
 };
 
-import { hasDeliveryIdentity, noticeExpanded, reconcileMessage, restoreMessages, retirePriorMessages, sameTarget, type PendingUserMessage } from "./delivery";
+import { noticeExpanded, sameTarget, type PendingUserMessage } from "./delivery";
 import { PictureStrip, usePictureComposer, type PictureProps } from "../PictureComposer";
-import { PictureError } from "../pictures";
-import type { DeliveryTarget } from "./schema";
+import type { Outbox } from "./useDeliveryQueue";
 import { ContinueExecution, Issues, Resolution } from "./Resolution";
 import { Acceptance, reviewWarning } from "./Acceptance";
 
@@ -394,6 +401,8 @@ function LiveCollaboration({
       model: isUser ? undefined : turn.model || lead.route.model,
       text: turn.text,
       imageIds: isUser ? turn.imageIds : undefined,
+      deliveryNote: isUser && v.appendMessages?.some(r => r.id === turn.messageId && r.imageNotSent)
+        ? "图片未发送" : undefined,
       route: isUser ? undefined : isMember ? spec.members.find((m) => m.label === turn.agent)?.route || lead.route : lead.route,
       user: isUser,
     });
@@ -413,11 +422,12 @@ function LiveCollaboration({
         label: userName || "用户",
         text: pending.text,
         imageIds: pending.imageIds,
+        deliveryNote: pending.status === "queued" ? "已排队" : pending.status === "unsent" ? "未发送" : undefined,
         user: true,
         status: pending.status !== "archived",
       });
     }
-    if (!["queued", "processing"].includes(pending.status)) continue;
+    if (pending.status !== "processing") continue;
     const planningText =
       v.status === "plan" || v.status === "planning"
         ? "主控正在根据追加要求重新规划当前计划…"
@@ -584,6 +594,7 @@ function LiveCollaboration({
                 )}
               <PictureStrip ids={item.imageIds} />
               <LiveReply id={contentId} text={item.text} folded={collapsible && !expanded} />
+              {item.deliveryNote && <small className="caption">{item.deliveryNote}</small>}
               </div>
             </article>
           );
@@ -824,7 +835,6 @@ export function RunPanel({
   pictureDraft,
   onPictures,
   pictureRoute,
-  projectId,
   onUpdate,
   onDraft,
   onRestore,
@@ -835,7 +845,7 @@ export function RunPanel({
   routeProblem,
   again,
   report,
-  continueConversation,
+  outbox,
   queueKey,
   userAvatar,
   userName,
@@ -843,7 +853,6 @@ export function RunPanel({
 }: PictureProps & {
   job: Job;
   pictureRoute?: Job["spec"]["members"][number]["route"];
-  projectId: string;
   onUpdate: (v: View) => void;
   onDraft: (tasks: Task[]) => void;
   onRestore: (intent?: "continue" | "restart") => void;
@@ -854,7 +863,7 @@ export function RunPanel({
   routeProblem: (id: number) => string;
   again: (goal: string) => void;
   report: (error: string) => void;
-  continueConversation: (message: string, sentAt?: number, messageId?: string, target?: DeliveryTarget, imageIds?: string[]) => Promise<View | void>;
+  outbox: Outbox;
   queueKey?: string;
   userAvatar?: string;
   userName?: string;
@@ -875,7 +884,7 @@ export function RunPanel({
   const [acting, set] = useState(false);
   const loading = acting || savingReasoning;
   const [confirmation, confirmAction] = useState<{
-    action: string; id: string; version: number; snapshotId?: string;
+    action: string; id: string; version: number; snapshotId?: string; external?: ExternalScope;
   } | null>(null);
   const decision = confirmation?.action;
   const [diff, show] = useState<Diff | null>(null);
@@ -890,65 +899,22 @@ export function RunPanel({
     pictureDraft, onPictures, route: pictureRoute, room: queueKey ?? v.id,
     text: conversationInput, setText: setConversationInput, locked: savingReasoning,
   });
-  const [conversationBusy, setConversationBusy] = useState(false);
-  const pendingStorageKey = `agentschat.pending-project-messages.${queueKey ?? v.id}`;
-  const deliveryTarget: DeliveryTarget = {
-    runId: v.id,
-    // New messages in a legacy completed room use the current project and
-    // room identity. Existing queued records keep their original target and
-    // therefore remain non-replayable until the original round is verified.
-    projectId: spec.projectId || v.projectId || projectId,
-    roomId: queueKey || spec.roomId || v.roomId || "",
-    nextPlan: ended(v),
-  };
-  const [storedMessages, setStoredMessages] = useState<PendingUserMessage[]>(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(pendingStorageKey) || "[]");
-      return restoreMessages(saved, deliveryTarget);
-    } catch {
-      return [];
-    }
-  });
-  const storedMessagesRef = useRef(storedMessages);
+  const { items: storedMessages, target: deliveryTarget, change: updatePendingMessages, busy: appendActive } = outbox;
   const pendingUserMessages = storedMessages.filter(item => item.status !== "archived");
   const archivedMessages = storedMessages.filter(item => item.status === "archived");
   const queueDetailsId = useId();
   const queueExpanded = noticeExpanded(pendingUserMessages, v.id);
-  // Settle the old round before the new run paints or drains its queue.
-  useLayoutEffect(() => {
-    const records = v.appendMessages || [];
-    if (!storedMessagesRef.current.some(item => item.status !== "archived")) return;
-    updatePendingMessages(items =>
-      retirePriorMessages(items, deliveryTarget, v, history).flatMap((item) => {
-        if (item.status === "archived") return [item];
-        const target = item.target;
-        const current = target?.runId === v.id;
-        const match = (entry: AppendMessage) => entry.id === item.id && entry.runId === target?.runId;
-        const record = records.find(match) ?? (!current && target?.roomId === queueKey && target?.projectId === projectId
-          ? history.find(old => old.view.id === target.runId)?.view.appendMessages?.find(match)
-          : undefined);
-        if (record && (current || ["applied","cancelled","failed","stopped"].includes(record.status))) {
-          return reconcileMessage(item, record, v.id);
-        }
-        if (!current && (item.status === "queued" || item.status === "processing")) {
-          return [{ ...item, status: "unknown" as const, error: "原轮投递待核对，未在新计划重发" }];
-        }
-        return [item];
-      }),
-    );
-  }, [v.id, v.status, v.snapshotId, v.stage, v.appendMessages]);
-  useEffect(() => {
-    if (storedMessagesRef.current !== storedMessages) return;
-    try {
-      if (storedMessages.length) localStorage.setItem(pendingStorageKey, JSON.stringify(storedMessages));
-      else localStorage.removeItem(pendingStorageKey);
-    } catch {
-      // Queue visibility remains available in memory when storage is full.
-    }
-  }, [storedMessages, pendingStorageKey]);
-  const conversationDraining = useRef(false);
-  const continueConversationRef = useRef(continueConversation);
-  continueConversationRef.current = continueConversation;
+  const queueTitle = () => {
+    const has = (status: PendingUserMessage["status"]) => pendingUserMessages.some(item => item.status === status);
+    if (has("processing")) return "主控正在处理，可继续发送";
+    if (has("queued")) return "追加消息已排队";
+    if (has("unsent")) return "有消息尚未发送，可放回输入框修改";
+    if (has("failed")) return "追加消息处理失败";
+    if (has("stopped")) return "追加消息已停止";
+    if (has("nextPlan")) return "追加消息已登记，可接续原计划";
+    return pendingUserMessages.every(item => item.target?.runId !== v.id)
+      ? "原轮追加消息未收到确认，未重发" : "追加消息未收到确认，未重发";
+  };
   const finished = ended(v);
   const materialGaps = finished
     ? [...new Set(v.cells.filter(hasFindings).flatMap(c => c.gaps ?? []))]
@@ -961,23 +927,22 @@ export function RunPanel({
     testing = v.status === "testApproval",
     preview = v.status === "preview",
     working = v.status === "working";
-  const appendActive = pendingUserMessages.some(
-    (item) => item.target?.runId === v.id && (item.status === "queued" || item.status === "processing"),
-  );
   useEffect(() => {
-    onActivity(acting || appendActive || conversationBusy);
+    onActivity(acting || appendActive);
     return () => onActivity(false);
-  }, [onActivity, acting, appendActive, conversationBusy]);
+  }, [onActivity, acting, appendActive]);
   const preconditions = v.preconditions || [];
+  const outside = v.changes.some(c => absolutePath(c.path));
+  const hasCommands = v.cells.some(c => c.commands?.length || c.commandResults?.length);
   const acceptanceState = v.filesApplied && v.acceptedSnapshot
-    ? "用户已验收并写入项目目录"
+    ? outside ? "用户已验收并写入所列位置（含项目外部）" : "用户已验收并写入项目目录"
     : v.previewWritten
       ? finished ? "预览未完全撤回，请人工核对" : "已写入本地预览，等待验收"
       : v.status === "applying"
         ? "正在核对文件"
         : v.status === "done"
-          ? v.snapshotId ? "报告已完成，无文件写入" : "历史记录缺少写入凭据"
-          : preview ? "待验收，尚未写入项目目录"
+          ? v.snapshotId ? hasCommands ? "报告已完成，本机命令结果见任务记录" : "报告已完成，无文件写入" : "历史记录缺少写入凭据"
+          : preview ? outside ? "待验收，尚未应用外部候选改动" : "待验收，尚未写入项目目录"
             : v.changes.length ? "候选变更已生成，尚未应用" : "尚未产生候选变更";
   const diffState = v.filesApplied && v.acceptedSnapshot
     ? "已应用"
@@ -1035,6 +1000,7 @@ export function RunPanel({
       return;
     }
     confirmAction(null);
+    if (action === "cancel") outbox.stop();
     set(true);
     error("");
     setBlocked(null);
@@ -1044,13 +1010,16 @@ export function RunPanel({
       const updated = await invoke<View>("flow_action", {
         id: confirmation?.id ?? v.id,
         version: confirmation?.version ?? v.version,
-        snapshotId: confirmation?.snapshotId ?? v.snapshotId ?? null,
+        snapshotId: confirmation?.external?.id ?? confirmation?.snapshotId ?? v.snapshotId ?? null,
         action,
         tasks: action === "approve" ? (draft ?? null) : null,
       });
       onUpdate(updated);
     } catch (e) {
-      if (String(e).includes("执行已离线")) {
+      const external = action === "approve" && scopeFromError(e);
+      if (external) {
+        confirmAction({ action, id: v.id, version: v.version, external });
+      } else if (String(e).includes("执行已离线")) {
         onUpdate(interrupt(v));
       } else if (action === "approve" && isScopeBlock(e)) {
         pick("tasks");
@@ -1111,78 +1080,6 @@ export function RunPanel({
       ? data.filter(t => !reuse.includes(t.taskId || "")).map((t) => routeProblem(t.model)).find(Boolean)
       : "";
   const affected = blocked ? affectedTasks(data, blocked.blockedFile) : [];
-  function updatePendingMessages(
-    update: (items: PendingUserMessage[]) => PendingUserMessage[],
-  ) {
-    const next = update(storedMessagesRef.current);
-    storedMessagesRef.current = next;
-    setStoredMessages(next);
-    // Record "processing" synchronously before IPC, including an abrupt reload.
-    try { localStorage.setItem(pendingStorageKey, JSON.stringify(next)); } catch { /* keep in memory */ }
-    return next;
-  }
-  async function checkDelivery(item: PendingUserMessage, cause?: string) {
-    const target = item.target;
-    let receipt: AppendMessage | undefined;
-    try {
-      if (!target) throw Error("旧版队列缺少原轮标识，不能自动重发");
-      receipt = await invoke<AppendMessage>("flow_receipt", {
-        id: target.runId, projectId: target.projectId, roomId: target.roomId, messageId: item.id,
-      });
-      if (target.runId === v.id) {
-        const latest = await invoke<View>("flow_status", { id: target.runId }).catch(() => undefined);
-        if (latest) onUpdate(latest);
-      }
-    } catch (e) {
-      // A missing receipt cannot tell us whether a client ran. Preserve the
-      // original send failure as well, so recovery does not hide its cause.
-      const detail = String(e);
-      cause = cause && cause !== detail ? cause + " · " + detail : detail;
-    }
-    updatePendingMessages(items => items.flatMap(entry => entry.id === item.id
-      ? reconcileMessage(entry, receipt, v.id, cause) : [entry]));
-    return receipt;
-  }
-  async function drainConversationQueue() {
-    if (conversationDraining.current) return;
-    conversationDraining.current = true;
-    setConversationBusy(true);
-    try {
-      while (true) {
-        const next = storedMessagesRef.current.find(item => item.status === "queued");
-        if (!next) break;
-        if (!hasDeliveryIdentity(next.target) || !hasDeliveryIdentity(deliveryTarget) || !sameTarget(next.target, deliveryTarget)) {
-          await checkDelivery(next);
-          continue;
-        }
-        updatePendingMessages(items => items.map(item => item.id === next.id
-          ? { ...item, status: "processing" } : item));
-        error("");
-        try {
-          const updated = await continueConversationRef.current(next.text, next.time, next.id, next.target, next.imageIds);
-          const record = updated?.appendMessages?.find(entry => entry.id === next.id);
-          if (updated && record) {
-            updatePendingMessages(items => items.flatMap(entry => entry.id === next.id
-              ? reconcileMessage(entry, record, updated.id) : [entry]));
-          } else await checkDelivery(next);
-          if (updated && updated.id !== v.id) break;
-        } catch (e) {
-          if (e instanceof PictureError) {
-            // The image could not be prepared locally. No IPC was attempted.
-            updatePendingMessages(items => items.map(entry => entry.id === next.id
-                ? { ...entry, status: "unsent", error: e.message, folded: false, noticeRun: v.id } : entry));
-            error(e.message);
-            continue;
-          }
-          const receipt = await checkDelivery(next, String(e));
-          if (receipt?.status !== "applied" || receipt.needsPlan) error(String(e));
-        }
-      }
-    } finally {
-      conversationDraining.current = false;
-      setConversationBusy(false);
-    }
-  }
   function cancelQueuedConversation(id: string) {
     updatePendingMessages(items => items.filter(item => item.id !== id || item.status === "processing"));
   }
@@ -1193,46 +1090,15 @@ export function RunPanel({
     cancelQueuedConversation(item.id);
     error("");
   }
-  async function retryQueuedConversation(item: PendingUserMessage) {
-    if (!sameTarget(item.target, deliveryTarget)) return;
-    const receipt = await checkDelivery(item);
-    if (!storedMessagesRef.current.some(entry => entry.id === item.id && entry.status !== "archived")) return;
-    if (receipt?.status === "applied" && receipt.needsPlan && item.target?.nextPlan) {
-      updatePendingMessages(items => items.map(p => p.id === item.id
-        ? { ...p, status: "queued", error: undefined } : p));
-    } else if (receipt && ["failed","stopped"].includes(receipt.status)) {
-      updatePendingMessages(items => [...items.filter(p => p.id !== item.id), {
-        ...item, id: crypto.randomUUID(), time: Date.now(), status: "queued", folded: false, noticeRun: v.id,
-        target: { ...deliveryTarget, retryOf: item.id }, error: undefined,
-      }]);
-    } else return;
-    void drainConversationQueue();
-  }
-  async function sendConversation() {
-    const text = pictures.message;
+  function sendConversation() {
     if (pictures.disabled) return;
-    const pending: PendingUserMessage = {
-      id: crypto.randomUUID(),
-      time: Date.now(),
-      text,
-      imageIds: pictures.ids.length ? pictures.ids : undefined,
-      target: deliveryTarget,
-      status: "queued",
-    };
-    // Clear the composer before dispatching so another instruction can be
-    // entered immediately. Requests are serialized to preserve lead context.
-    updatePendingMessages((items) => [...items, pending]);
-    pictures.clear();
-    void drainConversationQueue();
-  }
-  useEffect(() => {
-    if (storedMessagesRef.current.some((item) => item.status === "queued")) {
-      void drainConversationQueue();
+    if (!outbox.enqueue(pictures.message, pictures.ids.length ? pictures.ids : undefined, pictures.allowPlanner())) {
+      error("本地存储空间不足，消息还在输入框中，未发送。");
+      return;
     }
-    // A queue is scoped to this run id. It is intentionally resumed when the
-    // user returns to the conversation after switching projects.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [v.id, finished]);
+    error("");
+    pictures.clear();
+  }
   const canExclude =
     blocked &&
     affected.length > 0 &&
@@ -1403,7 +1269,8 @@ export function RunPanel({
                 <ShieldCheck />
                 {spec.reportOnFailure
                   ? "请核对读取清单和负责检查的模型。本轮只做诊断，不改项目文件。"
-                  : "批准后按分工提供文件正文、相关上游消息和变更。可改派模型或收窄读写范围。写入项目仍需单独确认。"}
+                  : "批准后按分工提供文件正文、相关上游消息和变更。可改派模型或收窄读写范围。写入文件仍需单独确认。"}
+                {spec.permission === "full" && "完全权限成员可按需补读本机外部文件，申请的本机命令须另行确认。"}
                 超过通道或自定义上限的长输入将分段核对后汇总，可能增加模型调用和费用。
                 {spec.repair && `可修复问题最多返工 ${spec.maxRollback ?? 2} 次，达到上限后由主控在已授权范围内接管剩余任务。`}
               </p>
@@ -1571,7 +1438,8 @@ export function RunPanel({
                                   }
                                 >
                                   {spec.members.map((member, j) => (
-                                    <option key={member.route.id} value={j + 1}>
+                                    <option key={member.route.id} value={j + 1}
+                                      disabled={needsFullAccess(t) && taskAccess(spec, { ...t, access: undefined }, member) !== "full"}>
                                       {member.label} ·{" "}
                                       {describeRoute(member.route)} · 上限
                                       {levels[taskAccess(spec, t, member)]}
@@ -1583,8 +1451,8 @@ export function RunPanel({
                                 任务权限
                                 <select
                                   aria-label={"任务权限 " + (i + 1)}
-                                  disabled={pinned || loading || t.enabled === false}
-                                  value={t.access ?? taskAccess(spec, t, m)}
+                                  disabled={loading || t.enabled === false || (pinned && plannedAccess !== "full")}
+                                  value={reviewedAccess}
                                   onChange={(e) =>
                                     change(i, {
                                       access: e.target.value as Task["access"],
@@ -1602,7 +1470,12 @@ export function RunPanel({
                                     );
                                   })}
                                 </select>
-                                {!t.writes.length && reviewedAccess !== "read" && (
+                                {needsFullAccess(t) && reviewedAccess !== "full" && (
+                                  <small className="permission-warning" role="note">
+                                    此任务含外部文件或本机命令，需要完全权限。可调整分工或移除对应项目。
+                                  </small>
+                                )}
+                                {!needsFullAccess(t) && !t.writes.length && t.access && reviewedAccess !== "read" && (
                                   <small className="permission-warning" role="note">
                                     无写入路径，当前审核权限为“{levels[reviewedAccess]}”。原计划建议“{levels[plannedAccess]}”，请确认确有命令或文件写入需求。
                                   </small>
@@ -1635,12 +1508,16 @@ export function RunPanel({
                               </>
                             )}
                             <dt>读取</dt>
-                            <dd>{t.reads.join("、") || "未指定"}</dd>
+                            <dd>{t.reads.join("、") || (reviewedAccess === "full" ? "可按需补读本机外部文件" : "未指定")}</dd>
                             <dt>写入</dt>
                             <dd className={t.writes.length ? "changes" : ""}>
                               {t.writes.join("、") || "无"}
                             </dd>
                           </dl>
+                          {plan && !!t.commands?.length && <small className="permission-warning">
+                            {t.commands.length} 条本机命令待确认 · 可在下方查看、调整或移除
+                          </small>}
+                          {!plan && <LocalOperations cell={cell} />}
                           {plan && !keep && (
                             <details className="scope-editor">
                               <summary>调整任务说明与路径</summary>
@@ -1660,7 +1537,7 @@ export function RunPanel({
                               {(["reads", "writes"] as const).map((k) => (
                                 <label key={k}>
                                   {k === "reads" ? "读取" : "写入"}路径 ·
-                                  每行一项
+                                  每行一项{reviewedAccess === "full" && "，外部文件填写本机绝对路径"}
                                   <textarea
                                     key={v.id + i + k + scopeRevision}
                                     data-access={k}
@@ -1690,6 +1567,10 @@ export function RunPanel({
                                   />
                                 </label>
                               ))}
+                              <CommandEditor index={i+1} items={t.commands} disabled={loading}
+                                allowed={reviewedAccess === "full" && ["analysis", "build", "test"].includes(phase.kind)
+                                  && spec.rules.every(rule => rule.access === "full")}
+                                update={commands => change(i, {commands})} />
                             </details>
                           )}
                           <ResponseRecords entries={pastReplies} history />
@@ -1829,8 +1710,8 @@ export function RunPanel({
                 <b>{v.previewWritten ? "已写入本地预览" : "希望先查看实现效果？"}</b>
                 <span>
                   {v.previewWritten
-                    ? "当前文件已按候选内容写入项目目录，仍需验收。放弃或失败会尝试恢复原文件。"
-                    : "读写权限任务可以先把候选文件写入项目目录查看效果，最终验收仍会重新核对冲突。"}
+                    ? "候选文件已写入所列位置，仍需验收。放弃或失败会尝试恢复原文件。"
+                    : "可先把候选文件写入所列位置查看效果，最终验收仍会重新核对冲突。"}
                 </span>
                 {!v.previewWritten && (
                   <button className="soft" disabled={loading || appendActive} onClick={() => act("preview_write")}>
@@ -1900,130 +1781,111 @@ export function RunPanel({
         />
       </div>
       <div className="action-wrap">
-        {fail && <p role="alert">{fail}</p>}
-        {unavailable && <p role="alert">{unavailable}</p>}
-        {mode && (
-          <div className="recovery-hint">
-            <ArrowsClockwise size={17} />
-            <span>
-              {v.reusableTaskIds?.length
-                ? "可核对并复用 " + v.reusableTaskIds.length + " 项只读成果，也可重新开始。两种方式都可调整后续分工。"
-                : mode === "plan"
-                ? "已保留 " +
-                  v.cells.length +
-                  " 项分工和文件路径。恢复不调用模型，批准后才执行。"
-                : "可在当前会话中复用清单，从头执行。未验收的改动无法从这条记录还原。"}
-            </span>
-          </div>
-        )}
-        {plan && blocked && (
-          <div className="scope-blocked">
-            <div role="alert">
-              <strong>
-                <Warning weight="fill" />
-                {blocked.blockedFile} · 第 {blocked.line} 行
-              </strong>
-              <span>{blocked.reason}。正文未发送，计划尚未执行。</span>
-            </div>
-            <p>如需此文件，请将任务路径改为已脱敏的 UTF-8 副本。</p>
-            <div className="scope-options">
-              {affected.map(({ i, access }) => (
-                <button
-                  key={i}
-                  className="soft"
-                  disabled={loading}
-                  onClick={() => locate(i, access)}
-                >
-                  定位任务 #{i + 1} · {access === "reads" ? "读取" : "写入"}
-                </button>
-              ))}
-              {canExclude && (
-                <button
-                  className="soft"
-                  disabled={loading}
-                  onClick={excludeReads}
-                >
-                  移出读取清单
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-        {plan && notice && <p role="status">{notice}</p>}
         <div className="continuation-box" {...pictures.handlers}>
-          {v.appendMessages?.filter(r => r.runId === v.id && r.guidance).slice(-3).map(r => (
-            <p key={r.id} className="caption">
-              {time(r.sentAt || r.time)} · 主控已回复 · {r.guidance === "adopted" ? "已交给后续任务" :
-                r.guidance === "unused" || finished ? "指导未采用" : "等待后续任务采用"}
-            </p>
-          ))}
-          {pendingUserMessages.length > 0 && (
-            <div className="conversation-queue" role="status" aria-live="polite">
-              <button type="button" className="queue-disclosure" aria-expanded={queueExpanded}
-                aria-controls={queueDetailsId}
-                onClick={() => updatePendingMessages(items => items.map(item => item.status === "archived" ? item : ({
-                  ...item, folded: queueExpanded, noticeRun: v.id,
-                })))}>
-                <CaretRight size={13} aria-hidden="true" />
-                <strong>
-                {pendingUserMessages.some(item => ["unknown","nextPlan"].includes(item.status))
-                  ? pendingUserMessages.every(item => item.target?.runId !== v.id)
-                    ? "原轮追加消息待核对，未重发" : "追加消息待核对，未自动重发"
-                    : pendingUserMessages.some((item) => item.status === "unsent")
-                      ? "图片尚未发送，可放回输入框修改"
-                    : pendingUserMessages.some((item) => item.status === "failed")
-                  ? "追加消息处理失败"
-                  : pendingUserMessages.some((item) => item.status === "stopped")
-                  ? "追加消息已停止，可重试"
-                  : pendingUserMessages.some((item) => item.status === "processing")
-                  ? "主控正在处理追加消息"
-                  : "追加消息已排队"}
-                </strong>
-                <span>{pendingUserMessages.length} 条</span>
-                <span>{queueExpanded ? "收起" : "展开"}</span>
-              </button>
-              <div className="queue-details" id={queueDetailsId} hidden={!queueExpanded}>
-                {pendingUserMessages.some(item => item.status !== "unsent") &&
-                  <span>收起仅隐藏详情。核对状态会查询原轮回执，不会重复发送。</span>}
-              {pendingUserMessages.map((item) => (
-                <span className="conversation-queue-item" key={item.id}>
-                    {item.target?.runId !== v.id && "原轮 · "}{time(item.time)} · {item.status === "unsent" ? "本机未发送" : item.status === "unknown" ? "待核" : item.status === "nextPlan" ? "待接续计划" : item.status === "processing" ? "处理中" : item.status === "failed" ? "失败" : item.status === "stopped" ? "已停止" : "已入队，等待主控"} · {shortAgentReply(item.text, 80)}
-                  {item.error && <small title={item.error}> · {shortAgentReply(item.error, 90)}</small>}
-                    {item.status === "unsent" ? (
-                      <button className="soft compact-copy" type="button" onClick={() => restoreUnsent(item)}
-                        disabled={!pictures.canRestore} title={pictures.canRestore ? undefined : "请先处理输入框中的草稿"}>
-                        放回输入框
-                      </button>
-                    ) : item.status !== "queued" && (
-                    <button className="soft compact-copy" type="button" onClick={() => void checkDelivery(item)}>
-                      核对状态
-                    </button>
-                  )}
-                  {sameTarget(item.target, deliveryTarget) && ["failed","stopped","nextPlan"].includes(item.status) && (
-                    <button className="soft compact-copy" type="button" onClick={() => void retryQueuedConversation(item)}>
-                      {item.status === "nextPlan" ? "接续原计划" : "新建尝试"}
-                    </button>
-                  )}
-                  {item.status === "queued" && (
-                    <button
-                      type="button"
-                      className="soft compact-copy"
-                      onClick={() => cancelQueuedConversation(item.id)}
-                    >
-                      取消排队
-                    </button>
-                  )}
+          <div className="continuation-info">
+            {fail && <p role="alert">{fail}</p>}
+            {unavailable && <p role="alert">{unavailable}</p>}
+            {mode && (
+              <div className="recovery-hint">
+                <ArrowsClockwise size={17} />
+                <span>
+                  {v.reusableTaskIds?.length
+                    ? "可核对并复用 " + v.reusableTaskIds.length + " 项只读成果，也可重新开始。两种方式都可调整后续分工。"
+                    : mode === "plan"
+                    ? "已保留 " +
+                      v.cells.length +
+                      " 项分工和文件路径。恢复不调用模型，批准后才执行。"
+                    : "可在当前会话中复用清单，从头执行。未验收的改动无法从这条记录还原。"}
                 </span>
-              ))}
               </div>
-            </div>
-          )}
-          {finished && (
-            <p className="conversation-next-round" role="status">
-              当前轮已结束，发送后会在同一会话创建下一轮计划，预计至少调用主控模型 1 次。历史规划和答复会保留。
-            </p>
-          )}
-          {pictures.tray}
+            )}
+            {plan && blocked && (
+              <div className="scope-blocked">
+                <div role="alert">
+                  <strong>
+                    <Warning weight="fill" />
+                    {blocked.blockedFile} · 第 {blocked.line} 行
+                  </strong>
+                  <span>{blocked.reason}。正文未发送，计划尚未执行。</span>
+                </div>
+                <p>如需此文件，请将任务路径改为已脱敏的 UTF-8 副本。</p>
+                <div className="scope-options">
+                  {affected.map(({ i, access }) => (
+                    <button
+                      key={i}
+                      className="soft"
+                      disabled={loading}
+                      onClick={() => locate(i, access)}
+                    >
+                      定位任务 #{i + 1} · {access === "reads" ? "读取" : "写入"}
+                    </button>
+                  ))}
+                  {canExclude && (
+                    <button
+                      className="soft"
+                      disabled={loading}
+                      onClick={excludeReads}
+                    >
+                      移出读取清单
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {plan && notice && <p role="status">{notice}</p>}
+            {v.appendMessages?.filter(r => r.runId === v.id && r.guidance).slice(-3).map(r => (
+              <p key={r.id} className="caption">
+                {time(r.sentAt || r.time)} · 主控已回复 · {r.guidance === "adopted" ? "已交给后续任务" :
+                  r.guidance === "unused" || finished ? "指导未采用" : "等待后续任务采用"}
+              </p>
+            ))}
+            {pendingUserMessages.length > 0 && (
+              <div className="conversation-queue" role="status" aria-live="polite">
+                <button type="button" className="queue-disclosure" aria-expanded={queueExpanded}
+                  aria-controls={queueDetailsId}
+                  onClick={() => updatePendingMessages(items => items.map(item => item.status === "archived" ? item : ({
+                    ...item, folded: queueExpanded, noticeRun: v.id,
+                  })))}>
+                  <CaretRight size={13} aria-hidden="true" />
+                  <strong>{queueTitle()}</strong>
+                  <span>{pendingUserMessages.length} 条</span>
+                  <span>{queueExpanded ? "收起" : "展开"}</span>
+                </button>
+                <div className="queue-details" id={queueDetailsId} hidden={!queueExpanded}>
+                  {pendingUserMessages.map((item) => (
+                    <span className="conversation-queue-item" key={item.id}>
+                      <span className="queue-message">
+                        {item.target?.runId !== v.id && "原轮 · "}{time(item.time)} · {deliveryLabels[item.status]} · {shortAgentReply(item.text, 80)}
+                        {item.error && <small title={item.error}> · {shortAgentReply(item.error, 90)}</small>}
+                      </span>
+                      {item.status === "unsent" && (
+                        <button className="soft compact-copy" type="button" onClick={() => restoreUnsent(item)}
+                          disabled={!pictures.canRestore} title={pictures.canRestore ? undefined : "请先处理输入框中的草稿"}>
+                          放回输入框
+                        </button>
+                      )}
+                      {sameTarget(item.target, deliveryTarget) && ["failed","stopped","nextPlan"].includes(item.status) && (
+                        <button className="soft compact-copy" type="button" disabled={appendActive} onClick={() => void outbox.retry(item)}>
+                          {item.status === "nextPlan" ? "接续原计划" : "重试"}
+                        </button>
+                      )}
+                      {item.status === "queued" && (
+                        <button type="button" className="soft compact-copy" onClick={() => cancelQueuedConversation(item.id)}>
+                          取消排队
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {finished && (
+              <p className="conversation-next-round" role="status">
+                当前轮已结束，发送后会在同一会话创建下一轮计划，预计至少调用主控模型 1 次。历史规划和答复会保留。
+              </p>
+            )}
+            {pictures.tray}
+          </div>
           {pictures.button}
           <textarea
             aria-label="继续与主控对话"
@@ -2044,12 +1906,10 @@ export function RunPanel({
           />
           <button
             className="strong"
-            disabled={
-              pictures.disabled
-            }
-            onClick={() => void sendConversation()}
+            disabled={pictures.disabled}
+            onClick={sendConversation}
           >
-            {conversationBusy ? "处理中…" : finished ? "发送并生成下一轮计划" : plan ? "重新生成计划" : "发送给主控"}
+            {appendActive ? "继续发送" : finished ? "发送并生成下一轮计划" : plan ? "重新生成计划" : "发送给主控"}
           </button>
         </div>
         <div className="run-actions">
@@ -2149,7 +2009,7 @@ export function RunPanel({
             <>
               <button
                 className="soft"
-                disabled={restoring}
+                disabled={restoring || appendActive}
                 onClick={() => again(spec.goal)}
               >
                 <ArrowsClockwise />
@@ -2157,21 +2017,21 @@ export function RunPanel({
               </button>
               <button
                 className={mode ? "soft" : "strong"}
-                disabled={restoring}
+                disabled={restoring || appendActive}
                 onClick={() => again("")}
               >
                 新项目任务
                 <ArrowRight />
               </button>
               {mode && !!v.reusableTaskIds?.length && (
-                <button className="strong" disabled={restoring} onClick={() => onRestore("continue")}>
+                <button className="strong" disabled={restoring || appendActive} onClick={() => onRestore("continue")}>
                   <Play weight="fill" />继续执行
                 </button>
               )}
               {mode && (
                 <button
                   className={v.reusableTaskIds?.length ? "soft" : "strong"}
-                  disabled={restoring}
+                  disabled={restoring || appendActive}
                   onClick={() => onRestore(restartWithReview ? "restart" : undefined)}
                 >
                   <Play weight="fill" />
@@ -2191,10 +2051,12 @@ export function RunPanel({
       {decision && (
         <Sheet
           title={
-            decision === "preview_write"
+            decision === "approve"
+              ? "核对外部文件与本机命令"
+              : decision === "preview_write"
               ? "确认写入本地预览"
               : decision === "apply"
-              ? "确认写入项目"
+              ? outside ? "确认写入所列位置（含项目外部）" : "确认写入项目"
               : decision === "test"
                 ? "确认运行本机测试"
                 : "确认放弃本轮"
@@ -2208,7 +2070,9 @@ export function RunPanel({
                 disabled={loading}
                 onClick={() => act(decision)}
               >
-                {decision === "preview_write"
+                {decision === "approve"
+                  ? "确认授权并执行"
+                  : decision === "preview_write"
                   ? "确认写入预览"
                   : decision === "apply"
                   ? "确认写入"
@@ -2222,7 +2086,9 @@ export function RunPanel({
           {confirmation?.snapshotId && decision !== "cancel" && (
             <p className="caption">本次确认仅适用于候选 {confirmation.snapshotId.slice(0, 12)}</p>
           )}
-          {decision === "test" ? (
+          {decision === "approve" && confirmation?.external ? (
+            <AccessConfirmation scope={confirmation.external} />
+          ) : decision === "test" ? (
             <>
               <p>将在临时项目副本中运行以下命令。请只执行你信任的代码。</p>
               <code className="cmd">{commands[spec.test]}</code>
@@ -2233,7 +2099,7 @@ export function RunPanel({
           ) : decision === "preview_write" ? (
             <>
               <p>
-                将把以下 {v.changes.length} 个已授权候选改动写入项目目录，方便你直接查看效果。任务仍保持待验收状态，放弃或失败时会尝试回滚。
+                将把以下 {v.changes.length} 个候选改动写入所列位置，绝对路径指向项目外部。任务仍保持待验收状态，放弃或失败时会尝试回滚。
               </p>
               <code className="cmd">{spec.root}</code>
               {v.changes.map((c) => (
@@ -2247,6 +2113,7 @@ export function RunPanel({
               <p>
                 应用以下 {v.changes.length}{" "}
                 个改动。若源文件已有变化，本次写入将停止。
+                {outside && "绝对路径将直接写入项目外的文件。"}
               </p>
               <code className="cmd">{spec.root}</code>
               {!!v.afterTest?.length && (
@@ -2262,7 +2129,7 @@ export function RunPanel({
             </>
           ) : (
             <p>
-              停止本轮并丢弃候选修改，保留原项目。已提交的模型请求可能产生费用。
+              停止本轮并丢弃候选修改。{hasCommands && "已执行的本机命令可能改变真实文件，放弃任务无法撤销这些操作。"}已提交的模型请求可能产生费用。
             </p>
           )}
         </Sheet>

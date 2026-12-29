@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { levels, taskAccess, type Failure, type Spec, type View } from "./schema";
+import { levels, taskAccess, needsFullAccess, type Failure, type Spec, type View } from "./schema";
 import { Play, WarningCircle } from "@phosphor-icons/react";
 import { Sheet } from "./Theme";
 
@@ -74,7 +74,8 @@ export function ContinueExecution({ view, spec, disabled, resolve, error, busy }
               onChange={e => assign({...choices, [id]: Number(e.target.value)})}>
               {spec.members.map((m,n) => {
                 const access = taskAccess(spec,cell,m);
-                const blocked = (cell.writes.length > 0 && access === "read") ||
+                const blocked = (needsFullAccess(cell) && access !== "full") ||
+                  (cell.writes.length > 0 && access === "read") ||
                   (phase.kind === "test" && spec.test !== "static" && access !== "full");
                 return <option value={n+1} key={n} disabled={blocked}>{m.label} · {levels[access]}{blocked ? "（权限不足）" : ""}</option>;
               })}

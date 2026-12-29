@@ -36,7 +36,7 @@ impl Origin {
 }
 
 fn db_error(_: rusqlite::Error) -> String {
-    "本机回执库不可用，已停止投递。请核对状态，不要重复发送。".into()
+    "本机回执库不可用，已停止投递。请查看原轮记录，避免重复发送。".into()
 }
 
 fn init(db: &Connection) -> Res<()> {
@@ -132,6 +132,7 @@ fn read(db: &Connection, id: &str) -> Res<Option<(AppendMessage,String)>> {
         || !matches!(record.status.as_str(), "queued"|"processing"|"applied"|"failed"|"stopped"|"cancelled"|"unknown")
         || !matches!(record.guidance.as_str(), ""|"queued"|"adopted"|"unused")
         || (record.needs_plan && record.status != "applied")
+        || (record.image_not_sent && record.status != "failed")
         || record.successor.as_ref().is_some_and(|next|!record.needs_plan || next.is_empty() || next == &run)
     {
         return Err(invalid.into());
@@ -157,6 +158,7 @@ fn store(db: &Connection, record: &AppendMessage, hash: &str) -> Res<()> {
     // Provider errors may contain excerpts, URLs or credentials.
     if !safe.error.is_empty() {
         safe.error = match safe.status.as_str() {
+            "failed" if safe.image_not_sent => "图片预检未通过，未发送图片。请检查主控和图片通道设置。",
             "unknown" => "结果待核，可能已执行或计费",
             "stopped" => "原轮已停止",
             _ => "主控未处理成功，请查看原轮记录",
@@ -272,6 +274,24 @@ mod tests {
         assert!(claim(&item,"p","r",1).is_err());
         item.image_ids.clear();
         assert!(claim(&item,"p","r",1).is_err());
+    }
+
+    #[test]
+    fn preflight_rejection_retains_only_a_safe_disposition() {
+        let id = Uuid::new_v4().to_string();
+        register(&View { id:id.clone(), project_id:"p".into(), room_id:"r".into(), ..Default::default() },"root").unwrap();
+        let mut origin = request(&id, 1);
+        origin.image_ids = vec![digest("a")];
+        let (mut record, first) = claim(&origin, "p", "r", 1).unwrap();
+        assert!(first);
+        record.status = "failed".into();
+        record.image_not_sent = true;
+        record.error = "sensitive client detail".into();
+        update(&record).unwrap();
+        let stored = receipt(&id, "p", "r", &origin.message_id).unwrap();
+        assert!(stored.image_not_sent && stored.error.contains("未发送图片"));
+        assert!(!stored.error.contains("sensitive"));
+        assert!(!claim(&origin, "p", "r", 1).unwrap().1);
     }
 
     #[test]

@@ -208,7 +208,8 @@ fn transfer_problem(spec: &Spec, task: &Task) -> Res<Option<&'static str>> {
         return Ok(Some("阶段固定了其他模型，主控未获改派授权"));
     }
     let level = spec.permitted(&Task { model: spec.main, ..task.clone() })?;
-    if (!task.writes.is_empty() && level < Access::Write)
+    if (super::external::requested(task) && level != Access::Full)
+        || (!task.writes.is_empty() && level < Access::Write)
         || (stage.kind == Kind::Test && spec.test != "static" && level < Access::Full)
     {
         return Ok(Some("主控未获此任务所需权限"));
@@ -503,7 +504,7 @@ pub fn prepare_assigned(
         v.preview_written = false;
     }
     for p in w.base.keys() {
-        if workspace::original(&w.root, p).map_err(ActionError::into_message)? != w.base[p] {
+        if w.baseline(p).map_err(ActionError::into_message)? != w.base[p] {
             return Err(format!("基线已变化，请核对并重新规划 · {p}"));
         }
     }
@@ -526,6 +527,7 @@ pub fn prepare_assigned(
     let mut names = Vec::new();
     for &i in &affected {
         let c = &mut v.cells[i];
+        c.external_reads.clear();
         if !auto || c.task.model != tasks[i].model || v.failures.len() != 1 || !seeds.contains(&i) {
             c.extraction = None;
         }

@@ -7,19 +7,18 @@ use std::{fs, path::Path};
 pub(super) const ID: &str = "@orchestrator";
 const TITLE: &str = "编排模式（Orchestrator）";
 
-fn client_model(model: &str) -> bool {
-    [
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator",
-        "Orchestrator (Neon)",
-        "Orchestrator (Carbon)",
-    ]
-    .iter()
-    .any(|name| name.eq_ignore_ascii_case(model))
+pub(super) fn canonical_model(model: &str) -> Option<&'static str> {
+    match model.to_ascii_lowercase().as_str() {
+        "gemini-pro-orchestrator-neon" | "orchestrator (neon)" => {
+            Some("gemini-pro-orchestrator-neon")
+        }
+        "gemini-pro-orchestrator" | "orchestrator (carbon)" => Some("gemini-pro-orchestrator"),
+        _ => None,
+    }
 }
 
 pub(super) fn selector(model: &str) -> bool {
-    ID.eq_ignore_ascii_case(model) || client_model(model)
+    ID.eq_ignore_ascii_case(model) || canonical_model(model).is_some()
 }
 
 pub(super) fn native(route: &Route) -> bool {
@@ -45,12 +44,22 @@ pub(super) fn merge_catalog(rows: &mut Vec<Choice>) {
 // agy --no-server loads its own per-user settings for every new process.
 // Check the mode on each dispatch so switching back to an ordinary model
 // cannot silently turn a saved orchestration seat into a default-model call.
-// Deliberately leave resolution of role IDs, labels and defaults to agy.
-pub(super) fn check_client(home: Option<&Path>) -> Result<String, String> {
+// Keep the role labels private. Only an explicitly authorized image request
+// may resolve the planner, using the ACP session's own model catalog.
+#[derive(PartialEq, Eq)]
+pub(super) struct Selection {
+    pub model: &'static str,
+    pub planner: Option<String>,
+    executor: Option<String>,
+}
+
+pub(super) fn check_client(home: Option<&Path>) -> Result<Selection, String> {
     #[derive(serde::Deserialize)]
-    struct Selection {
+    struct Settings {
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        orchestrator: serde_json::Value,
     }
     let path = home
         .ok_or("无法定位 Antigravity 客户端配置目录，未发送请求")?
@@ -58,10 +67,20 @@ pub(super) fn check_client(home: Option<&Path>) -> Result<String, String> {
     let text = fs::read_to_string(path).map_err(|_| {
         "无法读取 Antigravity 客户端配置，请在 agy 的 /model 中选择编排模式并保存。未发送请求"
     })?;
-    let selected: Selection = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+    let selected: Settings = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|_| "Antigravity 客户端配置格式异常，请检查 settings.json。未发送请求")?;
-    selected.model.filter(|name| client_model(name)).ok_or_else(|| {
-        "Antigravity 当前未启用编排模式，请在 agy 的 /model 中选择 Orchestrator 并设置主模型、子模型和思考等级。未发送请求".into()
+    let model = selected.model.as_deref().and_then(canonical_model)
+        .ok_or("Antigravity 当前未启用编排模式，请在 agy 的 /model 中选择 Orchestrator 并设置主模型、子模型和思考等级。未发送请求")?;
+    let role = |key: &str| {
+        selected.orchestrator[key]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+    };
+    Ok(Selection {
+        model,
+        planner: role("planner"),
+        executor: role("executor"),
     })
 }
 

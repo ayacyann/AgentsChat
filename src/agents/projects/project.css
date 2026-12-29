@@ -1884,6 +1884,83 @@ aside.project-aside {
   border: 1px solid var(--line);
   padding: 8px;
 }
+.external-scope,
+.local-editor,
+.local-record {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.local-editor,
+.local-record {
+  margin-top: 12px;
+}
+.external-entry,
+.command-editor,
+.local-record {
+  border: 1px solid var(--line2);
+  background: var(--paper);
+  border-radius: 12px;
+  padding: 12px;
+  margin-block: 10px;
+}
+.external-entry > strong {
+  display: block;
+  margin-bottom: 8px;
+}
+.external-entry > div:not(.local-command),
+.local-command {
+  display: grid;
+  grid-template-columns: 5em minmax(0, 1fr);
+  gap: 6px 10px;
+  align-items: baseline;
+  padding: 4px 0;
+  font-size: 13px;
+}
+.local-command > div:first-child,
+.local-record > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--accent);
+  grid-column: 1 / -1;
+}
+.local-record > summary {
+  cursor: pointer;
+}
+.local-record > summary::after {
+  margin-left: auto;
+  content: "展开";
+  font-size: 12px;
+}
+.local-record[open] > summary::after { content: "收起"; }
+.local-record .cmd {
+  max-height: 14rem;
+  overflow: auto;
+}
+.local-command {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.local-command > span, .external-entry > div > span { color: var(--hint); }
+.local-args {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.local-args code {
+  min-width: 0;
+  padding: 2px 6px;
+  white-space: pre-wrap;
+  background: var(--tint);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.command-editor input {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+}
 .proof summary span:nth-child(2) {
   flex: 1;
   font-size: 13px;
@@ -2477,7 +2554,7 @@ aside.project-aside {
   overflow-wrap: anywhere;
 }
 .action-wrap {
-  padding: 13px 4%;
+  padding: 13px 4% 0;
   flex-direction: column;
   align-items: stretch;
   border-top: 1px solid var(--line);
@@ -2486,19 +2563,43 @@ aside.project-aside {
   z-index: 2;
   background: var(--paper);
   box-shadow: 0 -8px 18px color-mix(in srgb, var(--paper) 72%, transparent);
-  max-height: min(42vh, 380px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scroll-padding-bottom: 96px;
+  max-height: clamp(300px, 42vh, 420px);
+  container-type: inline-size;
 }
 .continuation-box {
   display: grid;
-  gap: 7px;
-  margin-bottom: 12px;
-  padding: 11px 13px;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  grid-template-rows: minmax(0, 1fr) auto;
+  align-items: end;
+  min-height: 0;
+  gap: 9px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--tint);
+}
+/* Only notices scroll. Keep the editor and actions in normal flow so they
+   never cover one another, even with attachments or a long recovery queue. */
+.continuation-info {
+  grid-column: 1 / -1;
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  align-content: start;
+  gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 4px;
+  overflow-wrap: anywhere;
+}
+.continuation-info:empty { display: none; }
+.continuation-box:has(> .continuation-info:empty) { grid-template-rows: auto; }
+.continuation-info > .recovery-hint { padding: 4px 8px; background: transparent; }
+.continuation-info > .caption { padding: 0 8px; }
+.action-wrap:has(.continuation-info .photo-tray, .queue-details:not([hidden]) button) {
+  max-height: clamp(340px, 48vh, 420px);
 }
 .conversation-queue {
   display: grid;
@@ -2511,7 +2612,6 @@ aside.project-aside {
   font-size: 12px;
   grid-template-columns: minmax(0, 1fr);
 }
-.conversation-queue .queue-details { max-height: min(19vh, 155px); overflow-y: auto; }
 .conversation-queue strong { color: var(--accent); }
 .conversation-queue .queue-disclosure {
   display: flex;
@@ -2530,15 +2630,35 @@ aside.project-aside {
 .queue-disclosure > span:last-child { margin-left: auto; color: var(--accent); }
 .queue-disclosure[aria-expanded="true"] svg { transform: rotate(90deg); }
 .queue-disclosure:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.queue-details:not([hidden]) { display: grid; gap: 6px; overflow-wrap: anywhere; }
+.queue-details:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; overflow-wrap: anywhere; }
 .conversation-queue-item {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 10px;
   min-width: 0;
-  flex-wrap: wrap;
+  color: var(--text);
 }
-.conversation-queue-item::first-line { color: var(--text); }
+.conversation-queue-item .queue-message {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.6;
+}
+.conversation-queue-item .queue-message > small {
+  display: inline;
+  color: var(--hint);
+}
+.shell .conversation-queue-item .compact-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 7em;
+  min-height: 30px;
+  margin: 0;
+  padding: 5px 7px;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
 .conversation-next-round {
   margin: 0;
   padding: 6px 8px;
@@ -2551,8 +2671,11 @@ aside.project-aside {
   color: var(--hint);
 }
 .continuation-box textarea {
-  min-height: 54px;
-  max-height: 180px;
+  grid-column: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  max-height: min(20vh, 180px);
   resize: vertical;
   color: var(--text);
   background: var(--control);
@@ -2562,6 +2685,8 @@ aside.project-aside {
   line-height: 1.55;
 }
 .continuation-box > button {
+  grid-column: 2;
+  align-self: end;
   justify-self: end;
 }
 .permission-warning,
@@ -2578,14 +2703,12 @@ aside.project-aside {
   padding-top: 7px;
   border-top: 1px dashed var(--line);
 }
-.action-wrap > p {
+.continuation-info > p[role]:not(.conversation-next-round) {
   text-align: right;
   font-size: 13px;
   overflow-wrap: anywhere;
 }
 .scope-blocked {
-  max-height: 30vh;
-  overflow-y: auto;
   border: 1px solid color-mix(in oklab, var(--warning) 34%, transparent);
   border-radius: 12px;
   padding: 10px 14px;
@@ -2622,14 +2745,22 @@ aside.project-aside {
 .run-actions {
   justify-content: flex-end;
   flex-wrap: wrap;
+  flex: none;
   position: sticky;
-  /* Keep the primary plan action inside the WebView client area. A negative
-     sticky offset was clipped by the Windows taskbar when a maximized window
-     exposed a shorter client viewport. */
+  /* Include the bottom inset in the opaque row, not in a scrollable parent. */
   bottom: 0;
-  z-index: 2;
   background: var(--paper);
-  padding: 7px 0 max(8px, env(safe-area-inset-bottom, 0px));
+  padding: 7px 0 max(14px, env(safe-area-inset-bottom, 0px));
+}
+.run-actions:empty { padding: 0; }
+@container (max-width: 480px) {
+  .run-actions { gap: 5px; }
+  .shell .run-actions > button { padding: 6px 8px; font-size: 12px; gap: 4px; }
+}
+@media (max-height: 700px) {
+  .action-wrap { padding-top: 8px; gap: 4px; }
+  .run-actions { padding: 4px 0 max(9px, env(safe-area-inset-bottom, 0px)); }
+  .continuation-box { row-gap: 6px; }
 }
 @media (min-width: 1380px) {
   .shell.open.project-mode {
@@ -2829,28 +2960,6 @@ body.resizing-sidebar * { cursor: col-resize !important; user-select: none !impo
 .project-history-conversation > div { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
 .project-history-conversation .rendered-markdown { margin-top: 3px; }
 .project-history-conversation b { margin-right: 6px; color: var(--accent); }
- .continuation-box {
-  grid-template-columns: minmax(0, 1fr) max-content;
-  align-items: end;
-  gap: 9px;
-  padding: 8px 10px;
-  margin-bottom: 8px;
-}
-.continuation-box > .conversation-queue,
-.continuation-box > .conversation-next-round {
-  grid-column: 1 / -1;
-}
-.continuation-box textarea {
-  grid-column: 1;
-  width: 100%;
-  min-width: 0;
-}
-.continuation-box > button {
-  grid-column: 2;
-  align-self: end;
-}
-.continuation-box textarea { min-height: 48px; }
-.continuation-box > button { margin-bottom: 0; }
 .live-chat-body.user-message { padding: 8px 11px; }
 
 @media (max-width: 1079px) {

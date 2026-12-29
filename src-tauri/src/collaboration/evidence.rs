@@ -108,6 +108,9 @@ pub fn ticket(spec: &Spec, v: &View, w: &Workspace, index: usize) -> Res<Stamp> 
         files(w, t.reads.iter().chain(&t.writes), &mut m);
     }
     m.part(serde_json::to_vec(t).unwrap());
+    if !c.command_results.is_empty() || !c.external_reads.is_empty() {
+        m.part(serde_json::to_vec(&(&c.command_results, &c.external_reads)).unwrap());
+    }
     stamp.input_id = m.finish();
     Ok(stamp)
 }

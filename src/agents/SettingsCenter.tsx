@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
 import {
-  ArrowsClockwise, CaretRight, FolderOpen, Heartbeat, ListNumbers, Palette, Plugs,
+  ArrowsClockwise, CaretRight, FolderOpen, Heartbeat, ImageSquare, ListNumbers, Palette, Plugs,
   ShieldCheck, SidebarSimple, SlidersHorizontal, UsersThree, TreeStructure,
 } from "@phosphor-icons/react";
 import { useMonitorSettings } from "./Monitor";
+import { loadPlannerImages, savePlannerImages } from "./pictures";
 import { sameConnection, type Route } from "./engines";
 import { FlowEditor, SchedulingFields, Settings, type Tab } from "./projects/Editors";
 import { ProjectConfigSheet } from "./projects/Folders";
@@ -64,6 +65,8 @@ export function SettingsCenter({ native, projects, active, job, workflow, workfl
   const flow = project && (current && workflow ? workflow : projectDefault(project, workflows));
   const snapshot = current && job && !ended(job.view) ? job : undefined;
   const [defaults] = useState(loadSchedulingDefaults);
+  const [originalPlanner] = useState(loadPlannerImages);
+  const [allowPlanner, setAllowPlanner] = useState(originalPlanner);
   const [schedule, edit] = useState(() => schedulingDraft(active?.config ?? defaults));
   const [sizes, changeSize] = useState(() => ({
     nav: String(layout.nav), pool: String(layout.pool), rooms: String(layout.rooms), lines: String(layout.lines),
@@ -76,7 +79,9 @@ export function SettingsCenter({ native, projects, active, job, workflow, workfl
   const badSize = layoutFields.find(([key, , min, max]) => !validRange(Number(sizes[key]), min, max));
   const scheduleChanged = JSON.stringify(schedule) !== JSON.stringify(schedulingDraft(project?.config ?? defaults));
   const layoutChanged = layoutFields.some(([key]) => Number(sizes[key]) !== layout[key]);
-  const dirty = page === "tasks" ? scheduleChanged : page === "layout" && layoutChanged;
+  const imageSettings = native && page === "more";
+  const dirty = page === "tasks" ? scheduleChanged : page === "layout" ? layoutChanged :
+    imageSettings && allowPlanner !== originalPlanner;
   const issue = page === "tasks" ? parsed.error : page === "layout" && badSize
     ? badSize[1] + "请填 " + badSize[2] + "–" + badSize[3] + " 之间的整数" : undefined;
   function navigate(go: () => void) {
@@ -101,6 +106,8 @@ export function SettingsCenter({ native, projects, active, job, workflow, workfl
         const rooms = Number(sizes.rooms), lines = Number(sizes.lines);
         localStorage.setItem(layoutKey, JSON.stringify({ rooms, lines }));
         resize({ nav: Number(sizes.nav), pool: Number(sizes.pool), rooms, lines });
+      } else if (imageSettings) {
+        savePlannerImages(allowPlanner);
       }
       close();
     } catch {
@@ -138,19 +145,21 @@ export function SettingsCenter({ native, projects, active, job, workflow, workfl
         ? routeIssue(route) : "原通道已改变，请移除后重新选择"}
       close={() => configure(null)} save={config => done({ ...project, config })} />;
   }
-  const open = (next: () => void) => { close(); next(); };
-  const isForm = page === "tasks" || page === "layout";
+  const open = (next: () => void) => navigate(() => { close(); next(); });
+  const isForm = page === "tasks" || page === "layout" || imageSettings;
   return <Sheet title="设置" wide onClose={close} footer={pending ? <>
     <small role="alert">切换后会放弃当前未保存的更改。</small>
     <button type="button" onClick={() => ask(null)}>继续编辑</button>
     <button type="button" className="soft" onClick={() => {
       setScope(target);
+      setAllowPlanner(originalPlanner);
       changeSize({ nav: String(layout.nav), pool: String(layout.pool), rooms: String(layout.rooms), lines: String(layout.lines) });
       ask(null); warn(""); pending();
     }}>放弃更改并切换</button>
   </> : <>
     {isForm && <button className="text-action reset-preferences" type="button" onClick={() => {
       if (page === "tasks") edit(schedulingDraft());
+      else if (imageSettings) setAllowPlanner(true);
       else changeSize({ nav: "230", pool: "310", rooms: "5", lines: "5" });
     }}>恢复默认</button>}
     {(issue || error) && <small role="alert">{issue || error}</small>}
@@ -224,6 +233,14 @@ export function SettingsCenter({ native, projects, active, job, workflow, workfl
         <p className="caption">收起项目或重启后，最近会话回到第一批。预览行数只影响收起的长答复，展开后保留完整内容。</p>
       </>}
       {page === "more" && <div className="setting-links">
+        {native && <label className="setting-link planner-images-setting">
+          <ImageSquare />
+          <span><b>编排不支持图片时使用规划主模型</b>
+            <small>适用于本机所有 Antigravity 编排会话。优先使用编排模式，无法使用时由客户端指定的规划主模型按原思考等级直接处理图片。关闭后只允许编排模式接收图片。</small>
+          </span>
+          <input type="checkbox" aria-label="编排不支持图片时使用规划主模型" checked={allowPlanner}
+            onChange={event => setAllowPlanner(event.currentTarget.checked)} />
+        </label>}
         {native && <LinkRow title="心跳与输出" icon={<Heartbeat />} open={() => open(monitor.configure)}
           detail={"每 " + monitor.options.interval + " 秒检查 · 主动汇报、无输出提醒与流式输出"} />}
         <LinkRow title="外观与配色" icon={<Palette />} open={() => open(theme)} detail="主题、配色、用户名称与头像" />

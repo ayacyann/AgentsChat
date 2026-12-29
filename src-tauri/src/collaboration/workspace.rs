@@ -1,6 +1,6 @@
 //! Treat every model path as untrusted. Snapshot authorized files at approval,
 //! edit an overlay, and compare the complete read set again before applying it.
-use super::types::*;
+use super::{external, types::*};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,11 +19,13 @@ pub fn contains(base: &str, other: &str) -> bool {
             .strip_prefix(base)
             .is_some_and(|tail| tail.starts_with('/'))
 }
-fn forbidden(part: &str) -> bool {
+fn forbidden(part: &str, external: bool) -> bool {
     let name = part.to_lowercase();
     let first = name.split('.').next().unwrap_or("").trim_end();
     name.is_empty()
-        || name.starts_with('.')
+        || (name.starts_with('.') && !(external && matches!(name.as_str(),
+            ".gitignore" | ".gitattributes" | ".github" | ".editorconfig" | ".scratch"
+            | ".prettierignore" | ".prettierrc" | ".eslintrc" | ".vscode")))
         || name.ends_with([' ', '.'])
         || name.contains([':', '*', '?', '"', '<', '>', '|', '~'])
         || name
@@ -36,7 +38,7 @@ fn forbidden(part: &str) -> bool {
         || ((first.starts_with("com") || first.starts_with("lpt"))
             && first[3..].chars().count() == 1
             && first[3..].chars().all(|c| c.is_numeric()))
-        || matches!(
+        || (!external && matches!(
             name.as_str(),
             "node_modules"
                 | "target"
@@ -50,7 +52,10 @@ fn forbidden(part: &str) -> bool {
                 | "coverage"
                 | "__pycache__"
                 | "venv"
-                | "secrets"
+        ))
+        || matches!(
+            name.as_str(),
+            "secrets"
                 | "credentials"
                 | "ssh"
                 | "appdata"
@@ -82,6 +87,7 @@ fn forbidden(part: &str) -> bool {
         ]
         .iter()
         .any(|p| name.starts_with(p))
+        || (!external && name.rsplit('.').next() == Some("log"))
         || matches!(
             name.rsplit('.').next(),
             Some(
@@ -96,7 +102,6 @@ fn forbidden(part: &str) -> bool {
                     | "sqlite"
                     | "db"
                     | "sqlite3"
-                    | "log"
                     | "dll"
                     | "exe"
                     | "msi"
@@ -134,8 +139,13 @@ fn forbidden(part: &str) -> bool {
         )
 }
 pub fn relative(raw: &str) -> Res<String> {
+    checked_name(raw, false)
+}
+// Project discovery intentionally skips dependency and generated folders.
+// A local file outside the project may live there, e.g. a referenced build log.
+pub(super) fn checked_name(raw: &str, external: bool) -> Res<String> {
     let path = raw.replace('\\', "/");
-    if path.len() > 460 || path.split('/').count() > 30 || path.split('/').any(forbidden) {
+    if path.len() > 460 || path.split('/').count() > 30 || path.split('/').any(|p| forbidden(p, external)) {
         return Err(format!("路径受保护或不合法 · {}", clip(raw, 120)));
     }
     Ok(path)
@@ -192,6 +202,11 @@ fn chain(path: &Path) -> Res<()> {
     Ok(())
 }
 pub fn root(path: &str) -> Res<PathBuf> {
+    checked_directory(path, false)
+}
+// A specific file can sit directly under a drive or the user's home.
+// This never turns the drive or home into a project or a scan root.
+pub(super) fn checked_directory(path: &str, parent_only: bool) -> Res<PathBuf> {
     let p = Path::new(path);
     if !p.is_absolute()
         || path.starts_with('\\')
@@ -205,11 +220,11 @@ pub fn root(path: &str) -> Res<PathBuf> {
     chain(p)?;
     let real = fs::canonicalize(p).map_err(|_| "项目路径不存在或不可读")?;
     if !real.is_dir()
-        || real.parent().is_none()
+        || !parent_only && (real.parent().is_none()
         || dirs::home_dir()
             .and_then(|h| fs::canonicalize(h).ok())
             .as_ref()
-            == Some(&real)
+            == Some(&real))
     {
         return Err("请选择具体的项目文件夹，不能使用磁盘根目录或用户主目录".into());
     }
@@ -405,6 +420,9 @@ pub struct Index {
     pub limited: bool,
 }
 pub fn scan(root: &Path, rules: &[Rule]) -> Res<Index> {
+    scan_files(root, rules, false)
+}
+pub(super) fn scan_files(root: &Path, rules: &[Rule], external: bool) -> Res<Index> {
     let mut index = Index::default();
     let mut stack = vec![(root.to_owned(), String::new())];
     let mut seen = 0;
@@ -428,7 +446,7 @@ pub fn scan(root: &Path, rules: &[Rule]) -> Res<Index> {
             let Ok(name) = item.file_name().into_string() else {
                 continue;
             };
-            let Ok(path) = relative(&format!("{prefix}{name}")) else {
+            let Ok(path) = checked_name(&format!("{prefix}{name}"), external) else {
                 continue;
             };
             if access(rules, &path) == Access::Deny || sensitive(&name) {
@@ -496,7 +514,10 @@ impl Index {
     }
 }
 pub fn check_path(root: &Path, rel: &str) -> Res<PathBuf> {
-    let joined = root.join(relative(rel)?);
+    checked_file(root, rel, false)
+}
+pub(super) fn checked_file(root: &Path, rel: &str, external: bool) -> Res<PathBuf> {
+    let joined = root.join(checked_name(rel, external)?);
     chain(&joined)?;
     // Canonicalize existing ancestors too. This rejects short-name aliases,
     // a file as a parent, and paths that resolve outside this project.
@@ -521,7 +542,9 @@ pub fn check_path(root: &Path, rel: &str) -> Res<PathBuf> {
     Ok(joined)
 }
 pub(crate) fn original(root: &Path, rel: &str) -> Result<Option<Vec<u8>>, ActionError> {
-    let path = check_path(root, rel)?;
+    read_original(check_path(root, rel)?, rel)
+}
+pub(super) fn read_original(path: PathBuf, rel: &str) -> Result<Option<Vec<u8>>, ActionError> {
     let f = match File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -573,6 +596,8 @@ impl Artifact {
 pub struct Workspace {
     pub root: PathBuf,
     pub index: Index,
+    pub(super) external_locks: Vec<File>,
+    pub(super) approved_commands: super::local_command::Approved,
     pub base: HashMap<String, Option<Vec<u8>>>,
     pub changes: BTreeMap<String, Artifact>,
     /// Files materialized for the optional local preview. The original bytes
@@ -595,21 +620,55 @@ impl Workspace {
         Self {
             root,
             index,
+            external_locks: Vec::new(),
+            approved_commands: Default::default(),
             base: Default::default(),
             changes: Default::default(),
             preview_backup: Default::default(),
         }
     }
+    fn file(&self, path: &str) -> Res<PathBuf> {
+        if !external::absolute(path) {
+            return check_path(&self.root, path);
+        }
+        if !self.base.contains_key(path) || self.external_locks.is_empty() {
+            return Err("外部文件未获本轮授权".into());
+        }
+        external::file(&self.root, path)
+    }
+    pub(super) fn baseline(&self, path: &str) -> Result<Option<Vec<u8>>, ActionError> {
+        read_original(self.file(path)?, path)
+    }
+    #[cfg(test)]
     pub fn freeze(&mut self, tasks: &[Task]) -> Result<(), ActionError> {
+        self.freeze_inner(None, tasks)
+    }
+    pub(super) fn freeze_approved(&mut self, spec: &Spec, tasks: &[Task]) -> Result<(), ActionError> {
+        self.freeze_inner(Some(spec), tasks)
+    }
+    fn freeze_inner(&mut self, spec: Option<&Spec>, tasks: &[Task]) -> Result<(), ActionError> {
+        self.external_locks.clear();
+        self.approved_commands.clear();
+        let mut locks = Vec::new();
         let mut base = HashMap::new();
         let mut size = 0;
         for task in tasks.iter().filter(|t| t.enabled) {
+            if external::requested(task) && !spec.is_some_and(|s| s.permitted(task) == Ok(Access::Full)) {
+                return Err("外部文件及命令需要完全权限".into());
+            }
             for path in task.reads.iter().chain(&task.writes) {
                 if base.contains_key(path) {
                     continue;
                 }
-                let src = original(&self.root, path)?;
-                if src.is_some() != self.index.files.contains_key(&path.to_lowercase()) {
+                let outside = external::absolute(path);
+                let src = if outside {
+                    let file = external::file(&self.root, path)?;
+                    locks.extend(lock_root(&file)?);
+                    read_original(file, path)?
+                } else {
+                    original(&self.root, path)?
+                };
+                if !outside && src.is_some() != self.index.files.contains_key(&path.to_lowercase()) {
                     return Err(format!("目录已变化或文件不在允许范围，请重新规划 · {path}").into());
                 }
                 size += src.as_ref().map_or(0, Vec::len);
@@ -620,6 +679,7 @@ impl Workspace {
             }
         }
         self.base = base;
+        self.external_locks = locks;
         Ok(())
     }
     /// Check the explicit read/write set without exposing file contents. The
@@ -658,11 +718,11 @@ impl Workspace {
                         continue;
                     }
                     let read = if self.preview_backup.contains_key(path) {
-                        check_path(&self.root, path).and_then(|file| fs::read(file)
+                        self.file(path).and_then(|file| fs::read(file)
                             .map(Some).map_err(|_| format!("预览文件无法读取 · {path}")))
                             .map_err(ActionError::from)
                     } else {
-                        original(&self.root, path)
+                        self.baseline(path)
                     };
                     let (status, evidence) = match read {
                         Err(error) => ("unknown", error.into_message()),
@@ -780,6 +840,7 @@ impl Workspace {
         let mut seen = std::collections::HashSet::new();
         for a in &items {
             if cap.min(access(&spec.rules, &a.path)) < Access::Write
+                || (external::absolute(&a.path) && cap != Access::Full)
                 || !t.writes.contains(&a.path)
                 || !self.base.contains_key(&a.path)
                 || !seen.insert(&a.path)
@@ -808,7 +869,7 @@ impl Workspace {
     }
 
     fn unchanged(&self, rel: &str) -> Res<()> {
-        if original(&self.root, rel).map_err(ActionError::into_message)? != self.base[rel] {
+        if self.baseline(rel).map_err(ActionError::into_message)? != self.base[rel] {
             return Err(format!(
                 "文件已有外部改动，已阻止覆盖。请保留新内容并重新规划 · {rel}"
             ));
@@ -821,7 +882,7 @@ impl Workspace {
         }
         for p in self.base.keys() {
             if self.preview_backup.contains_key(p) {
-                let path = check_path(&self.root, p)?;
+                let path = self.file(p)?;
                 if self.changes.contains_key(p)
                     && fs::read(&path).ok().as_ref() != Some(&self.changes[p].bytes)
                 {
@@ -838,14 +899,15 @@ impl Workspace {
                     && t.writes.contains(name)
                     && spec
                         .permitted(t)
-                        .is_ok_and(|p| p.min(access(&spec.rules, name)) >= Access::Write)
+                        .is_ok_and(|p| p.min(access(&spec.rules, name)) >= Access::Write
+                            && (!external::absolute(name) || p == Access::Full))
             }) {
                 return Err(format!("授权已失效 · {name}"));
             }
-            let path = check_path(&self.root, name)?;
+            let path = self.file(name)?;
             let parent = path.parent().ok_or("目录不存在")?;
             fs::create_dir_all(parent).map_err(|_| format!("无法创建父目录 · {name}"))?;
-            check_path(&self.root, name)?;
+            self.file(name)?;
             let mut temp = tempfile::NamedTempFile::new_in(parent)
                 .map_err(|_| format!("目录不可写 · {name}"))?;
             temp.write_all(&a.bytes)
@@ -912,11 +974,12 @@ impl Workspace {
                     && t.writes.contains(name)
                     && spec
                         .permitted(t)
-                        .is_ok_and(|p| p.min(access(&spec.rules, name)) >= Access::Write)
+                        .is_ok_and(|p| p.min(access(&spec.rules, name)) >= Access::Write
+                            && (!external::absolute(name) || p == Access::Full))
             }) {
                 return Err(format!("授权已失效 · {name}"));
             }
-            let current = original(&self.root, name).map_err(ActionError::into_message)?;
+            let current = self.baseline(name).map_err(ActionError::into_message)?;
             if self.preview_backup.contains_key(name) {
                 if current.as_ref() != Some(&a.bytes) {
                     return Err(format!("预览文件已有外部改动，已停止写入 · {name}"));
@@ -926,9 +989,10 @@ impl Workspace {
             if current != self.base[name] {
                 return Err(format!("文件已有外部改动，已阻止预览写入 · {name}"));
             }
-            let path = check_path(&self.root, name)?;
+            let path = self.file(name)?;
             let parent = path.parent().ok_or("目录不存在")?;
             fs::create_dir_all(parent).map_err(|_| format!("无法创建父目录 · {name}"))?;
+            self.file(name)?;
             let mut temp = tempfile::NamedTempFile::new_in(parent)
                 .map_err(|_| format!("目录不可写 · {name}"))?;
             temp.write_all(&a.bytes)
@@ -963,7 +1027,7 @@ impl Workspace {
         Ok(())
     }
     fn restore_preview(&self, name: &str) -> Res<()> {
-        let path = check_path(&self.root, name)?;
+        let path = self.file(name)?;
         let Some(candidate) = self.changes.get(name) else {
             return Ok(());
         };
@@ -985,7 +1049,7 @@ impl Workspace {
         let names = self.preview_backup.keys().cloned().collect::<Vec<_>>();
         // Preflight the whole set first: on a conflict preserve the scene.
         for name in &names {
-            let path = check_path(&self.root, name)?;
+            let path = self.file(name)?;
             if self.changes.get(name).is_none_or(|a| fs::read(&path).ok().as_ref() != Some(&a.bytes)) {
                 return Err(format!("预览文件已被外部修改，需手动核对 · {name}"));
             }
@@ -1009,7 +1073,7 @@ impl Workspace {
         self.preview_backup.clear();
     }
     fn undo_one(&self, name: &str) -> Res<()> {
-        let path = check_path(&self.root, name)?;
+        let path = self.file(name)?;
         if fs::read(&path).ok().as_ref() != Some(&self.changes[name].bytes) {
             return Err("文件已被外部修改".into());
         }

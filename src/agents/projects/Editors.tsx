@@ -44,6 +44,7 @@ import {
   checks,
   commands,
   levels,
+  limitedAccess,
   kinds,
   stage,
   owner,
@@ -66,24 +67,29 @@ export function Level({
   change,
   deny = false,
   disabled = false,
+  ceiling = "full",
 }: {
   label: string;
   value: Rule["access"];
   change: (v: any) => void;
   deny?: boolean;
   disabled?: boolean;
+  ceiling?: Access;
 }) {
   return (
     <select
       disabled={disabled}
       aria-label={label}
-      value={value}
-      onChange={(e) => change(e.target.value)}
+      value={value === "deny" ? value : limitedAccess(ceiling, value)}
+      onChange={(e) => {
+        const next = e.target.value as Rule["access"];
+        change(next === "deny" ? next : limitedAccess(ceiling, next));
+      }}
     >
       {deny && <option value="deny">禁止访问</option>}
       {Object.entries(levels).map(([k, v]) => (
-        <option value={k} key={k}>
-          {v}
+        <option value={k} key={k} disabled={limitedAccess(ceiling, k as Access) !== k}>
+          {v}{limitedAccess(ceiling, k as Access) !== k ? " · 超出项目上限" : ""}
         </option>
       ))}
     </select>
@@ -774,6 +780,7 @@ export function Settings({
                     <Level
                       value={m.access}
                       label={"成员权限 " + m.label}
+                      ceiling={draft.permission}
                       change={(v: Access) => updateMember(i, { access: v })}
                     />
                   </label>
@@ -836,9 +843,9 @@ export function Settings({
                 <small>
                   {
                     [
-                      "只能分析、规划与审查",
-                      "可提交差异，验收后落盘",
-                      "读写并可申请运行测试",
+                    "只读取项目内文件",
+                    "只在项目内读写，验收后落盘",
+                    "可访问项目外文件并申请本机命令",
                     ][i]
                   }
                 </small>
@@ -847,7 +854,9 @@ export function Settings({
             ))}
           </div>
           <p className="caption">
-            以项目、成员、模块和阶段中更严格的权限为准。完全权限限于项目工具，保留测试授权和最终写入确认。
+            项目权限是上限。主控与成员各自授权，调低上限时保留原偏好。完全权限成员可按需读取项目外的本机文件。外部写入须核对差异，本机命令须另行批准。自定义阶段、任务和模块可进一步限制权限。
+            {draft.permission === "full" && draft.rules.some(r => r.access !== "full") &&
+              " 当前有受限模块，为保护这些路径，不开放在真实目录执行本机命令的选项。"}
           </p>
           <h3>成员权限</h3>
           {members.map((m, i) => (
@@ -860,6 +869,7 @@ export function Settings({
               <Level
                 value={m.access}
                 label={"权限上限 " + m.label}
+                ceiling={draft.permission}
                 change={(access: Access) => updateMember(i, { access })}
               />
             </div>

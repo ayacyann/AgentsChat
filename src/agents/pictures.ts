@@ -9,8 +9,23 @@ export const imageOnlyText = "请查看并分析所附图片。";
 const MB = 1024 * 1024;
 const missing = "找不到本机原图，请移除后重新添加。未发送消息";
 export type Picture = { id: string; name: string; width: number; height: number; file: Blob; preview: Blob };
-export type ImageUpload = { id: string; mime: string; data: string };
+export type ImageUpload = { id: string; mime: string; data: string; allowPlanner?: true };
 export class PictureError extends Error {}
+
+const plannerImagesKey = "agentschat.antigravity.imagePlanner.1";
+export function loadPlannerImages() {
+  try {
+    const value = localStorage.getItem(plannerImagesKey);
+    return value === null || value === "true";
+  } catch {
+    // Do not guess a previously saved preference if storage is unavailable.
+    return false;
+  }
+}
+
+export function savePlannerImages(enabled: boolean) {
+  localStorage.setItem(plannerImagesKey, JSON.stringify(enabled));
+}
 
 export function imageIssue(route?: Pick<Route, "engine" | "auth">) {
   if (!route) return "请先选择可以接收图片的模型";
@@ -126,7 +141,7 @@ export async function addPictures(ids: string[], files: File[]) {
 
 // Call only on a new, explicit send. An unavailable attachment never degrades
 // into a text-only request, including after restoring a pending message.
-export async function imageArgs(ids: string[] | undefined, route?: Pick<Route, "engine" | "auth">) {
+export async function imageArgs(ids: string[] | undefined, route?: Pick<Route, "engine" | "auth">, allowPlanner = false) {
   if (!ids?.length) return {};
   const issue = imageIssue(route);
   if (issue) throw new PictureError(issue);
@@ -145,6 +160,9 @@ export async function imageArgs(ids: string[] | undefined, route?: Pick<Route, "
     });
     images.push({ id, mime: file.type, data });
   }
+  // A queued item can lose permission before dispatch, but never gain it retroactively.
+  if (allowPlanner === true && route?.engine === "antigravity" && route.auth === "client" && loadPlannerImages())
+    for (const image of images) image.allowPlanner = true;
   return { images };
 }
 

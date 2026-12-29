@@ -1,5 +1,6 @@
 import { checkBreaks } from "./composer-keys.mjs";
 import { verifyProjectPreferences } from "./project-preferences-ui.mjs";
+import { verifyQueue } from "./project-queue-ui.mjs";
 import { readFileSync } from "node:fs";
 import { preview } from "vite";
 import { chromium } from "playwright";
@@ -99,10 +100,9 @@ assert.match(readFileSync("src/agents/Routes.tsx", "utf8"), /route_chat", \{ rou
 // retry path instead of silently clearing the composer.
 assert.match(mainSource, /retryText/);
 assert.match(mainSource, /重试上一条/);
-// Project append records carry an id and an explicit terminal state.
-assert.match(runPanelSource, /messageId\?: string/);
+// verifyQueue exercises IPC ids, terminal states and retry controls in the
+// running app. The queue survives panel unmounts and is now owned by App.
 assert.match(runPanelSource, /appendMessages/);
-assert.match(runPanelSource, /已停止，可重试/);
 assert.match(runPanelSource, /flow_status/);
 assert.doesNotMatch(runPanelSource, /if \(!record \|\| record\.status === "applied"/);
 // Completed candidates keep a real snapshot-backed diff entry. The UI labels
@@ -1220,6 +1220,7 @@ try {
     );
   }
   await verifyProjectPreferences(browser, origin, shots);
+  await verifyQueue(browser, origin);
   assert.deepEqual(errors, []);
 } catch (e) {
   if (p && !p.isClosed()) await p.screenshot({ path: shots + "/failed.png" });

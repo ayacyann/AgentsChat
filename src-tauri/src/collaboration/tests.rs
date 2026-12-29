@@ -5,6 +5,7 @@ use crate::{
 };
 use std::{fs, path::Path};
 mod continuity;
+mod external_access;
 fn member(n: usize) -> Member {
     Member {
         rate: None,
@@ -86,6 +87,7 @@ pub(super) fn task(stage: usize, model: usize, writes: &[&str]) -> Task {
         accept: "测试通过".into(),
         reads: vec![],
         writes: writes.iter().map(|s| s.to_string()).collect(),
+        commands: vec![],
         after: vec![],
     }
 }

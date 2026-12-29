@@ -2,8 +2,8 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEven
 import { createPortal } from "react-dom";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowCounterClockwise, CaretLeft, CaretRight, ImageSquare, MagnifyingGlassMinus, MagnifyingGlassPlus, X } from "@phosphor-icons/react";
-import type { Route } from "./engines";
-import { addPictures, getPicture, imageAccept, imageIssue, imageLimits, PictureError, withImagePrompt, type Picture } from "./pictures";
+import { isAntigravityOrchestrator, type Route } from "./engines";
+import { addPictures, getPicture, imageAccept, imageIssue, imageLimits, loadPlannerImages, PictureError, withImagePrompt, type Picture } from "./pictures";
 import "./pictures.css";
 
 export type PictureDraft = { ids: string[]; caption: string };
@@ -134,6 +134,9 @@ export function usePictureComposer({
   const hintId = useId();
   const [state, setState] = useState<{room: string; busy?: boolean; error?: string}>();
   const ids = pictureDraft?.ids ?? [];
+  const orchestrated = !!ids.length && !!route && isAntigravityOrchestrator(route);
+  const attachmentKey = ids.join();
+  const trayRef = useRef<HTMLElement>(null);
   const value = initial ? text : pictureDraft?.caption ?? text;
   const latest = useRef({ room, value });
   latest.current = { room, value };
@@ -142,6 +145,12 @@ export function usePictureComposer({
   const unsupported = isTauri() ? imageIssue(route) : "请使用桌面版发送图片";
   const issue = ids.length ? unsupported : "";
   const error = state?.room === room && state.error;
+  const hint = error || issue || (loading ? "正在准备图片…" :
+    ids.length && route?.engine !== "antigravity" ? "发送时会将原图交给所选模型，请确认模型支持图片。" : "");
+  useLayoutEffect(() => {
+    const info = trayRef.current?.closest(".continuation-info");
+    if (info) info.scrollTop = info.scrollHeight;
+  }, [attachmentKey, hint]);
   const message = withImagePrompt(value, ids);
   const update = (caption: string) => {
     setText(caption);
@@ -177,25 +186,24 @@ export function usePictureComposer({
       aria-label="选择要发送的图片" disabled={disabled}
       onChange={e => { const files = Array.from(e.currentTarget.files || []); e.currentTarget.value = ""; void select(files); }} />
     <button type="button" className="photo-add" aria-label="添加图片" title={"添加图片，也可粘贴或拖入 · " + imageLimits}
-      disabled={disabled || ids.length >= 4} aria-describedby={ids.length || error ? hintId : undefined}
+      disabled={disabled || ids.length >= 4} aria-describedby={hint ? hintId : undefined}
       onClick={() => fileRef.current?.click()}><ImageSquare size={18} /><span>图片</span></button>
   </span>;
-  const tray = (ids.length > 0 || loading || error) ? <section className="photo-tray">
+  const tray = (ids.length > 0 || loading || error) ? <section className="photo-tray" ref={trayRef}>
     <PictureStrip ids={ids} locked={disabled} remove={id => {
       const next = ids.filter(other => id !== other);
       if (!initial) setText(value);
       onPictures(next.length ? { ids: next, caption: initial ? "" : value } : undefined);
       setState({room});
     }} />
-    <span id={hintId} role={error || issue ? "alert" : "status"}>
-      {error || issue || (loading ? "正在准备图片…" : route?.engine === "antigravity"
-        ? "将交给 Antigravity 客户端，客户端可能另用标题模型处理图片。"
-        : "发送时会将原图交给所选模型，请确认模型支持图片。")}
+    {hint && <span id={hintId} role={error || issue ? "alert" : "status"}>
+      {hint}
       {error && <button type="button" aria-label="关闭图片提示" onClick={() => setState({room})}><X size={13} /></button>}
-    </span>
+    </span>}
   </section> : null;
   // An invalid paste/drop must not turn Enter into a partial or text-only send.
-  return { button, tray, handlers, value, update, ids, message, canRestore: !disabled && !ids.length && !value,
+  return { button, tray, handlers, value, update, ids, message, allowPlanner: () => orchestrated && loadPlannerImages(),
+    canRestore: !disabled && !ids.length && !value,
     disabled: !!(disabled || error || issue || !message), clear: () => {
     setText("");
     if (ids.length) onPictures(undefined);

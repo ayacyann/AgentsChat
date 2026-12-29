@@ -65,6 +65,7 @@ import {
   checkSettings,
   owner,
   limitedAccess,
+  needsFullAccess,
   moveInList,
   promoteMember,
   reorderMembers,
@@ -114,7 +115,7 @@ type Props = PictureProps & {
   onView: (view: View) => void;
   onCustom: (flows: Flow[]) => void;
   again: (s: string, chosen?: Flow) => void;
-  continueConversation: (message: string, sentAt?: number, messageId?: string, target?: import("./schema").DeliveryTarget, imageIds?: string[]) => Promise<View | void>;
+  outbox?: import("./useDeliveryQueue").Outbox;
   queueKey?: string;
   brief?: Selection;
   onBrief: (v?: Selection) => void;
@@ -156,7 +157,7 @@ export function Workspace({
   onView,
   onCustom,
   again,
-  continueConversation,
+  outbox,
   queueKey,
   brief,
   onBrief,
@@ -340,6 +341,8 @@ export function Workspace({
       // Changed assignments, permissions and decision versions require a new
       // approval. A previous run never grants access to the new recipients.
       const resume = !choice && mode === "restart" && !recovery.changed &&
+        !restoredTasks.some(t => t.enabled !== false && needsFullAccess(t)) &&
+        !job.view.cells.some(c => c.externalReads?.length || c.commandResults?.length) &&
         restoredTasks.every((t,i) => t.model === recovery.entries[i].previous);
       // A saved continuation plan has no proof of its own until approval.
       const source = choice !== "continue" ? null : job.view.snapshotId ? job.view :
@@ -371,7 +374,7 @@ export function Workspace({
     report("");
     show(null);
     try {
-      const uploads = await imageArgs(pictures.ids, lead?.route);
+      const uploads = await imageArgs(pictures.ids, lead?.route, pictures.allowPlanner());
       onSubmit?.(current.goal);
       const view = await invoke<View>("flow_plan", { spec: current, ...uploads });
       onJob({ spec: current, view });
@@ -462,7 +465,6 @@ export function Workspace({
             pictureDraft={pictureDraft}
             onPictures={onPictures}
             pictureRoute={lead?.route}
-            projectId={project.id}
             queueKey={queueKey}
             onUpdate={onView}
             onDraft={(draft) => onJob({ ...job, draft })}
@@ -484,7 +486,7 @@ export function Workspace({
             }}
             again={again}
             report={report}
-            continueConversation={continueConversation}
+            outbox={outbox!}
             userAvatar={userAvatar}
             userName={userName}
             history={history}
@@ -679,8 +681,10 @@ export function Workspace({
                   >
                     当前只读 · 需要生成文件时请选择读写或完全权限 <ArrowRight />
                   </button>
-                ) : (
-                  "先核对分工，再执行任务。原目录只在最终验收时写入。"
+              ) : cfg.permission === "full" ? (
+                "完全权限成员可按需读取外部文件。可直接填写本机绝对路径，外部写入和命令需确认。"
+              ) : (
+                "先核对分工，再执行任务。读写仅限当前项目。"
                 )}
               </footer>
             </div>
@@ -886,6 +890,7 @@ export function Workspace({
                         <Level
                           label={"快速权限 " + m.label}
                           value={m.access}
+                        ceiling={cfg.permission}
                           change={(access: Access) =>
                             save({
                               members: cfg.members.map((other, n) =>

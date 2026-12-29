@@ -62,6 +62,8 @@ import { SidebarResize } from "./SidebarResize";
 import { SettingsCenter, loadReading } from "./SettingsCenter";
 import { loadSchedulingDefaults } from "./projects/scheduling";
 import { Workspace } from "./projects/Workspace";
+import { useDeliveryQueue } from "./projects/useDeliveryQueue";
+import type { PendingUserMessage } from "./projects/delivery";
 import {
   WorkflowChoices,
   SortWorkflows,
@@ -95,7 +97,6 @@ import {
   ended,
   getSpec,
   updateProjectReasoning,
-  type DeliveryTarget,
   appendAgentContextForMembers,
   appendPublicAgentRepliesForMembers,
   mergeAgentContexts,
@@ -382,7 +383,7 @@ function App() {
     return routeIssue(r);
   }
   const routeReady = (r: Route) => !reason(r);
-  const deliver = async (r: Route, messages: Message[], signal?: AbortSignal, imageIds?: string[]) => {
+  const deliver = async (r: Route, messages: Message[], signal?: AbortSignal, imageIds?: string[], allowPlanner = false) => {
     if (!native) {
       if (imageIds?.length) throw Error("请使用桌面版发送图片");
       const request = { messages, model: r.model as Model };
@@ -398,7 +399,7 @@ function App() {
       }
     }
     const request = imageIds?.length
-      ? through(r, messages, requestId, signal, await imageArgs(imageIds, r))
+      ? through(r, messages, requestId, signal, await imageArgs(imageIds, r, allowPlanner))
       : through(r, messages, requestId, signal);
     return request.catch((err) => {
       if (r.auth === "client" && /要求登录|请重新登录/.test(String(err)))
@@ -511,6 +512,7 @@ function App() {
   const [soloReasoningMeta, setSoloReasoningMeta] = useState<Record<string, ReasoningMeta>>({});
   const soloReasoningRequested = useRef(new Set<string>());
   const project = projects.find((p) => p.id === threadProjectId(thread));
+  const { outbox, isSending } = useDeliveryQueue(threads, projects, thread, continueConversation, updateRoomView);
   const workflow = project
     ? workflowForRoom(
         restoreWorkflow(project, workflows, thread),
@@ -769,12 +771,12 @@ function App() {
     setThreads((prev) => prev.map((item) => item.id === room.id ? { ...item, title } : item));
   }
   function requestDeleteRoom(room: { id: string }) {
-    if (runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
+    if (isSending(room.id) || runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
     setDeleteConfirmation({ id: room.id });
   }
   function roomIsBusy(id: string) {
     const room = threads.find((item) => item.id === id);
-    return !!runtimes[id]?.starting ||
+    return isSending(id) || !!runtimes[id]?.starting ||
       !!runtimes[id]?.status ||
       abortByThread.current.has(id) ||
       (!!room?.job && !ended(room.job.view));
@@ -836,7 +838,7 @@ function App() {
     setError("");
   }
   async function deleteRoom(room: { id: string }) {
-    if (runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
+    if (isSending(room.id) || runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
     const projectId = threads.find(t=>t.id===room.id)?.projectId;
     if (native && projectId) {
       try { await invoke("flow_clear_notes", { projectId, roomId:room.id }); }
@@ -992,14 +994,14 @@ function App() {
   }
   function requestForget(p: Project) {
     if (
-      threads.some((t) => t.projectId === p.id && t.job && !ended(t.job.view))
+      threads.some((t) => t.projectId === p.id && roomIsBusy(t.id))
     )
       return;
     setProjectDeleteConfirmation(p);
   }
   async function forget(p: Project) {
     if (
-      threads.some((t) => t.projectId === p.id && t.job && !ended(t.job.view))
+      threads.some((t) => t.projectId === p.id && roomIsBusy(t.id))
     )
       return;
     if (native) {
@@ -1091,25 +1093,33 @@ function App() {
         ? [...(t.jobHistory ?? []),t.job] : t.jobHistory,
     }));
   }
-  async function continueConversation(message: string, sentAt = Date.now(), messageId?: string, target?: DeliveryTarget, imageIds?: string[]): Promise<View | void> {
+  function updateRoomView(roomId: string, view: View) {
+    change(t => {
+      if (!t.job || t.job.view.id !== view.id || t.job.view.version > view.version) return t;
+      return { ...t, job: updateView(t.job, {
+        ...view, appendMessages: mergeAppendMessages(t.job.view.appendMessages, view.appendMessages),
+      }) };
+    }, roomId);
+  }
+  async function continueConversation(thread: Thread, project: Project, pending: PendingUserMessage): Promise<View> {
+    const { text: message, time: sentAt, id: messageId, target, imageIds, allowPlanner } = pending;
     const current = thread.job;
-    if (!current || !project || !target || !messageId || target.runId !== current.view.id ||
+    if (!current || !target || !messageId || target.runId !== current.view.id ||
         target.roomId !== thread.id || target.projectId !== project.id)
       throw Error("追加消息目标已变化，请核对原轮记录");
     const origin = { runId: target.runId, message, sentAt, messageId, retryOf: target.retryOf };
     if (!target.nextPlan) {
       // A lost IPC reply can follow a completed provider call. Only query the
       // receipt from here on. Never resubmit through another transport.
-      const uploads = await imageArgs(imageIds, current.spec.members[current.spec.main - 1]?.route);
+      const uploads = await imageArgs(imageIds, current.spec.members[current.spec.main - 1]?.route, allowPlanner);
       const result = await invoke<View>("flow_message", {
         id: target.runId, projectId: target.projectId, roomId: target.roomId,
         message, sentAt, messageId, retryOf: target.retryOf, ...uploads,
       });
-      change((t) => t.job?.view.id === result.id && t.job.view.version <= result.version
-        ? { ...t, job: updateView(t.job, result) } : t, target.roomId);
+      updateRoomView(target.roomId, result);
       return result;
     }
-    if (!ended(current.view)) throw Error("原轮尚未结束，请核对状态");
+    if (!ended(current.view)) throw Error("原轮尚未结束，未创建新计划");
     const updated = current.view;
     const nextGoal = [
       "用户追加要求：",
@@ -1118,6 +1128,7 @@ function App() {
     // Keep the same project thread and replace its active run in place. The
     // previous run stays in this thread's history, while the new plan remains
     // visible in the same conversation window instead of opening a new room.
+    const workflow = workflowForRoom(restoreWorkflow(project, workflows, thread), workflows, thread.id);
     if (!workflow) throw Error("当前会话没有可用工作流");
     const inheritedContext = mergeAgentContexts([
       ...(thread.jobHistory || []).map((item) => item.view.agentContext),
@@ -1142,7 +1153,7 @@ function App() {
     // used as an origin. A new explicit user message can still start the next
     // plan in this same room without replaying any old pending delivery.
     const legacyOrigin = !updated.projectId || !updated.roomId;
-    const uploads = await imageArgs(imageIds, nextSpec.members[nextSpec.main - 1]?.route);
+    const uploads = await imageArgs(imageIds, nextSpec.members[nextSpec.main - 1]?.route, allowPlanner);
     const nextView = await invoke<View>(
       "flow_plan",
       { spec: nextSpec, ...(!legacyOrigin && { origin }), ...uploads },
@@ -1154,11 +1165,13 @@ function App() {
           sentAt,
           time: sentAt,
           status: "applied" as const,
-          needsPlan: false,
+          needsPlan: true,
+          successor: nextView.id,
         }]
       : [];
     const mergedView: View = {
       ...nextView,
+      ...(legacyOrigin && { sourceRunId: updated.id }),
       conversation: [
         ...(updated.conversation || []),
         ...(nextView.conversation || []).filter(turn => turn.messageId === messageId),
@@ -1241,6 +1254,7 @@ function App() {
     const task = (suppliedTask ?? pictures.message).trim();
     const threadId = thread.id;
     const imageIds = suppliedTask ? runtime.retryImageIds : pictures.ids;
+    const allowPlanner = pictures.allowPlanner() && pictures.ids.join() === imageIds?.join();
     if (!suppliedTask && pictures.disabled) return;
     if (imageIds?.length && imageIssue(slots[team ? lead : mode])) {
       setError(imageIssue(slots[team ? lead : mode]));
@@ -1272,7 +1286,7 @@ function App() {
           past ? "本会话最近记录：\n" + past + "\n本轮请求：" + task : task,
           slots[lead]!,
           [slots[reviewer]!, ...extra],
-          (route, messages, signal, stage) => deliver(route, messages, signal, stage === "起草" ? imageIds : undefined),
+          (route, messages, signal, stage) => deliver(route, messages, signal, stage === "起草" ? imageIds : undefined, allowPlanner),
           (stage, r, reply, phaseStatus = reply ? "completed" : "running", detail) => {
             const slot = seats.find((m) => slots[m]?.id === r.id);
             const runKey = `${runId}:${stage}:${r.id}`;
@@ -1355,6 +1369,7 @@ function App() {
           [...history, { role: "user", content: task }],
           control.signal,
           imageIds,
+          allowPlanner,
         );
         if (!control.signal.aborted) {
           change((t) => ({
@@ -1613,22 +1628,12 @@ function App() {
             updateRuntime(thread.id, { status: "", starting: false });
             change((t) => recordProjectDraftError(t, message), thread.id);
           }}
-          onView={(view) =>
-            change((t) => {
-              if (
-                !t.job ||
-                t.job.view.id !== view.id ||
-                t.job.view.version > view.version
-              )
-                return t;
-              return { ...t, job: updateView(t.job, { ...view, appendMessages: mergeAppendMessages(t.job.view.appendMessages, view.appendMessages) }) };
-            })
-          }
+          onView={(view) => updateRoomView(thread.id, view)}
           onCustom={setProjectTemplates}
           again={(s, chosen) =>
             continueProject(project, s, chosen ?? (s ? workflow : undefined))
           }
-          continueConversation={continueConversation}
+          outbox={outbox}
           remove={() => requestDeleteRoom(thread)}
           issue={routeIssue}
           refresh={rescan}

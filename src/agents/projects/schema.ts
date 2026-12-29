@@ -181,7 +181,9 @@ export type ReviewReport = {
   legacy: boolean;
   blocker?: Failure["kind"];
 };
+export type LocalCommand = { program: string; args: string[]; cwd: string };
 export type Task = {
+  commands?: LocalCommand[];
   module?: { name: string; owner: boolean };
   integration?: { criterion: string; index?: { path: string; exportModule: string } | null };
   highRisk?: boolean;
@@ -203,6 +205,8 @@ export type Task = {
   after: number[];
 };
 export type Cell = Task & {
+  commandResults?: { program: string; cwd: string; ok: boolean; output: string }[];
+  externalReads?: { path: string; directory: boolean }[];
   state: string;
   note: string;
   started: number;
@@ -263,6 +267,7 @@ export type AppendMessage = {
   guidance?: "queued" | "adopted" | "unused" | "";
   successor?: string;
   needsPlan?: boolean;
+  imageNotSent?: boolean;
   id: string;
   time: number;
   updated?: number;
@@ -838,6 +843,23 @@ export function projectDefault(project: Project, flows: Flow[]) {
   return flows.find((f) => f.id === project.config.flowId) || presets[0];
 }
 
+function sameStages(left: Stage[], right: Stage[]) {
+  return left.length === right.length && left.every((stage, i) => {
+    const other = right[i];
+    return stage.kind === other.kind && stage.title === other.title &&
+      stage.instruction === other.instruction && stage.parallel === other.parallel &&
+      stage.access === other.access && stage.pinned === other.pinned;
+  });
+}
+
+function inheritedStages(flow: Flow, permission: Access) {
+  // Built-ins inherit the project ceiling. A custom or historical revision
+  // with its own stage limits must not get a wider grant by sharing a name.
+  const inherit = permission === "full" && presets.some(preset =>
+    preset.id === flow.id && sameStages(preset.stages, flow.stages));
+  return inherit ? flow.stages.map(stage => ({ ...stage, access: "full" as const })) : flow.stages;
+}
+
 // Older drafts only knew their folder default. Executions already carry the
 // actual stage list, even when the corresponding template has since changed.
 export function restoreWorkflow(
@@ -874,7 +896,7 @@ export function restoreWorkflow(
     flows.find(
       (f) =>
         f.title === spec.title &&
-        JSON.stringify(f.stages) === JSON.stringify(stages),
+        (sameStages(f.stages, stages) || sameStages(inheritedStages(f, spec.permission), stages)),
     ) ?? {
       id: "saved-" + room.id,
       title: spec.title,
@@ -1031,18 +1053,19 @@ export function limitedAccess(project: Access, member: Access): Access {
   if (project === "read" || member === "read") return "read";
   return project === "write" || member === "write" ? "write" : "full";
 }
+export const absolutePath = (s: string) => /^(?:[a-z]:[\\/]|[\\/])/i.test(s);
+export const needsFullAccess = (task: Task) =>
+  !!task.commands?.length || task.reads.some(absolutePath) || task.writes.some(absolutePath);
 export function taskAccess(spec: Spec, task: Task, member: Member): Access {
   const phase = spec.stages[task.stage - 1];
   const cap = limitedAccess(
     limitedAccess(spec.permission, phase.access),
     member.access,
   );
-  // A task with no declared write path should default to the least privilege
-  // that can satisfy its plan. An explicit reviewer choice still wins, subject
-  // to the project, phase and member caps.
+  // Full also governs on-demand external reads without a declared write.
   return task.access
     ? limitedAccess(cap, task.access)
-    : task.writes.length
+    : task.writes.length || cap === "full"
       ? cap
       : "read";
 }
@@ -1103,6 +1126,7 @@ export function getSpec(
   const { flowId, bindings, ...c } = p.config;
   const members = c.members.map((item) => ({
     ...item,
+    access: limitedAccess(c.permission, item.access),
     route: requestRoute(item.route),
     // Keep a visible project-level default for every member, while only
     // passing a reasoning override to runtimes with a verified request path.
@@ -1116,7 +1140,7 @@ export function getSpec(
     ...(isDiagnostic(f) ? { reportOnFailure: true, repair: false } : {}),
     title: f.title,
     root: p.path,
-    stages: f.stages.map((s, i) => ({
+    stages: inheritedStages(f, c.permission).map((s, i) => ({
       ...s,
       pinned:
         s.kind === "summary"

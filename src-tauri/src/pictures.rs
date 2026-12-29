@@ -18,6 +18,8 @@ pub struct Upload {
     id: String,
     mime: String,
     data: String,
+    #[serde(default, rename = "allowPlanner")]
+    allow_planner: bool,
 }
 
 #[derive(Clone, Default)]
@@ -101,6 +103,11 @@ impl Pictures {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    // Consent is scoped to these attachments, not the route or the room.
+    pub fn allow_planner(&self) -> bool {
+        !self.is_empty() && self.0.iter().all(|file| file.allow_planner)
     }
 
     pub fn chat(&self, messages: &[Message]) -> Result<Value, String> {
@@ -193,7 +200,22 @@ mod tests {
             id: format!("{:x}", Sha256::digest(&bytes)),
             mime: format.to_mime_type().into(),
             data: STANDARD.encode(bytes),
+            allow_planner: false,
         }
+    }
+
+    #[test]
+    fn planner_permission_requires_each_image_to_opt_in() {
+        let pic = || picture(ImageFormat::Png);
+        let allowed = || Upload { allow_planner: true, ..pic() };
+        let route = route("antigravity");
+        let permitted = |items| Pictures::check(&route, Some(items)).unwrap().allow_planner();
+        assert!(!permitted(vec![]));
+        assert!(!permitted(vec![pic()]));
+        assert!(!permitted(vec![allowed(), pic()]));
+        assert!(permitted(vec![allowed(), allowed()]));
+        let json = json!({"id":"x", "mime":"image/png", "data":"b"});
+        assert!(!serde_json::from_value::<Upload>(json).unwrap().allow_planner);
     }
 
     #[test]

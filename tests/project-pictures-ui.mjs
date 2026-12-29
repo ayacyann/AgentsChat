@@ -11,6 +11,22 @@ import { initialConfig, presets } from "../src/agents/projects/schema.ts";
 import { configured, direct, seedProfile } from "./sample-pool.mjs";
 
 export const button = (page, name) => page.getByRole("button", { name, exact: true });
+export async function plannerSettings(p, expected) {
+  await button(p.locator("nav footer"), "设置").click();
+  const dialog = p.getByRole("dialog", { name: "设置", exact: true });
+  await button(dialog, "更多设置").click();
+  const option = dialog.getByRole("checkbox", { name: "编排不支持图片时使用规划主模型" });
+  await option.waitFor();
+  assert.equal(await option.isChecked(), expected);
+  return { option, dialog };
+}
+
+export async function checkCompactTray(p) {
+  const tray = p.locator(".photo-tray");
+  await tray.locator(".photo-thumb:enabled").first().waitFor();
+  assert.equal(await tray.getByRole("checkbox").count(), 0);
+  assert.doesNotMatch(await tray.innerText(), /规划主模型|标题模型|将交给 Antigravity 客户端/);
+}
 const picker = p => p.locator('.photo-picker input[type=file]');
 const visible = loc => loc.waitFor({ state:"visible" });
 const get = (p, key) => p.evaluate(k => JSON.parse(localStorage.getItem(k)), key);

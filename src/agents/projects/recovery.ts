@@ -11,8 +11,8 @@ import {
 
 // A plan never contains model replies, terminal output, file data or grants.
 export function taskOnly(t: Task): Task {
-  const { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria, module, integration } = t;
-  return { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria, module, integration };
+  const { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria, module, integration, commands } = t;
+  return { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria, module, integration, ...(commands?.length ? { commands } : {}) };
 }
 
 function lastRunTime(v: View) {
@@ -145,6 +145,8 @@ export function recoverAssignments(project: Project, flow: Flow, job: Job,
     },
     old.goal, {}, roomId, brief,
   );
+  // A historical stage may have a narrower cap than today's built-in preset.
+  spec.stages.forEach((stage, i) => { stage.access = old.stages[i].access; });
   if (!spec.brief?.compact) spec.agentContext = job.view.agentContext ?? old.agentContext ?? {};
   const tasks = (job.draft ?? job.view.cells).map(taskOnly);
   const positions = old.members.map(

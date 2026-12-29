@@ -111,7 +111,6 @@
 .shell .continuation-box:has(.photo-picker) {
   grid-template-columns: auto minmax(0, 1fr) max-content;
 }
-.continuation-box:has(.photo-picker) > :is(p, .photo-tray, .conversation-queue) { grid-column: 1 / -1; }
 .continuation-box:has(.photo-picker) > textarea { grid-column: 2; }
 .continuation-box:has(.photo-picker) > button.strong { grid-column: 3; }
 .shell .continuation-box .photo-picker {
@@ -134,9 +133,14 @@
 .shell .image-message .rendered-markdown > :first-child { margin-top: 0; }
 .shell .image-message .rendered-markdown > :last-child { margin-bottom: 0; }
 .shell .photo-compose-note { flex: 1; }
-@media (max-width: 1079px) {
+@container (max-width: 480px) {
   .shell .continuation-box:has(.photo-picker) { grid-template-columns: auto minmax(0, 1fr); }
   .continuation-box:has(.photo-picker) > button.strong { grid-column: 1 / -1; }
+  .shell .continuation-info .photo-strip.editing { gap: 8px; padding-inline: 4px 6px; }
+  .shell .continuation-info .editing .photo-item .photo-thumb {
+    width: min(18cqi, 64px);
+    height: min(14cqi, 50px);
+  }
 }
 @media (max-width: 900px) {
   .shell .photo-picker .photo-add span { display: none; }

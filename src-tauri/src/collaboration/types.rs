@@ -16,6 +16,10 @@ pub const MAX_PROJECT_CONCURRENCY: usize = 16;
 #[serde(untagged)]
 pub enum ActionError {
     Message(String),
+    External {
+        #[serde(rename = "externalScope")]
+        scope: Box<super::external::Scope>,
+    },
     Blocked {
         #[serde(rename = "blockedFile")]
         path: String,
@@ -37,6 +41,7 @@ impl ActionError {
     pub fn into_message(self) -> String {
         match self {
             Self::Message(s) => s,
+            Self::External { .. } => "请先核准本轮的外部文件和本机命令".into(),
             Self::Blocked { path, line, reason } => {
                 format!("{path} 第 {line} 行 · {reason}，已停止读取")
             }
@@ -232,6 +237,9 @@ impl Spec {
         {
             return Err("失败后汇总只适用于一次测试、只读分析并由主控总结的工作流".into());
         }
+        for member in &mut self.members {
+            member.access = member.access.min(self.permission);
+        }
         for r in &mut self.rules {
             r.path = super::workspace::relative(r.path.trim_end_matches(['/', '\\']))?;
         }
@@ -354,6 +362,8 @@ pub struct Task {
     pub reads: Vec<String>,
     #[serde(default)]
     pub writes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<super::local_command::Request>,
     #[serde(default)]
     pub after: Vec<usize>,
 }
@@ -374,6 +384,10 @@ pub struct Plan {
 pub struct Cell {
     #[serde(flatten)]
     pub task: Task,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_results: Vec<super::local_command::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_reads: Vec<super::external::Observation>,
     pub state: String,
     pub note: String,
     pub started: u64,
@@ -459,6 +473,8 @@ pub struct AppendMessage {
     pub guidance: String,
     pub successor: Option<String>,
     pub needs_plan: bool,
+    // Only set for a local rejection before the image prompt was written.
+    pub image_not_sent: bool,
     pub id: String,
     pub time: u64,
     pub updated: u64,

@@ -1,5 +1,6 @@
 mod catalog;
 mod image_acp;
+pub(crate) use image_acp::is_image_preflight_error;
 mod stdio_rpc;
 mod codex;
 mod config;

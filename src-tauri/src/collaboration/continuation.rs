@@ -10,6 +10,7 @@ const STALE: &str = "只读成果、前置输入或授权已变化，未重复�
 
 fn readonly(spec: &Spec, task: &Task) -> bool {
     task.enabled
+        && task.commands.is_empty()
         && task.writes.is_empty()
         && task.integration.is_none()
         && task.module.is_none()
@@ -27,7 +28,7 @@ pub(super) fn eligible<'a>(spec: &Spec, v: &'a View) -> impl Iterator<Item = &'a
     loop {
         let before = ids.len();
         for c in &v.cells {
-            if !readonly(spec, &c.task) || c.state != "done" || c.output.is_empty() {
+            if !readonly(spec, &c.task) || !c.external_reads.is_empty() || c.state != "done" || c.output.is_empty() {
                 continue;
             }
             let Some(e) = &c.evidence else {
