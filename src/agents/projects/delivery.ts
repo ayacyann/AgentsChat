@@ -1,5 +1,28 @@
 import type { AppendMessage, DeliveryTarget, Job, View } from "./schema.ts";
 
+export function guidanceLabel(r: AppendMessage, finished: boolean) {
+  if (r.execution) {
+    const adopted = r.guidance === "adopted" ? " · 已交给后续任务" :
+      r.guidance === "unused" || (finished && r.guidance === "queued") ? " · 没有新派发的任务采用这条消息" : "";
+    return (r.notice || "已记录执行要求") + adopted;
+  }
+  return "主控已回复 · " + (r.guidance === "adopted" ? "已交给后续任务" :
+    r.guidance === "unused" || finished ? "指导未采用" : "等待后续任务采用");
+}
+
+export function incrementalDraft(v: View, r: AppendMessage) {
+  if (!r.incremental || r.runId !== v.id || r.status !== "applied") return;
+  const original = v.conversation?.find(turn => turn.messageId === r.id && turn.role === "user");
+  if (!original?.text) return;
+  const done = v.cells.filter(c => c.state === "done").map(c => c.title).join("、");
+  const instruction = "仅为上轮未交付的新增要求制定增量实施计划。先核对实际文件，不要重做已完成的任务。";
+  const prefix = instruction + (done ? "\n上轮已完成任务（以实际文件为准） " +
+    Array.from(done).slice(0, 550).join("") : "") + "\n原追加要求\n";
+  // Drop optional context first. Never clip the actual user instruction.
+  const heading = [prefix, instruction + "\n"].find(s => s.length + original.text.length <= 4000);
+  return { text: (heading || "") + original.text, ids: original.imageIds };
+}
+
 export type PendingUserMessage = {
   deliveryMode?: import("./deliveryMode").DeliveryMode;
   imageIds?: string[];

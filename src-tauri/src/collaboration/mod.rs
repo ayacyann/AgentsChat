@@ -8,8 +8,11 @@ mod continuation;
 mod delivery;
 mod deliverable;
 mod dispatch;
+mod editing;
+mod entry;
 mod evidence;
 mod external;
+mod followup;
 mod ledger;
 mod local_command;
 pub(crate) mod modules;
@@ -107,7 +110,9 @@ impl Run {
         }
         let locks = workspace::lock_root(&dir)?;
         let index = workspace::scan(&dir, &spec.rules)?;
+        let entry = entry::Graph::detect(&spec, &dir, &index);
         let mut view = View {
+            entry_paths: entry.paths(),
             id: uuid::Uuid::new_v4().to_string(),
             project_id: spec.project_id.clone(),
             room_id: spec.room_id.clone(),
@@ -126,7 +131,7 @@ impl Run {
             spec,
             view: Mutex::new(view),
             live: Default::default(),
-            work: Mutex::new(Workspace::new(dir, index)),
+            work: Mutex::new(Workspace {entry, ..Workspace::new(dir, index)}),
             command_gate: Default::default(),
             locks: Mutex::new(locks),
             stop: Default::default(),
@@ -522,6 +527,7 @@ impl Run {
         let mut w = self.work.lock().unwrap();
         w.base.clear();
         w.changes.clear();
+        w.slices.clear();
         w.preview_backup.clear();
         w.index.files.clear();
         drop(w);
@@ -604,6 +610,7 @@ impl Run {
         modules::check_holds(&view, &tasks)?;
         review::validate(&self.spec,&mut tasks)?;
         let commands = external::approve(&self.spec, &view, &tasks, grant)?;
+        work.entry.recheck(&self.spec, &work.root, &work.index)?;
         work.freeze_approved(&self.spec, &tasks)?;
         let preconditions = work.preflight(&tasks);
         // A `candidate` is an explicitly declared output of an earlier task.
@@ -937,7 +944,7 @@ pub async fn flow_message(
             model: String::new(),
             agent: "用户".into(),
         });
-        view.event("追加消息已入队 · 等待主控回应");
+        view.event("追加消息已入队");
     }
     // A rejected image prompt must not turn into a text-only instruction
     // through the next member's conversation history.
@@ -1012,6 +1019,10 @@ pub async fn flow_message(
         run.append_status(&append_id, "applied", version, "");
         let view = run.snapshot();
         return Ok(view);
+    }
+    let continuing = followup::requests_execution(&text);
+    if continuing && !with_pictures {
+        return followup::apply(&run, &before, &append_id, &text, None);
     }
     let tasks = before
         .cells
@@ -1097,6 +1108,10 @@ pub async fn flow_message(
         model: lead.model.clone(), agent: lead_member.label.clone(),
     };
     view.agent_context.entry(lead_key).or_default().push(turn.clone());
+    if continuing {
+        drop(view);
+        return followup::apply(&run, &before, &append_id, &text, Some(turn));
+    }
     view.conversation.push(turn);
     let mut record = ledger::receipt(&view.id,&view.project_id,&view.room_id,&append_id)?;
     record.status = "applied".into();

@@ -136,14 +136,18 @@ impl Queue {
             return Ok(vec![]);
         };
         let events = self.drain(&ready);
-        let mut prompt = Prompt::new(format!("这是一次协作事件复核。仅根据已批准的目标与成员公开阻塞，给出可验证的后续建议。不能扩大权限、修改文件或代替正式审查。仅返回公开指导。\n目标 {}\n",
+        let mut prompt = Prompt::new(format!("这是一次协作事件复核。仅根据已批准目标与成员公开阻塞逐项作出决定。不能扩大权限、修改文件或代替正式审查。已确认的上游候选由宿主提供，无须等待写盘。\n目标 {}\n",
             run.spec.goal));
         prompt.query = prompt.text.clone();
         for e in &events {
-            prompt.text.push_str(&format!("任务 #{} · {} · {} · ",e.index+1,before.cells[e.index].task.title,e.kind));
+            let task = &before.cells[e.index].task;
+            let alternatives = (1..=run.spec.members.len()).filter(|m|
+                super::repair::can_reassign(&run.spec,&before,task,*m)).collect::<Vec<_>>();
+            prompt.text.push_str(&format!("任务 #{} · {} · {} · 已批准写入 {:?} · 可改派成员编号 {:?}\n",e.index+1,task.title,e.kind,task.writes,alternatives));
             prompt.material(&format!("任务 #{} 的公开阻塞", e.index+1), &e.detail);
             prompt.text.push('\n');
         }
+        prompt.text.push_str(r#"只返回 JSON {"decisions":[{"task":1,"action":"guide","guidance":"明确的公开处理意见"}]}。每个事件使用原任务编号一次。guide 给原成员具体指导；split 将本任务按已批准文件拆分；repair 在原范围返工；reassign 在对象中额外填 model（可改派成员编号）。只有明确的实现技术困难才用后三项，计入返工额度。权限不足、目标冲突或确实需要用户决定时用 clarify。"#);
         prompt.text.push_str(&super::dispatch::constrained_agent_request("", lead.response_limit));
         let fail = |reason: &str| {
             events
@@ -193,26 +197,109 @@ impl Queue {
                     .collect())
             }
         };
-        for event in &events {
-            let c = &mut v.cells[event.index];
-            c.checkpoint_feedback = answer.clone();
-            c.state = "pending".into();
-            c.note.clear();
-            c.ended = 0;
-        }
+        let (summary, failures) = decide(&run.spec,&mut v,&events,&answer);
         v.conversation.push(ConversationTurn {
             image_ids: Vec::new(),
             run_module: None,
             message_id: String::new(),
             time: now(),
             role: "assistant".into(),
-            text: answer,
+            text: summary,
             model: lead.route.model.clone(),
             agent: lead.label.clone(),
         });
-        v.event("复核完成，指导仅用于提出问题的任务");
-        Ok(vec![])
+        v.event("复核完成，按任务应用主控决定");
+        Ok(failures)
     }
+}
+
+#[derive(serde::Deserialize)]
+struct Decisions {
+    decisions: Vec<Decision>,
+}
+#[derive(serde::Deserialize)]
+struct Decision {
+    task: usize,
+    action: String,
+    guidance: String,
+    model: Option<usize>,
+}
+
+fn decide(spec: &Spec, v: &mut View, events: &[Event], answer: &str) -> (String, Vec<Failure>) {
+    let parsed = super::plan::parse::<Decisions>(answer).ok().filter(|d| {
+        d.decisions.len() == events.len()
+            && events.iter().all(|e| {
+                d.decisions
+                    .iter()
+                    .filter(|a| a.task == e.index + 1 && !a.guidance.trim().is_empty())
+                    .count()
+                    == 1
+            })
+    });
+    let mut failures = vec![];
+    let mut public = vec![];
+    for event in events {
+        let i = event.index;
+        let decision = parsed
+            .as_ref()
+            .and_then(|d| d.decisions.iter().find(|a| a.task == i + 1));
+        let guidance = decision.map_or(answer, |a| a.guidance.as_str());
+        let action = decision.map_or_else(
+            || {
+                if answer.trim_start().starts_with(['{', '[', '`']) {
+                    "clarify"
+                } else {
+                    "guide"
+                }
+            },
+            |a| a.action.as_str(),
+        );
+        let task = &v.cells[i].task;
+        let editor = !task.writes.is_empty()
+            && spec.stage(task.stage).is_ok_and(|s| s.kind == Kind::Build)
+            && super::editing::technical("technical", &event.detail)
+            && super::editing::technical("technical", guidance);
+        let candidate = decision
+            .and_then(|a| a.model)
+            .filter(|m| super::repair::can_reassign(spec, v, task, *m));
+        let retry = editor
+            && (matches!(action, "split" | "repair")
+                || action == "reassign" && candidate.is_some());
+        let state = if retry {
+            let c = &mut v.cells[i];
+            c.state = "failed".into();
+            c.note = guidance.into();
+            if action == "reassign" {
+                c.suggested_member = candidate;
+            }
+            failures.push(Failure::worker(v, i, FailureKind::Technical, guidance));
+            match action {
+                "split" => "按文件拆分",
+                "reassign" => "申请改派",
+                _ => "技术返工",
+            }
+        } else if action == "guide" {
+            let c = &mut v.cells[i];
+            c.checkpoint_feedback = guidance.into();
+            c.state = "pending".into();
+            c.note.clear();
+            c.ended = 0;
+            "补充指导"
+        } else {
+            failures.push(Failure::worker(v, i, FailureKind::Clarify, guidance));
+            "需要确认"
+        };
+        public.push(format!("任务 #{} · {state}\n{guidance}", i + 1));
+        v.event(format!("复核 #{} · {state}", i + 1));
+    }
+    // A legacy free-text response is already public guidance. Preserve the
+    // original turn once, including when the batch contains several events.
+    let summary = if parsed.is_none() && failures.is_empty() {
+        answer.to_owned()
+    } else {
+        public.join("\n\n")
+    };
+    (summary, failures)
 }
 
 fn can_review(run: &Run, v: &View) -> bool {

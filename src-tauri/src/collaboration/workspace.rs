@@ -580,6 +580,7 @@ pub(super) fn read_original(path: PathBuf, rel: &str) -> Result<Option<Vec<u8>>,
     }
     Ok(Some(bytes))
 }
+#[derive(Clone)]
 pub struct Artifact {
     pub path: String,
     pub bytes: Vec<u8>,
@@ -594,12 +595,14 @@ impl Artifact {
     }
 }
 pub struct Workspace {
+    pub(super) entry: super::entry::Graph,
     pub root: PathBuf,
     pub index: Index,
     pub(super) external_locks: Vec<File>,
     pub(super) approved_commands: super::local_command::Approved,
     pub base: HashMap<String, Option<Vec<u8>>>,
     pub changes: BTreeMap<String, Artifact>,
+    pub(super) slices: HashMap<String, super::editing::Progress>,
     /// Files materialized for the optional local preview. The original bytes
     /// stay in memory until the run is accepted or rolled back.
     pub preview_backup: BTreeMap<String, Option<Vec<u8>>>,
@@ -618,12 +621,14 @@ pub struct Diff {
 impl Workspace {
     pub fn new(root: PathBuf, index: Index) -> Self {
         Self {
+            entry: Default::default(),
             root,
             index,
             external_locks: Vec::new(),
             approved_commands: Default::default(),
             base: Default::default(),
             changes: Default::default(),
+            slices: Default::default(),
             preview_backup: Default::default(),
         }
     }
@@ -679,6 +684,7 @@ impl Workspace {
             }
         }
         self.base = base;
+        self.slices.clear();
         self.external_locks = locks;
         Ok(())
     }
@@ -834,6 +840,21 @@ impl Workspace {
             })
             .collect()
     }
+    // A previous worker may have finished this exact slice before takeover.
+    // Both principals must have write permission. Never reattribute the change.
+    fn author_ok(&self, spec: &Spec, t: &Task, a: &Artifact) -> bool {
+        t.model == a.author
+            || (self.slices.get(&t.task_id).is_some_and(|p| p.owns(a))
+                && spec
+                    .permitted(&Task {
+                        model: a.author,
+                        ..t.clone()
+                    })
+                    .is_ok_and(|level| {
+                        level >= Access::Write
+                            && (!external::absolute(&a.path) || level == Access::Full)
+                    }))
+    }
     pub fn stage(&mut self, spec: &Spec, t: &Task, items: Vec<Artifact>) -> Res<()> {
         let cap = spec.permitted(t)?;
         let mut size = self.changes.values().map(|a| a.bytes.len()).sum::<usize>();
@@ -844,7 +865,7 @@ impl Workspace {
                 || !t.writes.contains(&a.path)
                 || !self.base.contains_key(&a.path)
                 || !seen.insert(&a.path)
-                || t.model != a.author
+                || !self.author_ok(spec,t,a)
                 || !matches!(spec.stage(t.stage)?.kind, Kind::Build | Kind::Slides)
             {
                 return Err(format!("未授权写入 · {}", a.path));
@@ -895,7 +916,7 @@ impl Workspace {
         let mut prepared = Vec::new();
         for (name, a) in &self.changes {
             if !tasks.iter().any(|t| {
-                t.enabled && t.model == a.author
+                t.enabled && self.author_ok(spec,t,a)
                     && t.writes.contains(name)
                     && spec
                         .permitted(t)
@@ -970,7 +991,7 @@ impl Workspace {
         let mut prepared = Vec::new();
         for (name, a) in &self.changes {
             if !tasks.iter().any(|t| {
-                t.enabled && t.model == a.author
+                t.enabled && self.author_ok(spec,t,a)
                     && t.writes.contains(name)
                     && spec
                         .permitted(t)

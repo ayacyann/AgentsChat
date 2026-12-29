@@ -16,6 +16,8 @@ use tokio::net::TcpListener;
 mod deliverable_modes;
 #[path = "review_delivery.rs"]
 mod review_delivery;
+#[path = "editor_flow.rs"]
+mod editor_flow;
 
 #[derive(Clone)]
 struct Call {
@@ -29,7 +31,7 @@ async fn endpoint(
 ) -> Arc<Mutex<Vec<Call>>> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     for (i, m) in spec.members.iter_mut().enumerate() {
-        m.route.model = ["fixture-lead", "fixture-writer"][i].into();
+        m.route.model = ["fixture-lead", "fixture-writer", "fixture-auditor"][i].into();
         m.route.via_magpie = false;
         m.route.base = format!("http://{}/v1", listener.local_addr().unwrap());
         m.route.id = format!("local-{}", m.route.model);

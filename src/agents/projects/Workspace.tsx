@@ -226,7 +226,8 @@ export function Workspace({
     queueKey,
     brief,
   );
-  const delivery = prepareDelivery(base, deliveryMode, reportSourceId);
+  const [checkEntry, setCheckEntry] = useState(true);
+  const delivery = prepareDelivery(base.detectEntry && !checkEntry ? { ...base, detectEntry: false } : base, deliveryMode, reportSourceId);
   const current = delivery.spec;
   const source = reportFor(current, history);
   useEffect(() => {
@@ -653,6 +654,13 @@ export function Workspace({
                   {why}
                   <ArrowRight />
                 </button>
+              )}
+              {base.detectEntry && (
+                <label className="caption entry-detection">
+                  <input type="checkbox" checked={checkEntry} disabled={busy}
+                    onChange={e => setCheckEntry(e.target.checked)} />
+                  <span>规划前在本机读取界面入口和静态导入，向主控仅提供路径</span>
+                </label>
               )}
               <div className="input" {...pictures.handlers}>
                 {pictures.tray}

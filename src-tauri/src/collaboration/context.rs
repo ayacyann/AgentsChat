@@ -20,6 +20,10 @@ pub(super) struct Prompt {
     pub history: String,
     pub system: String,
     parts: Vec<(Range<usize>, Source)>,
+    // A build target needs verbatim anchors. Keep it ahead of supporting
+    // files and keep requested offsets on the host, never in model history.
+    pub edit_paths: Vec<String>,
+    windows: Vec<(String, usize)>,
     // Index of the exact, already offset-adjusted window in a synthesis.
     // Allocate spare space to it before the other file previews.
     focused_window: Option<usize>,
@@ -179,6 +183,7 @@ impl Prompt {
     /// Reuse the authorized snapshot. The next request prioritizes the
     /// requested character offset instead of appending a duplicate file.
     pub fn focus(&mut self, name: &str, from: usize) -> Res<()> {
+        let mut found = None;
         for (range, source) in &mut self.parts {
             if let Source::File { path, offset } = source {
                 *offset = None;
@@ -188,20 +193,13 @@ impl Prompt {
                         .nth(from)
                         .ok_or("补读起点不在文件内")?;
                     *offset = Some(index);
+                    found = Some(index);
                 }
             }
         }
-        if !self.parts.iter().any(|(_, s)| {
-            matches!(
-                s,
-                Source::File {
-                    offset: Some(_),
-                    ..
-                }
-            )
-        }) {
-            return Err("补读文件不在原任务授权快照中".into());
-        }
+        let index = found.ok_or("补读文件不在原任务授权快照中")?;
+        self.windows.retain(|(path, pos)| path != name || *pos != index);
+        self.windows.push((name.to_owned(), index));
         Ok(())
     }
 

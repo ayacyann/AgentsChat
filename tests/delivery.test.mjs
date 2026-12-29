@@ -1,11 +1,36 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { hasDeliveryIdentity, noticeExpanded, reconcileMessage, restoreMessages, sameTarget, retirePriorMessages, queuedTarget } from "../src/agents/projects/delivery.ts";
-import { mergeAppendMessages } from "../src/agents/projects/schema.ts";
+import { entryGoal, mergeAppendMessages } from "../src/agents/projects/schema.ts";
+import { guidanceLabel, incrementalDraft } from "../src/agents/projects/delivery.ts";
 
 const target = { projectId:"p",roomId:"a",runId:"r",nextPlan:false };
 const item = { id:"1", text:"重复要求", target, time:1, status:"processing" };
 const receipt = { id:"1", time:3, sentAt:1, runId:"r", status:"applied" };
+
+test("execution notices distinguish actual dispatch, unresolved approvals and optional extra scope", () => {
+  const requested = { ...receipt, execution:"resumed", notice:"已恢复派发", guidance:"adopted", incremental:true };
+  assert.equal(guidanceLabel(requested,false),"已恢复派发 · 已交给后续任务");
+  assert.equal(guidanceLabel({...receipt,execution:"blocked",notice:"原调用待确认"},false),"原调用待确认");
+  assert.equal(guidanceLabel({...receipt,guidance:"queued"},false),"主控已回复 · 等待后续任务采用");
+  const view = { id:"r", cells:[{state:"done",title:"已修改标题"},{state:"failed",title:"不曾交付"}],
+    conversation:[{role:"user",messageId:"1",text:"请继续执行并打包", imageIds:["figure"]}] };
+  const draft = incrementalDraft(view,requested);
+  assert.match(draft.text,/已修改标题/);
+  assert.match(draft.text,/请继续执行并打包/);
+  assert.doesNotMatch(draft.text,/不曾交付/);
+  assert.deepEqual(draft.ids,["figure"]);
+  const long = "继续执行" + "甲".repeat(3996);
+  const full = incrementalDraft({ ...view, conversation:[{...view.conversation[0],text:long}] }, requested);
+  assert.equal(full.text, long);
+  assert.equal(incrementalDraft(view,{...requested,runId:"other"}), undefined);
+  assert.equal(incrementalDraft(view,receipt), undefined);
+});
+
+test("suggest entry detection for UI work only, including an explicit no-reading boundary", () => {
+  for (const goal of ["美化排版","修正前端入口","update UI theme","修复 pane.css"]) assert.equal(entryGoal(goal),true);
+  for (const goal of ["汇总数字","纯文本讨论界面","不读文件，介绍 CSS","不要读取项目，给出排版建议"]) assert.equal(entryGoal(goal),false);
+});
 
 test("only unsent siblings of the confirmed origin follow a plan successor", () => {
   const first = {...item,target:{...target,nextPlan:true}};

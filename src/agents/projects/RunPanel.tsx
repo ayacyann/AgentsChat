@@ -49,6 +49,7 @@ import {
   type PreconditionEvidence,
   type ConversationTurn,
   mergeAgentContexts,
+  entryGoal,
 } from "./schema";
 type ScopeBlock = { blockedFile: string; line: number; reason: string };
 function isScopeBlock(e: unknown): e is ScopeBlock {
@@ -84,7 +85,7 @@ type LiveChatItem = {
   final?: boolean;
 };
 
-import { noticeExpanded, sameTarget, type PendingUserMessage } from "./delivery";
+import { guidanceLabel, incrementalDraft, noticeExpanded, sameTarget, type PendingUserMessage } from "./delivery";
 import { PictureStrip, usePictureComposer, type PictureProps } from "../PictureComposer";
 import type { Outbox } from "./useDeliveryQueue";
 import { ContinueExecution, Issues, Resolution } from "./Resolution";
@@ -1278,7 +1279,9 @@ export function RunPanel({
                     共 {v.fileCount} 个可见文件 · 已授权 {spec.members.length}{" "}
                     个模型
                   </small>
-                  <small>本阶段提供文件名清单，批准计划后读取正文。</small>
+                  <small>{spec.detectEntry
+                    ? "本机检查界面入口，规划仅发送可见路径。批准后提供文件正文。"
+                    : "本阶段提供文件名清单，批准计划后读取正文。"}</small>
                 </div>
               </div>
             )}
@@ -1288,6 +1291,13 @@ export function RunPanel({
             {plan && (
               <PlanOverview spec={spec} stats={overview} />
             )}
+            {plan && spec.detectEntry && (v.entryPaths?.length ? (
+              <details className="caption">
+                <summary>本机识别的界面入口 · {v.entryPaths[1] ?? v.entryPaths[0]}</summary>
+                <p>从 index.html 追踪的入口与样式路径。动态加载或别名可能未列出，请核对写入清单。</p>
+                <p style={{overflowWrap: "anywhere"}}>{v.entryPaths.join("、")}</p>
+              </details>
+            ) : <p className="caption">未能从静态导入确认界面入口，请核对任务中的实际文件路径。</p>)}
             {plan && (
               <p className="callout">
                 <ShieldCheck />
@@ -1864,12 +1874,21 @@ export function RunPanel({
               </div>
             )}
             {plan && notice && <p role="status">{notice}</p>}
-            {v.appendMessages?.filter(r => r.runId === v.id && r.guidance).slice(-3).map(r => (
-              <p key={r.id} className="caption">
-                {time(r.sentAt || r.time)} · 主控已回复 · {r.guidance === "adopted" ? "已交给后续任务" :
-                  r.guidance === "unused" || finished ? "指导未采用" : "等待后续任务采用"}
-              </p>
-            ))}
+            {v.appendMessages?.filter(r => r.runId === v.id && (r.guidance || r.execution)).slice(-3).map(r => {
+              const draft = incrementalDraft(v, r);
+              return <p key={r.id} className="caption" role="status">
+                {time(r.sentAt || r.time)} · {guidanceLabel(r, finished)}
+                {draft && !finished && " 新增范围待单独批准，本轮结束后可带入增量计划。"}
+                {draft && finished && <button className="soft compact-copy" type="button"
+                  disabled={conversionLocked || !pictures.canRestore}
+                  title="仅放入输入框，检查后再发送，不会自动调用模型"
+                  onClick={() => {
+                    setConversationInput(draft.text);
+                    if (draft.ids?.length) onPictures({ ids: draft.ids, caption: draft.text });
+                    onDeliveryMode("implement");
+                  }}>带入增量计划</button>}
+              </p>;
+            })}
             {pendingUserMessages.length > 0 && (
               <div className="conversation-queue" role="status" aria-live="polite">
                 <button type="button" className="queue-disclosure" aria-expanded={queueExpanded}
@@ -1916,6 +1935,8 @@ export function RunPanel({
               <span role="status" title={next.hint} className={next.problem ? "delivery-problem" : ""}>
                 {next.problem || "当前轮已结束，发送后会在同一会话创建下一轮计划，预计至少调用主控模型 1 次。历史规划和答复会保留。"}
                 {!next.problem && next.spec.deliveryMode !== deliveryMode && " " + next.hint}
+                {entryGoal(pictures.message) && nextBase.stages.some(stage => stage.kind === "build") &&
+                  " 规划前在本机检查界面入口和静态导入，仅提供路径。"}
               </span>
             </div>
             )}

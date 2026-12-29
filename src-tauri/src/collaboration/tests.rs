@@ -43,6 +43,7 @@ fn stage(kind: Kind, title: &str) -> Stage {
 }
 pub(super) fn spec(dir: &Path) -> Spec {
     Spec {
+        detect_entry: false,
         delivery_mode: None,
         report_source_id: String::new(),
         report_text: String::new(),

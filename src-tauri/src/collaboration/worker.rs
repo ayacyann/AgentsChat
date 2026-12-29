@@ -7,6 +7,7 @@ use super::{
 };
 use serde::Deserialize;
 use std::collections::HashSet;
+mod differences;
 
 fn legacy_incomplete_output(text: &str) -> bool {
     [
@@ -71,7 +72,102 @@ struct Answer {
 struct ReadRequest {
     path: String,
     #[serde(default)]
-    offset: usize,
+    offset: Option<usize>,
+    #[serde(default)]
+    line: Option<usize>,
+    #[serde(default)]
+    find: Option<String>,
+}
+impl ReadRequest {
+    fn position(&self, text: &str) -> Res<usize> {
+        if (self.offset.is_some() && (self.line.is_some() || self.find.is_some()))
+            || (self.line.is_some() && self.find.is_some())
+        {
+            return Err("补读只能选字符偏移、行号或唯一原文中的一种".into());
+        }
+        if let Some(line) = self.line {
+            let pos = line.checked_sub(1).ok_or("行号从 1 开始")?;
+            let start = if pos == 0 {
+                0
+            } else {
+                text.match_indices('\n')
+                    .nth(pos - 1)
+                    .ok_or("行号超出文件范围")?
+                    .0
+                    + 1
+            };
+            return Ok(text[..start].chars().count());
+        }
+        if let Some(key) = &self.find {
+            if key.trim().is_empty() || key.len() > 1024 {
+                return Err("请给出简短的唯一定位原文".into());
+            }
+            let pos = text.find(key).ok_or("未找到定位原文，请用行号或字符偏移")?;
+            if text.rfind(key) != Some(pos) {
+                return Err("定位原文不唯一，请增加上下文或使用行号".into());
+            }
+            return Ok(text[..pos].chars().count().saturating_sub(128));
+        }
+        Ok(self.offset.unwrap_or_default())
+    }
+}
+
+/// A failed patch can point us at useful *input* windows, never at a
+/// replacement. The next response still has to pass exact, unique matching.
+pub(super) fn locate(t: &Task, w: &Workspace, raw: &str) -> Vec<(String, usize)> {
+    let Ok(answer) = plan::parse::<Answer>(raw) else {
+        return vec![];
+    };
+    for patch in answer.edits.into_iter().take(24) {
+        let Some(path) = t
+            .writes
+            .iter()
+            .find(|p| p.eq_ignore_ascii_case(&patch.path))
+        else {
+            continue;
+        };
+        let Some(text) = w.text(path) else { continue };
+        if patch.find.trim().is_empty() {
+            continue;
+        }
+        if text.find(&patch.find).is_some() && text.find(&patch.find) == text.rfind(&patch.find) {
+            continue;
+        }
+        let line = patch
+            .find
+            .lines()
+            .take(12)
+            .map(str::trim)
+            .max_by_key(|s| s.len())
+            .unwrap_or("");
+        let mut multiple = vec![];
+        for candidate in [
+            line.chars().take(96).collect::<String>(),
+            line.chars().take(16).collect(),
+            line.chars().take(6).collect(),
+        ] {
+            if candidate.chars().count() < 4 {
+                continue;
+            }
+            let mut positions = vec![];
+            for (byte, _) in text.match_indices(&candidate).take(3) {
+                let offset = text[..byte].chars().count().saturating_sub(192);
+                if !positions.iter().any(|(_, n)| *n == offset) {
+                    positions.push((path.clone(), offset));
+                }
+            }
+            if positions.len() == 1 {
+                return positions;
+            }
+            if !positions.is_empty() && multiple.is_empty() {
+                multiple = positions;
+            }
+        }
+        if !multiple.is_empty() {
+            return multiple;
+        }
+    }
+    vec![]
 }
 pub struct Product {
     pub summary: String,
@@ -147,7 +243,7 @@ pub fn context(
     let mut prompt=format!("{intro}\n{contract}\n工作流 {} · 阶段 {} · {}\n总目标 {}\n本次任务 {assignment}\n",spec.title,stage.title,stage.instruction,spec.goal);
     if matches!(kind,Kind::Analysis|Kind::Build|Kind::Slides) && spec.main!=t.model
         && crate::live::report_interval().is_some() {
-        prompt.push_str("\n仅当已确认需求仍有实质阻塞，无法继续交付时，可单独返回 {\"checkpoint\":\"blocked\",\"summary\":\"新证据、阻塞及待裁决问题\"}。定时汇报、进度、可留给正式测试或审查的问题均不使用它。\n");
+        prompt.push_str("\n确实无法继续才单独返回 {\"checkpoint\":\"blocked\",\"summary\":\"阻塞证据及待裁决问题\"}。\n");
     }
     if t.writes.is_empty() && kind != Kind::Slides {
         prompt.push_str(r#"
@@ -159,6 +255,12 @@ pub fn context(
     }
     prompt.push_str(&super::modules::context(view,t));
     let mut request = Prompt::new(prompt);
+    if kind == Kind::Build && !t.writes.is_empty() {
+        request.edit_paths.clone_from(&t.writes);
+        request.text.push_str("\n本次只产生待验收候选，提交给宿主不代表已写入。请勿声称已经落盘。");
+        request.text.push_str("\n已用补读仍无法精确定位或需要按文件拆分时，只返回 {\"checkpoint\":\"technical\",\"summary\":\"无法完成的技术原因、文件及定位线索\"}。权限、需求冲突不可作为技术问题。");
+        request.text.push_str("\n以宿主提供的候选正文为当前基线，禁止等待上游先写入磁盘。缺少修改位置时单独返回 {\"summary\":\"补读原因\",\"read\":{\"path\":\"授权文件\",\"line\":1}}，也可用 find 唯一原文或 offset 字符位置代替 line。只取必要部分，不重复。局部 edits 只需匹配处原文，无需整文件覆盖。\n");
+    }
     if spec.requires_files() && !t.writes.is_empty() {
         request.text.push_str("本轮要求实际实施。依据已核对的分析与当前文件，在批准路径内完成目标，不得用建议、无关改动或占位文件替代。\n");
     }
@@ -210,6 +312,18 @@ pub fn context(
         }
         request.material("主控指导", &guidance);
     }
+    // Reviewers deliberately receive no agent history. Carry only user
+    // instructions actually adopted by the scheduler, not a rejected prompt
+    // or an author's interpretation of the evidence.
+    for r in view.append_messages.iter().filter(|r|r.run_id==view.id && r.guidance=="adopted"
+        && matches!(r.execution.as_str(),"resumed"|"running")) {
+        if let Some(user)=view.conversation.iter().find(|m|m.message_id==r.id && m.role=="user") {
+            let text=workspace::redact_full(&user.text);
+            if !feedback.contains(&text) {
+                request.material("已采用的用户指令",&format!("\n用户已追加以下要求。仅在已批准的文件、命令与验收范围内生效，新增范围另行规划，不是本轮缺口。\n{text}\n"));
+            }
+        }
+    }
     let mut outcomes = String::new();
     let mut upstream_index = 0usize;
     let mut upstream = super::modules::upstream(view, t).collect::<Vec<_>>();
@@ -250,27 +364,54 @@ pub fn context(
     }
     if !spec.report_on_failure && matches!(kind, Kind::Review | Kind::Summary | Kind::Test) {
         let mut changes = String::new();
+        let mut proof = String::new();
+        let mut visible = 0;
         for a in work.changes.values() {
             if !super::review::visible_path(spec, t, &a.path) {
-                request.text.push_str("本轮含未获读取权限的候选，不能声称已核对其全文。\n");
+                request
+                    .text
+                    .push_str("本轮含未获读取权限的候选，不能声称已核对其全文。\n");
                 continue;
             }
-            changes.push_str(&format!("\n文件 {} · {} 字节\n", a.path, a.bytes.len()));
+            visible += 1;
+            let state = if work.preview_backup.contains_key(&a.path) {
+                "已写入临时预览，尚未正式验收"
+            } else {
+                "内存候选，宿主未写入磁盘"
+            };
+            changes.push_str(&format!(
+                "\n文件 {} · 改后候选 {} 字节 · {state}\n",
+                a.path,
+                a.bytes.len()
+            ));
             // A test read resolves to the candidate, not the baseline. Include
             // the approved file's frozen original so the checker can verify
             // unchanged fields without another request or a live disk read.
             let declared_read = t.reads.contains(&a.path);
             if kind != Kind::Test || declared_read {
                 let d = work.diff(&a.path)?;
-                if d.binary { changes.push_str("PPTX 仅提供文本预览，未核验版面。\n"); }
+                if d.binary {
+                    changes.push_str("PPTX 仅提供文本预览，未核验版面。\n");
+                }
                 if d.nature == "add" {
                     changes.push_str("改前（新建，原文件不存在）");
                 } else {
+                    if !d.binary
+                        && work.base.get(&a.path).and_then(Option::as_deref)
+                            == Some(d.before.as_bytes())
+                        && d.after.as_bytes() == a.bytes.as_slice()
+                    {
+                        proof.push_str(&format!(
+                            "{} · {state}\n{}",
+                            a.path,
+                            differences::compare(&d.before, &d.after)
+                        ));
+                    }
                     changes.push_str("改前\n");
                     changes.push_str(&d.before);
                 }
                 // Use the regular file channel once for a declared read.
-                if matches!(kind, Kind::Test | Kind::Summary) && declared_read {
+                if declared_read {
                     changes.push_str("\n改后（见下方同名文件中的候选正文）");
                 } else {
                     changes.push_str("\n改后\n");
@@ -284,6 +425,24 @@ pub fn context(
         } else {
             "本轮待应用的变更（全文）"
         };
+        if visible > 0 {
+            let scope = if visible == work.changes.len() {
+                "已列出本轮全部候选路径。清单外文件不在本轮写入集合内。"
+            } else {
+                "仅列获准查看的部分候选路径。"
+            };
+            let status = format!("\n宿主候选快照 {} · {scope}写入状态以宿主为准，成员文字不能证明已落盘。此记录不代表已检查项目内其他进程的操作。\n", view.snapshot_id);
+            let mut report = status;
+            if !proof.is_empty() {
+                report.push_str("宿主已逐字节比较冻结原文和当前候选。以下为 UTF-8 行内或全文的字节区间，从零起、右端不含。片段仅作数据，不代表功能验证。\n");
+                report.push_str(&proof);
+            }
+            if spec.context_token_limit.is_none() && report.len() <= 6144 {
+                request.text.push_str(&report);
+            } else {
+                request.material("宿主差异核对", &report);
+            }
+        }
         request.material("候选变更", &format!("{heading}\n{changes}\n"));
     }
     let mut unique = HashSet::new();
@@ -350,7 +509,8 @@ pub fn decode_reply(spec: &Spec, t: &Task, work: &Workspace, raw: &str, excerpts
             .ok_or_else(|| "只允许修改本任务 writes 中的文件".into())
     };
     if let Some(event) = a.checkpoint {
-        if event != "blocked" || a.summary.trim().is_empty() || t.model==spec.main ||
+        if !(event == "blocked" || (event == "technical" && kind == Kind::Build && !t.writes.is_empty()))
+            || a.summary.trim().is_empty() || (t.model==spec.main && event!="technical") ||
             !matches!(kind,Kind::Analysis|Kind::Build|Kind::Slides) ||
             a.read.is_some() || !a.files.is_empty() || !a.edits.is_empty() || !a.slides.is_empty()
             || a.decision.is_some() || a.approved.is_some() || !a.paths.is_empty() || !a.repro.is_empty()
@@ -372,15 +532,19 @@ pub fn decode_reply(spec: &Spec, t: &Task, work: &Workspace, raw: &str, excerpts
         }
         if !t.reads.contains(&r.path) && !t.writes.contains(&r.path) {
             if super::external::absolute(&r.path) && super::external::can_inspect(spec,t) {
-                return Ok(Outcome::Inspect {path: r.path, offset: r.offset, reason: workspace::redact_full(&a.summary)});
+                if r.line.is_some() || r.find.is_some() {
+                    return Err("新增外部资料请使用 offset 指定位置".into());
+                }
+                return Ok(Outcome::Inspect {path: r.path, offset: r.offset.unwrap_or_default(), reason: workspace::redact_full(&a.summary)});
             }
             return Err("补读路径必须属于本任务且不得附带写入".into());
         }
         let text = work.text(&r.path).ok_or("不存在的文件")?;
-        if text.chars().nth(r.offset).is_none() {
+        let offset = r.position(text)?;
+        if text.chars().nth(offset).is_none() {
             return Err("补读起点不在文件内".into());
         }
-        return Ok(Outcome::Read { path: r.path, offset: r.offset, reason: workspace::redact_full(&a.summary) });
+        return Ok(Outcome::Read { path: r.path, offset, reason: workspace::redact_full(&a.summary) });
     }
     if a.summary.trim().is_empty() {
         return Err("summary 必须包含实际任务结果".into());
@@ -468,7 +632,7 @@ pub fn decode_reply(spec: &Spec, t: &Task, work: &Workspace, raw: &str, excerpts
             .entry(path)
             .or_insert_with(|| original.replace("\r\n", "\n"));
         let find = patch.find.replace("\r\n", "\n");
-        if find.trim().is_empty() || content.match_indices(&find).count() != 1 {
+        if find.trim().is_empty() || content.find(&find).is_none() || content.find(&find)!=content.rfind(&find) {
             return Err("edits.find 必须精确匹配且只出现一次".into());
         }
         *content = content.replacen(&find, &patch.replace.replace("\r\n", "\n"), 1);

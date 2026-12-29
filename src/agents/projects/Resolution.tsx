@@ -5,6 +5,7 @@ import { Sheet } from "./Theme";
 
 const labels: Record<Failure["kind"], string> = {
   defect: "实现缺陷", testEvidence: "缺少测试条件", clarify: "待定位或澄清",
+  technical: "编辑受阻",
   protocol: "交付格式不合规", permission: "权限或前置条件失效", handoff: "交接不完整",
   unknown: "投递结果待核", cancelled: "已取消", independentReview: "缺少独立审查",
   counterexample: "反例待核",

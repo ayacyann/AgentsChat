@@ -128,6 +128,8 @@ pub struct Stage {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
+    #[serde(default)]
+    pub detect_entry: bool,
     /// Missing on archived runs. Keep their original contract and evidence identity.
     #[serde(default)]
     pub delivery_mode: Option<DeliveryMode>,
@@ -428,6 +430,8 @@ pub struct Cell {
     #[serde(skip)]
     pub checkpoint_feedback: String,
     #[serde(skip)]
+    pub suggested_member: Option<usize>,
+    #[serde(skip)]
     pub repairing: bool,
     #[serde(skip)]
     pub(super) extraction: Option<super::context::VerifiedExtraction>,
@@ -497,6 +501,11 @@ pub struct AppendMessage {
     pub sent_at: u64,
     pub retry_of: Option<String>,
     pub guidance: String,
+    #[serde(skip_serializing_if="String::is_empty")]
+    pub execution: String,
+    #[serde(skip_serializing_if="String::is_empty")]
+    pub notice: String,
+    pub incremental: bool,
     pub successor: Option<String>,
     pub needs_plan: bool,
     // Only set for a local rejection before the image prompt was written.
@@ -581,7 +590,7 @@ pub struct PreconditionEvidence {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum FailureKind {
-    Defect, TestEvidence, Clarify, Protocol, Permission, Handoff,
+    Defect, TestEvidence, Clarify, Technical, Protocol, Permission, Handoff,
     Unknown, Cancelled, IndependentReview, Counterexample,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -600,6 +609,8 @@ pub struct Failure {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub entry_paths: Vec<String>,
     /// Counts for plan review use only the visible index. No pre-approval file probes.
     #[serde(default, skip_deserializing, skip_serializing_if = "HashMap::is_empty")]
     pub planned_targets: HashMap<String, String>,

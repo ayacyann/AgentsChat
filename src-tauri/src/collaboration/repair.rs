@@ -7,6 +7,7 @@ impl Failure {
     pub fn new(v: &View, kind: FailureKind, detail: &str) -> Self {
         let (owner, next) = match kind {
             FailureKind::Defect => ("原作者", "核对缺陷，修订关联任务后重新验收"),
+            FailureKind::Technical => ("执行成员", "按文件续做并定位必要原文，保留已核对的批次"),
             FailureKind::TestEvidence => ("用户", "补齐测试工具或用例，再授权复验"),
             FailureKind::Clarify => ("用户", "核对实际与期望，选择需要修订的任务或重新规划"),
             FailureKind::Protocol => ("执行成员", "格式补交次数已用尽，请调整计划或输出要求"),
@@ -130,8 +131,11 @@ pub fn writers(v: &View, paths: &[String]) -> Vec<String> {
 fn closure(spec: &Spec, v: &View, mut affected: BTreeSet<usize>) -> BTreeSet<usize> {
     loop {
         let before = affected.len();
-        let paths: BTreeSet<_> = affected
-            .iter()
+        // A failed dispatch does not own any candidate yet. Replaying its
+        // predecessors merely because it also intended to write their file
+        // discards the very input needed to recover the failure.
+        let paths: BTreeSet<_> = affected.iter()
+            .filter(|i| v.cells[**i].evidence.is_some() || v.cells[**i].state=="done")
             .flat_map(|i| &v.cells[*i].task.writes)
             .collect();
         let evidence: BTreeSet<_> = affected
@@ -173,14 +177,14 @@ fn repairable(v: &View) -> bool {
     !v.failures.is_empty()
         && v.failures
             .iter()
-            .all(|e| matches!(e.kind, FailureKind::Defect | FailureKind::Clarify))
+            .all(|e| matches!(e.kind, FailureKind::Defect | FailureKind::Technical | FailureKind::Clarify))
 }
 
 /// Only retry a task with a definite, rejected response. An uncertain
 /// transport, missing permission or impossible token budget is not a retry.
 pub fn can_rework(issue: &Failure) -> bool {
     !issue.tasks.is_empty() && match issue.kind {
-        FailureKind::Defect | FailureKind::Protocol => true,
+        FailureKind::Defect | FailureKind::Protocol | FailureKind::Technical => true,
         FailureKind::Handoff => super::context::segments::can_reextract(&issue.detail),
         _ => false,
     }
@@ -215,6 +219,94 @@ fn transfer_problem(spec: &Spec, task: &Task) -> Res<Option<&'static str>> {
         return Ok(Some("主控未获此任务所需权限"));
     }
     Ok(None)
+}
+
+/// An event review may move a project-local edit between approved writers.
+/// Commands, external paths, pinned roles and independent reviewers stay fixed.
+pub(super) fn can_reassign(spec: &Spec, v: &View, t: &Task, model: usize) -> bool {
+    if t.writes.is_empty()
+        || t.model == model
+        || model == spec.main
+        || v.main_takeover
+        || super::external::requested(t)
+        || !spec
+            .stage(t.stage)
+            .is_ok_and(|s| s.kind == Kind::Build && s.pinned == 0)
+        || v.cells.iter().any(|c| {
+            c.task.enabled
+                && c.task.model == model
+                && spec
+                    .stage(c.task.stage)
+                    .is_ok_and(|s| s.kind == Kind::Review)
+        })
+    {
+        return false;
+    }
+    let changed = Task { model, ..t.clone() };
+    matches!((spec.permitted(t),spec.permitted(&changed)),(Ok(old),Ok(new)) if new>=Access::Write && new<=old)
+}
+
+/// Only the staged changes tell us which members actually contributed,
+/// including a file retained from a prior slice. Prefer the original reviewer.
+pub(super) fn assign_reviewers(run: &Run, v: &mut View, stage: usize) -> Res<()> {
+    let spec = &run.spec;
+    let phase = spec.stage(stage)?;
+    if !v.main_takeover
+        || phase.kind != Kind::Review
+        || phase.pinned != 0
+        || v.changes.is_empty()
+        || v.changes.iter().any(|a| super::external::absolute(&a.path))
+    {
+        return Ok(());
+    }
+    let mut tasks = v.cells.iter().map(|c| c.task.clone()).collect::<Vec<_>>();
+    let mut swaps = vec![];
+    for (i, t) in tasks.iter_mut().enumerate() {
+        if !t.enabled
+            || t.stage != stage
+            || super::external::requested(t)
+            || !matches!(v.cells[i].state.as_str(), "queued" | "pending")
+            || super::review::identity(spec, v, t)?.0
+        {
+            continue;
+        }
+        let before = spec.permitted(t)?;
+        for model in 1..=spec.members.len() {
+            let candidate = Task { model, ..t.clone() };
+            let cap = spec.permitted(&candidate)?;
+            // A takeover can invalidate a writer's contribution without
+            // changing the contents of their file. Never automatically
+            // nominate that author to certify a replacement on the same path.
+            // An explicit manual choice still checks the current evidence.
+            let actor = evidence::actor(spec.member(model)?);
+            let prior_author = v.contributions.iter().any(|c| {
+                !c.current && (c.member == model || c.actor == actor)
+                    && v.changes.iter().any(|a| a.path == c.path)
+            });
+            if cap >= Access::Read
+                && cap <= before
+                && !prior_author
+                && super::review::identity(spec, v, &candidate)?.0
+            {
+                swaps.push((i, model));
+                *t = candidate;
+                break;
+            }
+        }
+    }
+    if swaps.is_empty() {
+        return Ok(());
+    }
+    plan::validate(spec, &run.work.lock().unwrap(), &mut tasks)?;
+    super::review::validate(spec, &mut tasks)?;
+    for (i, model) in swaps {
+        v.cells[i].task.model = model;
+        v.event(format!(
+            "主控接管后隔离作者 · 审查 #{} 改派给未参与实现的第 {model} 位成员",
+            i + 1
+        ));
+    }
+    Ok(())
 }
 
 /// Static inspection describes the surviving candidate only. It runs no
@@ -255,9 +347,9 @@ fn actions(spec: &Spec, v: &View) -> Vec<String> {
     // a transport error may already have incurred a charge.
     if v.calls < super::context::segments::CALL_LIMIT
         && v.failures.iter().any(|f| !f.tasks.is_empty() &&
-            matches!(f.kind, FailureKind::Unknown | FailureKind::Handoff | FailureKind::Protocol))
+            matches!(f.kind, FailureKind::Unknown | FailureKind::Handoff | FailureKind::Protocol | FailureKind::Technical))
         && v.failures.iter().all(|f| matches!(f.kind,
-            FailureKind::Unknown | FailureKind::Handoff | FailureKind::Protocol | FailureKind::Clarify))
+            FailureKind::Unknown | FailureKind::Handoff | FailureKind::Protocol | FailureKind::Technical | FailureKind::Clarify))
         && v.cells.iter().any(|c| c.task.enabled && c.state == "failed")
     {
         result.push("continue".into());
@@ -448,6 +540,13 @@ pub fn prepare_assigned(
         .unwrap();
     let mut tasks: Vec<_> = v.cells.iter().map(|c| c.task.clone()).collect();
     let mut restricted = Vec::new();
+    if auto && !take_remaining {
+        for &i in &seeds {
+            if let Some(model)=v.cells[i].suggested_member.filter(|m|can_reassign(spec,v,&tasks[i],*m)){
+                tasks[i].model=model;
+            }
+        }
+    }
     for (id, &model) in assignments {
         let Some(i) = v.cells.iter().position(|c| c.task.task_id == *id && c.task.enabled
             && matches!(c.state.as_str(), "failed" | "unverified" | "rejected" | "checkpoint" | "pending" | "queued")) else {
@@ -458,7 +557,17 @@ pub fn prepare_assigned(
         affected.insert(i);
     }
     if take_remaining {
+        let needs_independent = tasks.iter().any(|t| t.enabled && !t.writes.is_empty());
         for &i in &affected {
+            // Preserve a genuinely independent reviewer. If the previous
+            // reviewer was a writer, the lead takes the self-check and we
+            // look for a fresh reviewer once the replacement is staged.
+            let stage = spec.stage(tasks[i].stage)?;
+            if needs_independent && stage.kind == Kind::Review {
+                if stage.pinned != 0 || super::review::identity(spec, v, &tasks[i])?.0 {
+                    continue;
+                }
+            }
             if let Some(reason) = transfer_problem(spec, &tasks[i])? {
                 restricted.push((i, reason));
             } else {
@@ -527,14 +636,20 @@ pub fn prepare_assigned(
     let mut names = Vec::new();
     for &i in &affected {
         let c = &mut v.cells[i];
+        if !seeds.contains(&i) || c.state == "done" || c.state == "rejected" {
+            w.slices.remove(&c.task.task_id);
+        }
         c.external_reads.clear();
         if !auto || c.task.model != tasks[i].model || v.failures.len() != 1 || !seeds.contains(&i) {
             c.extraction = None;
         }
         names.push(format!("#{}", i + 1));
-        for path in &c.task.writes {
-            w.changes.remove(path);
+        if c.evidence.is_some() || c.state=="done" {
+            for path in &c.task.writes {
+                w.changes.remove(path);
+            }
         }
+        c.suggested_member = None;
         c.task = tasks[i].clone();
         c.repairing = c.attempt > 0 && (!c.task.writes.is_empty() || seeds.contains(&i));
         c.state = "pending".into();

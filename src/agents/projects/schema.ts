@@ -152,6 +152,7 @@ export type Project = {
   folded?: boolean;
 };
 export type Spec = Omit<Config, "flowId" | "bindings"> & {
+  detectEntry?: boolean;
   deliveryMode?: import("./deliveryMode").DeliveryMode;
   /** Original workflow positions for the projected stages. -1 is the analysis prelude. */
   deliveryStageMap?: number[];
@@ -273,6 +274,9 @@ export type AppendMessage = {
   sentAt?: number;
   retryOf?: string;
   guidance?: "queued" | "adopted" | "unused" | "";
+  execution?: "resumed" | "running" | "approval" | "blocked";
+  notice?: string;
+  incremental?: boolean;
   successor?: string;
   needsPlan?: boolean;
   imageNotSent?: boolean;
@@ -466,7 +470,7 @@ export const phases = {
   saved: "已暂存",
 };
 export type Failure = {
-  kind: "defect" | "testEvidence" | "clarify" | "protocol" | "permission" |
+  kind: "defect" | "testEvidence" | "clarify" | "technical" | "protocol" | "permission" |
     "handoff" | "unknown" | "cancelled" | "independentReview" | "counterexample";
   stage: number;
   tasks: string[];
@@ -522,6 +526,7 @@ export type View = {
   blockers?: string[];
   acceptedSnapshot?: string;
   filesApplied?: boolean;
+  entryPaths?: string[];
   fileCount: number;
   summary: string;
   conversation?: ConversationTurn[];
@@ -1125,6 +1130,10 @@ export function owner(r: Route) {
       ? "client:" + r.engine
       : "api:" + r.base.replace(/\/v1$/, "").toLowerCase();
 }
+export function entryGoal(goal: string) {
+  return /界面|页面|排版|美化|前端|样式|面板|布局|组件|按钮|侧栏|菜单|窗口|入口|网页|配色|\b(?:ui|ux|css|tsx|jsx|html|vite|layout|frontend|theme)\b/i.test(goal)
+    && !/禁止读|不得读|不读取|不要读|不读文件|不读项目|别读|只读清单|仅文件名|纯文本|do not read|don't read|no file access/i.test(goal);
+}
 export function getSpec(
   p: Project,
   f: Flow,
@@ -1145,6 +1154,7 @@ export function getSpec(
   return {
     ...c,
     members,
+    ...(entryGoal(goal) && f.stages.some(stage => stage.kind === "build") ? { detectEntry: true } : {}),
     ...(roomId ? { projectId: p.id, roomId } : {}),
     goal: goal.trim(),
     ...(isDiagnostic(f) ? { reportOnFailure: true, repair: false } : {}),

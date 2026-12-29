@@ -68,6 +68,7 @@ pub fn prompt(spec: &Spec, work: &Workspace) -> Prompt {
     }
     let prompt=format!("{SKILL}{module_guide}\n本次计划输入如下。pinned 为 0 表示自由选择，否则必须用指定序号。优先级 5 最高。{scope}deny 路径不可访问。非静态测试的 test 阶段选 full 模型。parallel 为 false 的阶段只安排一项。build 可以输出文本或文件，只有写文件时才填 writes。slides 阶段必须指定新的单一 .pptx。每项最多写 6 份文件，读 10 份文件。不得虚构未知文件。reportOnFailure 为 true 时检查现有项目，至少将一份相关文件填入 reads，所有 writes 为空。文件按相关性列出，数量较多时仅展示部分。responseLimit 为公开答复的建议字符数。优先交付完整计划，必要时可以超出，不得截断。{boundary}\n{info}\n项目文件清单（共 {} 项）\n",work.index.files.len());
     let mut request = Prompt::new(prompt);
+    work.entry.instruct(&mut request);
     request.inventory(&work.index.shortlist(&spec.goal));
     request.inventory(&external::inventory(spec, &work.root, &spec.goal));
     super::deliverable::instruct(spec, &mut request);
@@ -357,5 +358,6 @@ pub fn decode(spec: &Spec, work: &Workspace, text: &str) -> Res<Vec<Task>> {
         task.task_id = uuid::Uuid::new_v4().to_string();
     }
     validate(spec, work, &mut p.tasks)?;
+    work.entry.check_targets(&spec.goal, &p.tasks)?;
     Ok(p.tasks)
 }

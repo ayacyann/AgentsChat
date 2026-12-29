@@ -949,6 +949,7 @@ dependencies = [
  "objc2-web-kit",
  "png 0.17.16",
  "portable-pty",
+ "regex",
  "reqwest 0.12.28",
  "rfd",
  "rusqlite",

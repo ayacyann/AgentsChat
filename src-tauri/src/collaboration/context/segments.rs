@@ -25,7 +25,7 @@ pub const CALL_LIMIT: usize = 64;
 // This is a conservative transport packet size, not a model token window.
 // Keep the existing conservative fallback on other uncharacterized routes.
 // Codex (app-server and exec via stdin) has no such byte boundary.
-const PACKET_BYTES: usize = 144 * 1024;
+pub(crate) const PACKET_BYTES: usize = 144 * 1024;
 const MAX_REDUCTIONS: usize = 3;
 
 #[derive(Clone, Copy)]
@@ -349,6 +349,8 @@ impl Prompt {
         &self,
         fold_files: bool,
         fold_evidence: bool,
+        keep_edits: bool,
+        window_size: usize,
     ) -> (Prompt, Vec<Document>, Vec<String>) {
         let mut docs = Vec::new();
         let mut excerpts = Vec::new();
@@ -375,6 +377,11 @@ impl Prompt {
         }
         if fold_files {
             for (range, kind) in &self.parts {
+                // Leave approved targets in the final request verbatim. Only
+                // references travel through the read-only extraction step.
+                if keep_edits && matches!(kind, Source::File { path, .. } if self.edit_paths.contains(path)) {
+                    continue;
+                }
                 let label = match kind {
                     Source::Inventory => "项目文件清单".into(),
                     Source::File { path, .. } => path.clone(),
@@ -393,13 +400,22 @@ impl Prompt {
             });
             match kind {
                 Some(Source::File { path, offset }) => {
-                    // A final synthesis is NOT an unabridged edit snapshot.
-                    // Retain a small exact preview for locating edits or a requested offset.
+                    // Older requested spans are exact, delimited excerpts. A
+                    // second read never implies authority to overwrite a file.
+                    if window_size > 0 {
+                        for (_, pos) in self.windows.iter().filter(|(p, pos)| p == path && Some(*pos) != *offset) {
+                            let tail = &raw[*pos..];
+                            let n = tail.char_indices().nth(window_size).map_or(tail.len(), |(i, _)| i);
+                            base.text.push_str(&format!("［已补读 · 字符 {} 起］\n{}\n",raw[..*pos].chars().count(),&tail[..n]));
+                        }
+                    }
                     let from = offset.unwrap_or(0);
                     let tail = &raw[from..];
                     let window = if offset.is_some() {
                         base.focused_window = Some(base.parts.len());
-                        2048
+                        window_size.max(2048)
+                    } else if self.edit_paths.contains(path) && window_size>0 {
+                        window_size
                     } else {
                         160
                     };
@@ -456,8 +472,19 @@ impl Prompt {
         }
         // Prefer folding old history and completed work before touching new
         // files. Only fold long review material if the rest still cannot fit.
-        for (files, evidence) in [(false, false), (true, false), (true, true)] {
-            let (base, docs, excerpts) = self.split_base(files, evidence);
+        let mut strategies = vec![(false, false, false, 0)];
+        if !self.edit_paths.is_empty() {
+            strategies.push((true, true, true, 4096));
+        }
+        if self.windows.len() > 1 || !self.edit_paths.is_empty() {
+            // Reduce retained reads only if the complete envelope cannot fit.
+            for window in [8192, 2048, 512] {
+                strategies.push((true, false, false, window));
+            }
+        }
+        strategies.extend([(true, false, false, 0), (true, true, false, 0)]);
+        for (files, evidence, keep_edits, window) in strategies {
+            let (base, docs, excerpts) = self.split_base(files, evidence, keep_edits, window);
             if docs.is_empty() {
                 continue;
             }
@@ -477,7 +504,10 @@ impl Prompt {
             };
             // Refuse before any paid call if the fixed instructions alone
             // leave no room for receipts, even after removing source bodies.
-            if series.final_packet("分段核对记录", false).is_err() {
+            // A packet with only a few bytes left for notes cannot be used
+            // even if it technically fits. Keep headroom for verified notes.
+            let reserve = if keep_edits || window > 0 { "记录".repeat(512) } else { "分段核对记录".into() };
+            if series.final_packet(&reserve, false).is_err() {
                 continue;
             }
             if let Some(prior) = self.memo.0.lock().unwrap().as_ref() {
@@ -839,6 +869,37 @@ mod tests {
         assert!(matches!(dispatch(changed), Dispatch::Split(_)));
         p.text = p.text.replacen("0-00000", "0-00009", 1);
         assert!(matches!(dispatch(p), Dispatch::Split(_)));
+    }
+
+    #[test]
+    fn editing_preserves_targets_and_accumulates_noncontiguous_windows() {
+        let mut p = Prompt::new("只改目标文件".into());
+        p.query = "edit".into();
+        let target = format!("{}\\nUNIQUE_TAIL", "界面\n".repeat(4000));
+        p.file("target.css", &target);
+        p.edit_paths.push("target.css".into());
+        p.file("ref.ts", &"参考 ".repeat(40000));
+        let first = split(p,true,None);
+        let answer = first.final_packet("verified",false).unwrap();
+        assert!(content(&answer).contains(&target));
+        assert_eq!(answer.input.excerpts,["ref.ts"]);
+        assert!(serialize(&answer.input.messages,true).len() <= PACKET_BYTES);
+        let mut p = Prompt::new("保留定位".into());
+        p.edit_paths.push("large.css".into());
+        let mut text = "甲".repeat(65000);
+        text.push_str("BEGIN_A");
+        text.push_str(&"乙".repeat(30000));
+        text.push_str("BEGIN_B");
+        p.file("large.css",&text);
+        p.file("ref.ts",&("x".repeat(5000)+"BEGIN_C"));
+        p.focus("large.css",65000).unwrap();
+        p.focus("large.css",95007).unwrap();
+        p.focus("ref.ts",5000).unwrap();
+        let series = split(p, true, None);
+        let last = series.final_packet("verified",false).unwrap();
+        let text = content(&last);
+        assert!(["BEGIN_A","BEGIN_B","BEGIN_C"].iter().all(|s|text.contains(s)));
+        assert!(last.input.excerpts.contains(&"large.css".to_string()));
     }
 
     #[test]
