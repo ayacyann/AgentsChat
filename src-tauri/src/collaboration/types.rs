@@ -16,9 +16,16 @@ pub const MAX_PROJECT_CONCURRENCY: usize = 16;
 #[serde(untagged)]
 pub enum ActionError {
     Message(String),
+    // The reviewed scope grew. Return the revised plan to the UI without
+    // starting a worker or treating this as a generic IPC failure.
+    Revised(String),
     External {
         #[serde(rename = "externalScope")]
         scope: Box<super::external::Scope>,
+    },
+    FileAccess {
+        #[serde(rename = "fileAccess")]
+        files: Vec<super::workspace::ReadRequest>,
     },
     Blocked {
         #[serde(rename = "blockedFile")]
@@ -40,8 +47,12 @@ impl From<&str> for ActionError {
 impl ActionError {
     pub fn into_message(self) -> String {
         match self {
-            Self::Message(s) => s,
+            Self::Message(s) | Self::Revised(s) => s,
             Self::External { .. } => "请先核准本轮的外部文件和本机命令".into(),
+            Self::FileAccess { files } => format!(
+                "请恢复原计划，批准时处理文件读取范围 · {}",
+                files.first().map_or("", |file| file.path.as_str())
+            ),
             Self::Blocked { path, line, reason } => {
                 format!("{path} 第 {line} 行 · {reason}，已停止读取")
             }
@@ -431,6 +442,10 @@ pub struct Cell {
     pub checkpoint_feedback: String,
     #[serde(skip)]
     pub suggested_member: Option<usize>,
+    // Native plan approval only. Preserve the original member through any
+    // later repair or reviewer reassignment, including read-only tasks.
+    #[serde(skip)]
+    pub(super) approved_member: Option<usize>,
     #[serde(skip)]
     pub repairing: bool,
     #[serde(skip)]
@@ -538,6 +553,10 @@ pub struct Stamp {
     pub spec_version: String,
     pub snapshot_id: String,
     pub input_id: String,
+    /// Ordered by the approved read list. Diagnostic only, never authority
+    /// for reusing a result. Omit on old receipts to preserve their signatures.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_fingerprints: Vec<String>,
     pub upstream: Vec<String>,
     pub proof_id: String,
     pub accepted: bool,
@@ -565,6 +584,8 @@ pub struct Proof {
     pub cases: Vec<String>,
     #[serde(default)]
     pub verified_cases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_cases: Vec<String>,
     pub stage: usize,
     pub attempt: usize,
     pub command: String,
@@ -640,6 +661,8 @@ pub struct View {
     pub source_run_id: String,
     #[serde(default)]
     pub reusable_task_ids: Vec<String>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rerun_reasons: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub spec_version: String,
     #[serde(default)]
@@ -680,6 +703,12 @@ pub struct View {
     #[serde(default)]
     pub checkpoint_calls: usize,
     pub version: u32,
+    // A selected test recipe is scoped to this native plan. Restoring a
+    // saved checklist always starts with the current project settings.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub case_test: Option<String>,
+    #[serde(default, skip_deserializing)]
+    pub acceptance_revision: u32,
     pub round: usize,
     #[serde(default)]
     pub rollback_count: usize,
@@ -692,6 +721,14 @@ pub struct View {
     /// acceptance transition.
     #[serde(default)]
     pub preview_written: bool,
+    // These grants belong to the active native run. A saved view cannot
+    // authorize implementation, live writes or a held candidate on restart.
+    #[serde(skip)]
+    pub implementation: Option<super::implementation::Approval>,
+    #[serde(default, skip_deserializing)]
+    pub write_during_run: bool,
+    #[serde(default, skip_deserializing)]
+    pub can_write_held: bool,
     pub file_count: usize,
     pub summary: String,
     #[serde(default)]

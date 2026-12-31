@@ -60,8 +60,14 @@ function data(options={}) {
  }));
  return {"agentschat.routes":direct,"agentschat.projects.1":[project,second],"agentschat.rooms.2":[room,...others],"agentschat.active-room.1":room.id};
 }
-async function prepare(p,options,frames=[]) {
- await p.addInitScript(({settings,models,ids,frames})=>{
+async function prepare(p,options,frames=[],conditional=false) {
+ const settings=data(options);
+ if(conditional) {
+   const room=settings["agentschat.rooms.2"][0];
+   room.jobHistory=[{spec:room.job.spec,view:{...room.job.view,id:"prior-run",status:"done",ended:Date.now(),
+     cells:[],agentContext:{},conversation:[{time:1,role:"user",text:"上一轮完整标记"}]}}];
+ }
+ await p.addInitScript(({settings,models,ids,frames,conditional})=>{
    window.isTauri=true;
    if(!localStorage.getItem("fixture")) {
      for(const [k,v] of Object.entries(settings)) localStorage.setItem(k, JSON.stringify(v));
@@ -71,7 +77,26 @@ async function prepare(p,options,frames=[]) {
    window.unexpected=[];
    window.testFrames=frames;
    window.view=settings["agentschat.rooms.2"][0].job.view;
+   if(conditional) {
+     window.view=JSON.parse(localStorage.getItem("agentschat.rooms.2"))[0].job.view;
+     window.revision=1;
+     window.noChanges=0;
+     window.roomWrites=0;
+     const write=Storage.prototype.setItem;
+     Storage.prototype.setItem=function(k,v) {
+       if(k==="agentschat.rooms.2")window.roomWrites++;
+       return write.call(this,k,v);
+     };
+     Object.defineProperty(navigator,"clipboard",{value:{writeText:async s=>{window.copiedText=s;}}});
+   }
    window.__TAURI_INTERNALS__={async invoke(method,args){
+      if(conditional && method==="flow_status" && args.known!==undefined) {
+        const cursor=window.view.id+":"+window.revision;
+        if(args.known===cursor){window.noChanges++;return null}
+        return {cursor,view:structuredClone(window.view)};
+      }
+      if(conditional && method==="flow_live")return sessionStorage.getItem("noFrames")?[]:
+        structuredClone(window.testFrames.filter(f=>(args.known[f.slot]||0)<f.revision));
       if (method==="available_agents") return Object.fromEntries(ids.map(k=>[k,true]));
       if(method==="inspect_agent")return {status:"authorized",version:"1.0"};
       if(method==="inspect_magpie")return {status:"online",base:"http://127.0.0.1:3425/v1",bindings:{},models};
@@ -83,7 +108,7 @@ async function prepare(p,options,frames=[]) {
       if (/^flow_(plan|restore|start|append)|^run_agent/.test(method)) window.unexpected.push(method);
       throw Error("unavailable "+method);
    }};
- },{settings:data(options),models,ids:clientIds,frames});
+ },{settings,models,ids:clientIds,frames,conditional});
 }
 
 
@@ -400,6 +425,8 @@ async function checkTaskOutput(browser,origin,shots) {
     await p.screenshot({path:shots+"/preferences-history.png",animations:"disabled"});
     await previous.last().locator("summary").click();
     const table=previous.last().locator("table");
+    // The history body mounts in response to the asynchronous details toggle.
+    await table.waitFor();
     assert.equal(await table.locator("th").count(),12);
     assert.ok(await table.evaluate(e=>{
       e.scrollLeft=e.scrollWidth;
@@ -490,7 +517,305 @@ async function checkWorkingReplies(browser,origin,shots) {
   } finally { await p.close(); }
 }
 
+async function checkResolutionLayout(browser,origin,shots,width) {
+  const p=await browser.newPage({viewport:{width,height:width===820?650:1080}});
+  const errors=[];
+  p.on("pageerror",e=>errors.push(String(e)));
+  p.setDefaultTimeout(5500);
+  try {
+    await p.route("**/*",route=>route.request().url().startsWith(origin+"/")?route.continue():route.abort());
+    const {cells,failures}=data()["agentschat.rooms.2"][0].job.view;
+    const paths=[["README.md"],["src/文字/"+"long_".repeat(28)+"layout.css","src/theme.css"],
+      Array.from({length:8},(_,n)=>"src/screens/合成页面"+n+"/actions.css")];
+    paths.forEach((writes,i)=>Object.assign(cells[2+i],{writes,access:"write"}));
+    const gap="没有运行时截图与对比度记录";
+    Object.assign(cells[5],{state:"unverified",review:{
+      decision:"escalate",blocker:"clarify",unverified:[gap],independent:true,paths:[],evidenceRefs:[]
+    },responses:[{kind:"reply",time:Date.now(),attempt:1,accepted:false,text:"仅静态检查通过，待补充运行证据。"}]});
+    const fixed=width===820;
+    await prepare(p,{cells,canWriteHeld:true,conversation:[],
+      changes:paths.flat().map(path=>({path,author:2,nature:"modify",bytes:64})),
+      failures:[{...failures[0],kind:"clarify",tasks:fixed?["mock-2"]:[],detail:gap,next:"核对验收范围"}],
+      resolutionActions:["repair","takeover"]});
+    await p.goto(origin);
+    await p.evaluate(()=>document.fonts.ready);
+    const panel=p.locator(".resolution-panel");
+    const footer=p.locator(".run-actions");
+    const locate=button(footer,"查看待处理"), authorize=button(footer,"授权实施");
+    await locate.waitFor();
+    await p.locator(".board").evaluate(e=>e.scrollTo({top:1e7,behavior:"instant"}));
+    await clickable(locate);
+    await clickable(authorize);
+    await locate.click();
+    assert.ok(await panel.evaluate(el=>document.activeElement===el));
+    assert.match(await panel.locator(".review-gaps").innerText(),/没有运行时截图/);
+    const rows=panel.locator(".resolution-writer");
+    for(const action of ["授权主控代写","请原作者修订"]) {
+      await button(panel,action).click();
+      assert.equal(await authorize.count(),0,"Only the selected resolution may be confirmed");
+      assert.equal(await rows.count(),3);
+      assert.deepEqual(await rows.getByRole("checkbox").evaluateAll(boxes=>boxes.map(e=>[e.checked,e.disabled])),
+        [[fixed,fixed],[false,false],[false,false]]);
+      const confirm=button(panel,"确认"+action);
+      assert.equal(await confirm.isEnabled(),fixed);
+      const positions=await rows.evaluateAll(rows=>rows.map(row=>{
+        const box=row.querySelector("input").getBoundingClientRect();
+        const title=row.querySelector("strong").getBoundingClientRect();
+        const path=row.querySelector("small.resolution-paths").getBoundingClientRect();
+        return {x:box.left,width:box.width,gap:title.left-box.right,dy:Math.abs(title.top-box.top),
+          aligned:Math.abs(path.left-title.left),overflow:row.scrollWidth-row.clientWidth};
+      }));
+      assert.ok(positions.every(r=>Math.abs(r.x-positions[0].x)<1 && r.width>=13 && r.width<=20 &&
+        r.gap>=4 && r.gap<=14 && r.dy<=5 && r.aligned<1 && r.overflow<=1),JSON.stringify(positions));
+      await rows.nth(1).locator(".resolution-paths").click();
+      assert.ok(await confirm.isEnabled());
+      assert.ok(await rows.nth(1).getByRole("checkbox").isChecked());
+      await checkWidth(p);
+      if(action==="授权主控代写") {
+        await panel.locator(".resolution-writers").evaluate(e=>e.scrollIntoView({block:"center",behavior:"instant"}));
+        await p.screenshot({path:shots+"/resolution-"+width+".png",animations:"disabled"});
+      }
+      await button(panel,"返回").click();
+    }
+    await authorize.click();
+    const confirm=button(p,"确认写入待核验文件");
+    await confirm.waitFor();
+    await clickable(confirm);
+    await checkWidth(p);
+    assert.ok(!await button(p,"确认验收").count());
+    const files = await p.locator(".delivery-files li").evaluateAll(rows => rows.map(row => {
+      const [label, path] = [...row.children].map(el=>el.getBoundingClientRect());
+      const text=document.createRange();
+      text.selectNodeContents(row.lastElementChild);
+      const lines=[...text.getClientRects()];
+      return { x:path.left, gap:path.left-label.right, wraps:lines.some(r=>r.top>lines[0].top+5),
+        aligned:lines.every(r=>r.left>=path.left-1), overflow:row.scrollWidth-row.clientWidth };
+    }));
+    assert.ok(files.length>1 && files.some(f=>f.wraps),JSON.stringify(files));
+    assert.ok(files.every(f=>Math.abs(f.x-files[0].x)<1 && f.gap>=6 && f.aligned && f.overflow<=1),JSON.stringify(files));
+    await p.screenshot({path:shots+"/held-implementation-"+width+".png",animations:"disabled"});
+    await button(p,"返回检查").click();
+    assert.deepEqual(await p.evaluate(()=>[...window.actions,...window.unexpected]),[]);
+    await authorize.click();
+    await confirm.evaluate(el=>{ el.click(); el.click(); });
+    assert.deepEqual(await p.evaluate(()=>window.actions.map(a=>a.action)),["preview_write"]);
+    assert.deepEqual(errors,[]);
+    console.log("PASS",width,"blocked review reason, aligned task checkboxes, isolated selection and unaccepted write confirmation");
+  } catch(error) {
+    await p.screenshot({path:shots+"/resolution-failed-"+width+".png"});
+    console.error(errors);
+    throw error;
+  } finally { await p.close(); }
+}
+
+// Exercise the same live transport while changing tabs, folding, copying,
+// reloading, and completing a task at an unchanged plan version.
+export async function checkLazyOutput(browser,origin,shots) {
+  const p=await browser.newPage({viewport:{width:1440,height:900}});
+  p.setDefaultTimeout(8000);
+  const errors=[];
+  p.on("pageerror",e=>errors.push(e.message));
+  try {
+    await p.route("**/*",r=>r.request().url().startsWith(origin+"/")?r.continue():r.abort());
+    const now=Date.now();
+    const cells=data()["agentschat.rooms.2"][0].job.view.cells;
+    cells.forEach((cell,i)=>Object.assign(cell,{state:i<2?"busy":"done",started:now-3000,
+      ended:i<2?0:now-1000,output:i<2?"":"已保存答复 "+i}));
+    const raw=JSON.stringify({summary:"保留摘要",edits:[{file:"fixture.css",replace:"原始内容".repeat(300)}]});
+    const agentContext={item:[
+      {time:now-15,role:"user",text:"前置要求",agent:"成员",model:"local"},
+      {time:now-12,role:"assistant",text:raw,agent:"成员",model:"local"},
+    ]};
+    const conversation=Array.from({length:45},(_,i)=>({
+      time:now-2000+i,role:i%2?"user":"assistant",text:"对话记录 "+i+" 号。",
+    }));
+    const events=Array.from({length:137},(_,i)=>({text:"调度事件 "+i,time:now-2000+i}));
+    const frames=[1,2].map(slot=>({slot,mode:"cli",revision:1,round:1,started:now,
+      activity:now,checked:now,outputAt:now,checks:1,steps:[],chars:11,summary:"",clipped:false,
+      text:slot===1?"甲任务的第一个预览":"乙任务内容不变"}));
+    await prepare(p,{status:"working",activeSince:now,cells,agentContext,events,conversation,summary:"",
+      failures:[],resolutionActions:[]},frames,true);
+    await p.goto(origin);
+    const board=p.locator(".board");
+    const active=board.locator('.task-card[data-task="0"]');
+    const sibling=board.locator('.task-card[data-task="1"]');
+    const memory=board.locator(".agent-context-item").first();
+    const old=board.locator(".historical-round");
+    const messages=board.locator(":scope > .live-collaboration .live-chat-message");
+    await p.waitForFunction(()=>window.noChanges>=1);
+    assert.equal(await board.locator(".task-card .task-body,.historical-round-body,.agent-memory-turn").count(),0);
+    // Rounded dashed panels caused a long first frame on WebView2 when
+    // scrolling to history. Check the rendered style, not machine timings.
+    for (const panel of [".historical-rounds", ".agent-context-panel"]) {
+      const costly = await board.locator(panel).evaluate(element => {
+        const css = getComputedStyle(element);
+        return css.borderTopStyle === "dashed" && parseFloat(css.borderTopLeftRadius) > 0;
+      });
+      assert.equal(costly, false, panel);
+    }
+    assert.equal(await active.locator(".output-hint").count(),1);
+    assert.ok(await messages.count()>=conversation.length);
+    await old.locator(":scope > summary").press("Enter");
+    await old.getByText("上一轮完整标记",{exact:true}).waitFor();
+    await old.locator(":scope > summary").press("Space");
+    await old.locator(".historical-round-body").waitFor({state:"detached"});
+    await memory.locator(":scope > summary").click();
+    await memory.getByText(/保留摘要/).waitFor();
+    const original=memory.locator(".raw-agent-response");
+    assert.equal(await original.locator(".rendered-markdown").count(),0);
+    await original.locator("summary").click();
+    await original.locator(".compact-copy").click();
+    assert.equal(await p.evaluate(()=>window.copiedText),raw);
+    await memory.locator(":scope > summary").click();
+    await memory.locator(".agent-memory-turn").first().waitFor({state:"detached"});
+    await p.evaluate(()=>{
+      const frame=window.testFrames[0];
+      Object.assign(frame,{text:"甲任务在折叠期间新增的预览",chars:23,revision:2});
+    });
+    await active.locator(".output-hint").filter({hasText:"23 字"}).waitFor();
+    await active.locator(":scope > summary").click();
+    await active.getByText("甲任务在折叠期间新增的预览").waitFor();
+    await sibling.locator(":scope > summary").click();
+    await sibling.getByText("乙任务内容不变").waitFor();
+    const before=await p.evaluate(()=>{
+      const other=document.querySelector('.task-card[data-task="1"] .live-content-body');
+      window.otherBody=other;
+      window.unrelatedEdits=0;
+      new MutationObserver(()=>window.unrelatedEdits++).observe(other,{subtree:true,childList:true,characterData:true});
+      const at=document.querySelector("[data-elapsed-ms]").dataset.elapsedMs;
+      Object.assign(window.testFrames[0],{revision:3,text:"甲任务第三次预览"});
+      return {at,writes:window.roomWrites};
+    });
+    await active.getByText("甲任务第三次预览").waitFor();
+    await p.waitForFunction(at=>document.querySelector("[data-elapsed-ms]").dataset.elapsedMs!==at,before.at);
+    assert.deepEqual(await p.evaluate(()=>[window.otherBody.isConnected,window.unrelatedEdits,window.roomWrites]),
+      [true,0,before.writes]);
+    await board.locator(".run-tabs button").nth(2).click();
+    await board.getByText("调度事件 136",{exact:true}).scrollIntoViewIfNeeded();
+    assert.equal(await board.locator(".trace .trace-event").count(),137);
+    await board.locator(".run-tabs button").first().click();
+    const draft="合成草稿，保留勿发";
+    const box=p.locator(".continuation-box textarea").last();
+    await box.fill(draft);
+    const final="甲的完整终稿\n\n**保留末尾**";
+    await p.evaluate(text=>{
+      const cell=window.view.cells[0];
+      Object.assign(cell,{state:"done",output:text,ended:Date.now(),
+        responses:[{kind:"reply",model:"成员",text,attempt:1,time:Date.now()}]});
+      Object.assign(window.testFrames[0],{revision:4,mode:"finished",text:"甲的…",clipped:true});
+      window.view.events.push({time:Date.now(),text:"完成同版本更新"});
+      window.revision++;
+    },final);
+    await active.locator(".state.done").waitFor();
+    await active.locator(":scope > summary").click();
+    await active.locator(".live-content-body strong").filter({hasText:"保留末尾"}).waitFor();
+    assert.equal(await active.locator(".live-content-body").count(),1);
+    await active.locator(".copy-task-result").click();
+    assert.equal(await p.evaluate(()=>window.copiedText),final);
+    assert.equal(await box.inputValue(),draft);
+    const saved=(await read(p,"agentschat.rooms.2"))[0];
+    assert.equal(saved.job.view.events.length,138);
+    assert.equal(saved.job.view.cells[0].output,final);
+    assert.equal(saved.job.view.cells[0].responses.length,1);
+    assert.deepEqual(saved.job.view.agentContext,agentContext);
+    assert.deepEqual(saved.job.view.conversation,conversation);
+    assert.equal(saved.jobHistory[0].view.conversation[0].text,"上一轮完整标记");
+    assert.deepEqual(await p.evaluate(()=>window.unexpected),[]);
+    await p.evaluate(()=>sessionStorage.setItem("noFrames","1"));
+    await p.reload();
+    await active.locator(".state.done").waitFor();
+    await active.locator(":scope > summary").click();
+    await active.locator(".saved-task-output strong").filter({hasText:"保留末尾"}).waitFor();
+    assert.equal(await box.inputValue(),draft);
+    assert.deepEqual(await p.evaluate(()=>window.unexpected),[]);
+    assert.deepEqual(errors,[]);
+    console.log("PASS conditional polls, lazy history, original text copy, independent live cards, 137 events, full result and draft across reload");
+  } catch (error) {
+    await p.screenshot({path:shots+"/lazy-output-error.png",animations:"disabled"}).catch(()=>{});
+    throw error;
+  } finally {await p.close()}
+}
+
+// Host status and live frames are polled independently. A completed result
+// may replace an outdated live frame before its final frame becomes visible.
+export async function checkReadingPosition(browser, origin) {
+  const p = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  p.setDefaultTimeout(6500);
+  try {
+    await p.route("**/*", r => r.request().url().startsWith(origin + "/") ? r.continue() : r.abort());
+    const now = Date.now();
+    const cells = data()["agentschat.rooms.2"][0].job.view.cells;
+    cells.forEach((c,i) => Object.assign(c, { state: i < 3 ? "busy" : "pending", started: now - 2000, ended: 0 }));
+    const body = Array.from({length: 202}, (_,i) => "第 " + (i+1) + " 条合成记录，继续定期核对。").join("\n");
+    const final = body + "\n\n最终记录";
+    const frames = [1,2,3].map(slot => ({ slot, mode: "cli", revision: 1, round: 1, started: now,
+      activity: now, checked: now, outputAt: now, checks: 1, steps: [], chars: body.length,
+      summary: "", clipped: false, text: body }));
+    await prepare(p, { status: "working", activeSince: now, cells, summary: "", conversation: [],
+      failures: [], resolutionActions: [] }, frames, true);
+    await p.goto(origin);
+    const positions = [];
+    for (const i of [0,1,2]) {
+      const card = p.locator('.task-card[data-task="' + i + '"]');
+      await card.locator(":scope > summary").click();
+      const output = card.locator(".task-live .live-content-body").first();
+      await output.filter({hasText:"第 202 条"}).waitFor();
+      const go = button(card, "回到最新");
+      const measure = async () => output.evaluate(el => [Math.round(el.scrollTop),Math.round(el.scrollHeight-el.clientHeight)]);
+      const initial = await measure();
+      assert.ok(initial[1] > 150 && Math.abs(initial[0]-initial[1]) <= 2, JSON.stringify({i,initial,positions}));
+      await output.evaluate(el => el.scrollTop = 16);
+      await go.waitFor();
+      const check = async phase => {
+        const [top, end] = await measure();
+        positions.push({i, phase, top, end, detachedFromTail: await go.isVisible()});
+      };
+      const settle = async () => {
+        await p.evaluate(({i,final}) => {
+          Object.assign(window.view.cells[i], { state:"done", output: final, ended: Date.now(),
+            responses:[{ kind:"reply", model:"成员", text:final, attempt:1, time:Date.now() }] });
+          window.revision++;
+        }, {i,final});
+        await card.locator(".state.done").waitFor();
+      };
+      const lastFrame = async () => {
+        await p.evaluate(({i,final}) => {
+          Object.assign(window.testFrames[i], { revision: 2, mode: "finished", text: final });
+        }, {i,final});
+        await card.locator('.task-live[data-mode="finished"]').waitFor();
+      };
+      if (i === 0) {
+        await settle();
+        await card.locator(".saved-task-output").waitFor();
+        await check("status-first");
+        await lastFrame();
+        await check("final-frame");
+      } else if (i === 1) {
+        await lastFrame();
+        await check("frame-first");
+        await settle();
+        await check("final-status");
+      } else {
+        await p.evaluate(i => Object.assign(window.testFrames[i], {
+          revision: 2, round: 2, started: Date.now(), text: window.testFrames[i].text + "\n\n新请求"
+        }), i);
+        await output.filter({hasText:"新请求"}).waitFor();
+        assert.equal(await go.isVisible(), false);
+      }
+      if (await go.isVisible()) await go.click();
+      const [top,end] = await measure();
+      assert.ok(Math.abs(end-top) <= 2);
+    }
+    assert.deepEqual(await p.evaluate(() => [window.actions,window.unexpected]), [[],[]]);
+    for (const row of positions) assert.ok(row.detachedFromTail && Math.abs(row.top-16) <= 1, JSON.stringify(positions));
+    console.log("PASS reading position across both completion orders, follow latest and reset on a new request");
+  } finally { await p.close(); }
+}
+
 export async function verifyProjectPreferences(browser,origin,shots) {
+  await checkReadingPosition(browser,origin);
+  await checkLazyOutput(browser,origin,shots);
+  for (const width of [1920,820]) await checkResolutionLayout(browser,origin,shots,width);
   await checkTaskOutput(browser,origin,shots);
   await checkWorkingReplies(browser,origin,shots);
   for(const width of [1440,820]) {

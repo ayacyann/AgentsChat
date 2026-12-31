@@ -52,6 +52,10 @@ async function answer(text, protocol, model, effort) {
       })};
     }
     if (kind==="analysis") return {summary:"AC_FINDING_LAYOUT 已核对样例布局"};
+    if (fs.existsSync(local("delivery-held"))) {
+      if (kind==="build") return {summary:"已形成待核验差异",files:[{path:"result.txt",content:"fixture held"}]};
+      if (kind==="review") return {summary:"仅通过静态检查，待核验。",decision:"escalate",unverified:["需核验运行时布局"]};
+    }
     if (kind==="build") return {summary:"已形成改动",files:[{path:"result.txt",content:"fixture delivered"}]};
     if (kind==="review") return {summary:"已核对",decision:"pass"};
     if (kind==="test") return {summary:"已查看宿主检查记录"};

@@ -387,6 +387,7 @@ mod tests {
         };
         for state in [
             "paused",
+            "implementationApproval",
             "testApproval",
             "done",
             "needsAction",

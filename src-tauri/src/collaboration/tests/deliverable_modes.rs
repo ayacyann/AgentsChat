@@ -155,6 +155,11 @@ async fn missing_write_is_corrected_then_analysis_reaches_the_writer_before_prev
     assert_eq!(log.lock().unwrap().len(), 2);
     assert!(!dir.path().join("new.txt").exists());
     run.decide(None).unwrap();
+    let waiting = execute(&run).await;
+    assert_eq!(waiting.status, "implementationApproval");
+    assert_eq!(log.lock().unwrap().len(), 3);
+    assert!(waiting.changes.is_empty() && !dir.path().join("new.txt").exists());
+    run.authorize_implementation(&mut run.view.lock().unwrap(), false).unwrap();
     let v = execute(&run).await;
     assert_eq!(v.status, "preview", "{}", v.message);
     assert_eq!(v.changes.len(), 1);
@@ -203,6 +208,59 @@ async fn the_report_is_planned_once_and_never_conveys_approval() {
     assert!(!calls[1].text.contains("ASSESSMENT_513_OLD"));
     drop(calls);
     run.finish("cancelled", "未应用");
+}
+
+#[tokio::test]
+async fn live_writes_follow_approved_members_and_are_visible_before_the_test_call() {
+    let (dir, mut s, _) = setup();
+    s.delivery_mode = Some(DeliveryMode::Implement);
+    s.stages.push(stage(Kind::Test, "核对实际文件"));
+    s.test = "static".into();
+    s.parallel = 1;
+    let root = dir.path().to_owned();
+    let log = endpoint(&mut s, move |calls| {
+        let request = calls.last().unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        Some(match calls.len() {
+            1 | 2 => {
+                assert_eq!(fs::read_to_string(a).unwrap(), "alpha\r\nbeta\r\n");
+                assert!(!b.exists());
+                let (path, value) = if request.model == "fixture-writer" {
+                    ("a.txt", "from second")
+                } else {
+                    ("b.txt", "from first")
+                };
+                json!({"summary":"实施结果","files":[{"path":path,"content":value}]})
+            }
+            _ => {
+                assert_eq!(fs::read_to_string(a).unwrap(), "from second");
+                assert_eq!(fs::read_to_string(b).unwrap(), "from first");
+                assert!(request.text.contains("宿主已写入项目源目录，尚未验收"));
+                assert!(request.text.contains("批准直接实施计划时通过界面确认本轮分工"));
+                json!({"summary":"已核对检查"})
+            }
+        })
+    }).await;
+    let mut tasks = vec![task(1, 1, &["a.txt"]), task(1, 2, &["b.txt"]), task(2, 1, &[])];
+    tasks[2].reads = vec!["a.txt".into(), "b.txt".into()];
+    let run = Run::restore_plan(s, tasks).unwrap();
+    let proposal = run.snapshot();
+    let mut edited: Vec<_> = proposal.cells.iter().map(|c| c.task.clone()).collect();
+    edited[0].model = 2;
+    edited[1].model = 1;
+    run.approve_plan(Some(edited), None, proposal.version, true).unwrap();
+    let v = execute(&run).await;
+    assert_eq!(v.status, "preview", "{}", v.message);
+    assert_eq!(log.lock().unwrap().len(), 3);
+    assert_eq!(v.changes.len(), 2);
+    assert!(v.preview_written && !v.files_applied && v.accepted_snapshot.is_empty());
+    assert!(v.tests[0].ok && !v.tests[0].skipped && v.tests[0].current);
+    run.commit().unwrap();
+    let done = run.snapshot();
+    assert!(done.files_applied && !done.preview_written && done.accepted_snapshot == v.snapshot_id);
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "from second");
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "from first");
 }
 
 #[tokio::test]

@@ -7,9 +7,26 @@ import { addPictures, getPicture, imageAccept, imageIssue, imageLimits, loadPlan
 import "./pictures.css";
 
 export type PictureDraft = { ids: string[]; caption: string };
+type Preparation = { busy: true } | { error: string };
+
+// A decode can outlive its composer or finish after a second room's decode.
+// Only the resulting IDs and caption belong in the saved draft.
+export function usePicturePreparation() {
+  const [byRoom, setByRoom] = useState(() => new Map<string, Preparation>());
+  const update = (room: string, state?: Preparation) => setByRoom(previous => {
+    if (!state && !previous.has(room)) return previous;
+    const next = new Map(previous);
+    if (state) next.set(room, state);
+    else next.delete(room);
+    return next;
+  });
+  return { byRoom, update };
+}
+
 export type PictureProps = {
   pictureDraft?: PictureDraft;
-  onPictures: (draft?: PictureDraft) => void;
+  preparation: ReturnType<typeof usePicturePreparation>;
+  onPictures: (ids?: string[]) => void;
 };
 
 function usePhoto(id: string, original: boolean) {
@@ -126,25 +143,24 @@ export function PictureStrip({ ids, remove, locked }: {
 }
 
 export function usePictureComposer({
-  pictureDraft, onPictures, route, text, setText, room, locked, initial,
+  pictureDraft, onPictures, preparation, route, text, setText, room, locked, initial,
 }: PictureProps & {
   route?: Route; text: string; setText: (text: string) => void; room: string; locked?: boolean; initial?: boolean;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const hintId = useId();
-  const [state, setState] = useState<{room: string; busy?: boolean; error?: string}>();
+  const state = preparation.byRoom.get(room);
+  const reset = () => preparation.update(room);
   const ids = pictureDraft?.ids ?? [];
   const orchestrated = !!ids.length && !!route && isAntigravityOrchestrator(route);
   const attachmentKey = ids.join();
   const trayRef = useRef<HTMLElement>(null);
   const value = initial ? text : pictureDraft?.caption ?? text;
-  const latest = useRef({ room, value });
-  latest.current = { room, value };
-  const loading = state?.room === room && state.busy;
+  const loading = state && "busy" in state;
   const disabled = locked || loading;
   const unsupported = isTauri() ? imageIssue(route) : "请使用桌面版发送图片";
   const issue = ids.length ? unsupported : "";
-  const error = state?.room === room && state.error;
+  const error = state && "error" in state && state.error;
   const hint = error || issue || (loading ? "正在准备图片…" :
     ids.length && route?.engine !== "antigravity" ? "发送时会将原图交给所选模型，请确认模型支持图片。" : "");
   useLayoutEffect(() => {
@@ -152,19 +168,15 @@ export function usePictureComposer({
     if (info) info.scrollTop = info.scrollHeight;
   }, [attachmentKey, hint]);
   const message = withImagePrompt(value, ids);
-  const update = (caption: string) => {
-    setText(caption);
-    if (ids.length && !initial) onPictures({ ids, caption });
-  };
   const select = async (files: File[]) => {
     if (!files.length || disabled) return;
-    setState({ room, busy: true });
+    preparation.update(room, { busy: true });
     try {
       const next = await addPictures(ids, files);
-      onPictures({ ids: next, caption: initial ? "" : latest.current.room === room ? latest.current.value : value });
-      setState({ room });
+      onPictures(next);
+      reset();
     } catch (e) {
-      setState({ room, error: e instanceof PictureError ? e.message : "图片读取失败，请检查文件和本地存储空间" });
+      preparation.update(room, { error: e instanceof PictureError ? e.message : "图片读取失败，请检查文件和本地存储空间" });
     }
   };
   const handlers = {
@@ -192,21 +204,20 @@ export function usePictureComposer({
   const tray = (ids.length > 0 || loading || error) ? <section className="photo-tray" ref={trayRef}>
     <PictureStrip ids={ids} locked={disabled} remove={id => {
       const next = ids.filter(other => id !== other);
-      if (!initial) setText(value);
-      onPictures(next.length ? { ids: next, caption: initial ? "" : value } : undefined);
-      setState({room});
+      onPictures(next.length ? next : undefined);
+      reset();
     }} />
     {hint && <span id={hintId} role={error || issue ? "alert" : "status"}>
       {hint}
-      {error && <button type="button" aria-label="关闭图片提示" onClick={() => setState({room})}><X size={13} /></button>}
+      {error && <button type="button" aria-label="关闭图片提示" onClick={reset}><X size={13} /></button>}
     </span>}
   </section> : null;
   // An invalid paste/drop must not turn Enter into a partial or text-only send.
-  return { button, tray, handlers, value, update, ids, message, allowPlanner: () => orchestrated && loadPlannerImages(),
+  return { button, tray, handlers, value, update: setText, ids, message, allowPlanner: () => orchestrated && loadPlannerImages(),
     canRestore: !disabled && !ids.length && !value,
     disabled: !!(disabled || error || issue || !message), clear: () => {
     setText("");
     if (ids.length) onPictures(undefined);
-    setState({room});
+    reset();
   } };
 }

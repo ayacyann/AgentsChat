@@ -64,7 +64,7 @@ export async function projectFixture() {
     if (prompt === "滚动预览") {
       return {
         parts: [
-          "正文第一行\n" + "输出\n".repeat(50) + "第一段末尾",
+          "正文第一行\n\n" + "输出\n\n".repeat(50) + "第一段末尾",
           "\n后续内容。",
         ],
         delay: 1600,
@@ -176,6 +176,15 @@ export async function projectFixture() {
       );
       await p.reload();
     };
+    const approveCandidates = async () => {
+      const { spec } = (await rooms())[0].job;
+      await p.getByRole("button", { name: /批准并执行/ }).click();
+      if (spec.deliveryMode === "analyzeThenImplement") {
+        await phase("implementationApproval");
+        await click("授权实施");
+      }
+      if (["implement", "analyzeThenImplement"].includes(spec.deliveryMode)) await click("仅生成候选");
+    };
     const shot = (selector, name) =>
       p.locator(selector).screenshot({
         path: path.join(dir, name + ".png"),
@@ -207,17 +216,17 @@ export async function projectFixture() {
         .getByLabel("项目目标")
         .fill("实现消息展示页，拆分页面结构和交互脚本。");
       await click("生成计划");
-      await click("授权并规划");
       await phase("plan");
       const initial = (await rooms())[0].job;
       assert.equal(initial.view.cells.length, 6);
-      await p.getByRole("button", { name: /批准并执行/ }).click();
+      await approveCandidates();
       const first = p.locator('.task-card[data-task="1"]');
       const second = p.locator('.task-card[data-task="2"]');
       await p
-        .locator(".task-card[data-state=busy] .task-live")
+        .locator(".task-card[data-state=busy] > summary .output-hint")
         .nth(1)
         .waitFor({ state: "attached" });
+      assert.equal(await p.locator(".task-card:not([open]) .task-live").count(), 0);
       for (const row of [first, second]) {
         if (!(await row.evaluate((el) => el.open)))
           await row.locator(":scope>summary").click();
@@ -238,6 +247,23 @@ export async function projectFixture() {
       const frames = await read();
       const previous = frames.find((f) => f.slot === 2);
       const before = (await call("flow_status", { id })).version;
+      // The two opening transports can still publish receipts. Drain them
+      // before asserting that the held run returns an empty status response.
+      async function stableStatus(known) {
+        let result = await call("flow_status", { id, known });
+        assert.equal(result.view.id, id);
+        assert.ok(result.cursor && result.cursor !== known);
+        for (let i = 0; i < 15; i++) {
+          await pause(60);
+          const next = await call("flow_status", { id, known: result.cursor });
+          if (next === null) return result;
+          assert.equal(next.view.id, id);
+          assert.ok(next.cursor && next.cursor !== result.cursor);
+          result = next;
+        }
+        assert.fail("unchanged status kept returning a full snapshot");
+      }
+      const initialStatus = await stableStatus("");
       assert(previous.outputAt);
       assert(!existsSync(path.join(root, "app.js")));
       assert.doesNotMatch(
@@ -293,7 +319,7 @@ export async function projectFixture() {
       assert.equal((await call("flow_status", { id })).version, before);
       await first.locator(":scope>summary").click();
       await first.locator(":scope>summary").click();
-      await first.locator(".task-live pre").waitFor();
+      await first.locator(".task-live .live-content-body").filter({ hasText: "先确定导航和标题层级" }).waitFor();
       await shot('.task-card[data-task="1"]', "task");
       await shot('.task-group:has(.task-card[data-task="1"])', "parallel");
       await p.getByRole("button", { name: /调度记录/ }).click();
@@ -320,6 +346,10 @@ export async function projectFixture() {
       release();
       await phase("preview");
       assert.equal(service.calls.length, 7);
+      const terminal = await stableStatus(initialStatus.cursor);
+      assert.notEqual(terminal.cursor, initialStatus.cursor);
+      assert.equal(terminal.view.status, "preview");
+      assert.equal(await call("flow_status", { id, known: terminal.cursor }), null);
       assert.equal((await call("flow_status", { id })).peak, 2);
       assert(!existsSync(path.join(root, "index.html")));
       await p.getByRole("button", { name: /验收并应用/ }).click();
@@ -340,13 +370,15 @@ export async function projectFixture() {
       old.view.cells[1].note = "客户端 170 秒未完成，已结束本次进程，未重试";
       old.view.ended = Date.now();
       await seed([{ ...room, job: old }]);
-      await click("按原计划重跑");
+      await click("重新开始");
       await click("载入计划");
       await phase("plan");
       const replayed = await rooms();
-      assert.equal(replayed.length, 2);
+      assert.equal(replayed.length, 1);
+      assert.equal(replayed[0].id, room.id);
       assert.equal(replayed[0].job.restoredFrom, old.view.id);
-      assert.equal(replayed[1].job.view.status, "failed");
+      assert.equal(replayed[0].jobHistory.length, 1);
+      assert.deepEqual(replayed[0].jobHistory[0], old);
       assert.equal(replayed[0].job.view.calls, 0);
       assert.equal(service.calls.length, 7);
       await click("放弃");
@@ -359,11 +391,10 @@ export async function projectFixture() {
       await seed([room]);
       await p.getByLabel("项目目标").fill("检查两个任务仍在执行时能立刻停止。");
       await click("生成计划");
-      await click("授权并规划");
       await phase("plan");
-      await p.getByRole("button", { name: /批准并执行/ }).click();
+      await approveCandidates();
       await p
-        .locator(".task-card[data-state=busy] .task-live")
+        .locator(".task-card[data-state=busy] > summary .output-hint")
         .nth(1)
         .waitFor({ state: "attached" });
       for (let i = 0; i < 60 && service.calls.length < 11; i++)
@@ -403,7 +434,9 @@ export async function projectFixture() {
       for (let i = 0; i < 35 && !service.calls.at(-1).closed; i++)
         await pause(80);
       assert(service.calls.at(-1).closed);
-      assert.equal((await rooms())[0].rows.length, 0);
+      // Empty, unsent solo shells are not retained in room storage.
+      assert.deepEqual((await rooms()).flatMap(room => room.rows), []);
+      assert.equal(await p.getByLabel("输入消息").inputValue(), "");
       console.log(
         "PASS cancelled a pending connection test without adding a message",
       );
@@ -413,7 +446,7 @@ export async function projectFixture() {
       };
       await send("单聊流式预览");
       await p
-        .locator(".chat-monitor pre")
+        .locator(".chat-monitor .live-content-body")
         .filter({ hasText: "已收到问题" })
         .waitFor();
       await p
@@ -422,14 +455,14 @@ export async function projectFixture() {
         .waitFor();
       await p.locator(".chat-monitor").waitFor({ state: "hidden" });
       await send("滚动预览");
-      const contents = p.locator(".chat-monitor pre");
+      const contents = p.locator(".chat-monitor .live-content-body");
       await contents.filter({ hasText: "第一段末尾" }).waitFor();
       await contents.evaluate((el) => {
         el.scrollTop = 0;
       });
       await p.getByRole("button", { name: "回到最新" }).click();
       await p.waitForFunction(() => {
-        const box = document.querySelector(".chat-monitor pre");
+        const box = document.querySelector(".chat-monitor .live-content-body");
         return (
           box &&
           box.scrollTop > 0 &&

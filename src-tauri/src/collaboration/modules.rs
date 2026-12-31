@@ -423,7 +423,7 @@ fn hold(
         || snapshot_id != v.snapshot_id
         || !matches!(
             v.status.as_str(),
-            "working" | "paused" | "plan" | "testApproval" | "needsAction"
+            "working" | "paused" | "plan" | "implementationApproval" | "testApproval" | "needsAction"
         )
     {
         return Err("执行状态或版本变化，请刷新后再操作模块。".into());

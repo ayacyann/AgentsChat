@@ -53,7 +53,7 @@ pub(super) fn allowed(spec: &Spec) -> bool {
         ]
         .iter()
         .any(|s| spec.goal.contains(s))
-        && !super::plan::forbids_file_io(&spec.goal)
+        && super::plan::file_boundary(&spec.goal) == super::plan::FileBoundary::Normal
 }
 
 pub(super) fn validate(spec: &Spec, task: &Task) -> Res<()> {

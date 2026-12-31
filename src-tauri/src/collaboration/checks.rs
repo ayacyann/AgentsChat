@@ -199,7 +199,25 @@ fn program(name: &str) -> Res<PathBuf> {
     }
     Ok(path)
 }
-fn execute(case: &str, proof: Material, stop: &AtomicBool, cases: &mut Vec<String>) -> Res<String> {
+#[derive(Default)]
+struct TestResults {
+    passed: Vec<String>,
+    failed: Vec<String>,
+    process_failed: bool,
+}
+
+fn without_temp_dir(mut output: String, dir: &std::path::Path) -> String {
+    // ESM stack traces use percent-encoded file URLs even on Windows.
+    let path = workspace::display_root(dir);
+    if let Ok(url) = tauri::Url::from_file_path(&path) {
+        output = output.replace(url.as_str(), "<临时目录>");
+    }
+    output.replace(dir.to_string_lossy().as_ref(), "<临时目录>")
+        .replace(&path, "<临时目录>")
+        .replace(&path.replace('\\', "/"), "<临时目录>")
+}
+
+fn execute(case: &str, proof: Material, stop: &AtomicBool, results: &mut TestResults) -> Res<String> {
     let preflight = proof.static_result?;
     let Some(dir) = proof.snapshot else {
         return Ok(preflight);
@@ -275,8 +293,15 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool, cases: &mut Vec<Strin
         _ => return Err("未知检查方式".into()),
     }
     let out = process::run_cancellable(&mut cmd, dir.path(), None, 120, stop)?;
-    let output = format!("{}\n{}", out.out, out.err)
-        .replace(dir.path().to_string_lossy().as_ref(), "<临时目录>");
+    let output = without_temp_dir(format!("{}\n{}", out.out, out.err), dir.path());
+    // A failed run with zero passes is not an empty suite. Classify it
+    // from the process result before truncating the human-readable log.
+    results.process_failed = !out.success;
+    if !out.success {
+        results.failed.extend(proof.requested.iter()
+            .filter(|c| super::review::failed(case, &output, c))
+            .map(|c| c.case_name.clone()));
+    }
     let no_tests = (case == "node"
         && output
             .lines()
@@ -290,17 +315,17 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool, cases: &mut Vec<Strin
     let text = format!(
             "测试副本含 {} 份文件，仅覆盖项目内文件。{}\n{}",
         proof.total,
-        if no_tests {
-            "没有实际通过的测试"
-        } else if out.success {
-            "进程退出码为 0"
-        } else {
+        if !out.success {
             "测试进程失败"
+        } else if no_tests {
+            "没有实际通过的测试"
+        } else {
+            "进程退出码为 0"
         },
         workspace::redact(&output, 3600)
     );
     if out.success && !no_tests {
-        cases.extend(proof.requested.iter().filter(|c| super::review::passed(case,&output,c))
+        results.passed.extend(proof.requested.iter().filter(|c| super::review::passed(case,&output,c))
             .map(super::review::key));
         Ok(text)
     } else {
@@ -314,19 +339,20 @@ pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<Atom
     let file_count = m.total;
     let environment = m.environment.clone();
     let names = m.requested.iter().map(|c|(super::review::key(c),c.case_name.clone())).collect::<Vec<_>>();
-    let mut cases = Vec::new();
-    let res = execute(case, m, &stop, &mut cases);
+    let mut results = TestResults::default();
+    let res = execute(case, m, &stop, &mut results);
+    let TestResults { passed: cases, failed: failed_cases, process_failed } = results;
     let skipped = case == "static" && file_count == 0 && res.is_ok();
     // A process error or a stack frame does not establish which writer
     // introduced a defect. Only host checks can name a path directly.
-    let failure = res.as_ref().err().map(|error| {
+    let failure = res.as_ref().err().map(|_| {
         if failed_path.is_some() { FailureKind::Defect }
-        else if error.contains("测试进程失败") { FailureKind::Clarify }
+        else if process_failed { FailureKind::Clarify }
         else { FailureKind::TestEvidence }
     });
     let verified_cases = names.into_iter().filter_map(|(key,name)| cases.contains(&key).then_some(name)).collect();
     Proof {
-        verified_cases, cases, failure, failed_path, material_id, file_count, environment,
+        verified_cases, failed_cases, cases, failure, failed_path, material_id, file_count, environment,
         stage,
         attempt,
         command: command_label(case).unwrap_or("未知检查").into(),

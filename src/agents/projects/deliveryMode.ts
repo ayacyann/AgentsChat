@@ -1,4 +1,4 @@
-import type { Job, Proof, Spec, Stage, Task, View } from "./schema.ts";
+import { needsFullAccess, taskAccess, type Job, type Proof, type Spec, type Stage, type Task, type View } from "./schema.ts";
 
 export const deliveryLabels = {
   analyzeThenImplement: "先分析后实施",
@@ -10,8 +10,8 @@ export type DeliveryMode = keyof typeof deliveryLabels;
 export const defaultDelivery: DeliveryMode = "analyzeThenImplement";
 export const reportGoal = "根据所选报告实施已确认且可验证的改进。先核对现有文件，优先处理高优先级问题，保留现有功能并补充回归测试。";
 export const deliveryTips: Record<DeliveryMode, string> = {
-  analyzeThenImplement: "先核对现状，再按分析结果生成文件差异，一次规划，验收后写入。",
-  implement: "直接安排文件改动，先核对计划，验收后写入。",
+  analyzeThenImplement: "先核对现状。分析结束后由你授权实施，按分工写入项目文件，再核对差异并验收。",
+  implement: "批准计划后直接实施。可在执行中写入项目文件，验收时再次核对差异。",
   analysis: "仅交付文字结论，不改文件，不执行本机任务命令。",
   auto: "由主控根据目标选择交付报告或文件，计划批准后才执行。",
 };
@@ -128,6 +128,23 @@ export function withReport(spec: Spec, history: Job[]) {
   return { ...spec, reportText: source.view.summary };
 }
 
+export function permissionProblem(spec: Spec, task: Task) {
+  const member = spec.members[task.model - 1];
+  const stage = spec.stages[task.stage - 1];
+  if (!member || !stage) return "请核对执行模型和阶段。";
+  const access = taskAccess(spec, task, member);
+  if (access !== "full" && needsFullAccess(task)) {
+    return "此任务含外部文件或本机命令，需要完全权限。可调整分工或移除对应项目。";
+  }
+  if (access === "read" && task.writes.some(p => p.trim())) {
+    return "有写入路径，当前权限为只读。请改派可写成员、调整任务权限或移除写入路径。";
+  }
+  if (stage.kind === "test" && spec.test !== "static" && access !== "full") {
+    return "运行测试需要完全权限。请核对成员、阶段和任务权限。";
+  }
+  return "";
+}
+
 export function deliveryOverview(spec: Spec, tasks: Task[], view: Pick<View, "plannedTargets">) {
   const key = (p: string) => p.trim().replace(/\\/g, "/").toLowerCase();
   const enabled = tasks.filter(t => t.enabled !== false);
@@ -148,6 +165,15 @@ export function deliveryOverview(spec: Spec, tasks: Task[], view: Pick<View, "pl
     else if (spec.deliveryMode === "analyzeThenImplement" &&
       !enabled.some(t => t.stage < writer.stage && spec.stages[t.stage - 1]?.kind === "analysis")) {
       problem = "请保留至少一项实施前的分析任务。";
+    }
+  }
+  if (!problem) {
+    for (const [i, t] of tasks.entries()) {
+      const warning = permissionProblem(spec, t);
+      if (warning) {
+        problem = "任务 #" + (i + 1) + " · " + warning;
+        break;
+      }
     }
   }
   return { read: reads.size, write: writes.size, added, unknown, problem };

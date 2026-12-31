@@ -1,4 +1,4 @@
-import type { Member, View } from "./schema";
+import { ended, type Member, type View } from "./schema";
 import { coverage, purposes, usageReport, type Rate } from "./usage";
 
 export function RateFields({ member, change }: { member: Member; change: (r?: Rate) => void }) {
@@ -32,9 +32,11 @@ const num = (v?: number | null) => v == null ? "未知" : v.toLocaleString("zh-C
 export function UsagePanel({ view }: { view: View }) {
   if (!view.usage?.length) return view.calls ? <small>此记录缺少用量明细，Token 未知</small> : null;
   const report = usageReport(view.id, view.usage);
+  const pendingLabel = ended(view) ? "结果未确认" : result.pending;
   return <details className="usage-report">
-    <summary>{report.text}{report.pending > 0 && " · 请求中 " + report.pending}</summary>
-    <p>总量未知 {report.missing} 次 · 本机拒绝 {report.rejected} 次。缺失用量未计入合计。</p>
+    <summary>{report.count ? report.text : "Token 用量未知"}{report.pending > 0 && " · " + pendingLabel + " " + report.pending}</summary>
+    <p>{!!report.count && `总量未知 ${report.missing} 次 · `}本机拒绝 {report.rejected} 次。缺失用量未计入合计。</p>
+    {ended(view) && report.pending > 0 && <p>未确认的请求没有完整回执，可能已消耗额度。退出前的片段不计为完成。</p>}
     {[...report.groups].map(([key, rows]) => <div className="usage-row" key={key}>
       <b>{rows[0].label} · {purposes[rows[0].purpose] || "其他"}</b>
       <span>{coverage(rows).text}</span>
@@ -45,7 +47,8 @@ export function UsagePanel({ view }: { view: View }) {
     </p>)}
     <details><summary>调用明细</summary>
       {report.rows.map(row => <div className="usage-call" key={row.callId}>
-        <b>{row.label} · {purposes[row.purpose] || row.purpose} · {result[row.result]} · {row.elapsedMs} ms</b>
+        <b>{row.label} · {purposes[row.purpose] || row.purpose} · {row.result === "pending"
+          ? pendingLabel : `${result[row.result]} · ${row.elapsedMs} ms`}</b>
         {row.targets.map(t => <span key={t.taskId}>任务 {t.taskId.slice(0,8)} · 第 {t.attempt} 次尝试</span>)}
         <span>{row.channel} · 请求 {row.requestedModel} · 实际 {row.actualModel || "未知"} · {source[row.source]}</span>
         {row.estimatedInputTokens != null && <span>

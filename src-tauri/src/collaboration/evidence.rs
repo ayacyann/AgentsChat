@@ -40,7 +40,7 @@ pub fn spec_version(spec: &Spec, v: &View) -> String {
     let tasks: Vec<_> = v.cells.iter().map(|c| Task { model: 0, ..c.task.clone() }).collect();
     let base = digest(serde_json::to_vec(&(
         &spec.goal, &spec.title, &spec.root, &spec.stages, &spec.rules,
-        spec.permission, &spec.test, spec.report_on_failure, members, tasks,
+        spec.permission, v.test_kind(spec), spec.report_on_failure, members, tasks,
         &spec.brief, digest(&spec.brief_text),
     )).unwrap());
     match spec.delivery_mode {
@@ -53,6 +53,7 @@ fn files<'a>(w: &Workspace, paths: impl Iterator<Item = &'a String>, m: &mut Man
     for path in paths.collect::<BTreeSet<_>>() {
         m.part("baseline");
         m.file(path, w.base.get(path).and_then(Option::as_deref));
+        w.bind_protected_input(path, m);
         if let Some(a) = w.changes.get(path) {
             m.part("candidate");
             m.file(path, Some(&a.bytes));
@@ -116,6 +117,14 @@ pub fn ticket(spec: &Spec, v: &View, w: &Workspace, index: usize) -> Res<Stamp> 
         m.part(serde_json::to_vec(&(&c.command_results, &c.external_reads)).unwrap());
     }
     stamp.input_id = m.finish();
+    if super::continuation::readonly(spec, t) && c.external_reads.is_empty() {
+        stamp.read_fingerprints = t.reads.iter().map(|path| {
+            let mut file = Manifest::default();
+            file.part(&t.task_id);
+            files(w, std::iter::once(path), &mut file);
+            file.finish()
+        }).collect();
+    }
     Ok(stamp)
 }
 
@@ -168,7 +177,7 @@ pub fn blockers(spec: &Spec, v: &View) -> Vec<String> {
             issues.push(format!("任务 #{}「{}」缺少当前有效交付", i + 1, t.title));
         }
         if !c.gaps.is_empty() && (!v.changes.is_empty() || last_write > 0) {
-            issues.push(format!("任务 #{} 仍有材料缺口，不能据此批准写入", i + 1));
+            issues.push(format!("任务 #{} 仍有材料缺口，暂不能通过验收", i + 1));
         }
         if stage.kind == Kind::Review && !c.review.as_ref().is_some_and(|r| {
             let findings = r.decision == "findings" && !c.gaps.is_empty()

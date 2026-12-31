@@ -67,9 +67,7 @@ fn open() -> Res<Connection> {
     let db = Connection::open_in_memory().map_err(db_error)?;
     #[cfg(not(test))]
     let db = {
-        let dir = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER")
-            .map(std::path::PathBuf::from).filter(|path| path.is_absolute())
-            .or_else(dirs::data_local_dir).ok_or("无法定位应用数据目录")?.join("AgentsChat");
+        let dir = crate::profile_dir()?;
         std::fs::create_dir_all(&dir).map_err(|_| "无法打开应用回执目录")?;
         Connection::open(dir.join("project-receipts.sqlite3")).map_err(db_error)?
     };

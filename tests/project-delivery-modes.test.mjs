@@ -124,6 +124,10 @@ test("approval recomputes unique path counts, unknown targets and enabled writer
   const items = [task(1), task(2,["a.txt","A.TXT","x\\b.ts"]), task(2,["unseen"]), task(3,["disabled"],false)];
   const view = { plannedTargets:{"a.txt":"modify","x/b.ts":"add"} };
   assert.deepEqual(deliveryOverview(selected,items,view), {read:1, write:3, added:1, unknown:1, problem:""});
+  const readOnly = items.map((item,i) => i === 1 ? {...item,access:"read"} : item);
+  assert.match(deliveryOverview(selected,readOnly,view).problem,/任务 #2.*写入路径.*只读/);
+  const lowered = {...selected,permission:"read"};
+  assert.match(deliveryOverview(lowered,items,view).problem,/写入路径.*只读/);
   items[0].enabled = false;
   assert.match(deliveryOverview(selected,items,view).problem,/分析任务/);
   items[1].enabled = items[2].enabled = false;

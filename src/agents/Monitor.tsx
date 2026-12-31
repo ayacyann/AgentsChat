@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -21,7 +22,7 @@ import {
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Sheet } from "./projects/Theme";
 import { taskDisplay } from "./projects/taskOutputs";
-import { MarkdownBody } from "../components/MarkdownBody";
+import { MarkdownBody as Markdown } from "../components/MarkdownBody";
 import {
   defaults,
   loadMonitor,
@@ -35,6 +36,7 @@ import {
 } from "./monitorState";
 import "./monitor.css";
 
+const MarkdownBody = memo(Markdown);
 const MonitorContext = createContext({
   options: defaults,
   configure: () => {},
@@ -50,14 +52,13 @@ const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?
 function publicFramePreview(value: string) {
   const structured = projectPreview(value);
   if (structured !== value) return structured;
-  const withoutCode = value
+  const lines = value
     .replace(/```[\s\S]*?```/g, "")
     .split("\n")
     .filter((line) => !sourcePathLine.test(line))
     .map((line) => line.trim())
-    .filter(Boolean)
-    .filter((line, index, all) => all.indexOf(line) === index)
-    .join("\n");
+    .filter(Boolean);
+  const withoutCode = [...new Set(lines)].join("\n");
   return withoutCode || "执行成员正在整理公开摘要…";
 }
 function cleanPublicProgress(value: string) {
@@ -70,7 +71,7 @@ function cleanPublicProgress(value: string) {
     .split(/\n+|(?<=[。！？.!?])\s+(?=[A-Z\u4e00-\u9fff])/u)
     .map((part) => part.trim())
     .filter(Boolean);
-  return parts.filter((part, index) => parts.indexOf(part) === index).join("\n\n");
+  return [...new Set(parts)].join("\n\n");
 }
 export function MonitorProvider({ children }: { children: ReactNode }) {
   const [options, setOptions] = useState(loadMonitor);
@@ -283,7 +284,7 @@ function Settings({ initial }: { initial: MonitorOptions }) {
           />
         </label>
         <p>
-          展开任务可查看公开摘要、执行步骤与正文。实时预览只在本次运行中保留，最终结果以任务校验为准。
+          展开任务可查看公开摘要、执行步骤与正文。生成中正常退出时，已收到的公开片段会保存在本机，重启后可查看。最终结果以任务校验为准。
         </p>
         {(!valid || error) && (
           <p role="alert">{!valid ? "请按范围填写整数秒数。" : error}</p>
@@ -293,13 +294,42 @@ function Settings({ initial }: { initial: MonitorOptions }) {
   );
 }
 
-// Poll only the active conversation. Reopening a card or switching rooms
-// gets the latest bounded preview, including updates missed while away.
-export function useFrames(id: string, running: boolean, chat = false) {
-  const [data, update] = useState<{ id: string; frames: Frame[] }>({
-    id: "",
-    frames: [],
-  });
+// One poll per open run, one subscription per visible consumer. Keep the
+// latest bounded frame for every slot even while its card is folded.
+function createSlot() {
+  let frame: Frame | undefined;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => frame,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => { listeners.delete(notify); };
+    },
+    publish(next: Frame) {
+      if (frame && frame.revision === next.revision && frame.started === next.started) return;
+      frame = { ...next };
+      listeners.forEach(notify => notify());
+    },
+  };
+}
+export type FrameSlot = ReturnType<typeof createSlot>;
+
+export function useFrame(slot: FrameSlot) {
+  return useSyncExternalStore(slot.subscribe, slot.get);
+}
+
+export function useFrameSource(id: string, running: boolean, chat = false) {
+  const slot = useMemo(() => {
+    const slots = new Map<number, FrameSlot>();
+    return (index: number) => {
+      let entry = slots.get(index);
+      if (!entry) {
+        entry = createSlot();
+        slots.set(index, entry);
+      }
+      return entry;
+    };
+  }, [id, chat]);
   useEffect(() => {
     if (!id || !isTauri()) return;
     let stopped = false,
@@ -316,17 +346,11 @@ export function useFrames(id: string, running: boolean, chat = false) {
             ]
           : await invoke<Frame[]>("flow_live", { id, known });
         if (stopped) return;
-        if (changes?.some(Boolean)) {
-          for (const f of changes)
-            if (f) {
-              while (known.length <= f.slot) known.push(0);
-              known[f.slot] = f.revision;
-            }
-          update((old) => {
-            const frames = old.id === id ? old.frames.slice() : [];
-            for (const f of changes) if (f) frames[f.slot] = f;
-            return { id, frames };
-          });
+        for (const frame of changes ?? []) {
+          if (!frame) continue;
+          while (known.length <= frame.slot) known.push(0);
+          known[frame.slot] = frame.revision;
+          slot(frame.slot).publish(frame);
         }
       } catch {
         /* Preview availability is independent of workflow authorization. */
@@ -338,8 +362,34 @@ export function useFrames(id: string, running: boolean, chat = false) {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [id, running, chat]);
-  return data.id === id ? data.frames : [];
+  }, [id, running, chat, slot]);
+  return slot;
+}
+
+// Time is a display concern. Only active timers and heartbeat labels subscribe.
+const clocks = new Set<() => void>();
+let tick = Date.now();
+let interval: number;
+function notifyClocks() {
+  tick = Date.now();
+  clocks.forEach(notify => notify());
+}
+function subscribeClock(notify: () => void) {
+  if (!clocks.size) {
+    tick = Date.now();
+    interval = window.setInterval(notifyClocks, 1000);
+  }
+  clocks.add(notify);
+  return () => {
+    clocks.delete(notify);
+    if (!clocks.size) clearInterval(interval);
+  };
+}
+const getTime = () => tick;
+const paused = () => 0;
+const unsubscribeOnly = () => () => {};
+export function useDisplayTime(active: boolean) {
+  return useSyncExternalStore(active ? subscribeClock : unsubscribeOnly, active ? getTime : paused) || Date.now();
 }
 const time = (at: number) =>
   new Date(at).toLocaleTimeString("zh-CN", { hour12: false });
@@ -367,9 +417,18 @@ export function OutputHint({ frame, now }: { frame?: Frame; now: number }) {
   );
 }
 
-export const OutputBody = memo(function OutputBody({ body }: { body: string }) {
+export type ReadingPosition = { current: number | null };
+
+export const OutputBody = memo(function OutputBody({ body, reading }: { body: string; reading?: ReadingPosition }) {
   const box = useRef<HTMLDivElement>(null);
-  const [follow, setFollow] = useState(true);
+  const [follow, setFollow] = useState(() => reading?.current == null);
+  // A status update can briefly replace the live card with its saved result.
+  // Restore only on handoff. Never force a position on each text update.
+  useLayoutEffect(() => {
+    if (!reading) return;
+    setFollow(reading.current == null);
+    if (reading.current != null && box.current) box.current.scrollTop = reading.current;
+  }, [reading]);
   useLayoutEffect(() => {
     const element = box.current;
     if (!element || !follow) return;
@@ -389,10 +448,10 @@ export const OutputBody = memo(function OutputBody({ body }: { body: string }) {
         tabIndex={0}
         onScroll={(e) => {
           const el = e.currentTarget;
-          if (el.clientHeight)
-            setFollow(
-              el.scrollHeight - el.scrollTop - el.clientHeight < 24,
-            );
+          if (!el.clientHeight) return;
+          const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+          if (reading) reading.current = atEnd ? null : el.scrollTop;
+          setFollow(atEnd);
         }}
       >
         <MarkdownBody
@@ -405,7 +464,10 @@ export const OutputBody = memo(function OutputBody({ body }: { body: string }) {
         </MarkdownBody>
       </div>
       {!follow && (
-        <button className="follow" onClick={() => setFollow(true)}>
+        <button className="follow" onClick={() => {
+          if (reading) reading.current = null;
+          setFollow(true);
+        }}>
           <ArrowDown /> 回到最新
         </button>
       )}
@@ -421,6 +483,7 @@ export function TaskOutput({
   publicOnly = false,
   result = "",
   records,
+  reading,
 }: {
   frame: Frame;
   now: number;
@@ -429,15 +492,21 @@ export function TaskOutput({
   publicOnly?: boolean;
   result?: string;
   records?: ReactNode;
+  reading?: ReadingPosition;
 }) {
   const { options, configure } = useContext(MonitorContext);
-  const { active, lagging, quiet, remind, label } = pulse(frame, now, options);
+  // The last frame can outlive the host. Keep its text and log visible, but
+  // never give an interrupted preview a heartbeat or treat it as a result.
+  const interrupted = outcome === "interrupted" || (outcome === "cancelled" && frame.mode !== "finished");
+  const { active, lagging, quiet, remind, label } = interrupted
+    ? { active: false, lagging: false, quiet: 0, remind: false, label: "" }
+    : pulse(frame, now, options);
   const incomplete =
     !active &&
     !!outcome &&
-    ["failed", "cancelled", "rejected", "unverified"].includes(outcome);
+    ["failed", "cancelled", "interrupted", "rejected", "unverified"].includes(outcome);
   const findings = !active && outcome === "findings";
-  const heading = active
+  const heading = interrupted ? "停止前的输出 · 未确认" : active
     ? "实时输出"
     : incomplete
       ? "未采纳的输出"
@@ -463,7 +532,7 @@ export function TaskOutput({
     <section
       className="task-live"
       aria-label={heading}
-      data-mode={frame.mode}
+      data-mode={interrupted ? "interrupted" : frame.mode}
       data-quiet={remind || lagging || incomplete || findings}
     >
       <div className="live-head">
@@ -478,7 +547,7 @@ export function TaskOutput({
           {heading}
         </strong>
         {frame.round > 1 && <span>第 {frame.round} 次{frame.progress ? "处理" : "请求"}</span>}
-        <span>{active ? label : frame.steps[frame.steps.length - 1]?.[1]}</span>
+        {!interrupted && <span>{active ? label : frame.steps[frame.steps.length - 1]?.[1]}</span>}
         {active && !frame.progress?.settled && (
           <button
             onClick={configure}
@@ -513,7 +582,7 @@ export function TaskOutput({
         </div>
       )}
       {body ? (
-        <OutputBody body={body} />
+        <OutputBody body={body} reading={reading} />
       ) : (
         active && frame.progress ? (
           <div className="live-segment" role="status" aria-atomic="true">
@@ -568,7 +637,8 @@ export function TaskOutput({
   );
 }
 export function ChatMonitor({ id, status }: { id: string; status: string }) {
-  const frames = useFrames(id, true, true);
+  const slot = useFrameSource(id, true, true);
+  const frame = useFrame(slot(0));
   const wrapper = useRef<HTMLDivElement>(null);
   // The live block grows after the chat's initial scroll. Follow only while
   // the reader stays at the latest message, so scrolling up still works.
@@ -590,15 +660,11 @@ export function ChatMonitor({ id, status }: { id: string; status: string }) {
       feed.removeEventListener("scroll", onScroll);
     };
   }, []);
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  const now = useDisplayTime(!!frame && frame.mode !== "finished");
   return (
     <div className="chat-monitor" ref={wrapper}>
       <p className="wait">{status}…</p>
-      {frames[0] && <TaskOutput frame={frames[0]} now={now} chat />}
+      {frame && <TaskOutput frame={frame} now={now} chat />}
     </div>
   );
 }

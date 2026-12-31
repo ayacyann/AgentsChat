@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { initFixtureRepo } from "./helpers/fixtureGit.mjs";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,7 +13,7 @@ test("公开发布规则隔离本地敏感文件并保留源码、测试、许�
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   writeFileSync(path.join(directory, ".gitignore"), readFileSync(path.join(root, ".gitignore")));
   writeFileSync(path.join(directory, "empty-global-ignore"), "");
-  execFileSync("git", ["init", "--quiet", directory]);
+  const git = initFixtureRepo(directory);
   const privatePaths = [
     ".env", ".env.local", ".env.production", "nested/.env", "nested/.env.production.local",
     ".env.example.local", ".envrc", ".npmrc", "secrets/service.json", "export/credentials.json",
@@ -34,10 +34,10 @@ test("公开发布规则隔离本地敏感文件并保留源码、测试、许�
     "qa-general-settings.mjs", "qa-kimi-computer-use.mjs", "pet-preview.html",
     ".claude/commands/review.md", ".impeccable/config.json", "docs/plans/example/task_plan.md",
   ];
-  const ignored = execFileSync("git", [
+  const ignored = git([
     "-c", `core.excludesFile=${path.join(directory, "empty-global-ignore")}`,
     "check-ignore", "--no-index", "--stdin",
-  ], { cwd: directory, input: [...privatePaths, ...publicPaths].join("\n") + "\n", encoding: "utf8" });
+  ], [...privatePaths, ...publicPaths].join("\n") + "\n");
   assert.deepEqual(new Set(ignored.trim().split(/\r?\n/)), new Set(privatePaths));
 });
 

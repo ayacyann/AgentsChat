@@ -161,7 +161,7 @@ impl Run {
         if v.version != version {
             return Err("任务状态已变化，请核对当前计划后再调整思考等级".into());
         }
-        if !matches!(v.status.as_str(), "plan" | "paused" | "needsAction" | "testApproval" | "preview")
+        if !matches!(v.status.as_str(), "plan" | "paused" | "needsAction" | "implementationApproval" | "testApproval" | "preview")
             || self.halted()
             || self.append_busy.load(std::sync::atomic::Ordering::Acquire)
             || v.cells.iter().any(|c| c.state == "busy")
@@ -433,7 +433,7 @@ mod tests {
             run.view.lock().unwrap().status = status.into();
             assert!(change().is_err(), "{status}");
         }
-        for status in ["plan","paused","testApproval","needsAction","preview"] {
+        for status in ["plan","paused","implementationApproval","testApproval","needsAction","preview"] {
             run.view.lock().unwrap().status = status.into();
             assert!(change().is_ok(), "{status}");
         }

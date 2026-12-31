@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   commitProjectDraft,
+  changeDraftPictures,
+  editMessageDraft,
   fresh,
   recordProjectDraftError,
   retainProjectThreads,
@@ -69,4 +71,39 @@ test("non-empty draft and existing history survive a storage round trip", () => 
   assert.equal(restored[0].draftError, "规划失败");
   assert.equal(restored[1].projectId, "project-a");
   assert.equal(restored[1].rows[0].text, "历史消息");
+});
+
+test("a first chat draft survives room pruning and clearing it leaves no empty room", () => {
+  const text = "  未发送\n两行  ";
+  for (const mode of ["primary", "team"]) {
+    const room = editMessageDraft(fresh(mode), "chatDraft", text);
+    const [restored] = JSON.parse(JSON.stringify(retainProjectThreads([room]))).map(restoreThread);
+    assert.equal(restored.chatDraft, text);
+    assert.equal(restored.seed, undefined);
+    assert.equal(restored.followupDraft, undefined);
+    assert.deepEqual(restored.rows, []);
+    assert.deepEqual(retainProjectThreads([editMessageDraft(restored, "chatDraft", "")]), []);
+  }
+});
+
+test("late pictures use the latest text in the originating composer and leave goals alone", () => {
+  const goal = draft({ seed: "新任务目标" });
+  const job = { view: { status: "working" } };
+  const running = { ...commitProjectDraft(goal), job, seed: undefined };
+  for (const [origin, field] of [[fresh("primary"), "chatDraft"], [running, "followupDraft"]]) {
+    const edited = editMessageDraft(origin, field, "加载时更新");
+    const pictured = changeDraftPictures(edited, origin, ["photo"]);
+    assert.deepEqual(pictured.pictureDraft, { ids: ["photo"], caption: "加载时更新" });
+    assert.equal(pictured[field], undefined);
+    const typed = editMessageDraft(pictured, field, "移除图片后仍保留");
+    const removed = changeDraftPictures(typed, typed, undefined);
+    assert.equal(removed[field], "移除图片后仍保留");
+    assert.equal(removed.pictureDraft, undefined);
+    assert.equal(changeDraftPictures(removed, pictured, ["photo", "late"]), removed);
+  }
+  const first = changeDraftPictures(goal, goal, ["photo"]);
+  assert.equal(first.seed, goal.seed);
+  assert.equal(first.pictureDraft.caption, "");
+  const nextGoal = { ...running, job: undefined, seed: "下一轮" };
+  assert.equal(changeDraftPictures(nextGoal, running, ["late"]), nextGoal);
 });

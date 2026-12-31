@@ -135,8 +135,8 @@ async function observeExtraction(page,id) {
   const card = page.locator('.task-card[data-task="0"]');
   const frame = async () => (await call(page,"flow_live",{id,known:[]})).find(f => f.slot===1);
   try {
-    await page.waitForFunction(() => document.querySelector('.task-card[data-task="0"] .live-segment')?.textContent.includes("正在提取第 1/"));
     if (!await card.evaluate(node => node.open)) await card.locator(":scope > summary").click();
+    await page.waitForFunction(() => document.querySelector('.task-card[data-task="0"] .live-segment')?.textContent.includes("正在提取第 1/"));
     const meter = card.locator(".live-segment[role=status]");
     await meter.waitFor();
     // Route discovery can also probe while opening. Sample the child

@@ -187,7 +187,7 @@ pub const REVIEW_RESPONSE: &str = r#"
 【宿主审查协议】只回复一个 JSON 对象，不得附命令。
 {"decision":"pass","summary":"核对结论","taskIds":[],"paths":[],"repro":"","evidenceRefs":[],"unverified":[],"notes":[]}
 仅复制“本轮已确认标准与证据”中的实际引用。taskIds 从 allowedTaskIds 选交付任务，禁止自身、测试、序号和证据号。paths 从 allowedPaths 选候选路径。evidenceRefs 从 allowedEvidenceRefs 选目标交付和宿主检查的 evidenceId。
-pass 表示审查通过，正式写入另待用户确认。unverified 仅列本轮必需但未核实的验收项，强制独立审查时阻止通过。待写入及范围外说明放 notes，不能隐藏实际缺口或风险。
+pass 表示审查通过，最终验收由用户确认。unverified 仅列本轮必需但未核实的验收项，强制独立审查时阻止通过。待验收及范围外说明放 notes，不能隐藏实际缺口或风险。
 返工用 rework，列责任任务、证据、相关路径及 repro 复现条件，文字成果路径留空。需裁决用 escalate。只读调查有发现但缺材料用 findings 和 gaps，不能替代写入、独立或集成验收。
 "#;
 
@@ -205,6 +205,9 @@ pub fn context(
     }
     let kind = stage.kind;
     let reads = t.writes.iter().chain(&t.reads).collect::<Vec<_>>();
+    if reads.iter().any(|path| !work.may_read(spec, t, path)) {
+        return Err("分工已变更，请恢复计划并重新确认脱敏文件的读取范围".into());
+    }
     let contract = match kind {
         Kind::Slides => {
             r#"你负责制作真实的 PowerPoint 幻灯片。给出有内容的 3～16 页。第一页是封面，余页给出清晰的事实或建议，不虚构数据。每页标题最多 42 字，每页 1～5 条要点，每条不超过 74 字。宿主将自动排版打包。输出 {"summary":"交付说明","slides":[{"title":"标题","points":["副标题"]},{"title":"核心观点","points":["依据","结论"]}]}。"#
@@ -250,13 +253,47 @@ pub fn context(
 核对后发现资料缺失、指定内容未找到或证据不足也是审查结果。保留已确认的发现，在 summary 说明结论，另加可选字段 "gaps":["缺失的材料、影响以及如何核实"]，不得猜测、声称已通过或因资料缺少放弃整份报告。仅当能定位已授权文件的具体位置且必须再读时，单独回复 {"summary":"已有发现与补读原因","read":{"path":"授权文件名","offset":0}}，offset 为从 0 起的字符位置。不要请求不存在的文件。
 "#);
         if spec.requires_files() || !view.changes.is_empty() {
-            prompt.push_str("仅将影响本轮目标或验收条件、确实缺失的材料列为 gaps，这会阻止应用。尚待用户确认写入、约定仅静态检查时未做运行测试、范围外的建议，请在 summary 说明。不得隐去真实缺口或把未验证写成已通过。\n");
+            prompt.push_str("仅将影响本轮目标或验收条件、确实缺失的材料列为 gaps，这会阻止验收。尚待用户验收、约定仅静态检查时未做运行测试、范围外的建议，请在 summary 说明。不得隐去真实缺口或把未验证写成已通过。\n");
         }
     }
     prompt.push_str(&super::modules::context(view,t));
     let mut request = Prompt::new(prompt);
+    if reads.iter().any(|path| work.masked(path)) {
+        request.text.push_str("文件中的 AC_MASK@ 标记为本机脱敏内容。保留含标记的整行，只修改其他行，不要猜测原值或把标记复制到其他位置。\n");
+    }
+    if view.implementation.is_some() {
+        let phase = if spec.delivery_mode == Some(DeliveryMode::AnalyzeThenImplement) {
+            "分析完成后"
+        } else {
+            "批准直接实施计划时"
+        };
+        let scope = if view.write_during_run {
+            "授权实施并由宿主在项目目录写入，最终验收另行确认"
+        } else {
+            "选择仅生成候选，未经另行确认不得写入"
+        };
+        request.text.push_str(&format!("\n【宿主实施回执】用户已在{phase}通过界面确认本轮分工，{scope}。本次仅限已批准的任务范围。\n"));
+        if matches!(kind, Kind::Review | Kind::Summary) {
+            request.text.push_str("implementationApproval 是本轮宿主确认记录。approvedMember 和 executingMember 分别是计划获批及实际派发的成员序号。currentTask 是正在执行的本项任务，不代表已完成。每个文件是否已写入以宿主快照为准。\n");
+        }
+    }
     if kind == Kind::Build && !t.writes.is_empty() {
         request.edit_paths.clone_from(&t.writes);
+        // A test author may be different from the implementer. Forward
+        // just the cases for files this batch was approved to write.
+        let cases = view.cells.iter().filter(|c| c.task.enabled)
+            .flat_map(|c| &c.task.criteria)
+            .filter(|case| t.writes.contains(&case.source))
+            .collect::<Vec<_>>();
+        if !cases.is_empty() {
+            request.text.push_str(&format!(
+                "\n【本批测试用例】在指定 source 编写能由 {} 发现的真实断言，调用本次实现验证异常情况。caseName 必须与测试器报告一致，input 和 expected 必须作为用例中的原文。不能用注释、打印结果或恒真断言代替测试。宿主将在用户授权后运行。\n{}\n",
+                view.test_kind(spec), serde_json::to_string(&cases).unwrap()
+            ));
+            if view.test_kind(spec) == "node" {
+                request.text.push_str("Node 测试请直接用安全的 JavaScript 字面量构造数据并断言。用例片段可能含未加引号的属性名、单引号或函数调用，不能假定是 JSON 传给 JSON.parse。写成普通测试代码，禁止用 eval 或 Function 执行片段。\n");
+            }
+        }
         request.text.push_str("\n本次只产生待验收候选，提交给宿主不代表已写入。请勿声称已经落盘。");
         request.text.push_str("\n已用补读仍无法精确定位或需要按文件拆分时，只返回 {\"checkpoint\":\"technical\",\"summary\":\"无法完成的技术原因、文件及定位线索\"}。权限、需求冲突不可作为技术问题。");
         request.text.push_str("\n以宿主提供的候选正文为当前基线，禁止等待上游先写入磁盘。缺少修改位置时单独返回 {\"summary\":\"补读原因\",\"read\":{\"path\":\"授权文件\",\"line\":1}}，也可用 find 唯一原文或 offset 字符位置代替 line。只取必要部分，不重复。局部 edits 只需匹配处原文，无需整文件覆盖。\n");
@@ -367,7 +404,7 @@ pub fn context(
         let mut proof = String::new();
         let mut visible = 0;
         for a in work.changes.values() {
-            if !super::review::visible_path(spec, t, &a.path) {
+            if !super::review::visible_path(spec, t, &a.path) || !work.may_read(spec, t, &a.path) {
                 request
                     .text
                     .push_str("本轮含未获读取权限的候选，不能声称已核对其全文。\n");
@@ -375,7 +412,7 @@ pub fn context(
             }
             visible += 1;
             let state = if work.preview_backup.contains_key(&a.path) {
-                "已写入临时预览，尚未正式验收"
+                "宿主已写入项目源目录，尚未验收，可尝试撤回"
             } else {
                 "内存候选，宿主未写入磁盘"
             };
@@ -462,7 +499,7 @@ pub fn context(
         }
     }
     if kind == Kind::Summary && !spec.report_on_failure {
-        request.text.push_str("\n【主控汇总】按本轮验收记录核对前序任务目标、实际差异、宿主检查和结构化审查结果。历史报告仅供对照，不重做已完成的工作。范围说明可用可选字符串数组 notes。缺少本轮必需材料时必须用 gaps 明确列出，不能用 notes 替代。不得声称候选已应用。\n");
+        request.text.push_str("\n【主控汇总】按本轮验收记录核对前序任务目标、实际差异、宿主检查和结构化审查结果。历史报告仅供对照，不重做已完成的工作。范围说明可用可选字符串数组 notes。缺少本轮必需材料时必须用 gaps 明确列出，不能用 notes 替代。区分源目录实际写入与最终验收，不得代替用户验收。\n");
     }
     Ok(request)
 }

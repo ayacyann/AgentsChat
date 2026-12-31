@@ -31,9 +31,10 @@ test("project status distinguishes running, waiting, completed, failed and stopp
       label: status === "working" ? "执行中" : status === "planning" ? "正在拆分" : status === "applying" ? "应用中" : "停止中",
     });
   }
-  for (const status of ["plan", "paused", "testApproval", "needsAction", "preview"]) {
+  for (const status of ["plan", "paused", "implementationApproval", "testApproval", "needsAction", "preview"]) {
     assert.equal(threadActivity(room(status, { job: { view: view(status) } })).state, "waiting");
   }
+  assert.equal(threadActivity(room("gate",{job:{view:view("implementationApproval")}})).label,"等待实施授权");
   assert.equal(threadActivity(room("done", { job: { view: view("done") } })).state, "completed");
   assert.equal(threadActivity(room("failed", { job: { view: view("failed") } })).state, "failed");
   assert.deepEqual(threadActivity(room("partial", { job: { view: view("partial") } })), {

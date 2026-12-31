@@ -54,10 +54,12 @@ function openRoom(target: DeliveryTarget, view: View, refresh: () => void): Room
     }
     return item;
   });
-  const interruptedPlan = target.nextPlan && restored.some(i =>
-    sameTarget(i.target, target) && ["unknown", "nextPlan"].includes(i.status));
+  // After a reload the saved view may still say "working" until the first
+  // status check. Never drain a persisted queue against that stale view.
+  // A plain room switch keeps the in-memory queue and its delivery order.
   const room: Room = {
-    items: interruptedPlan ? holdWaiting(restored, target) : restored, key, checked: new Set(),
+    items: holdWaiting(restored, target, "重新打开后已保留，本条未发送，可放回输入框。"),
+    key, checked: new Set(),
     change(update) {
       const items = update(room.items);
       if (items === room.items) return true;
@@ -80,9 +82,9 @@ function openRoom(target: DeliveryTarget, view: View, refresh: () => void): Room
   return room;
 }
 
-function holdWaiting(items: Message[], target: DeliveryTarget): Message[] {
+function holdWaiting(items: Message[], target: DeliveryTarget, error = "未能确认后继计划，本条未发送，可放回输入框。"): Message[] {
   return items.map(item => item.status === "queued" && sameTarget(item.target, target)
-    ? { ...item, status: "unsent", folded: false, error: "未能确认后继计划，本条未发送，可放回输入框。" }
+    ? { ...item, status: "unsent", folded: false, error }
     : item);
 }
 

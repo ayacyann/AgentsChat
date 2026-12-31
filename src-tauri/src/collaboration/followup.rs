@@ -172,10 +172,18 @@ pub fn apply(
                 queued = true;
                 ("running", "当前任务继续执行，未重复派发。".into())
             }
+            "preview" if view.preview_written => (
+                "approval",
+                "本地改动已写入，请核对差异后确认验收。".into(),
+            ),
             "preview" => (
                 "approval",
                 "候选已生成，需在下方验收并应用后才会写入。".into(),
             ),
+            "implementationApproval" => {
+                queued = true;
+                ("approval", "已记录补充要求，请在下方授权实施后继续。".into())
+            }
             "testApproval" => ("approval", "请先确认本轮测试命令，再继续执行。".into()),
             _ => ("blocked", "原轮状态已变化，请核对当前任务。".into()),
         }

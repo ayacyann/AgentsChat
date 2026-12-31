@@ -262,6 +262,11 @@ pub fn append_context(spec: &Spec, v: &View, task: &Task, request: &mut Prompt) 
             "stage":t.stage, "kind":i.kind, "title": workspace::redact_full(&t.title),
             "evidenceId":i.stamp.evidence_id,
         });
+        if let Some(seat) = c.approved_member.filter(|_| v.implementation.is_some()) {
+            item["approvedMember"] = json!(seat);
+            item["executingMember"] = json!(t.model);
+            item["access"] = json!(spec.permitted(t).ok());
+        }
         if reviewer && !i.target() {
             supporting.push(item);
             continue;
@@ -308,6 +313,24 @@ pub fn append_context(spec: &Spec, v: &View, task: &Task, request: &mut Prompt) 
     let mut data = json!({
         "snapshotId":v.snapshot_id, "tasks":tasks, "tests":tests, "missingCases":super::missing(v),
     });
+    if let Some(approved) = &v.implementation {
+        // Never put the current task or a supporting check in the review
+        // target list. The current dispatch is not a completed result.
+        if let Some(seat) = v.cells.iter()
+            .find(|c| c.task.task_id == task.task_id)
+            .and_then(|c| c.approved_member)
+        {
+            data["currentTask"] = json!({
+                "stage":task.stage, "approvedMember":seat, "executingMember":task.model,
+                "access":spec.permitted(task).ok(),
+            });
+        }
+        data["implementationApproval"] = json!({
+            "mode":spec.delivery_mode, "version":approved.version, "confirmedAt":approved.confirmed_at,
+            "beforeSnapshot":approved.snapshot_id, "writeDuringRun":v.write_during_run,
+            "writtenToProject":v.preview_written, "accepted":v.files_applied,
+        });
+    }
     if reviewer {
         data["allowedTaskIds"] = json!(scope
             .targets()

@@ -221,6 +221,34 @@ h1 {
   padding: 6px 12px;
   margin-bottom: 10px;
 }
+.shell nav .room-removal-notice {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--warning);
+  background: var(--control);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.room-removal-notice > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  max-height: 6.2em;
+  overflow: auto;
+}
+.shell nav .room-removal-notice > button {
+  flex: none;
+  margin-left: auto;
+  width: 24px;
+  min-height: 24px;
+  padding: 4px;
+  justify-content: center;
+}
 .runtime-row {
   align-self: stretch;
   color: #b34c3d;
@@ -237,7 +265,14 @@ h1 {
 }
 .runtime-row.phase-completed { color: #4f826b; border-left-color: #6fb494; }
 .runtime-row.phase-failed { color: #b34c3d; border-left-color: #c75d4e; }
-.runtime-row.phase-stopped { color: #826d49; border-left-color: #b99a64; }
+.runtime-row.phase-stopped,
+.runtime-row.phase-interrupted { color: #826d49; border-left-color: #b99a64; }
+.standalone-entry .interrupted-label {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hint);
+}
 .runtime-row small { display: inline; color: inherit; font-size: 11px; }
 .agent-reply {
   border-left: 3px solid var(--accent);
@@ -413,13 +448,20 @@ hr {
   margin: 22px 0;
 }
 select,
-input {
+input:not(:where([type="checkbox"], [type="radio"])) {
   width: 100%;
   background: #1b1c24;
   border: 1px solid #ffffff1c;
   border-radius: 8px;
   padding: 8px;
   margin: 7px 0 10px;
+}
+input:where([type="checkbox"], [type="radio"]) {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
 }
 .card select {
   font-size: 12px;

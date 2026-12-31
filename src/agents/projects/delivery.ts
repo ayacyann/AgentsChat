@@ -60,7 +60,7 @@ export function noticeExpanded(items: PendingUserMessage[], runId: string) {
 // An approved snapshot also covers a run that finished while this room was closed.
 export function retirePriorMessages(items: PendingUserMessage[], target: DeliveryTarget, view: View, history: Job[]) {
   const phase = view.status === "interrupted" ? view.offlineFrom : view.status;
-  const started = phase === "working" || phase === "paused" || phase === "testApproval" ||
+  const started = phase === "working" || phase === "paused" || phase === "implementationApproval" || phase === "testApproval" ||
     phase === "preview" || phase === "applying" || phase === "done" || phase === "partial" ||
     !!view.snapshotId || view.stage > 0;
   if (!started || view.id !== target.runId || !hasDeliveryIdentity(target)) return items;

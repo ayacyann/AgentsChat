@@ -8,7 +8,7 @@ impl Failure {
         let (owner, next) = match kind {
             FailureKind::Defect => ("原作者", "核对缺陷，修订关联任务后重新验收"),
             FailureKind::Technical => ("执行成员", "按文件续做并定位必要原文，保留已核对的批次"),
-            FailureKind::TestEvidence => ("用户", "补齐测试工具或用例，再授权复验"),
+            FailureKind::TestEvidence => ("主控", "核对测试环境与用例，满足运行条件后再申请复验"),
             FailureKind::Clarify => ("用户", "核对实际与期望，选择需要修订的任务或重新规划"),
             FailureKind::Protocol => ("执行成员", "格式补交次数已用尽，请调整计划或输出要求"),
             FailureKind::Permission => ("用户", "检查权限、文件和目录后重新规划"),
@@ -20,7 +20,7 @@ impl Failure {
             FailureKind::Unknown => ("用户", "核对原调用，可能已执行或计费，未自动重发"),
             FailureKind::Cancelled => ("用户", "本轮已停止"),
             FailureKind::IndependentReview => ("用户", "另选无贡献记录且获授权的审查者"),
-            FailureKind::Counterexample => ("用户", "补齐反例的运行证据后重新验收"),
+            FailureKind::Counterexample => ("主控", "安排执行成员核对异常情况测试，再申请运行并独立审查"),
         };
         Self {
             kind,
@@ -36,6 +36,26 @@ impl Failure {
     }
     pub fn host_test(v: &View, p: &Proof) -> Self {
         let mut issue = Self::new(v, p.failure.unwrap_or(FailureKind::TestEvidence), &p.text);
+        if !p.ok && p.current && !p.failed_cases.is_empty() && p.failure == Some(FailureKind::Clarify)
+            && p.evidence.run_id == v.id && p.evidence.snapshot_id == v.snapshot_id
+            && p.evidence.spec_version == v.spec_version && p.stage == v.stage
+        {
+            // The host already checked the approved case literals against
+            // the frozen source. Don't infer a writer from a stack trace.
+            let paths: Vec<_> = v.cells.iter()
+                .filter(|c| c.task.enabled && c.task.stage < p.stage)
+                .flat_map(|c| &c.task.criteria)
+                .filter(|c| c.required && p.failed_cases.contains(&c.case_name))
+                .map(|c| c.source.clone())
+                .collect::<BTreeSet<_>>().into_iter().collect();
+            if !paths.is_empty() {
+                issue = Self::new(v, FailureKind::Counterexample, &p.text);
+                issue.assign_test_authors(v, paths);
+                if !issue.tasks.is_empty() {
+                    issue.next = "必测用例运行失败。请原作者核对测试和实现，修订后重新授权测试。".into();
+                }
+            }
+        }
         issue.evidence_id = p.evidence.evidence_id.clone();
         issue.stage = p.stage;
         if let Some(path) = &p.failed_path {
@@ -70,7 +90,9 @@ impl Failure {
                     kind,
                     &format!("{} · {}", c.output, r.unverified.join("、")),
                 );
-                if kind != FailureKind::IndependentReview {
+                if kind == FailureKind::Counterexample {
+                    issue.target_tests(v);
+                } else if kind != FailureKind::IndependentReview {
                     issue.tasks.clear();
                 }
                 return issue;
@@ -115,6 +137,26 @@ impl Failure {
         issue.paths = paths;
         issue.tasks = ids;
         issue
+    }
+
+    // A missing receipt is not proof of a defect. Offer an explicit repair
+    // by the approved test authors without guessing who wrote the feature.
+    pub(super) fn target_tests(&mut self, v: &View) {
+        let missing = super::review::missing(v);
+        let paths = v.cells.iter().filter(|c| c.task.enabled)
+            .flat_map(|c| &c.task.criteria)
+            .filter(|case| missing.contains(&case.case_name))
+            .map(|case| case.source.clone())
+            .collect::<BTreeSet<_>>().into_iter().collect();
+        self.assign_test_authors(v, paths);
+    }
+
+    fn assign_test_authors(&mut self, v: &View, paths: Vec<String>) {
+        self.paths = paths;
+        self.tasks = writers(v, &self.paths);
+        if self.tasks.is_empty() {
+            self.next = "当前测试文件没有获准的写入成员。可补验原用例或让主控重新规划测试。".into();
+        }
     }
 }
 
@@ -177,7 +219,8 @@ fn repairable(v: &View) -> bool {
     !v.failures.is_empty()
         && v.failures
             .iter()
-            .all(|e| matches!(e.kind, FailureKind::Defect | FailureKind::Technical | FailureKind::Clarify))
+            .all(|e| matches!(e.kind, FailureKind::Defect | FailureKind::Technical | FailureKind::Clarify)
+                || (e.kind == FailureKind::Counterexample && !e.tasks.is_empty()))
 }
 
 /// Only retry a task with a definite, rejected response. An uncertain
@@ -249,7 +292,7 @@ pub(super) fn can_reassign(spec: &Spec, v: &View, t: &Task, model: usize) -> boo
 /// Only the staged changes tell us which members actually contributed,
 /// including a file retained from a prior slice. Prefer the original reviewer.
 pub(super) fn assign_reviewers(run: &Run, v: &mut View, stage: usize) -> Res<()> {
-    let spec = &run.spec;
+    let spec = &*v.execution_spec(&run.spec);
     let phase = spec.stage(stage)?;
     if !v.main_takeover
         || phase.kind != Kind::Review
@@ -320,6 +363,7 @@ pub fn requires_complete_inputs(spec: &Spec, task: &Task, parent: &Task) -> bool
 /// Walk the approved DAG. Do not write, run an external test, or read
 /// the old version of a file that a missing predecessor was meant to supply.
 pub fn protect_dependencies(spec: &Spec, v: &mut View) {
+    let spec = &*v.execution_spec(spec);
     for i in 0..v.cells.len() {
         let c = &v.cells[i];
         if !c.task.enabled || !matches!(c.state.as_str(), "pending" | "queued") {
@@ -455,7 +499,7 @@ pub fn prepare_assigned(
     assignments: &std::collections::HashMap<String, usize>,
 ) -> Res<()> {
     run.checkpoint()?;
-    let spec = &run.spec;
+    let spec = &*v.execution_spec(&run.spec);
     let auto = action == "auto";
     let continuing = action == "continue";
     if !continuing && !assignments.is_empty() {
@@ -613,7 +657,7 @@ pub fn prepare_assigned(
         v.preview_written = false;
     }
     for p in w.base.keys() {
-        if w.baseline(p).map_err(ActionError::into_message)? != w.base[p] {
+        if !w.original_unchanged(p)? {
             return Err(format!("基线已变化，请核对并重新规划 · {p}"));
         }
     }

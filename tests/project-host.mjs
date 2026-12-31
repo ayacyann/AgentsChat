@@ -36,7 +36,7 @@ export async function projectHost() {
       prompt = messages.at(-1).content;
     if (!catalog.includes(model)) return reply(400, {});
     if (state.mode==="brief") (state.briefs??=[]).push(messages.map(m=>m.content).join("\n"));
-    if (/NEVER_SHARE_THIS|personal-notes\.txt/.test(prompt))
+    if (/NEVER_SHARE_THIS|personal-notes\.txt/.test(raw))
       state.leaked = true;
     if (state.mode === "paper-repair") {
       const input = messages.map(m=>m.content).join("\n");
@@ -214,6 +214,11 @@ export async function projectHost() {
         const row = prompt.split("\n").find((s) => s.startsWith("本次任务 "));
         const task = JSON.parse(row.slice("本次任务 ".length));
         state.requests.push([task.title, model]);
+        if (state.mode === "code" && prompt.includes("--- 文件 config.yaml ·")) {
+          (state.maskedReads ??= []).push({
+            title: task.title, masked: /api_key: AC_MASK@/.test(prompt), mode: prompt.includes("mode: demo"),
+          });
+        }
         const samples = {
           "app.js": "document.documentElement.dataset.ready = 'yes';",
           "index.html":
@@ -284,6 +289,9 @@ export async function projectHost() {
           }
         } else if (state.mode==="pulse" && task.title==="作者" && !prompt.includes("CHECKPOINT_GUIDANCE")) {
           out={checkpoint:"blocked",summary:"请确认零输入时的约定"};
+        } else if (state.mode === "snapshot" && task.writes.includes("example.mjs")) {
+          (state.protectedEdits ??= []).push(prompt.includes("api_key: AC_MASK@") && prompt.includes("const n = 1;"));
+          out.edits = [{ path:"example.mjs", find:"const n = 1;", replace:"const n = 2;" }];
         } else if (files.length) out.files = files;
       }
       await sleep(planner ? 180 : out.files ? 1050 : 280);

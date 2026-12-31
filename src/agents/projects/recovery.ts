@@ -1,6 +1,8 @@
 import { isMagpie, sameConnection } from "../engines.ts";
 import {
+  ended,
   getSpec,
+  type Cell,
   type Flow,
   type Job,
   type Project,
@@ -15,9 +17,27 @@ export function taskOnly(t: Task): Task {
   return { taskId, stage, model, access, enabled, title, goal, why, accept, reads, writes, after, highRisk, independentRequired, criteria, module, integration, ...(commands?.length ? { commands } : {}) };
 }
 
-function lastRunTime(v: View) {
+export function lastRunTime(v: View) {
   return Math.max(v.started || 0, v.activeSince || 0, v.events?.[v.events.length - 1]?.time || 0,
     ...v.cells.map(c => c.ended || c.started || 0));
+}
+
+// A terminal snapshot retains the host's last dispatch and receipt states for
+// history and recovery. Only the presentation of unfinished work changes.
+export function runningCells(view?: View) {
+  return !view || ended(view) ? [] : view.cells.filter(cell => cell.state === "busy");
+}
+
+export function taskDisplayState(view: View, cell: Cell) {
+  if (!ended(view)) return cell.state;
+  if (cell.state === "busy") return view.status === "interrupted" ? "interrupted" : "cancelled";
+  if (cell.state === "queued" || (cell.state === "pending" && view.status !== "saved")) return "notStarted";
+  if (cell.state === "checkpoint") return "notReviewed";
+  return cell.state;
+}
+
+export function interruptedPlanning(v: View) {
+  return v.status === "interrupted" && !v.cells.length && v.offlineFrom === "planning";
 }
 
 export function elapsedTime(v: View, now: number) {
@@ -35,15 +55,29 @@ export function elapsedTime(v: View, now: number) {
 export function archivedReport(v: View): string {
   if (v.summary || !["interrupted", "saved", "failed"].includes(v.status) ||
       !v.cells.some(c => c.attempt > 0 || c.state === "failed")) return "";
+  // Dispatch increments attempt before any answer arrives. Nothing has been
+  // delivered if all we have is the initial dispatch and its waiting list.
+  if (v.status === "interrupted" && (!v.offlineFrom || v.offlineFrom === "working") &&
+      !v.previewWritten && !v.filesApplied && !v.writeDuringRun && !v.canWriteHeld &&
+      !v.changes?.length && !v.tests?.length && !v.failures?.length && !v.blockers?.length &&
+      !v.preconditions?.some(check => check.status !== "passed") &&
+      v.cells.every(c => ["busy", "queued", "pending", "skipped"].includes(c.state) &&
+        c.attempt <= 1 && !c.highRisk && !c.commandResults?.length && !c.gaps?.length && !c.review)) return "";
   const results: string[] = [];
   const gaps: string[] = [];
   v.cells.forEach((c, i) => {
     if (c.enabled === false || c.state === "skipped") return;
     const title = "#" + (i + 1) + " " + c.title;
-    if (c.state === "done" && c.output) results.push("### " + title + "\n\n" + c.output);
-    else gaps.push("- " + title + " · " + (c.note || (c.attempt ? "结果未核验" : "尚未执行")));
+    if (c.state === "done" && c.output?.trim()) results.push("### " + title + "\n\n" + c.output);
+    else {
+      const reason = c.state === "busy" || c.state === "queued"
+        ? (c.attempt ? "已停止，结果未核验" : "尚未执行")
+        : c.note || (c.attempt ? "结果未核验" : "尚未执行");
+      gaps.push("- " + title + " · " + reason);
+    }
   });
-  return ["## 阶段交付报告", "根据本机会话记录整理，未重新调用模型，未通过本轮完整验收。",
+  const title = v.status === "interrupted" && !results.length ? "中断记录" : "阶段交付报告";
+  return ["## " + title, "根据本机会话记录整理，未重新调用模型，未通过本轮完整验收。",
     "## 历史阶段成果", results.join("\n\n") || "暂无可核对的完整答复。",
     "## 未完成与待核验", gaps.join("\n") || "仍需重新核对整轮结果。",
     ...(v.failures || []).map(issue => issue.detail)].join("\n\n");
@@ -63,6 +97,12 @@ export function interrupt(view: View): View {
 }
 
 export function updateView(job: Job, view: View): Job {
+  // The host has incorporated this exact draft into the plan, or the lead
+  // has replaced the task graph. Same-version polling must keep later edits.
+  const replaced = view.version > job.view.version && view.status === "plan" && (
+    view.acceptanceRevision === view.version ||
+    view.cells.some((cell, i) => cell.taskId && cell.taskId !== job.view.cells[i]?.taskId)
+  );
   const mergedView = view.appendMessages || job.view.appendMessages
     ? { ...view, appendMessages: mergeAppendMessages(job.view.appendMessages, view.appendMessages) }
     : view;
@@ -73,7 +113,7 @@ export function updateView(job: Job, view: View): Job {
       mergedView.status === "plan" ||
       mergedView.status === "interrupted" ||
       mergedView.status === "saved"
-        ? job.draft
+        ? replaced ? undefined : job.draft
         : undefined,
   };
 }
@@ -123,6 +163,8 @@ export function offlineMessage(v: View) {
       v.cells.length +
       " 项任务尚未开始。可恢复原计划，核对后再批准。"
     );
+  if (mode === "restart" && !v.changes?.length && v.cells.every(c => !c.writes?.length))
+    return "上次执行已中断，原记录已保留。不会自动重跑或发送草稿。";
   if (mode === "restart")
     return "原进程已结束，未验收的文件内容没有保存在会话中。可沿用原计划，从第 1 项重新执行，原记录保留。";
   if (v.offlineFrom === "applying" || v.offlineFrom === "stopping")

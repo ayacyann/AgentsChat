@@ -37,7 +37,7 @@ const template = diagnostic
 const fixture = live ? null : await projectHost();
 if (fixture && (diagnostic || web)) fixture.state.mode = template;
 const port = Number(process.env.AGENTSCHAT_TEST_PORT || 19445);
-const scratch = path.resolve(".dev/agent-lab/project-desktop");
+const scratch = path.resolve(process.env.AGENTSCHAT_TEST_SHOTS || ".dev/agent-lab/project-desktop");
 await mkdir(scratch, { recursive: true });
 const profile = path.join(scratch, "wv-" + randomUUID());
 const root = await mkdtemp(
@@ -63,8 +63,11 @@ const shots = path.join(
 await mkdir(shots, { recursive: true });
 const testScopeBlock = fixture && !artifact && !diagnostic && !sequenced;
 const localConfig = "mode: demo\r\napi_key: NEVER_SHARE_THIS_VALUE\r\n";
-if (testScopeBlock)
+if (testScopeBlock) {
   await writeFile(path.join(root, "config.yaml"), localConfig);
+  await writeFile(path.join(root, "second.yaml"), "password: NEVER_SHARE_THIS_DEMO\n");
+  await writeFile(path.join(root, "unsupported.txt"), "blocked\0fixture\n");
+}
 if (!artifact) {
   await mkdir(path.join(root, "private"));
   await writeFile(
@@ -329,6 +332,7 @@ async function exerciseModules(base) {
   await state("plan");
   const panel=p.locator(".module-panel");
   await panel.waitFor();
+  await panel.locator('.module-toggle[aria-expanded="false"]').click();
   assert.equal(await panel.locator(".module-group").count(),2);
   const {view:plan,spec}=await record();
   assert(spec.moduleMode);
@@ -921,77 +925,139 @@ async function diagnose(spec, view) {
     "requests",
   );
 }
+const fullFile = process.argv.includes("--full-file");
 async function checkBlockedConfig(view) {
   const before = fixture.state.requests.length;
   const approve = p.getByRole("button", { name: /批准并执行/ });
   const warning = p.locator(".scope-blocked");
-  const first = p.locator('.task-card[data-task="0"]');
-  const second = p.locator('.task-card[data-task="1"]');
+  const card = n => p.locator('.task-card[data-task="' + (n - 1) + '"]');
+  const first = card(1);
+  const access = n => p.getByLabel("任务权限 " + n, { exact: true });
   const writes = first.getByLabel("写入路径 1", { exact: true });
-  const read1 = first.getByLabel("读取路径 1", { exact: true });
-  const read2 = second.getByLabel("读取路径 2", { exact: true });
-  await first.locator(".scope-editor summary").click();
+  const read = n => card(n).getByLabel("读取路径 " + n, { exact: true });
+  const row = n => warning.getByRole("group", { name: "任务 #" + n + " · 读取" });
+  const open = async n => {
+    await card(n).locator(".plan-task-toggle").click();
+    await card(n).locator(".scope-editor summary").click();
+  };
+  assert.equal(await p.locator(".plan-task-toggle[aria-expanded=true]").count(), 0);
+  await open(1);
+  if (fullFile) {
+    assert.equal(await access(1).inputValue(), "full");
+    await read(1).fill(await read(1).inputValue() + "\nconfig.yaml");
+    return;
+  }
+  await access(1).selectOption("write");
   const original = await writes.inputValue();
   await writes.fill(original + "\nCONFIG.YAML");
   await approve.click();
+  await click("仅生成候选");
   await warning.waitFor();
   assert.match(await warning.innerText(), /config\.yaml · 第 2 行/);
   assert.match(await warning.innerText(), /api_key/);
-  assert.equal(await warning.getByText("移出读取清单").count(), 0);
+  await warning.getByRole("button", { name:"移除", exact:true }).click();
+  assert.equal(await writes.inputValue(), original);
+  assert.equal(await readFile(path.join(root,"config.yaml"),"utf8"), localConfig);
+  await warning.getByRole("button", { name:"已移除", exact:true }).click();
+  assert.equal(await writes.inputValue(), original + "\nCONFIG.YAML");
   await first.locator(".scope-editor summary").click();
+  await first.locator(".plan-task-toggle").click();
+  assert.equal(await writes.isVisible(), false);
   await click("定位任务 #1 · 写入");
-  await p.waitForFunction(
-    () => document.activeElement?.getAttribute("aria-label") === "写入路径 1",
-  );
-  assert.equal(
-    await writes.evaluate((el) =>
-      el.value.slice(el.selectionStart, el.selectionEnd),
-    ),
-    "CONFIG.YAML",
-  );
+  await p.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "写入路径 1");
+  assert.equal(await writes.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), "CONFIG.YAML");
   await writes.fill(original);
   await warning.waitFor({ state: "hidden" });
-  await second.locator(".scope-editor summary").click();
-  const originalReads = [await read1.inputValue(), await read2.inputValue()];
-  await read1.fill(originalReads[0] + "\nconfig.yaml");
-  await read2.fill(originalReads[1] + "\nConfig.yaml");
+  // Collect every affected file in one approval, including an unreadable
+  // input. Changing one file must not lose the other file's pending choice.
+  const baseRead = await read(1).inputValue();
+  await read(1).fill(baseRead + "\nconfig.yaml\nsecond.yaml\nunsupported.txt");
   await approve.click();
+  await click("仅生成候选");
+  const file = name => warning.filter({hasText:name});
+  const firstConfig = file("config.yaml"), secondConfig = file("second.yaml"), hard = file("unsupported.txt");
+  await hard.waitFor();
+  assert.equal(await warning.count(),3);
+  assert.equal(await hard.getByRole("button",{name:"授权读取"}).count(),0);
+  await hard.getByRole("button",{name:"移除",exact:true}).click();
+  for (const choice of [firstConfig,secondConfig])
+    await choice.getByRole("button",{name:"授权读取"}).click();
+  assert(await approve.isEnabled());
+  await writeFile(path.join(root, "second.yaml"), "password: NEVER_SHARE_THIS_CHANGED\n");
+  await approve.click();
+  await secondConfig.getByText(/文件或权限已变化/).waitFor();
+  assert.equal(await firstConfig.locator("[data-choice=allow]").count(),1);
+  assert.equal(await secondConfig.locator("[data-choice=allow]").count(),0);
+  assert.equal(await hard.count(),0);
+  assert(!await approve.isEnabled());
+  assert.equal(fixture.state.requests.length,before);
+  assert.equal(await readFile(path.join(root,"unsupported.txt"),"utf8"),"blocked\0fixture\n");
+  await read(1).fill(baseRead);
+  await warning.waitFor({state:"hidden"});
+  console.log("PASS multiple file choices, hard block, changed-only authorization and retained decisions");
+  const old = [];
+  for (const n of [1, 2, 3, 4, 5]) {
+    if (n > 1) await open(n);
+    if (n === 2) await access(n).selectOption("write");
+    if (n >= 4) await access(n).selectOption("read");
+    if (n === 3) assert.equal(await access(n).inputValue(), "full");
+    old[n] = await read(n).inputValue();
+    await read(n).fill([old[n], n === 2 ? "Config.yaml" : "config.yaml"].filter(Boolean).join("\n"));
+  }
+  await approve.click();
+  await click("仅生成候选");
   await warning.waitFor();
-  assert.equal(
-    await warning.getByRole("button", { name: /定位任务/ }).count(),
-    2,
-  );
+  assert.equal(await warning.getByRole("button", { name: /定位任务/ }).count(), 4);
+  assert.equal(await row(3).count(), 0);
+  assert.equal(await approve.isEnabled(), false);
   assert(!/NEVER_SHARE_THIS/.test(await p.locator("body").innerText()));
-  assert(
-    !(await p.evaluate(() =>
-      JSON.stringify(localStorage).includes("NEVER_SHARE_THIS"),
-    )),
-  );
-  await p.locator(".action-wrap").screenshot({
-    path: path.join(shots, "protected.png"),
-    animations: "disabled",
-  });
-  await click("移出读取清单");
-  await warning.waitFor({ state: "hidden" });
-  assert.match(
-    await p.locator(".action-wrap [role=status]").innerText(),
-    /2 项任务/,
-  );
-  assert.deepEqual(
-    [await read1.inputValue(), await read2.inputValue()],
-    originalReads,
-  );
+  const size = await p.evaluate(() => ({width:innerWidth,height:innerHeight}));
+  for (const [width, height] of [[1920,1032],[1536,760],[1280,640],[1100,540],[900,600]]) {
+    await p.setViewportSize({width, height});
+    await p.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const overflow = await p.evaluate(() => {
+      const selectors = ".scope-blocked,.scope-choice,.scope-buttons,.scope-batch,.scope-options,.continuation-info,.action-wrap,.run-actions";
+      return [...document.querySelectorAll(selectors)].filter(el =>
+        el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > innerWidth+1).map(el => el.className);
+    });
+    assert.deepEqual(overflow, [], "no horizontal clipping at " + width);
+    assert(await warning.locator(".scope-buttons").first().evaluate(el => {
+      const viewport = el.closest(".continuation-info").getBoundingClientRect();
+      const buttons = el.getBoundingClientRect();
+      return buttons.top >= viewport.top - 1 && buttons.bottom <= viewport.bottom + 1;
+    }), "the first pair of per-task controls is visible without scrolling at " + width);
+    assert(await approve.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight + 1));
+    await p.locator(".action-wrap").screenshot({ path:path.join(shots, "protected-" + width + ".png"), animations:"disabled" });
+  }
+  await p.setViewportSize(size);
+  const night = (await p.locator(".shell").getAttribute("data-mode")) === "dark";
+  await click(night ? "切换到浅色" : "切换到深色");
+  await p.locator(".action-wrap").screenshot({path:path.join(shots,"protected-theme.png"),animations:"disabled"});
+  await click(night ? "切换到深色" : "切换到浅色");
+  await click("全部授权");
+  assert.equal(await warning.locator("[data-choice=allow]").count(),4);
+  assert(await approve.isEnabled());
+  await click("全部移除");
+  for (const n of [1,2,4,5]) assert.equal(await read(n).inputValue(), old[n]);
+  assert.equal(await read(3).inputValue(), "config.yaml");
+  await row(1).getByRole("button",{ name:"授权读取" }).press("Enter");
+  assert.equal(await row(1).getAttribute("data-choice"),"allow");
+  assert.equal(await read(1).inputValue(), old[1] + "\nconfig.yaml");
+  assert.equal(await warning.locator("[data-choice=remove]").count(),3);
+  await row(2).getByRole("button",{ name:"已移除" }).press("Space");
+  assert.equal(await read(2).inputValue(),old[2] + "\nConfig.yaml");
+  assert.equal(await approve.isEnabled(),false);
+  await row(2).getByRole("button",{ name:"移除" }).click();
+  assert(await approve.isEnabled());
+  assert.equal(await read(2).inputValue(), old[2]);
   assert.equal(await writes.inputValue(), original);
+  await p.locator(".action-wrap").screenshot({ path:path.join(shots, "protected.png"), animations:"disabled" });
   assert.equal((await call("flow_status", { id: view.id })).status, "plan");
   assert.equal(fixture.state.requests.length, before);
-  assert.equal(
-    await readFile(path.join(root, "config.yaml"), "utf8"),
-    localConfig,
-  );
+  assert.equal(await readFile(path.join(root, "config.yaml"), "utf8"), localConfig);
+  assert(!await p.evaluate(() => /NEVER_SHARE_THIS|readGrants|fileAccess/.test(JSON.stringify(localStorage))));
   assert(!fixture.state.leaked);
-  console.log(
-    "PASS protected YAML, masked cause and line, focus, manual write correction, read exclusion, explicit approval required",
-  );
+  console.log("PASS masked YAML focus, per-task read/write removal, undo, bulk, four mixed grants, keyboard, five widths, explicit approval required");
 }
 async function runDevelopment(spec, view) {
   const writable = view.cells.filter((c) => c.writes.length);
@@ -1025,6 +1091,15 @@ async function runDevelopment(spec, view) {
     await checkBlockedConfig(view);
   }
   await p.getByRole("button", { name: /批准并执行/ }).click();
+  // This suite checks the explicit candidate-only path, including conflicts
+  // before the first disk write. Live writes are covered by the delivery suite.
+  if (spec.deliveryMode === "analyzeThenImplement") {
+    await state("implementationApproval");
+    await click("授权实施");
+    await click("仅生成候选");
+  } else if (spec.deliveryMode === "implement" && (!testScopeBlock || fullFile)) {
+    await click("仅生成候选");
+  }
   if (fixture && !artifact && !sequenced) {
     await state("working");
     await click("暂停派发");
@@ -1168,6 +1243,11 @@ async function runDevelopment(spec, view) {
   if (fixture) {
     if (!artifact && !sequenced) {
       assert.equal(fixture.state.peak, 2);
+      const titles = (fullFile ? [1] : [1, 3]).map(n => view.cells[n-1].title).sort();
+      assert.deepEqual(fixture.state.maskedReads.map(item=>item.title).sort(),titles);
+      assert(fixture.state.maskedReads.every(item => item.masked && item.mode));
+      assert(!fixture.state.leaked);
+      console.log("PASS protected input received only by expected tasks", titles, fullFile ? "full" : "mixed");
       assert.equal(
         await readFile(path.join(root, "config.yaml"), "utf8"),
         localConfig,

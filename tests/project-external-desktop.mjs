@@ -73,6 +73,17 @@ export async function verifyExternal({launch,call,project,routes,room,local,stor
     assert.equal(view.cells[0].model,2);
     assert.equal(readRequests().length,1);
     assert.equal(readRequests()[0].listed,false);
+    const firstCard=page.locator('.plan-task[data-task="0"]');
+    assert.equal(await firstCard.locator(".plan-task-toggle").getAttribute("aria-expanded"),"false");
+    assert.match(await firstCard.innerText(),/读取 .*外部.*写入 .*外部/);
+    assert.match(await firstCard.innerText(),/1 条本机命令待确认/);
+    const model=firstCard.getByLabel("任务模型 1",{exact:true});
+    assert.ok(await model.isVisible());
+    assert.ok(await model.locator('option[value="1"]').evaluate(option=>option.disabled));
+    assert.equal(await firstCard.getByLabel("任务权限 1",{exact:true}).inputValue(),"full");
+    checkNoEffects();
+    await capture(page,"external-collapsed");
+    console.log("PASS collapsed plan shows external access and command warning, disallows underprivileged member");
     const approve=button(page,"批准并执行 3 项任务");
     const sheet=page.locator(".external-scope");
     const confirm=button(page,"确认授权并执行");

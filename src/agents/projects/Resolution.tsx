@@ -1,24 +1,32 @@
 import { useState } from "react";
-import { levels, taskAccess, needsFullAccess, type Failure, type Spec, type View } from "./schema";
+import { levels, taskAccess, needsFullAccess, type Cell, type Failure, type Spec, type View } from "./schema";
 import { Play, WarningCircle } from "@phosphor-icons/react";
 import { Sheet } from "./Theme";
 
-const labels: Record<Failure["kind"], string> = {
+export const failureLabels: Record<Failure["kind"], string> = {
   defect: "实现缺陷", testEvidence: "缺少测试条件", clarify: "待定位或澄清",
   technical: "编辑受阻",
   protocol: "交付格式不合规", permission: "权限或前置条件失效", handoff: "交接不完整",
   unknown: "投递结果待核", cancelled: "已取消", independentReview: "缺少独立审查",
-  counterexample: "反例待核",
+  counterexample: "异常情况测试待核验",
 };
 const actions: Record<string,string> = {
   retest: "补验当前交付", repair: "请原作者修订", takeover: "授权主控代写",
   save: "保留报告并重新规划",
   restart: "重新开始",
 };
+
+export function reviewOutcome(cell: Cell) {
+  if (cell.state === "failed") return "执行失败";
+  if (cell.state === "rejected" || cell.review?.decision === "rework") return "已退回";
+  if (cell.review?.blocker) return failureLabels[cell.review.blocker];
+  if (cell.review?.decision === "escalate") return "审查待澄清";
+  return "待核验";
+}
 export function Issues({ items }: { items: Failure[] }) {
   return <>{items.map((issue,i) => (
     <details key={i} className="proof">
-      <summary>第 {issue.stage} 阶段 · {labels[issue.kind]} · {issue.owner}</summary>
+      <summary>第 {issue.stage} 阶段 · {failureLabels[issue.kind]} · {issue.owner}</summary>
       <p>{issue.next} {issue.paths.join("、")}</p>
       <small>候选 {issue.snapshotId.slice(0,10)} {issue.evidenceId && " · 证据 " + issue.evidenceId.slice(0,8)}</small>
       <pre>{issue.detail}</pre>
@@ -89,18 +97,33 @@ export function ContinueExecution({ view, spec, disabled, resolve, error, busy }
   </>;
 }
 
-export function Resolution({ view, spec, disabled, resolve }: ResolutionProps) {
-  const [decision, choose] = useState("");
+export function Resolution({ view, spec, disabled, resolve, decision, choose }: ResolutionProps & {
+  decision: string; choose: (action: string) => void;
+}) {
   const [extra, select] = useState<string[]>([]);
-  const fixed = new Set(view.failures?.flatMap(f => f.tasks));
+  const writers = view.cells.flatMap((cell, i) =>
+    cell.enabled && cell.writes.length && cell.attempt && cell.taskId ? [{ cell, i, id: cell.taskId }] : []);
+  const required = new Set(view.failures?.flatMap(f => f.tasks));
+  const fixed = new Set(writers.filter(({ id }) => required.has(id)).map(({ id }) => id));
   const available = (view.resolutionActions ?? []).filter(action => action !== "continue");
   function actionName(action:string) {
     if (action.startsWith("reviewer-")) return "由 " + spec.members[Number(action.split("-")[1])-1]?.label + " 复审";
     return actions[action];
   }
   const writing = decision === "repair" || decision === "takeover";
-  return <section className="precondition-panel" aria-label="解除阻塞">
+  const missing = [...new Set(view.cells.flatMap(c => c.enabled === false ? [] : [
+    ...(c.gaps ?? []),
+    ...(c.review && (c.review.blocker || c.state === "unverified") ? c.review.unverified ?? [] : []),
+  ]))];
+  return <section className="precondition-panel resolution-panel" aria-label="解除阻塞" tabIndex={-1}>
     <strong>待处理 · 已释放模型名额，仍保留候选和目录锁</strong>
+    {!!missing.length && <div className="review-gaps">
+      <b>待核验事项</b>
+      {missing.map((text, i) => <p key={i}>{text}</p>)}
+      {spec.test === "static" && view.tests.some(p => p.current && !p.skipped) &&
+        <small>当前仅做静态检查。若需要运行证据，可让主控重新规划测试，运行前会单独申请授权。</small>}
+    </div>}
+    {view.previewWritten && <p className="caption">改动已写入，尚未通过验收。修订或补验前会核对并尝试撤回本地写入。</p>}
     <Issues items={view.failures ?? []} />
     {decision && <div>
       <p>{decision === "restart" ? "保留本轮报告与各模型记忆，撤回未验收预览并释放目录。可调整分工，重新批准后从第一项执行，可能重复计费。" :
@@ -108,15 +131,22 @@ export function Resolution({ view, spec, disabled, resolve }: ResolutionProps) {
         decision.startsWith("reviewer-") ? "保留候选与运行测试，重新派发审查及受影响的后续任务。" :
         writing ? "仅授权本批修订。关联读写链与复验任务会一并重跑，未关联的交付保留。" :
         "保留实现结果并重做受影响的检查，外部测试仍需逐次授权。"}</p>
-      {writing && view.cells.map((cell,i) => cell.enabled && cell.writes.length && cell.attempt && cell.taskId ?
-        <label key={cell.taskId} className="inline">
-          <input type="checkbox" disabled={fixed.has(cell.taskId)}
-            checked={fixed.has(cell.taskId) || extra.includes(cell.taskId)}
-            onChange={e => select(e.target.checked ? [...extra,cell.taskId!] : extra.filter(id => id !== cell.taskId))} />
-          #{i+1} {cell.title} · {cell.writes.join("、")}
-        </label> : null)}
+      {writing && <fieldset className="resolution-writers">
+        <legend>选择修订任务 · 已选 {fixed.size + extra.length} / {writers.length}</legend>
+        {writers.map(({ cell, i, id }) => (
+          <label key={id} className="resolution-writer">
+            <input type="checkbox" disabled={disabled || fixed.has(id)}
+              checked={fixed.has(id) || extra.includes(id)}
+              onChange={e=>select(e.target.checked ? [...extra,id] : extra.filter(key=>key!==id))} />
+            <span>
+              <strong>#{i+1} {cell.title}{fixed.has(id) && " · 必选"}</strong>
+              <small className="resolution-paths">{cell.writes.join("、")}</small>
+            </span>
+          </label>
+        ))}
+      </fieldset>}
       <div className="resolution-actions">
-        <button className="soft" onClick={() => choose("")}>返回</button>
+        <button className="soft" disabled={disabled} onClick={() => { choose(""); select([]); }}>返回</button>
         <button className="strong" disabled={disabled || (writing && !fixed.size && !extra.length)}
           onClick={() => resolve(decision,extra)}>确认{actionName(decision)}</button>
       </div>

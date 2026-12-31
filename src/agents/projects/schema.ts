@@ -240,6 +240,7 @@ export type Stamp = {
   specVersion: string;
   snapshotId: string;
   inputId: string;
+  readFingerprints?: string[];
   upstream: string[];
   proofId: string;
   accepted: boolean;
@@ -312,32 +313,29 @@ export function agentContextKey(member: Pick<Member, "label" | "route">) {
 export function mergeAgentContexts(
   sources: Array<Record<string, ConversationTurn[]> | undefined>,
 ) {
-  const merged: Record<string, ConversationTurn[]> = {};
+  // Several saved rounds can share a long prefix. Only turns with the
+  // same timestamp can duplicate one another, even across those rounds.
+  const grouped = new Map<string, Map<number, ConversationTurn[]>>();
   for (const source of sources) {
     if (!source) continue;
     for (const [key, turns] of Object.entries(source)) {
-      const target = merged[key] || [];
-      for (const turn of turns) {
-        if (
-          !target.some(
-            (item) =>
-              item.time === turn.time &&
-              item.role === turn.role &&
-              item.text === turn.text &&
-              item.model === turn.model &&
-              item.agent === turn.agent,
-          )
-        ) {
-          target.push(turn);
-        }
+      let times = grouped.get(key);
+      if (!times) {
+        times = new Map();
+        grouped.set(key, times);
       }
-      target.sort((a, b) => a.time - b.time);
-      // Keep every ordered public turn. The backend validates the complete
-      // handoff against its provider budget and blocks when it cannot fit.
-      merged[key] = target;
+      for (const turn of turns) {
+        const at = times.get(turn.time);
+        if (!at) times.set(turn.time, [turn]);
+        else if (!at.some(item => item.role === turn.role && item.text === turn.text &&
+          item.model === turn.model && item.agent === turn.agent)) at.push(turn);
+      }
     }
   }
-  return merged;
+  // Stable order for ties, with the original public objects and no length cap.
+  return Object.fromEntries(Array.from(grouped, ([key, times]) => [
+    key, [...times.values()].flat().sort((a, b) => a.time - b.time),
+  ])) as Record<string, ConversationTurn[]>;
 }
 export function appendAgentContextForMembers(
   source: Record<string, ConversationTurn[]> | undefined,
@@ -420,6 +418,7 @@ export type Proof = {
   materialId?: string;
   cases?: string[];
   verifiedCases?: string[];
+  failedCases?: string[];
   fileCount?: number;
   environment?: string;
   current?: boolean;
@@ -457,6 +456,7 @@ export const phases = {
   plan: "核对计划",
   working: "执行中",
   paused: "已暂停",
+  implementationApproval: "等待实施授权",
   testApproval: "等待测试授权",
   needsAction: "待处理",
   preview: "待验收",
@@ -482,6 +482,8 @@ export type Failure = {
   next: string;
 };
 export type View = {
+  caseTest?: "node" | "python" | "cargo";
+  acceptanceRevision?: number;
   plannedTargets?: Record<string, "add" | "modify">;
   pausedModules?: string[];
   pausedTasks?: string[];
@@ -517,8 +519,11 @@ export type View = {
   maxRollback?: number;
   mainTakeover?: boolean;
   previewWritten?: boolean;
+  writeDuringRun?: boolean;
+  canWriteHeld?: boolean;
   sourceRunId?: string;
   reusableTaskIds?: string[];
+  rerunReasons?: Record<string, string>;
   contributions?: {path: string; member: number; actor: string; current: boolean;
     taskId: string; evidenceId: string; snapshotId: string}[];
   snapshotId?: string;
@@ -545,7 +550,7 @@ export const ended = (v: View) =>
 export function reasoningInProgress(v?: View) {
   // Restored terminal snapshots may still contain the last in-flight cells.
   if (!v || ended(v)) return false;
-  return !["plan", "paused", "needsAction", "testApproval", "preview"].includes(v.status) ||
+  return !["plan", "paused", "needsAction", "implementationApproval", "testApproval", "preview"].includes(v.status) ||
     v.cells.some(cell => cell.state === "busy") ||
     !!v.usage?.some(call => call.result === "pending") ||
     !!v.appendMessages?.some(msg => msg.status === "queued" || msg.status === "processing");
@@ -1133,6 +1138,20 @@ export function owner(r: Route) {
 export function entryGoal(goal: string) {
   return /界面|页面|排版|美化|前端|样式|面板|布局|组件|按钮|侧栏|菜单|窗口|入口|网页|配色|\b(?:ui|ux|css|tsx|jsx|html|vite|layout|frontend|theme)\b/i.test(goal)
     && !/禁止读|不得读|不读取|不要读|不读文件|不读项目|别读|只读清单|仅文件名|纯文本|do not read|don't read|no file access/i.test(goal);
+}
+export function describeEntryPaths(paths?: readonly string[]) {
+  if (!paths?.length) return;
+  // Graph::paths includes both links and scripts. The first link can be a stylesheet.
+  const page = paths.find(path => /^index\.html$/i.test(path));
+  const styles: string[] = [], modules: string[] = [];
+  for (const path of paths) {
+    if (path === page) continue;
+    if (/\.(css|less|scss|sass)$/i.test(path)) styles.push(path);
+    else modules.push(path);
+  }
+  let summary = page ? `本机识别的页面入口 ${page}` : "未确认页面入口";
+  if (styles.length) summary += ` · 关联样式 ${styles.length === 1 ? styles[0] : styles.length + " 项"}`;
+  return { summary, styles, modules };
 }
 export function getSpec(
   p: Project,

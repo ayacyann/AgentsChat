@@ -6,6 +6,8 @@ use crate::{
 use std::{fs, path::Path};
 mod continuity;
 mod external_access;
+mod file_access;
+mod implementation_flow;
 fn member(n: usize) -> Member {
     Member {
         rate: None,
@@ -196,6 +198,69 @@ fn explicit_text_only_boundary_rejects_default_file_paths_and_commands() {
 }
 
 #[test]
+fn limited_project_reads_do_not_imply_a_text_only_plan_or_grant_extra_access() {
+    let (_dir, mut spec, work) = setup();
+    spec.test = "static".into();
+    spec.stages[0].access = Access::Full;
+    let mut read = task(1, 1, &[]);
+    read.reads.push("a.txt".into());
+    for goal in [
+        "严格只读，仅分析，不改动任何文件，不执行命令，不使用网络，不读取其他文件。每项只读取自己的一个文件",
+        "读取 a.txt，不读取其它文件、不执行命令、不联网",
+        "只核对 a.txt，禁止读取任何其他文件、执行命令和联网",
+        "只读 a.txt，不得读取范围外的文件，禁止执行代码，禁止联网",
+        "读取 a.txt，不读取 其余 文件，不执行命令，不联网",
+    ] {
+        spec.goal = goal.into();
+        let prompt = plan::prompt(&spec, &work).text;
+        assert!(!plan::forbids_file_io(goal), "{goal}");
+        assert!(prompt.contains("用户指定范围内的项目文件"), "{goal}");
+        assert!(!prompt.contains("所有 tasks 的 reads 和 writes 必须为空"));
+        plan::validate(&spec, &work, &mut [read.clone()]).unwrap();
+        assert!(!external::planner_allowed(&spec));
+        assert!(!external::can_inspect(&spec, &read));
+        assert!(!local_command::allowed(&spec));
+    }
+    let mut command = read.clone();
+    command.commands.push(local_command::Request {
+        program: "node".into(), args: vec!["--version".into()], cwd: String::new(),
+    });
+    assert!(plan::validate(&spec, &work, &mut [command]).is_err());
+    spec.stages[0].kind = Kind::Test;
+    spec.test = "node".into();
+    assert!(plan::validate(&spec, &work, &mut [read.clone()]).is_err());
+    spec.stages[0].kind = Kind::Build;
+    spec.test = "static".into();
+    spec.rules.push(Rule { path: "a.txt".into(), access: Access::Deny });
+    assert!(plan::validate(&spec, &work, &mut [read]).is_err());
+    assert!(work.base.is_empty());
+}
+
+#[test]
+fn an_independent_blanket_ban_wins_over_a_scoped_phrase() {
+    let (_dir, mut spec, work) = setup();
+    spec.test = "static".into();
+    for goal in [
+        "不读取任何文件，不执行命令，不使用网络",
+        "禁止读取所有本地文件、执行命令和联网",
+        "不读取其他文件。本轮不得读取任何文件、执行命令和联网",
+        "不读取其他文件也不得读取任何本地文件、不执行命令、不联网",
+        "不得读取任何文件也不要读取其他文件，禁止执行命令和联网",
+        "不读文件、不执行命令、不联网。附注中提到不读取其他文件",
+    ] {
+        spec.goal = goal.into();
+        assert!(plan::forbids_file_io(goal), "{goal}");
+        assert!(plan::prompt(&spec, &work).text.contains("所有 tasks 的 reads 和 writes 必须为空"));
+        let mut read = task(1, 1, &[]);
+        read.reads.push("a.txt".into());
+        assert!(plan::validate(&spec, &work, &mut [read]).is_err());
+        assert!(plan::validate(&spec, &work, &mut [task(1, 1, &["a.txt"])]).is_err());
+        plan::validate(&spec, &work, &mut [task(1, 1, &[])]).unwrap();
+    }
+    assert!(!plan::forbids_file_io("读取文件，不读取环境变量，不执行命令，不联网"));
+}
+
+#[test]
 fn undeclared_or_denied_candidate_is_blocked_without_fabrication() {
     let (_dir, mut spec, work) = setup();
     spec.stages.push(stage(Kind::Analysis, "复核"));
@@ -261,7 +326,7 @@ fn restored_plan_rechecks_scope_and_never_reuses_authorization() {
     read.reads = vec!["a.txt".into()];
     assert!(matches!(
         resumed.decide(Some(vec![read])),
-        Err(ActionError::Blocked { line: 1, .. })
+        Err(ActionError::FileAccess { .. })
     ));
     assert_eq!(resumed.snapshot().status, "plan");
     assert!(resumed.work.lock().unwrap().base.is_empty());
@@ -292,7 +357,7 @@ async fn saving_a_pending_plan_releases_the_directory_but_cannot_authorize_work(
     let run = Run::restore_plan(s.clone(), tasks.clone()).unwrap();
     let original = register(&run).unwrap();
     let id = original.id;
-    let save = |version| flow_action(id.clone(), version, "save".into(), None, None);
+    let save = |version| flow_action(id.clone(), version, "save".into(), None, None, None);
     assert!(save(original.version + 1).await.is_err());
     assert!(Run::new(s.clone()).is_err());
     let saved = save(original.version).await.unwrap();
@@ -352,7 +417,7 @@ async fn append_queue_blocks_stale_plan_actions_until_finished() {
     let run = Run::restore_plan(s, vec![task(1, 1, &["pending.txt"])]).unwrap();
     let view = register(&run).unwrap();
     run.append_busy.store(true, std::sync::atomic::Ordering::Release);
-    let result = flow_action(view.id.clone(), view.version, "approve".into(), None, None).await;
+    let result = flow_action(view.id.clone(), view.version, "approve".into(), None, None, None).await;
     let message = match result {
         Ok(_) => panic!("追加消息期间不应批准旧计划"),
         Err(error) => error.into_message(),
@@ -1517,8 +1582,8 @@ fn external_copy_manifest_detects_unlisted_dependency_edits_and_additions() {
     assert!(checks::verify(&s,&w,&stop,&proof).is_err());
 }
 
-fn preview_fixture(s: Spec) -> Arc<Run> {
-    let t = task(1,1,&["a.txt"]);
+fn preview_fixture(s: Spec, path: &str, candidate: &str) -> Arc<Run> {
+    let t = task(1, 1, &[path]);
     let run = Run::restore_plan(s,vec![t.clone()]).unwrap();
     run.decide(None).unwrap();
     {
@@ -1526,7 +1591,7 @@ fn preview_fixture(s: Spec) -> Arc<Run> {
         let mut w = run.work.lock().unwrap();
         v.cells[0].state = "busy".into();
         let mut proof = evidence::ticket(&run.spec,&v,&w,0).unwrap();
-        w.stage(&run.spec,&t,vec![art("a.txt","candidate")]).unwrap();
+        w.stage(&run.spec, &t, vec![art(path, candidate)]).unwrap();
         evidence::refresh(&mut v,&w);
         proof.accepted = true;
         proof.snapshot_id = v.snapshot_id.clone();
@@ -1538,20 +1603,53 @@ fn preview_fixture(s: Spec) -> Arc<Run> {
 }
 
 #[tokio::test]
+async fn apply_rejects_same_paragraph_conflict_and_retains_candidate_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = "index.html";
+    let file = dir.path().join(path);
+    let original = "<p>原始文字</p>\n";
+    let candidate = "<p>候选文字</p>\n";
+    let external = "<p>外部修改保留</p>\n";
+    fs::write(&file, original).unwrap();
+    let mut s = spec(dir.path());
+    s.stages.truncate(1);
+    let run = preview_fixture(s, path, candidate);
+    let v = register(&run).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    fs::write(&file, external).unwrap();
+
+    let result = flow_action(v.id.clone(), v.version, "apply".into(), None, Some(v.snapshot_id), None).await;
+    let diff = flow_diff(v.id.clone(), path.into()).await;
+    RUNS.lock().unwrap().remove(&v.id);
+    let error = result.err().expect("must reject the changed file").into_message();
+    assert!(error.contains("前置检查未通过，未写入文件"), "{error}");
+    let blocked = run.snapshot();
+    assert_eq!(blocked.status, "preview");
+    assert!(!blocked.files_applied && !blocked.preview_written && blocked.accepted_snapshot.is_empty());
+    assert!(blocked.preconditions.iter().any(|item| {
+        item.path == path && item.operation == "写入" && item.status == "failed"
+    }));
+    assert_eq!(fs::read_to_string(&file).unwrap(), external);
+    let diff = diff.unwrap();
+    assert_eq!(diff.before, original);
+    assert_eq!(diff.after, candidate);
+}
+
+#[tokio::test]
 async fn confirmations_are_bound_to_the_run_snapshot_and_preview_is_not_acceptance() {
     let (d,s,_) = setup();
-    let run = preview_fixture(s);
+    let run = preview_fixture(s, "a.txt", "candidate");
     let v = register(&run).unwrap();
     for id in [None, Some("expired".into())] {
-        assert!(flow_action(v.id.clone(),v.version,"apply".into(),None,id).await.is_err());
+        assert!(flow_action(v.id.clone(),v.version,"apply".into(),None,id, None).await.is_err());
         assert_eq!(run.snapshot().status,"preview");
     }
-    let p = flow_action(v.id.clone(),v.version,"preview_write".into(),None,Some(v.snapshot_id.clone())).await.unwrap();
+    let p = flow_action(v.id.clone(),v.version,"preview_write".into(),None,Some(v.snapshot_id.clone()), None).await.unwrap();
     assert!(p.preview_written && !p.files_applied && p.accepted_snapshot.is_empty());
-    assert!(flow_action(v.id.clone(),v.version,"apply".into(),None,Some(v.snapshot_id.clone())).await.is_err());
+    assert!(flow_action(v.id.clone(),v.version,"apply".into(),None,Some(v.snapshot_id.clone()), None).await.is_err());
     fs::write(d.path().join("a.txt"),"external").unwrap();
-    assert!(flow_action(v.id.clone(),p.version,"apply".into(),None,Some(v.snapshot_id.clone())).await.is_err());
-    let cancelled = flow_action(v.id,0,"cancel".into(),None,None).await.unwrap();
+    assert!(flow_action(v.id.clone(),p.version,"apply".into(),None,Some(v.snapshot_id.clone()), None).await.is_err());
+    let cancelled = flow_action(v.id,0,"cancel".into(),None,None, None).await.unwrap();
     assert!(cancelled.message.contains("人工核对") && cancelled.preview_written);
     assert_eq!(fs::read_to_string(d.path().join("a.txt")).unwrap(),"external");
 }
@@ -1559,7 +1657,7 @@ async fn confirmations_are_bound_to_the_run_snapshot_and_preview_is_not_acceptan
 #[test]
 fn required_receipt_is_checked_at_commit_even_without_ui_and_no_test_is_optional() {
     let (d,s,_) = setup();
-    let run = preview_fixture(s);
+    let run = preview_fixture(s, "a.txt", "candidate");
     run.view.lock().unwrap().cells[0].evidence.as_mut().unwrap().accepted = false;
     assert!(run.commit().is_err());
     run.view.lock().unwrap().cells[0].evidence.as_mut().unwrap().accepted = true;

@@ -51,7 +51,7 @@ const route = (engine, id = engine, auth = "client") => ({
 
 test("effort unlocks on waiting and terminal views but not while a call is draining", () => {
   assert.equal(reasoningInProgress(), false);
-  for (const status of ["plan", "paused", "testApproval", "needsAction", "preview"]) {
+  for (const status of ["plan", "paused", "implementationApproval", "testApproval", "needsAction", "preview"]) {
     const view = { status, cells: [] };
     assert.equal(reasoningInProgress(view), false, status);
     assert.equal(reasoningInProgress({ ...view, cells: [{state:"busy"}] }), true);

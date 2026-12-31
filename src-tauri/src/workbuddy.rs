@@ -143,6 +143,7 @@ pub fn run() {
             crate::collaboration::project_info,
             crate::collaboration::brief::flow_notebook,
             crate::collaboration::brief::flow_note,
+            crate::collaboration::brief::flow_check_clear_notes,
             crate::collaboration::brief::flow_clear_notes,
             crate::collaboration::flow_plan,
             crate::collaboration::flow_restore_plan,
@@ -154,8 +155,13 @@ pub fn run() {
             crate::collaboration::flow_live,
             crate::live::monitor_config,
             crate::live::route_live,
+            crate::live::route_chat_result,
+            crate::live::route_chat_ack,
             crate::live::route_cancel,
+            crate::live::interrupted::read_interrupted_output,
+            crate::live::interrupted::clear_interrupted_output,
             crate::collaboration::flow_action,
+            crate::collaboration::flow_acceptance,
             crate::collaboration::modules::flow_scope,
             crate::collaboration::flow_resolve,
             crate::collaboration::flow_diff,
@@ -175,6 +181,15 @@ pub fn run() {
             crate::routes::magpie_models,
             crate::routes::route_chat
         ])
-        .run(tauri::generate_context!())
-        .expect("AgentsChat 启动失败");
+        .build(tauri::generate_context!())
+        .expect("AgentsChat 启动失败")
+        .run(|_, event| {
+            // A WebView reload or a cancelled close must keep following the
+            // same requests. Exit is emitted once, after the last window closes.
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Err(error) = crate::live::interrupted::save_on_exit() {
+                    eprintln!("{error}");
+                }
+            }
+        });
 }

@@ -36,6 +36,7 @@ import {
   sortProjectThreads,
   threadActivity,
   threadProjectId,
+  type Row,
   type ThreadActivityState,
 } from "../sessions";
 
@@ -154,7 +155,8 @@ export function ProjectConfigSheet({
 }
 
 export type Room = {
-  pictureDraft?: { ids: string[] };
+  chatDraft?: string;
+  pictureDraft?: { ids: string[]; caption?: string };
   id: string;
   projectId?: string;
   draftProjectId?: string;
@@ -162,7 +164,7 @@ export type Room = {
   draftSubmittedAt?: number;
   title?: string;
   seed?: string;
-  rows?: { text: string; kind?: "user" | "runtime" | "reply"; phaseStatus?: "running" | "completed" | "failed" | "stopped"; runKey?: string; time?: number }[];
+  rows?: Row[];
   job?: Job;
   jobHistory?: Job[];
   workflow?: Flow;
@@ -189,7 +191,7 @@ function RoomActivityIcon({
     }
     if (state === "waiting") return <Clock size={15} aria-hidden="true" />;
     if (state === "failed") return <WarningCircle size={15} aria-hidden="true" />;
-    if (state === "stopped") return <Stop size={15} aria-hidden="true" />;
+    if (state === "stopped" || state === "interrupted") return <Stop size={15} aria-hidden="true" />;
     return <PaperPlaneTilt size={14} aria-hidden="true" />;
   };
   return (
@@ -680,12 +682,24 @@ export function FolderList({
   const renderDefaultRoom = (room: Room) => {
     const activeRoom = room.id === active;
     const roomMenu = menu === `room:${room.id}`;
-    const label = room.title?.trim() || room.rows?.[0]?.text?.trim() || room.seed?.trim() || "新会话";
+    const name = room.title?.trim() || room.rows?.[0]?.text?.trim() || room.seed?.trim();
+    const images = room.pictureDraft?.ids.length ?? 0;
+    const draft = (room.pictureDraft?.caption ?? room.chatDraft)?.trim();
+    const hasDraft = !!(draft || images);
+    // Only preview unsent text in an unnamed room without history.
+    let label = name || "新会话";
+    if (hasDraft) {
+      if (name || room.rows?.length) label += " · 草稿";
+      else {
+        const preview = draft?.match(/^[^\r\n]{1,40}/u)?.[0];
+        label = ["草稿", images && `${images} 张图片`, preview].filter(Boolean).join(" · ");
+      }
+    }
     return (
       <div className={`standalone-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id}
         ref={activeRoom ? selectedRoom : undefined}
         onContextMenu={(event) => onRoomContextMenu(event, room.id)}>
-        <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title="打开会话">
+        <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title={hasDraft ? "打开会话 · 有未发送的草稿" : "打开会话"}>
           {renderStandaloneIcon?.(room) ?? <PaperPlaneTilt size={14} />}
           <span>{label}</span>
         </button>
@@ -728,7 +742,9 @@ export function FolderList({
             : room.pictureDraft?.ids.length ? `草稿 · ${room.pictureDraft.ids.length} 张图片` : "新项目任务");
           const current = activeRoom && room.workflow ? workflowForRoom(room.workflow, workflows, room.id) : room.workflow || defaultFlow;
           const recover = room.job && recoveryMode(room.job.view);
-          const caption = (room.job?.spec.title || current.title) + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
+          const caption = (room.job?.spec.title || current.title)
+            + (room.job?.view.status === "interrupted" ? " · 已中断" : "")
+            + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
           return <div className={`project-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id} ref={activeRoom ? selectedRoom : undefined} onContextMenu={(event) => onRoomContextMenu(event, room.id)}>
           <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title={`${label} · ${caption}`}>
               <RoomActivityIcon

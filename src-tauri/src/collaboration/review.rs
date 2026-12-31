@@ -3,6 +3,7 @@
 use super::{evidence, types::*, workspace, Workspace};
 use std::collections::HashSet;
 
+pub(super) mod planning;
 mod references;
 pub(super) use references::{append_context, visible_path};
 
@@ -19,96 +20,93 @@ pub fn high_risk(spec: &Spec, task: &Task) -> bool {
         task.writes.join(" ")
     )
     .to_lowercase();
-    [
-        "权限变更",
-        "修改权限",
-        "鉴权",
-        "并发写入",
-        "并发写冲突",
-        "旧格式",
-        "数据兼容",
-        "迁移数据",
-        "跨模块契约",
-        "接口契约",
-        "permission",
-        "authorize",
-        "auth.",
-        "acl.",
-        "migration",
-        "compatib",
-        "concurrent write",
-        "schema.",
-        "contract.",
-        "write_lock",
-    ]
-    .iter()
-    .any(|word| text.contains(word))
+    // The editor can preview these same signals, but only the host decides.
+    #[derive(serde::Deserialize)]
+    struct Rule {
+        words: Vec<String>,
+    }
+    static RULES: std::sync::LazyLock<Vec<Rule>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../src/agents/projects/acceptanceRisk.json"))
+            .expect("built-in acceptance rules")
+    });
+    RULES.iter().any(|rule| rule.words.iter().any(|word| text.contains(word)))
+}
+
+struct CaseGap {
+    task: usize,
+    reason: String,
+    invalid: Vec<usize>,
+}
+
+fn normalize_case(c: &mut Counterexample, allowed: &HashSet<String>, seen: &mut HashSet<String>) -> Res<()> {
+    if [&c.input, &c.expected, &c.case_name, &c.source].iter().any(|s| {
+        s.trim().is_empty() || s.chars().count() > 250 || s.chars().any(char::is_control)
+    }) {
+        return Err("测试用例的输入、预期结果、文件或名称不完整".into());
+    }
+    c.source = workspace::relative(&c.source)?;
+    if !allowed.contains(&c.source) {
+        return Err("测试文件未列入本轮读写范围".into());
+    }
+    if !seen.insert(c.case_name.clone()) {
+        return Err("测试用例名称重复".into());
+    }
+    Ok(())
+}
+
+/// Inspect each case separately. A repair of an incomplete case must not
+/// remove a valid case in the same task, including a user-supplied one.
+fn check_cases(tasks: &mut [Task]) -> Vec<CaseGap> {
+    let allowed: HashSet<_> = tasks.iter().filter(|t| t.enabled)
+        .flat_map(|t| t.reads.iter().chain(&t.writes)).cloned().collect();
+    let mut seen = HashSet::new();
+    let mut problems = Vec::new();
+    for (i, task) in tasks.iter_mut().enumerate().filter(|(_, t)| t.enabled) {
+        let mut reason = match task.criteria.len() {
+            5.. => Some("测试用例超过 4 项".to_owned()),
+            0 if task.high_risk => Some("主控尚未安排异常情况测试".to_owned()),
+            _ => None,
+        };
+        let mut invalid = Vec::new();
+        for (index, case) in task.criteria.iter_mut().enumerate() {
+            case.required |= task.high_risk;
+            if let Err(message) = normalize_case(case, &allowed, &mut seen) {
+                reason.get_or_insert(message);
+                invalid.push(index);
+            }
+        }
+        if let Some(reason) = reason {
+            problems.push(CaseGap { task:i, reason, invalid });
+        }
+    }
+    problems
 }
 
 pub fn validate(spec: &Spec, tasks: &mut [Task]) -> Res<()> {
-    let stages: Vec<_> = tasks
-        .iter()
-        .filter(|t| t.enabled)
-        .map(|t| (t.stage, spec.stages[t.stage - 1].kind))
-        .collect();
-    let allowed: HashSet<_> = tasks
-        .iter()
-        .filter(|t| t.enabled)
-        .flat_map(|t| t.reads.iter().chain(&t.writes))
-        .cloned()
-        .collect();
-    let mut seen = HashSet::new();
-    for (i, t) in tasks.iter_mut().enumerate().filter(|(_, t)| t.enabled) {
+    for t in tasks.iter_mut() {
         t.high_risk = high_risk(spec, t);
-        if t.criteria.len() > 4 {
-            return Err("每项任务最多设置 4 个反例".into());
+    }
+    if let Some(gap) = check_cases(tasks).first() {
+        return Err(format!("任务 #{} · {}。可让主控补齐验收，计划尚未执行。", gap.task + 1, gap.reason));
+    }
+    let stages: Vec<_> = tasks.iter().filter(|t| t.enabled)
+        .map(|t| (t.stage, spec.stages[t.stage - 1].kind)).collect();
+    for (i, t) in tasks.iter().enumerate().filter(|(_, t)| t.enabled) {
+        if (t.high_risk || t.independent_required)
+            && !stages.iter().any(|&(n, k)| n >= t.stage && k == Kind::Review)
+        {
+            return Err(format!("任务 #{} 需要交付后的独立审查。请启用审查阶段或让主控重新规划。", i + 1));
         }
-        if t.high_risk && t.criteria.is_empty() {
-            return Err(format!(
-                "任务 #{} 变更了高风险操作，请在验收条件中补充必测反例",
-                i + 1
-            ));
-        }
-        if t.high_risk || t.independent_required {
-            if !stages
-                .iter()
-                .any(|&(n, k)| n >= t.stage && k == Kind::Review)
-            {
-                return Err("要求独立验收时，需在交付后启用审查阶段".into());
+        if t.criteria.iter().any(|c| c.required) {
+            if !stages.iter().any(|&(n, k)| n > t.stage && k == Kind::Test) {
+                return Err(format!("任务 #{} 需要交付后的运行检查。请启用测试阶段或让主控重新规划。", i + 1));
             }
-        }
-        for c in &mut t.criteria {
-            if t.high_risk {
-                c.required = true;
+            if !planning::supports(&spec.test) {
+                return Err("本轮需在副本中验证异常情况。请选择本轮测试方式，运行前仍会单独请求授权。".into());
             }
-            if [&c.input, &c.expected, &c.case_name, &c.source]
-                .iter()
-                .any(|s| {
-                    s.trim().is_empty()
-                        || s.chars().count() > 250
-                        || s.chars().any(char::is_control)
-                })
-            {
-                return Err(format!(
-                    "请填写任务 #{} 的反例输入、期望、来源文件和唯一用例名称",
-                    i + 1
-                ));
-            }
-            c.source = workspace::relative(&c.source)?;
-            if !allowed.contains(&c.source) {
-                return Err("反例来源必须在已授权的读写清单中".into());
-            }
-            if !seen.insert(c.case_name.clone()) {
-                return Err("反例名称必须在本轮唯一".into());
-            }
-            if c.required
-                && (!matches!(spec.test.as_str(), "node" | "python" | "cargo")
-                    || !stages.iter().any(|&(n, k)| n > t.stage && k == Kind::Test))
-            {
-                return Err(
-                    "必测反例需要交付后的 Node、Python 或 Cargo 运行测试，静态检查不能替代运行证据"
-                        .into(),
-                );
+            if t.criteria.iter().filter(|c| c.required)
+                .any(|c| planning::known_test(&c.source).is_some_and(|kind| kind != spec.test)) {
+                return Err(format!("任务 #{} 的测试文件与本轮测试方式不匹配，请让主控重新规划。", i + 1));
             }
         }
     }
@@ -163,6 +161,30 @@ pub fn passed(case: &str, output: &str, c: &Counterexample) -> bool {
         })
         .count()
         == 1
+}
+
+/// A named failure can offer the user a scoped test revision. It never
+/// establishes a defect in the implementation or authorizes a retry.
+pub fn failed(runner: &str, output: &str, c: &Counterexample) -> bool {
+    let name = c.case_name.as_str();
+    // Node's spec reporter repeats the record in the failure details.
+    output.lines().any(|line| {
+        let row = line.trim();
+        match runner {
+            "node" => {
+                row.strip_prefix("✖ ").and_then(|s| s.strip_prefix(name)).is_some_and(|end| {
+                    end.is_empty() || end.strip_prefix(" (").and_then(|s| s.strip_suffix("ms)"))
+                        .is_some_and(|ms| ms.parse::<f64>().is_ok())
+                }) || row.strip_prefix("not ok ").and_then(|t| t.split_once(" - "))
+                    .is_some_and(|(n, label)| n.parse::<usize>().is_ok() && label == name)
+            }
+            "python" => row.strip_prefix(name).is_some_and(|tail| {
+                tail.starts_with(" (") && (tail.ends_with(" ... FAIL") || tail.ends_with(" ... ERROR"))
+            }),
+            "cargo" => row == format!("test {name} ... FAILED"),
+            _ => false,
+        }
+    }) && !passed(runner, output, c)
 }
 
 pub fn missing(v: &View) -> Vec<String> {

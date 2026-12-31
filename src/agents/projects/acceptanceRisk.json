@@ -1,0 +1,6 @@
+[
+  { "reason": "权限与鉴权", "words": ["权限变更", "修改权限", "鉴权", "permission", "authorize", "auth.", "acl."] },
+  { "reason": "并发写入", "words": ["并发写入", "并发写冲突", "concurrent write", "write_lock"] },
+  { "reason": "数据格式与兼容性", "words": ["旧格式", "数据兼容", "迁移数据", "migration", "compatib", "schema."] },
+  { "reason": "跨模块契约", "words": ["跨模块契约", "接口契约", "contract."] }
+]

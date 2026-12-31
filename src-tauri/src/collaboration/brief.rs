@@ -206,21 +206,29 @@ impl Run {
         Ok(())
     }
     pub fn public_snapshot(&self) -> View {
-        self.record_facts();
+        self.checked_snapshot().0
+    }
+    pub(super) fn checked_snapshot(&self) -> (View, bool) {
+        let saved = self.try_record_facts();
         let mut v = self.snapshot();
         if !v.spec_version.is_empty() {
             v.reusable_task_ids = super::continuation::eligible(&self.spec, &v)
                 .map(|c| c.task.task_id.clone()).collect();
         }
-        v
+        (v, saved)
     }
     pub fn record_facts(&self) {
+        self.try_record_facts();
+    }
+    fn try_record_facts(&self) -> bool {
         if let Err(e) = self.persist_facts() {
             let mut v = self.view.lock().unwrap();
             if v.events.last().is_none_or(|item| item.text != e) {
                 v.event(e);
             }
+            return false;
         }
+        true
     }
 }
 
@@ -495,7 +503,16 @@ pub async fn flow_note(spec: Spec, edit: Change) -> Res<Reference> {
 }
 
 #[tauri::command]
+pub async fn flow_check_clear_notes(project_id: String, room_id: Option<String>) -> Res<()> {
+    clear_notes(project_id, room_id, false)
+}
+
+#[tauri::command]
 pub async fn flow_clear_notes(project_id: String, room_id: Option<String>) -> Res<()> {
+    clear_notes(project_id, room_id, true)
+}
+
+fn clear_notes(project_id: String, room_id: Option<String>, commit: bool) -> Res<()> {
     let project = digest(&project_id);
     let room = room_id
         .as_ref()
@@ -509,6 +526,11 @@ pub async fn flow_clear_notes(project_id: String, room_id: Option<String>) -> Re
                 || !r.spec.brief.refs.is_empty())
     }) {
         return Err("该项目仍有任务使用交接记录，请先结束任务。".into());
+    }
+    // The UI rechecks the confirmed rooms after this asynchronous call.
+    // Only clear records after the local room deletion was actually saved.
+    if !commit {
+        return Ok(());
     }
     ledger::transaction(|db| {
         db.execute(
@@ -567,6 +589,26 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn checking_deletion_preserves_ledger_until_the_room_is_actually_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let s = spec(d.path());
+        let mut other = s.clone();
+        other.room_id = Uuid::new_v4().to_string();
+        confirm(&s, None, Some(decision(false))).unwrap();
+        confirm(&other, None, Some(decision(false))).unwrap();
+        let id = Some(s.room_id.clone());
+        clear_notes(s.project_id.clone(), id.clone(), false).unwrap();
+        clear_notes(s.project_id.clone(), None, false).unwrap();
+        assert_eq!(notebook(&s, "").unwrap().notes.len(), 1);
+        assert_eq!(notebook(&other, "").unwrap().notes.len(), 1);
+        clear_notes(s.project_id.clone(), id, true).unwrap();
+        assert!(notebook(&s, "").unwrap().notes.is_empty());
+        assert_eq!(notebook(&other, "").unwrap().notes.len(), 1);
+        clear_notes(s.project_id.clone(), None, true).unwrap();
+        assert!(notebook(&other, "").unwrap().notes.is_empty());
+    }
+
     #[test]
     fn references_require_current_version_project_room_route_member_and_permissions() {
         let d = tempfile::tempdir().unwrap();

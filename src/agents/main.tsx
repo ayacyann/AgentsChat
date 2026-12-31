@@ -1,7 +1,8 @@
-import { useState, useRef, useEffect, useMemo, type CSSProperties } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useMemo, type CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { PictureStrip, usePictureComposer, type PictureDraft } from "./PictureComposer";
+import { InterruptedOutput } from "./InterruptedOutput";
+import { PictureStrip, usePictureComposer, usePicturePreparation } from "./PictureComposer";
 import { imageArgs, imageIssue, pictureReferences, releasePictures } from "./pictures";
 import {
   ArrowUp,
@@ -12,6 +13,7 @@ import {
   CheckCircle,
   Clock,
   WarningCircle,
+  X,
   Flask,
   ArrowsLeftRight,
   Stop,
@@ -107,6 +109,7 @@ import {
 } from "./projects/schema";
 import { composerKey } from "./composer";
 import { interrupt, updateView } from "./projects/recovery";
+import { shareSnapshot, statusPoll } from "./projects/statusPoll";
 import "./projects/project.css";
 import "./projects/order.css";
 
@@ -114,9 +117,18 @@ import {
   seats,
   fresh,
   restoreThread,
+  restoreSoloChat,
+  outstandingSoloRequest,
+  settleSoloRequest,
+  type SoloRequest,
+  type SoloResult,
+  soloHistory,
   retainSavedSelections,
   webOptions,
   threadProjectId,
+  changeDraftPictures,
+  editMessageDraft,
+  createSessionWriter,
   retainProjectThreads,
   commitProjectDraft,
   recordProjectDraftError,
@@ -182,7 +194,7 @@ function initial(projects: Project[], templates: Flow[]): Thread[] {
     if (Array.isArray(data) && data.length) {
       const flows = workflowCatalog(templates);
       return data
-        .map(restoreThread)
+        .map((room) => restoreSoloChat(restoreThread(room), native))
         .map((t) => {
           const boundProjectId = threadProjectId(t);
           const project = boundProjectId && projects.find((p) => p.id === boundProjectId);
@@ -215,47 +227,51 @@ function App() {
     readStorage("agentschat.workflows.1", []),
   );
   const [threads, setThreads] = useState(() => initial(projects, templates));
+  const [writer] = useState(createSessionWriter);
+  const removedRooms = useRef(new Map<string, string>());
+  const removedNotes = useRef<{ projectId: string; roomId?: string }[]>([]);
   const savedPictures = useRef<Set<string>>(new Set());
-  const [active, select] = useState(() => {
+  const [selectedId, select] = useState(() => {
     const last = readStorage<string>(activeRoomKey, "");
     return threads.some((t) => t.id === last) ? last : threads[0].id;
   });
-  const thread = threads.find((t) => t.id === active) ?? threads[0];
+  const thread = threads.find((t) => t.id === selectedId) ?? threads[0];
+  const active = thread.id;
   const { mode, lead, rows, extra = [] } = thread;
   const [completionUnread, setCompletionUnread] = useState<Set<string>>(() => {
     const saved = readStorage<string[]>(AGENT_COMPLETION_UNREAD_KEY, []);
     return new Set(Array.isArray(saved) ? saved : []);
   });
-  const previousCompletionPhase = useRef(
-    new Map<string, string>(
-      Object.entries(readStorage<Record<string, string>>(AGENT_COMPLETION_PHASE_KEY, {})),
-    ),
-  );
+  const completionHistory = useRef<{ phases: Map<string, string>; dirty: boolean }>();
   useEffect(() => {
-    setCompletionUnread((current) => {
-      const next = new Set(current);
-      for (const room of threads) {
-        // Use the shared activity mapping so project runs and standalone
-        // sessions both produce the same unread completion signal.
-        const phase = threadActivity(room).state;
-        const previous = previousCompletionPhase.current.get(room.id);
-        if (phase === "completed" && previous && previous !== "completed" && room.id !== active) {
-          next.add(room.id);
-        }
-        if (phase !== "completed") next.delete(room.id);
-        previousCompletionPhase.current.set(room.id, phase);
+    const history = completionHistory.current ??= {
+      phases: new Map(Object.entries(readStorage<Record<string, string>>(AGENT_COMPLETION_PHASE_KEY, {}))),
+      dirty: false,
+    };
+    const changed = new Map<string, boolean>();
+    for (const room of threads) {
+      const phase = threadActivity(room).state;
+      const previous = history.phases.get(room.id);
+      if (phase !== previous) {
+        history.phases.set(room.id, phase);
+        history.dirty = true;
+        if (phase === "completed" && previous && room.id !== active) changed.set(room.id, true);
       }
+      if (phase !== "completed" && completionUnread.has(room.id)) changed.set(room.id, false);
+    }
+    if (history.dirty) {
       try {
-        localStorage.setItem(
-          AGENT_COMPLETION_PHASE_KEY,
-          JSON.stringify(Object.fromEntries(previousCompletionPhase.current)),
-        );
-      } catch {}
-      if (next.size === current.size && [...next].every((id) => current.has(id))) return current;
+        localStorage.setItem(AGENT_COMPLETION_PHASE_KEY, JSON.stringify(Object.fromEntries(history.phases)));
+        history.dirty = false;
+      } catch { /* retry on the next room update */ }
+    }
+    if (changed.size) setCompletionUnread(current => {
+      const next = new Set(current);
+      changed.forEach((unread, id) => { if (unread) next.add(id); else next.delete(id); });
       try { localStorage.setItem(AGENT_COMPLETION_UNREAD_KEY, JSON.stringify([...next])); } catch {}
       return next;
     });
-  }, [threads, active]);
+  }, [threads, active, completionUnread]);
   function markCompletionRead(id: string) {
     setCompletionUnread((current) => {
       if (!current.has(id)) return current;
@@ -384,7 +400,7 @@ function App() {
     return routeIssue(r);
   }
   const routeReady = (r: Route) => !reason(r);
-  const deliver = async (r: Route, messages: Message[], signal?: AbortSignal, imageIds?: string[], allowPlanner = false) => {
+  const deliver = async (r: Route, messages: Message[], signal?: AbortSignal, imageIds?: string[], allowPlanner = false, solo?: SoloRequest) => {
     if (!native) {
       if (imageIds?.length) throw Error("请使用桌面版发送图片");
       const request = { messages, model: r.model as Model };
@@ -392,16 +408,15 @@ function App() {
       return api("chat", request, signal);
     }
     if (signal?.aborted) throw new Error("已取消本轮对话");
-    const requestId = crypto.randomUUID();
+    const requestId = solo?.id ?? crypto.randomUUID();
     for (const [threadId, control] of abortByThread.current) {
       if (signal === control.signal) {
         updateRuntime(threadId, { requestId });
         break;
       }
     }
-    const request = imageIds?.length
-      ? through(r, messages, requestId, signal, await imageArgs(imageIds, r, allowPlanner))
-      : through(r, messages, requestId, signal);
+    const uploads = imageIds?.length ? await imageArgs(imageIds, r, allowPlanner) : undefined;
+    const request = through(r, messages, requestId, signal, uploads, solo?.roomId);
     return request.catch((err) => {
       if (r.auth === "client" && /要求登录|请重新登录/.test(String(err)))
         markLogin(r.engine);
@@ -411,7 +426,7 @@ function App() {
   const team = mode === "team";
   const reviewer = lead === firstSeat ? secondSeat : firstSeat;
 
-  const [input, setInput] = useState("");
+  const setInput = (text: string) => change(t => editMessageDraft(t, "chatDraft", text), thread.id);
   const [channelSearch, setChannelSearch] = useState("");
   const [deleteConfirmation, setDeleteConfirmation] = useState<{ id: string } | null>(null);
   const [defaultClearConfirmation, setDefaultClearConfirmation] = useState<{ ids: string[] } | null>(null);
@@ -429,10 +444,18 @@ function App() {
     retryText?: string;
     retryImageIds?: string[];
   };
-  const [runtimes, setRuntimes] = useState<Record<string, ThreadRuntime>>({});
+  const [runtimes, setRuntimes] = useState<Record<string, ThreadRuntime>>(() => {
+    const pending: Record<string, ThreadRuntime> = {};
+    for (const room of threads) {
+      const requestId = outstandingSoloRequest(room);
+      if (requestId) pending[room.id] = { requestId, starting: true };
+    }
+    return pending;
+  });
   const [visibleRows, setVisibleRows] = useState(40);
   const probe = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
+  const [removalNotice, setRemovalNotice] = useState("");
   const [pool, setPool] = useState(window.innerWidth >= 1080);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [reading, setReading] = useState(loadReading);
@@ -470,18 +493,68 @@ function App() {
   }, [expandedReplies]);
   const [unsaved, setUnsaved] = useState(false);
   const abortByThread = useRef(new Map<string, AbortController>());
+  const pendingAcks = useRef(new Map<string, string>());
+  function finishSolo(request: SoloRequest, result: SoloResult) {
+    if (native && result.status !== "missing") pendingAcks.current.set(request.id, request.roomId);
+    change(room => settleSoloRequest(room, request, result), request.roomId);
+  }
   const updateRuntime = (id: string, patch: ThreadRuntime) => {
     setRuntimes((current) => ({
       ...current,
       [id]: { ...current[id], ...patch },
     }));
   };
+  // Snapshot only the requests found at boot. Selecting another room must
+  // never take ownership of an in-flight send or start a second request.
+  useEffect(() => {
+    const stopWatching = Object.entries(runtimes).map(([roomId, { requestId }]) => {
+      if (!requestId) return;
+      const request = { roomId, id: requestId };
+      let disposed = false, following = false, timer = 0;
+      const control = new AbortController();
+      abortByThread.current.set(roomId, control);
+      control.signal.addEventListener("abort", () => {
+        void invoke("route_cancel", request).catch(() => {
+          if (!disposed) updateRuntime(roomId, { error: "停止请求未确认，正在核对状态。" });
+        });
+      }, { once: true });
+      const check = async () => {
+        try {
+          const result = await invoke<SoloResult | { status: "running" }>("route_chat_result", request);
+          if (disposed) return;
+          if (result.status !== "running") {
+            finishSolo(request, result);
+            disposed = true;
+            abortByThread.current.delete(roomId);
+            updateRuntime(roomId, { starting: false, status: "", requestId: "", error: "" });
+            return;
+          }
+          if (!control.signal.aborted && !following) {
+            following = true;
+            updateRuntime(roomId, { starting: false, status: "原请求仍在运行，完成后将回复本会话", error: "" });
+          }
+          timer = window.setTimeout(check, 750);
+        } catch {
+          if (disposed) return;
+          following = false;
+          updateRuntime(roomId, { error: "暂时无法核对原请求，未重新发送。" });
+          timer = window.setTimeout(check, 5000);
+        }
+      };
+      void check();
+      return () => {
+        disposed = true;
+        window.clearTimeout(timer);
+        abortByThread.current.delete(roomId);
+      };
+    });
+    return () => stopWatching.forEach(stop => stop?.());
+  }, []);
   const runtime = runtimes[thread.id] || {};
   const status = runtime.status || "";
   const requestId = runtime.requestId || "";
   useEffect(() => {
-    setError(runtime.error || "");
-    if (runtime.retryText && !runtime.retryImageIds?.length) setInput((current) => current || runtime.retryText || "");
+    setError("");
   }, [thread.id]);
   const bottom = useRef<HTMLDivElement>(null);
   const emptySelect = useRef<HTMLSelectElement>(null);
@@ -540,13 +613,14 @@ function App() {
   const identical =
     new Set(participating.map((r) => r.id)).size !== participating.length;
   const ready = !incomplete && !identical && participating.every(routeReady);
-  const onPictures = (pictureDraft?: PictureDraft) => change(t => ({ ...t, pictureDraft }), thread.id);
+  const onPictures = (ids?: string[]) => change(t => changeDraftPictures(t, thread, ids), thread.id);
+  const preparation = usePicturePreparation();
   const pictures = usePictureComposer({
-    room: thread.id, text: input, setText: setInput, route: slots[team ? lead : mode],
-    pictureDraft: project ? undefined : thread.pictureDraft, onPictures,
+    room: thread.id, text: thread.chatDraft ?? "", setText: setInput, route: slots[team ? lead : mode],
+    pictureDraft: project ? undefined : thread.pictureDraft, onPictures, preparation,
   });
-  const activeComposer = useRef({ id: thread.id, text: pictures.value });
-  activeComposer.current = { id: thread.id, text: pictures.value };
+  const activeRoom = useRef(thread.id);
+  activeRoom.current = thread.id;
   function updatePool(routes: Route[], added: Route[]) {
     const keys = includeInDiscovery(excluded, added);
     writeProfile({ [routeStorage]: routes, [exclusionStorage]: keys });
@@ -761,7 +835,6 @@ function App() {
   function visit(id: string) {
     markCompletionRead(id);
     select(id);
-    setInput("");
     setError("");
   }
   function renameRoom(room: { id: string; title?: string }) {
@@ -772,21 +845,57 @@ function App() {
     setThreads((prev) => prev.map((item) => item.id === room.id ? { ...item, title } : item));
   }
   function requestDeleteRoom(room: { id: string }) {
-    if (isSending(room.id) || runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
+    if (roomIsBusy(room.id)) {
+      setRemovalNotice("请先结束当前会话的任务，再删除会话。");
+      return;
+    }
     setDeleteConfirmation({ id: room.id });
   }
   function roomIsBusy(id: string) {
     const room = threads.find((item) => item.id === id);
-    return isSending(id) || !!runtimes[id]?.starting ||
+    const photo = preparation.byRoom.get(id);
+    return !!(photo && "busy" in photo) || isSending(id) || !!runtimes[id]?.starting ||
       !!runtimes[id]?.status ||
       abortByThread.current.has(id) ||
       (!!room?.job && !ended(room.job.view));
+  }
+  // The native check can finish after a switch, a draft edit, an
+  // arriving reply or another deletion. Only the confirmed targets belong to
+  // that earlier render. Never restore its entire room list or its selection.
+  const currentRooms = useRef({ threads, roomIsBusy });
+  useLayoutEffect(() => { currentRooms.current = { threads, roomIsBusy }; });
+  function removeConfirmedRooms(ids: Set<string>, notes?: { projectId: string; roomId?: string }, forget = false) {
+    const latest = currentRooms.current;
+    const original = new Map(threads.map(t => [t.id, t]));
+    const targets = latest.threads.filter(t => ids.has(t.id));
+    const changed = targets.some(t => original.get(t.id) !== t || latest.roomIsBusy(t.id));
+    const newRoom = notes && !notes.roomId && latest.threads.some(t =>
+      threadProjectId(t) === notes.projectId && !ids.has(t.id));
+    if (changed || newRoom) {
+      setRemovalNotice("操作期间会话有更新，已保留会话和草稿。请重新确认删除范围。");
+      return;
+    }
+    if (native && notes && (targets.length || forget)) removedNotes.current.push(notes);
+    if (forget && notes) setProjects(prev => prev.filter(p => p.id !== notes.projectId));
+    if (!targets.length) return;
+    for (const room of targets) {
+      removedRooms.current.set(room.id, threadProjectId(room) ?? "");
+    }
+    // Two deletions may be batched. Never reinsert an old room as fallback.
+    const empty = fresh();
+    const fallbackId = latest.threads.find(t => !ids.has(t.id))?.id ?? empty.id;
+    setThreads(prev => {
+      const kept = prev.filter(t => !ids.has(t.id) || original.get(t.id) !== t);
+      return kept.length ? kept : [empty];
+    });
+    select(current => ids.has(current) ? fallbackId : current);
+    setRemovalNotice("");
   }
   function requestClearDefaultRooms(rooms: { id: string }[]) {
     const ids = [...new Set(rooms.map((room) => room.id))];
     if (!ids.length) return;
     if (ids.some((id) => roomIsBusy(id))) {
-      setError("默认项目中仍有任务正在执行，请先结束任务");
+      setRemovalNotice("默认项目中仍有任务正在执行，请先结束任务。");
       return;
     }
     setDefaultClearConfirmation({ ids });
@@ -794,23 +903,16 @@ function App() {
   function clearDefaultRooms(ids: string[]) {
     const remove = new Set(ids);
     if ([...remove].some((id) => roomIsBusy(id))) {
-      setError("默认项目中仍有任务正在执行，请先结束任务");
+      setRemovalNotice("默认项目中仍有任务正在执行，请先结束任务。");
       return;
     }
-    const next = threads.filter((item) => !remove.has(item.id));
-    const kept = next.length ? next : [fresh()];
-    setThreads(kept);
-    if (remove.has(thread.id)) {
-      select(kept[0].id);
-      setInput("");
-      setError("");
-    }
+    removeConfirmedRooms(remove);
   }
   function requestClearProjectRooms(project: { id: string; name: string }, rooms: { id: string }[]) {
     const ids = [...new Set(rooms.map((room) => room.id))];
     if (!ids.length) return;
     if (ids.some((id) => roomIsBusy(id))) {
-      setError(`项目「${project.name}」中仍有任务正在执行，请先结束任务`);
+      setRemovalNotice(`项目「${project.name}」中仍有任务正在执行，请先结束任务。`);
       return;
     }
     setProjectClearConfirmation({ projectId: project.id, projectName: project.name, ids });
@@ -818,37 +920,30 @@ function App() {
   async function clearProjectRooms(projectId: string, ids: string[]) {
     const remove = new Set(ids);
     if ([...remove].some((id) => roomIsBusy(id))) {
-      setError("项目中仍有任务正在执行，请先结束任务");
+      setRemovalNotice("项目中仍有任务正在执行，请先结束任务。");
       return;
     }
     if (native) {
       try {
-        await invoke("flow_clear_notes", { projectId });
+        await invoke("flow_check_clear_notes", { projectId });
       } catch (e) {
-        setError(String(e));
+        setRemovalNotice(String(e));
         return;
       }
     }
-    const next = threads.filter((item) => !remove.has(item.id));
-    const kept = next.length ? next : [fresh()];
-    setThreads(kept);
-    if (remove.has(thread.id)) {
-      select(kept[0].id);
-      setInput("");
-    }
-    setError("");
+    removeConfirmedRooms(remove, { projectId });
   }
   async function deleteRoom(room: { id: string }) {
-    if (isSending(room.id) || runtimes[room.id]?.status || abortByThread.current.has(room.id)) return;
+    if (roomIsBusy(room.id)) {
+      setRemovalNotice("请先结束当前会话的任务，再删除会话。");
+      return;
+    }
     const projectId = threads.find(t=>t.id===room.id)?.projectId;
     if (native && projectId) {
-      try { await invoke("flow_clear_notes", { projectId, roomId:room.id }); }
-      catch (e) { setError(String(e)); return; }
+      try { await invoke("flow_check_clear_notes", { projectId, roomId:room.id }); }
+      catch (e) { setRemovalNotice(String(e)); return; }
     }
-    const next = threads.filter((item) => item.id !== room.id);
-    const kept = next.length ? next : [fresh()];
-    setThreads(kept);
-    if (room.id === thread.id) select(kept[0].id);
+    removeConfirmedRooms(new Set([room.id]), projectId ? { projectId, roomId: room.id } : undefined);
   }
   function updateProject(p: Project) {
     setProjects((list) => list.map((q) => (p.id === q.id ? p : q)));
@@ -881,7 +976,7 @@ function App() {
       { ...p, folded: false },
       ...prev.filter((it) => it.id !== p.id),
     ]);
-    setThreads((prev) => [next, ...retainProjectThreads(prev)]);
+    setThreads((prev) => [next, ...retainProjectThreads(prev, undefined, preparation.byRoom)]);
     visit(next.id);
     pick(null);
   }
@@ -932,8 +1027,10 @@ function App() {
     sourceJob: Job | undefined = thread.job,
   ) {
     const currentJob = sourceJob;
-    if (!currentJob) {
-      projectTask(p, seed, selected);
+    // Starting over must not turn an unfinished follow-up (or its pictures)
+    // into a new goal. Leave the original room available in the sidebar.
+    if (!currentJob || thread.followupDraft || thread.pictureDraft?.ids.length) {
+      projectTask(p, seed, selected ?? workflow);
       return;
     }
     change((t) => ({
@@ -951,7 +1048,6 @@ function App() {
       jobHistory: [...(t.jobHistory || []), currentJob],
       rows: [...t.rows, ...rowsFromJob(currentJob)],
     }));
-    setInput("");
     setError("");
   }
   function convertReport(p: Project, source: Job) {
@@ -961,7 +1057,7 @@ function App() {
     const chosen = workflow?.stages.some(stage => stage.kind === "build" || stage.kind === "slides")
       ? workflow : presets.find(item => item.id === "develop")!;
     change(t => {
-      if (t.pictureDraft?.ids.length || (t.job ? !ended(t.job.view) : t.seed?.trim())) return t;
+      if (t.pictureDraft?.ids.length || t.followupDraft || (t.job ? !ended(t.job.view) : t.seed?.trim())) return t;
       const history = [...(t.jobHistory ?? [])];
       if (t.job && !history.some(h => h.view.id === t.job!.view.id)) history.push(t.job);
       if (!history.some(h => h.view.id === source.view.id)) return t;
@@ -1007,30 +1103,24 @@ function App() {
       workflows.find((f) => f.id === picker),
     );
   }
-  function removeRooms(remove: (t: Thread) => boolean) {
-    const keep = threads.filter((t) => !remove(t));
-    if (!keep.length) keep.push(fresh());
-    setThreads(keep);
-    if (remove(thread)) visit(keep[0].id);
-  }
   function requestForget(p: Project) {
-    if (
-      threads.some((t) => t.projectId === p.id && roomIsBusy(t.id))
-    )
+    if (threads.some((t) => threadProjectId(t) === p.id && roomIsBusy(t.id))) {
+      setRemovalNotice("请先结束项目中的任务，再移除项目。");
       return;
+    }
     setProjectDeleteConfirmation(p);
   }
   async function forget(p: Project) {
-    if (
-      threads.some((t) => t.projectId === p.id && roomIsBusy(t.id))
-    )
+    if (threads.some((t) => threadProjectId(t) === p.id && roomIsBusy(t.id))) {
+      setRemovalNotice("请先结束项目中的任务，再移除项目。");
       return;
-    if (native) {
-      try { await invoke("flow_clear_notes", { projectId:p.id }); }
-      catch (e) { setError(String(e)); return; }
     }
-    setProjects((prev) => prev.filter((q) => q.id !== p.id));
-    removeRooms((t) => threadProjectId(t) === p.id);
+    if (native) {
+      try { await invoke("flow_check_clear_notes", { projectId:p.id }); }
+      catch (e) { setRemovalNotice(String(e)); return; }
+    }
+    const ids = new Set(threads.filter(t => threadProjectId(t) === p.id).map(t => t.id));
+    removeConfirmedRooms(ids, { projectId: p.id }, true);
   }
   function setProjectTemplates(next: Flow[]) {
     // A stage binding belongs to one exact revision of a shared template.
@@ -1061,14 +1151,16 @@ function App() {
     .join(",");
   useEffect(() => {
     if (!background) return;
+    const readers = background.split(",").map(id => ({ id, read: statusPoll(id) }));
     let stop = false,
       timer = 0;
     const tick = async () => {
       await Promise.all(
-        background.split(",").map(async (id) => {
-          let result: View | undefined;
+        readers.map(async ({ id, read }) => {
+          let result: View | null | undefined;
           try {
-            result = await invoke<View>("flow_status", { id });
+            result = await read();
+            if (!result) return;
           } catch (e) {
             if (!String(e).includes("离线")) return;
           }
@@ -1077,12 +1169,9 @@ function App() {
             const current = prev.find((t) => t.job?.view.id === id);
             if (!current?.job || ended(current.job.view)) return prev;
             const old = current.job.view;
-            const updated = result ?? interrupt(old);
-            if (
-              updated.version < old.version ||
-              JSON.stringify(updated) === JSON.stringify(old)
-            )
-              return prev;
+            if (result && result.version < old.version) return prev;
+            const updated = result ? shareSnapshot(old, result) : interrupt(old);
+            if (updated === old) return prev;
             return prev.map((t) =>
               t === current
                 ? { ...t, job: updateView(current.job!, updated) }
@@ -1118,9 +1207,7 @@ function App() {
   function updateRoomView(roomId: string, view: View) {
     change(t => {
       if (!t.job || t.job.view.id !== view.id || t.job.view.version > view.version) return t;
-      return { ...t, job: updateView(t.job, {
-        ...view, appendMessages: mergeAppendMessages(t.job.view.appendMessages, view.appendMessages),
-      }) };
+      return { ...t, job: updateView(t.job, view) };
     }, roomId);
   }
   async function continueConversation(thread: Thread, project: Project, pending: PendingUserMessage): Promise<View> {
@@ -1218,14 +1305,41 @@ function App() {
   }
   useEffect(() => {
     try {
-      localStorage.setItem("agentschat.projects.1", JSON.stringify(projects));
-      localStorage.setItem("agentschat.workflows.1", JSON.stringify(templates));
+      writer.value("agentschat.projects.1", projects);
+      writer.value("agentschat.workflows.1", templates);
       // Project jobs are deliberately stored with their public agent replies
       // and test evidence. Raw prompts, credentials and hidden reasoning are
       // never part of the View model, so there is no lossy "reduced" copy.
       const retained = retainProjectThreads(threads, active);
-      localStorage.setItem(storage, JSON.stringify(retained));
-      localStorage.setItem(activeRoomKey, JSON.stringify(active));
+      writer.rooms(storage, retained, pendingAcks.current.size > 0);
+      // The preflight never deletes anything. Recheck the committed list
+      // before releasing notes, including when a local write had to be retried.
+      for (const notes of removedNotes.current.splice(0)) {
+        if (threads.some(t => notes.roomId ? t.id === notes.roomId : threadProjectId(t) === notes.projectId)) continue;
+        void invoke("flow_clear_notes", notes).catch(() =>
+          setRemovalNotice("会话已删除，未能清理对应的本机交接笔记和任务记录。"));
+      }
+      // Delete excerpts only after the corresponding history deletion commits.
+      if (removedRooms.current.size) {
+        const rooms = [...removedRooms.current].filter(([id]) => !retained.some(t => t.id === id))
+          .map(([id, project]) => [project, id]);
+        removedRooms.current.clear();
+        if (native && rooms.length) void invoke("clear_interrupted_output", { rooms }).catch(() =>
+          setRemovalNotice("会话已删除，未能清理本机中断输出记录。"));
+      }
+      // Reading a result does not consume it. Only release the host copy once
+      // the corresponding terminal turn is safely in this room's history.
+      for (const [id, roomId] of pendingAcks.current) {
+        const room = retained.find(t => t.id === roomId);
+        if (!room) {
+          pendingAcks.current.delete(id);
+          continue;
+        }
+        if (!room.rows.some(row => row.id === id)) continue;
+        pendingAcks.current.delete(id);
+        void invoke("route_chat_ack", { id, roomId }).catch(() => { /* bounded host cache */ });
+      }
+      writer.value(activeRoomKey, active);
       const references = pictureReferences(retained);
       const dropped = [...savedPictures.current].filter(id => !references.has(id));
       savedPictures.current = references;
@@ -1260,10 +1374,9 @@ function App() {
     if (next === "team" && team && !project) t.extra = extra.filter(inPool);
     setThreads((prev) => [
       t,
-      ...retainProjectThreads(prev),
+      ...retainProjectThreads(prev, undefined, preparation.byRoom),
     ]);
     select(t.id);
-    setInput("");
     setError("");
   }
   function change(update: (t: Thread) => Thread, id = thread.id) {
@@ -1298,11 +1411,11 @@ function App() {
     }), threadId);
     setError("");
     if (!suppliedTask || (pictures.message === task && pictures.ids.join() === (imageIds ?? []).join())) pictures.clear();
-    let activeRunKey = "";
+    let solo: SoloRequest | undefined;
     try {
       if (team) {
         const past = rows
-          .filter((r) => !r.model || r.stage === "定稿")
+          .filter((r) => r.kind !== "runtime" && (!r.model || r.stage === "定稿"))
           .map((r) => (r.model ? "定稿" : "用户") + "：" + r.text)
           .join("\n");
         const runId = crypto.randomUUID();
@@ -1371,8 +1484,9 @@ function App() {
         );
       } else {
         updateRuntime(threadId, { status: name(mode) + " 正在回复" });
-        const runKey = `${crypto.randomUUID()}:单聊:${mode}`;
-        activeRunKey = runKey;
+        const requestId = crypto.randomUUID();
+        const runKey = `${requestId}:单聊:${mode}`;
+        solo = { roomId: threadId, id: requestId };
         const startedAt = Date.now();
         append({
           text: name(mode) + " 正在回复",
@@ -1380,10 +1494,10 @@ function App() {
           model: mode,
           phaseStatus: "running",
           runKey,
+          requestId,
           time: startedAt,
         });
-        const history: Message[] = rows
-          .filter((r) => r.kind !== "runtime")
+        const history: Message[] = soloHistory(rows)
           .slice(-20)
           .map((r) => ({
           role: r.model ? "assistant" : "user",
@@ -1395,57 +1509,30 @@ function App() {
           control.signal,
           imageIds,
           allowPlanner,
+          solo,
         );
         if (!control.signal.aborted) {
-          change((t) => ({
-            ...t,
-            rows: t.rows.map((row) =>
-              row.runKey === runKey
-                ? { ...row, text: name(mode) + " 已完成", phaseStatus: "completed", elapsed: Date.now() - startedAt }
-                : row,
-            ),
-          }), threadId);
-          append({ ...reply, id: crypto.randomUUID(), kind: "reply", model: mode });
+          const time = Date.now();
+          finishSolo(solo, { status: "completed", text: reply.text, time, elapsed: time - startedAt, usage: reply.usage });
         }
       }
     } catch (e) {
       if (!control.signal.aborted) {
-        if (activeRunKey)
-          change((t) => ({
-            ...t,
-            rows: t.rows.map((row) =>
-              row.runKey === activeRunKey
-                ? { ...row, text: row.text.replace("正在回复", "失败"), phaseStatus: "failed" }
-                : row,
-            ),
-          }), threadId);
+        if (solo) finishSolo(solo, { status: "failed" });
         const message = String(e) + "。可修改后重新发送。";
         updateRuntime(threadId, { error: message, retryText: task, retryImageIds: imageIds });
         // Restore the full failed turn to its originating room even when the
         // user has already switched away. Never replace a more recent draft.
-        if (imageIds?.length && (threadId !== activeComposer.current.id || !activeComposer.current.text)) {
-          change(t => t.pictureDraft ? t : { ...t, pictureDraft: { ids: imageIds, caption: task } }, threadId);
-        }
-        if (threadId === activeComposer.current.id) {
-          setError(message);
-          if (!activeComposer.current.text) {
-            setInput(current => current || task);
-          }
-        }
+        change(t => t.chatDraft || t.pictureDraft ? t : {
+          ...t, chatDraft: imageIds?.length ? undefined : task,
+          pictureDraft: imageIds?.length ? { ids: imageIds, caption: task } : undefined,
+        }, threadId);
+        if (threadId === activeRoom.current) setError(message);
       }
     } finally {
       if (control.signal.aborted) {
-        if (activeRunKey) {
-          change((t) => ({
-            ...t,
-            rows: t.rows.map((row) =>
-              row.runKey === activeRunKey
-                ? { ...row, text: row.text.replace("正在回复", "已停止"), phaseStatus: "stopped" }
-                : row,
-            ),
-          }), threadId);
-        }
-        if (threadId === thread.id) setError("已停止后续派发，当前请求可能已计费。");
+        if (solo) finishSolo(solo, { status: "stopped" });
+        if (threadId === activeRoom.current) setError("已停止后续派发，当前请求可能已计费。");
       }
       updateRuntime(threadId, { status: "", requestId: "" });
       abortByThread.current.delete(threadId);
@@ -1514,6 +1601,10 @@ function App() {
           </button>
         )}
         <small className="recent-label">最近会话</small>
+        {removalNotice && <div className="room-removal-notice">
+          <span role="status">{removalNotice}</span>
+          <button aria-label="关闭会话操作提示" onClick={() => setRemovalNotice("")}><X size={14} /></button>
+        </div>}
         <section>
           {native && (
             <FolderList
@@ -1558,6 +1649,8 @@ function App() {
                 }
                 if (activity.state === "waiting") return <span role="img" aria-label={activity.label} title={activity.label}><Clock size={17} aria-hidden="true" /></span>;
                 if (activity.state === "failed") return <span role="img" aria-label={activity.label} title={activity.label}><WarningCircle size={17} aria-hidden="true" /></span>;
+                if (activity.state === "interrupted")
+                  return <span className="interrupted-label" role="status" aria-label={activity.label}>{activity.label}</span>;
                 if (activity.state === "stopped") return <span role="img" aria-label={activity.label} title={activity.label}><Stop size={17} aria-hidden="true" /></span>;
                 return standalone.mode === "team" || !standalone.slots[standalone.mode]
                   ? <UsersThree size={18} />
@@ -1636,8 +1729,11 @@ function App() {
           onBrief={brief => change(t => ({ ...t, brief }), thread.id)}
           history={thread.jobHistory || []}
           seed={thread.seed}
+          followupDraft={thread.followupDraft ?? ""}
+          setFollowupDraft={text => change(t => editMessageDraft(t, "followupDraft", text), thread.id)}
           pictureDraft={thread.pictureDraft}
           onPictures={onPictures}
+          preparation={preparation}
           draftError={thread.draftError}
           agentContext={thread.agentContext ?? thread.job?.view.agentContext}
           userAvatar={userAvatar}
@@ -1840,6 +1936,10 @@ function App() {
                     </>
                   ) : (
                     <button
+                      disabled={!pictures.canRestore}
+                      title={pictures.canRestore ? undefined : pictures.value || pictures.ids.length
+                        ? "已有草稿，请先处理当前文字或图片再使用示例。"
+                        : "正在准备图片，请稍候。"}
                       onClick={() =>
                         setInput(
                           team
@@ -1883,14 +1983,24 @@ function App() {
                   );
                 if (r.kind === "runtime") {
                   const phaseStatus = r.phaseStatus || (legacyCompleted ? "completed" : "running");
-                  const statusLabel = phaseStatus === "failed" ? "异常" : phaseStatus === "stopped" ? "已停止" : phaseStatus === "completed" ? "已完成" : "进行中";
-                  const displayText = legacyCompleted
+                  const statusLabel = phaseStatus === "failed" ? "异常" : phaseStatus === "stopped" ? "已停止" : phaseStatus === "interrupted" ? "已中断" : phaseStatus === "completed" ? "已完成" : "进行中";
+                  let displayText = phaseStatus === "interrupted"
+                    ? "未收到完整回复，未自动重发。"
+                    : legacyCompleted
                     ? r.text.replace(/正在(起草|评审|定稿|回复)/, "已完成")
                     : r.text;
+                  // Solo receipts already end in the status shown by the badge.
+                  if (!team && (r.phaseStatus === "completed" || r.phaseStatus === "stopped") &&
+                      displayText.endsWith(" " + statusLabel)) {
+                    displayText = displayText.slice(0, -statusLabel.length - 1);
+                  }
                   return (
-                    <div className={`runtime-row phase-${phaseStatus}`} key={rowIndex} role="status" aria-live="polite">
-                      <span>{statusLabel}</span> {displayText}
-                      {r.elapsed ? <small> · {(r.elapsed / 1000).toFixed(1)} 秒</small> : null}
+                    <div className={`runtime-row phase-${phaseStatus}`} key={rowIndex}>
+                      <div role="status" aria-live="polite">
+                        <span>{statusLabel}</span> {displayText}
+                        {r.elapsed ? <small> · {(r.elapsed / 1000).toFixed(1)} 秒</small> : null}
+                      </div>
+                      {phaseStatus === "interrupted" && r.id && <InterruptedOutput roomId={thread.id} id={r.id} />}
                     </div>
                   );
                 }

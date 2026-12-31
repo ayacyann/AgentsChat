@@ -18,6 +18,10 @@ mod deliverable_modes;
 mod review_delivery;
 #[path = "editor_flow.rs"]
 mod editor_flow;
+#[path = "continuation_recheck.rs"]
+mod continuation_recheck;
+#[path = "acceptance_planning.rs"]
+mod acceptance_planning;
 
 #[derive(Clone)]
 struct Call {
@@ -376,21 +380,21 @@ async fn offline_continue_checks_the_ledger_scope_inputs_and_result_before_skipp
     let reopen = || Run::restore_plan(s.clone(), tasks.clone()).unwrap();
     let mut forged = old.clone();
     forged.cells[0].output = "INJECTED".into();
-    assert!(continuation::attach(&reopen(), forged).is_err());
+    assert!(continuation::attach(&reopen(), forged, None).is_err());
     let mut wrong = old.clone();
     wrong.room_id = uuid::Uuid::new_v4().to_string();
-    assert!(continuation::attach(&reopen(), wrong).is_err());
+    assert!(continuation::attach(&reopen(), wrong, None).is_err());
     {
         fs::write(d.path().join("source.txt"), "a different baseline").unwrap();
         let run = reopen();
-        continuation::attach(&run, old.clone()).unwrap();
+        continuation::attach(&run, old.clone(), None).unwrap();
         assert!(run.decide(None).is_err());
         assert_eq!(run.snapshot().status, "plan");
         assert_eq!(run.snapshot().calls, 0);
     }
     fs::write(d.path().join("source.txt"), "tiny_start").unwrap();
     let run = reopen();
-    continuation::attach(&run, old.clone()).unwrap();
+    continuation::attach(&run, old.clone(), None).unwrap();
     assert_eq!(run.snapshot().status, "plan");
     assert_eq!(log.lock().unwrap().len(), 2);
     run.decide(None).unwrap();
@@ -432,10 +436,10 @@ async fn continued_report_retains_verified_gaps_and_rejects_changes_to_them() {
     for forged in [vec![],vec!["changed".into()]] {
         let mut edited = old.clone();
         edited.cells[0].gaps = forged;
-        assert!(continuation::attach(&reopen(), edited).is_err());
+        assert!(continuation::attach(&reopen(), edited, None).is_err());
     }
     let run = reopen();
-    continuation::attach(&run, old).unwrap();
+    continuation::attach(&run, old, None).unwrap();
     run.decide(None).unwrap();
     let result = execute(&run).await;
     assert_eq!(result.status, "done");

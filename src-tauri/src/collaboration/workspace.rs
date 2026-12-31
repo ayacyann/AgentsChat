@@ -3,6 +3,8 @@
 use super::{external, types::*};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+mod protected;
+pub use protected::ReadRequest;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
@@ -301,15 +303,18 @@ pub fn lock_root(p: &Path) -> Res<Vec<File>> {
     }
     Ok(locks)
 }
-fn sensitive_line(s: &str) -> Option<&'static str> {
+// The optional byte position marks the start of a credential-like value.
+// Binary files and private key blocks cannot be handled a line at a time.
+fn finding(s: &str) -> Option<(&'static str, Option<usize>)> {
     if s.contains('\0') {
-        return Some("检测到空字节，可能是二进制内容或非 UTF-8 编码");
+        return Some(("检测到空字节，可能是二进制内容或非 UTF-8 编码", None));
     }
     let low = s.to_lowercase();
     if low.contains("-----begin ") && low.contains("private key-----") {
-        return Some("检测到私钥标记");
+        return Some(("检测到私钥标记", None));
     }
-    if [
+    let mut hit = None;
+    for p in [
         "sk-",
         "github_pat_",
         "ghp_",
@@ -317,26 +322,27 @@ fn sensitive_line(s: &str) -> Option<&'static str> {
         "akia",
         "xoxb-",
         "bearer ",
-    ]
-    .iter()
-    .any(|p| {
-        low.match_indices(p).any(|(start, prefix)| {
+    ] {
+        for (start, prefix) in low.match_indices(p) {
             // An ordinary identifier like task-runner-... isn't a token.
             if low[..start].ends_with(|ch: char| ch.is_ascii_alphanumeric()) {
-                return false;
+                continue;
             }
             let v = &low[start + prefix.len()..];
-            v.chars()
+            if v.chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || "-._".contains(*c))
                 .take(18)
                 .count()
                 == 18
-        })
-    }) {
-        return Some("检测到疑似密钥或访问令牌");
+            {
+                hit = Some(hit.map_or(start, |i: usize| i.min(start)));
+                break;
+            }
+        }
     }
     // These are fixed labels. Do not copy arbitrary keys or values into errors.
-    [
+    let mut label = "检测到疑似密钥或访问令牌";
+    for (key, reason) in [
         ("api_key", "api_key 字段疑似包含密钥"),
         ("api-key", "api-key 字段疑似包含密钥"),
         ("apikey", "apikey 字段疑似包含密钥"),
@@ -346,34 +352,45 @@ fn sensitive_line(s: &str) -> Option<&'static str> {
         ("secret_key", "secret_key 字段疑似包含密钥"),
         ("client_secret", "client_secret 字段疑似包含凭据"),
         ("token", "token 字段疑似包含令牌"),
-    ]
-    .into_iter()
-    .find_map(|(key, reason)| {
-        low.match_indices(key)
-            .any(|(start, key)| {
-                let v = &low[start + key.len()..];
-                let trim = [' ', '\t', '\'', '"'];
-                let v = v.trim_start_matches(trim);
-                if !v.starts_with([':', '=']) {
-                    return false;
+    ] {
+        for (start, key) in low.match_indices(key) {
+            let v = &low[start + key.len()..];
+            let trim = [' ', '\t', '\'', '"'];
+            let v = v.trim_start_matches(trim);
+            if !v.starts_with([':', '=']) {
+                continue;
+            }
+            let v = v[1..].trim_start_matches(trim);
+            if !["process.env", "std::env", "self."]
+                .iter()
+                .any(|prefix| v.starts_with(prefix))
+                && v.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || "-._+/=".contains(*c))
+                    .take(12)
+                    .count()
+                    == 12
+            {
+                let pos = low.len() - v.len();
+                if hit.is_none_or(|earlier| pos < earlier) {
+                    label = reason;
+                    hit = Some(pos);
                 }
-                let v = v[1..].trim_start_matches(trim);
-                !["process.env", "std::env", "self."]
-                    .iter()
-                    .any(|prefix| v.starts_with(prefix))
-                    && v.chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || "-._+/=".contains(*c))
-                        .take(12)
-                        .count()
-                        == 12
-            })
-            .then_some(reason)
+                break;
+            }
+        }
+    }
+    // Non-ASCII case conversion can change byte offsets. In that case
+    // protect the entire line instead of slicing at an uncertain position.
+    hit.map(|pos| {
+        let exact = s.is_ascii()
+            || (s.is_char_boundary(pos) && s[..pos].to_lowercase() == low[..pos]);
+        (label, Some(if exact { pos } else { 0 }))
     })
 }
 fn first_blocked_line(body: &str) -> Option<(usize, &'static str)> {
     body.lines()
         .enumerate()
-        .find_map(|(i, s)| sensitive_line(s).map(|reason| (i + 1, reason)))
+        .find_map(|(i, s)| finding(s).map(|(reason, _)| (i + 1, reason)))
 }
 pub fn sensitive(body: &str) -> bool {
     first_blocked_line(body).is_some()
@@ -545,6 +562,15 @@ pub(crate) fn original(root: &Path, rel: &str) -> Result<Option<Vec<u8>>, Action
     read_original(check_path(root, rel)?, rel)
 }
 pub(super) fn read_original(path: PathBuf, rel: &str) -> Result<Option<Vec<u8>>, ActionError> {
+    let Some(bytes) = read_source(path, rel)? else { return Ok(None) };
+    if let Some((line, reason)) = first_blocked_line(std::str::from_utf8(&bytes).unwrap()) {
+        return Err(ActionError::Blocked { path: rel.to_owned(), line, reason });
+    }
+    Ok(Some(bytes))
+}
+// Unfiltered text stays inside this module. Unplanned reads, entry discovery
+// and unrelated files in a test copy must still use the strict reader above.
+fn read_source(path: PathBuf, rel: &str) -> Result<Option<Vec<u8>>, ActionError> {
     let f = match File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -568,16 +594,13 @@ pub(super) fn read_original(path: PathBuf, rel: &str) -> Result<Option<Vec<u8>>,
         line,
         reason,
     };
-    let body = std::str::from_utf8(&bytes).map_err(|e| {
+    std::str::from_utf8(&bytes).map_err(|e| {
         let line = 1 + bytes[..e.valid_up_to()]
             .iter()
             .filter(|&&b| b == b'\n')
             .count();
         blocked(line, "无法按 UTF-8 读取，可能是其他编码或二进制文件")
     })?;
-    if let Some((line, reason)) = first_blocked_line(body) {
-        return Err(blocked(line, reason));
-    }
     Ok(Some(bytes))
 }
 #[derive(Clone)]
@@ -601,6 +624,8 @@ pub struct Workspace {
     pub(super) external_locks: Vec<File>,
     pub(super) approved_commands: super::local_command::Approved,
     pub base: HashMap<String, Option<Vec<u8>>>,
+    protected: HashMap<String, protected::ProtectedFile>,
+    read_nonce: uuid::Uuid,
     pub changes: BTreeMap<String, Artifact>,
     pub(super) slices: HashMap<String, super::editing::Progress>,
     /// Files materialized for the optional local preview. The original bytes
@@ -627,6 +652,8 @@ impl Workspace {
             external_locks: Vec::new(),
             approved_commands: Default::default(),
             base: Default::default(),
+            protected: Default::default(),
+            read_nonce: uuid::Uuid::new_v4(),
             changes: Default::default(),
             slices: Default::default(),
             preview_backup: Default::default(),
@@ -641,21 +668,86 @@ impl Workspace {
         }
         external::file(&self.root, path)
     }
-    pub(super) fn baseline(&self, path: &str) -> Result<Option<Vec<u8>>, ActionError> {
-        read_original(self.file(path)?, path)
+    pub(super) fn clear_base(&mut self) {
+        self.base.clear();
+        self.protected.clear();
+    }
+    pub(super) fn forget_protected(&mut self) {
+        self.protected.clear();
+    }
+    // Keep hidden-only edits visible to host-side evidence without sending
+    // the original or its standalone digest to the renderer or the worker.
+    pub(super) fn bind_protected_input(&self, path: &str, manifest: &mut super::evidence::Manifest) {
+        if let Some(file) = self.protected.get(path) {
+            manifest.part("protected-origin/1");
+            manifest.part(&file.fingerprint);
+        }
+    }
+    pub(super) fn masked(&self, path: &str) -> bool {
+        self.protected.contains_key(path)
+    }
+    pub(super) fn may_read(&self, spec: &Spec, t: &Task, path: &str) -> bool {
+        self.protected.get(path).is_none_or(|file| {
+            file.allows(t) || spec.permitted(t).is_ok_and(|cap| {
+                cap.min(access(&spec.rules, path)) == Access::Full
+            })
+        })
+    }
+    fn disk_bytes<'a>(&self, path: &str, bytes: &'a [u8]) -> Res<std::borrow::Cow<'a, [u8]>> {
+        match self.protected.get(path) {
+            None => Ok(bytes.into()),
+            Some(file) => Ok(file.restore(path, bytes)?.into()),
+        }
+    }
+    // Compare the real bytes, including hidden fields, without returning them
+    // to the scheduler. An external edit of just a credential is a conflict.
+    fn current(&self, path: &str) -> Result<Option<Vec<u8>>, ActionError> {
+        let file = self.file(path)?;
+        if self.masked(path) {
+            read_source(file, path)
+        } else if self.preview_backup.contains_key(path) {
+            fs::read(file).map(Some).map_err(|_| format!("预览文件无法读取 · {path}").into())
+        } else {
+            read_original(file, path)
+        }
+    }
+    fn matches_base(&self, path: &str, current: Option<&[u8]>) -> bool {
+        if let Some(file) = self.protected.get(path) {
+            return current.is_some_and(|bytes| file.unchanged(bytes));
+        }
+        match self.base.get(path).and_then(Option::as_deref) {
+            None => current.is_none(),
+            Some(old) => Some(old) == current,
+        }
+    }
+    fn matches_candidate(&self, path: &str, current: Option<&[u8]>) -> bool {
+        self.changes.get(path).is_some_and(|a| {
+            self.disk_bytes(path, &a.bytes).is_ok_and(|b| Some(b.as_ref()) == current)
+        })
+    }
+    pub(super) fn original_unchanged(&self, path: &str) -> Res<bool> {
+        let bytes = self.current(path).map_err(ActionError::into_message)?;
+        Ok(self.matches_base(path, bytes.as_deref()))
     }
     #[cfg(test)]
     pub fn freeze(&mut self, tasks: &[Task]) -> Result<(), ActionError> {
-        self.freeze_inner(None, tasks)
+        self.freeze_inner(None, tasks, 0, &[])
     }
-    pub(super) fn freeze_approved(&mut self, spec: &Spec, tasks: &[Task]) -> Result<(), ActionError> {
-        self.freeze_inner(Some(spec), tasks)
+    pub(super) fn freeze_approved(
+        &mut self, spec: &Spec, tasks: &[Task], version: u32, grants: &[String],
+    ) -> Result<(), ActionError> {
+        self.freeze_inner(Some(spec), tasks, version, grants)
     }
-    fn freeze_inner(&mut self, spec: Option<&Spec>, tasks: &[Task]) -> Result<(), ActionError> {
+    fn freeze_inner(
+        &mut self, spec: Option<&Spec>, tasks: &[Task], version: u32, grants: &[String],
+    ) -> Result<(), ActionError> {
         self.external_locks.clear();
         self.approved_commands.clear();
         let mut locks = Vec::new();
         let mut base = HashMap::new();
+        let mut protected = HashMap::new();
+        let mut files = Vec::new();
+        let approval = spec.map(|spec| protected::Approval { spec, version, grants, nonce: &self.read_nonce });
         let mut size = 0;
         for task in tasks.iter().filter(|t| t.enabled) {
             if external::requested(task) && !spec.is_some_and(|s| s.permitted(task) == Ok(Access::Full)) {
@@ -666,24 +758,48 @@ impl Workspace {
                     continue;
                 }
                 let outside = external::absolute(path);
-                let src = if outside {
+                let file = if outside {
                     let file = external::file(&self.root, path)?;
                     locks.extend(lock_root(&file)?);
-                    read_original(file, path)?
+                    file
                 } else {
-                    original(&self.root, path)?
+                    check_path(&self.root, path)?
+                };
+                let src = if let Some(approval) = &approval {
+                    match protected::read(file, path, &mut size) {
+                        Ok((bytes, Some(mut masked))) => {
+                            files.extend(approval.request(tasks, path, masked.line, masked.reason, Some(&mut masked))?);
+                            protected.insert(path.clone(), masked);
+                            bytes
+                        }
+                        Ok((bytes, None)) => bytes,
+                        Err(ActionError::Blocked { line, reason, .. }) => {
+                            files.extend(approval.request(tasks, path, line, reason, None)?);
+                            // Deduplicate this path. No partial snapshot is installed.
+                            base.insert(path.clone(), None);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    let bytes = read_original(file, path)?;
+                    size += bytes.as_ref().map_or(0, Vec::len);
+                    bytes
                 };
                 if !outside && src.is_some() != self.index.files.contains_key(&path.to_lowercase()) {
                     return Err(format!("目录已变化或文件不在允许范围，请重新规划 · {path}").into());
                 }
-                size += src.as_ref().map_or(0, Vec::len);
                 if size > 16 * 1024 * 1024 {
                     return Err("本轮读取范围过大，请拆分为更小的任务".into());
                 }
                 base.insert(path.clone(), src);
             }
         }
+        if files.iter().any(|file| file.pending(grants)) {
+            return Err(ActionError::FileAccess { files });
+        }
         self.base = base;
+        self.protected = protected;
         self.slices.clear();
         self.external_locks = locks;
         Ok(())
@@ -723,30 +839,20 @@ impl Workspace {
                     if !seen.insert(key) {
                         continue;
                     }
-                    let read = if self.preview_backup.contains_key(path) {
-                        self.file(path).and_then(|file| fs::read(file)
-                            .map(Some).map_err(|_| format!("预览文件无法读取 · {path}")))
-                            .map_err(ActionError::from)
-                    } else {
-                        self.baseline(path)
-                    };
-                    let (status, evidence) = match read {
+                    let (status, evidence) = match self.current(path) {
                         Err(error) => ("unknown", error.into_message()),
                         Ok(current) => {
-                            let candidate = self.changes.get(path);
                             let expected = self.base.get(path);
-                            let has_baseline = self.base.contains_key(path);
-                            let candidate_matches = candidate
-                                .map(|item| current.as_ref() == Some(&item.bytes))
-                                .unwrap_or(false);
-                            let baseline_matches = expected.map_or(current.is_none(), |base| {
-                                current.as_ref() == base.as_ref()
-                            });
-                            if self.preview_backup.contains_key(path) && candidate_matches {
-                                ("passed", "候选文件仍与本地预览一致".to_owned())
-                            } else if has_baseline && !baseline_matches && expected.is_some() {
+                            let baseline_matches = self.matches_base(path, current.as_deref());
+                            if self.preview_backup.contains_key(path) {
+                                if self.matches_candidate(path, current.as_deref()) {
+                                    ("passed", "候选文件仍与本地预览一致".to_owned())
+                                } else {
+                                    ("failed", "已写入的候选发生外部修改，已停止操作".to_owned())
+                                }
+                            } else if !baseline_matches && expected.is_some_and(Option::is_some) {
                                 ("failed", "文件在核对后发生外部修改，已阻止覆盖".to_owned())
-                            } else if has_baseline && !baseline_matches && expected.is_none() {
+                            } else if !baseline_matches && expected.is_some() {
                                 ("failed", "目标在核对后出现，已阻止覆盖".to_owned())
                             } else if operation == "读取" && current.is_none() {
                                 let producer = tasks[..index].iter().enumerate().rev().find(|(_, prior)| {
@@ -857,13 +963,14 @@ impl Workspace {
     }
     pub fn stage(&mut self, spec: &Spec, t: &Task, items: Vec<Artifact>) -> Res<()> {
         let cap = spec.permitted(t)?;
-        let mut size = self.changes.values().map(|a| a.bytes.len()).sum::<usize>();
+        let mut size = 0;
         let mut seen = std::collections::HashSet::new();
         for a in &items {
             if cap.min(access(&spec.rules, &a.path)) < Access::Write
                 || (external::absolute(&a.path) && cap != Access::Full)
                 || !t.writes.contains(&a.path)
                 || !self.base.contains_key(&a.path)
+                || !self.may_read(spec, t, &a.path)
                 || !seen.insert(&a.path)
                 || !self.author_ok(spec,t,a)
                 || !matches!(spec.stage(t.stage)?.kind, Kind::Build | Kind::Slides)
@@ -873,8 +980,15 @@ impl Workspace {
             if a.bytes.is_empty() || a.bytes.len() > MAX_FILE || sensitive(a.text()) {
                 return Err(format!("内容为空、过大或疑似含有凭据 · {}", a.path));
             }
-            size = size.saturating_sub(self.changes.get(&a.path).map_or(0, |a| a.bytes.len()))
-                + a.bytes.len();
+            if self.protected.iter().any(|(path, file)| path != &a.path && file.contains_marker(a.text())) {
+                return Err(format!("请勿把其他文件的脱敏标记复制到此文件 · {}", a.path));
+            }
+        }
+        // Enforce the change budget on the visible and restored forms, even
+        // when a long credential has been replaced by a short placeholder.
+        let kept = self.changes.values().filter(|a| !seen.contains(&a.path));
+        for a in items.iter().chain(kept) {
+            size += a.bytes.len().max(self.disk_bytes(&a.path, &a.bytes)?.len());
         }
         if size > MAX_CHANGE {
             return Err("本轮改动超出 6 MiB，请拆分任务".into());
@@ -890,7 +1004,7 @@ impl Workspace {
     }
 
     fn unchanged(&self, rel: &str) -> Res<()> {
-        if self.baseline(rel).map_err(ActionError::into_message)? != self.base[rel] {
+        if !self.original_unchanged(rel)? {
             return Err(format!(
                 "文件已有外部改动，已阻止覆盖。请保留新内容并重新规划 · {rel}"
             ));
@@ -902,14 +1016,7 @@ impl Workspace {
             return Err("项目位置已改变，请重新选择。".into());
         }
         for p in self.base.keys() {
-            if self.preview_backup.contains_key(p) {
-                let path = self.file(p)?;
-                if self.changes.contains_key(p)
-                    && fs::read(&path).ok().as_ref() != Some(&self.changes[p].bytes)
-                {
-                    return Err(format!("预览文件已有外部改动，已阻止验收 · {p}"));
-                }
-            } else {
+            if !self.preview_backup.contains_key(p) {
                 self.unchanged(p)?;
             }
         }
@@ -925,13 +1032,17 @@ impl Workspace {
             }) {
                 return Err(format!("授权已失效 · {name}"));
             }
+            // Check previews together below, without preparing a second copy.
+            if self.preview_backup.contains_key(name) {
+                continue;
+            }
             let path = self.file(name)?;
             let parent = path.parent().ok_or("目录不存在")?;
             fs::create_dir_all(parent).map_err(|_| format!("无法创建父目录 · {name}"))?;
             self.file(name)?;
             let mut temp = tempfile::NamedTempFile::new_in(parent)
                 .map_err(|_| format!("目录不可写 · {name}"))?;
-            temp.write_all(&a.bytes)
+            temp.write_all(&self.disk_bytes(name, &a.bytes)?)
                 .and_then(|_| temp.as_file().sync_all())
                 .map_err(|_| format!("无法暂存文件 · {name}"))?;
             if let Ok(meta) = fs::metadata(&path) {
@@ -944,17 +1055,14 @@ impl Workspace {
             }
             prepared.push((name, path, temp))
         }
+        for name in self.preview_backup.keys() {
+            let current = fs::read(self.file(name)?).ok();
+            if !self.matches_candidate(name, current.as_deref()) {
+                return Err(format!("预览文件已有外部改动，已阻止验收 · {name}"));
+            }
+        }
         let mut applied: Vec<String> = Vec::new();
         for (name, path, temp) in prepared {
-            // A preview has already written this exact candidate. Verify it
-            // and keep it in place rather than replacing it a second time.
-            if self.preview_backup.contains_key(name) {
-                if fs::read(&path).ok().as_ref() != Some(&self.changes[name].bytes) {
-                    return Err(format!("预览文件已有外部改动，已阻止验收 · {name}"));
-                }
-                applied.push(name.clone());
-                continue;
-            }
             let result = self.unchanged(name).and_then(|_| {
                 let result = if self.base[name].is_some() {
                     temp.persist(&path)
@@ -1000,14 +1108,14 @@ impl Workspace {
             }) {
                 return Err(format!("授权已失效 · {name}"));
             }
-            let current = self.baseline(name).map_err(ActionError::into_message)?;
+            let current = self.current(name).map_err(ActionError::into_message)?;
             if self.preview_backup.contains_key(name) {
-                if current.as_ref() != Some(&a.bytes) {
+                if !self.matches_candidate(name, current.as_deref()) {
                     return Err(format!("预览文件已有外部改动，已停止写入 · {name}"));
                 }
                 continue;
             }
-            if current != self.base[name] {
+            if !self.matches_base(name, current.as_deref()) {
                 return Err(format!("文件已有外部改动，已阻止预览写入 · {name}"));
             }
             let path = self.file(name)?;
@@ -1016,7 +1124,7 @@ impl Workspace {
             self.file(name)?;
             let mut temp = tempfile::NamedTempFile::new_in(parent)
                 .map_err(|_| format!("目录不可写 · {name}"))?;
-            temp.write_all(&a.bytes)
+            temp.write_all(&self.disk_bytes(name, &a.bytes)?)
                 .and_then(|_| temp.as_file().sync_all())
                 .map_err(|_| format!("无法暂存文件 · {name}"))?;
             if let Ok(meta) = fs::metadata(&path) {
@@ -1049,10 +1157,7 @@ impl Workspace {
     }
     fn restore_preview(&self, name: &str) -> Res<()> {
         let path = self.file(name)?;
-        let Some(candidate) = self.changes.get(name) else {
-            return Ok(());
-        };
-        if fs::read(&path).ok().as_ref() != Some(&candidate.bytes) {
+        if !self.matches_candidate(name, fs::read(&path).ok().as_deref()) {
             return Err("预览文件已被外部修改".into());
         }
         match self.preview_backup.get(name).cloned().flatten() {
@@ -1060,7 +1165,7 @@ impl Workspace {
             Some(old) => {
                 let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or("无父目录")?)
                     .map_err(|_| "备份失败")?;
-                f.write_all(&old).map_err(|_| "回退本地预览失败")?;
+                f.write_all(&self.disk_bytes(name, &old)?).map_err(|_| "回退本地预览失败")?;
                 f.persist(path).map_err(|_| "还原本地预览失败")?;
                 Ok(())
             }
@@ -1071,7 +1176,7 @@ impl Workspace {
         // Preflight the whole set first: on a conflict preserve the scene.
         for name in &names {
             let path = self.file(name)?;
-            if self.changes.get(name).is_none_or(|a| fs::read(&path).ok().as_ref() != Some(&a.bytes)) {
+            if !self.matches_candidate(name, fs::read(&path).ok().as_deref()) {
                 return Err(format!("预览文件已被外部修改，需手动核对 · {name}"));
             }
         }
@@ -1095,7 +1200,7 @@ impl Workspace {
     }
     fn undo_one(&self, name: &str) -> Res<()> {
         let path = self.file(name)?;
-        if fs::read(&path).ok().as_ref() != Some(&self.changes[name].bytes) {
+        if !self.matches_candidate(name, fs::read(&path).ok().as_deref()) {
             return Err("文件已被外部修改".into());
         }
         match &self.base[name] {
@@ -1103,7 +1208,7 @@ impl Workspace {
             Some(old) => {
                 let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or("无父目录")?)
                     .map_err(|_| "备份失败")?;
-                f.write_all(old).map_err(|_| "回退失败")?;
+                f.write_all(&self.disk_bytes(name, old)?).map_err(|_| "回退失败")?;
                 f.persist(path).map_err(|_| "还原失败")?;
                 Ok(())
             }

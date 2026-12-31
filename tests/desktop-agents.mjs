@@ -7,12 +7,14 @@ import assert from "node:assert/strict";
 import { setTimeout as pause } from "node:timers/promises";
 const port = Number(process.env.AGENTSCHAT_TEST_PORT || 19438);
 const profile = path.resolve(".dev", "wv-" + randomUUID());
-const fixture = process.argv.includes("--fixture")
-  ? await (await import("./loopback-fixture.mjs")).loopbackFixture()
-  : process.argv.includes("--monitor") ||
-      process.argv.includes("--live-project")
-    ? await (await import("./monitor-fixture.mjs")).monitorFixture()
-    : null;
+const fixture = process.argv.includes("--solo-refresh")
+  ? await (await import("./solo-refresh-fixture.mjs")).soloRefreshFixture()
+  : process.argv.includes("--fixture")
+    ? await (await import("./loopback-fixture.mjs")).loopbackFixture()
+    : process.argv.includes("--monitor") ||
+        process.argv.includes("--live-project")
+      ? await (await import("./monitor-fixture.mjs")).monitorFixture()
+      : null;
 if (fixture) process.env.MAGPIE_ADDR = fixture.host;
 // An invalid override is process-local. It exercises the native error
 // boundary without hiding or replacing anything in the user's actual PATH.

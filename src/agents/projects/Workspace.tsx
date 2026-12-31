@@ -46,7 +46,7 @@ import {
   type ReasoningMeta,
 } from "./reasoning";
 import type { Selection } from "./brief";
-import { recoverAssignments, recoveryMode } from "./recovery";
+import { recoverAssignments, recoveryMode, runningCells } from "./recovery";
 import {
   type Task,
   type Config,
@@ -106,6 +106,8 @@ type Props = PictureProps & {
   job?: Job;
   history?: Job[];
   seed?: string;
+  followupDraft: string;
+  setFollowupDraft: (text: string) => void;
   draftError?: string;
   setGoal: (s: string) => void;
   options: Route[];
@@ -151,8 +153,11 @@ export function Workspace({
   job,
   history = [],
   seed,
+  followupDraft,
+  setFollowupDraft,
   pictureDraft,
   onPictures,
+  preparation,
   draftError,
   setGoal,
   options,
@@ -241,7 +246,7 @@ export function Workspace({
   const spec = inUse && job ? job.spec : current;
   const lead = spec.members[spec.main - 1];
   const pictures = usePictureComposer({
-    pictureDraft: job ? undefined : pictureDraft, onPictures,
+    pictureDraft: job ? undefined : pictureDraft, onPictures, preparation,
     route: lead?.route, text: goal, setText: setGoal, room: queueKey || project.id,
     initial: true, locked: busy,
   });
@@ -373,7 +378,8 @@ export function Workspace({
         resume ? "flow_resume" : "flow_restore_plan",
         resume
           ? { spec: runtimeSpec, tasks: restoredTasks, previous: job.view }
-          : { spec: runtimeSpec, tasks: restoredTasks, previous: source },
+          : { spec: runtimeSpec, tasks: restoredTasks, previous: source,
+            reuseTaskIds: source ? job.view.reusableTaskIds : undefined },
       );
       onJob(
         { spec: boundSpec, view, restoredFrom: job.view.id },
@@ -421,7 +427,7 @@ export function Workspace({
     show(null);
   }
   const owners = new Set(spec.members.map((m) => owner(m.route)));
-  const live = job?.view.cells.filter((c) => c.state === "busy") || [];
+  const live = runningCells(job?.view);
   return (
     <>
       <main className="project-main">
@@ -453,7 +459,7 @@ export function Workspace({
             <button
               title="新任务"
               aria-label="新建项目任务"
-              disabled={busy || inUse}
+              disabled={busy || inUse || runBusy || outbox?.busy}
               onClick={() => again("")}
             >
               <Plus size={18} />
@@ -484,12 +490,15 @@ export function Workspace({
         {job ? (
           <RunPanel
             job={job}
+            conversationInput={followupDraft}
+            setConversationInput={setFollowupDraft}
               deliveryMode={deliveryMode}
               onDeliveryMode={onDeliveryMode}
               nextBase={base}
               onConvert={onConvert}
             pictureDraft={pictureDraft}
             onPictures={onPictures}
+            preparation={preparation}
             pictureRoute={lead?.route}
             queueKey={queueKey}
             onUpdate={onView}
@@ -548,6 +557,8 @@ export function Workspace({
                               )}
                               <button
                                 className="soft"
+                                disabled={busy || !!goal || !!pictureDraft?.ids.length}
+                                title={goal || pictureDraft?.ids.length ? "请先处理当前草稿" : undefined}
                                 onClick={(event) => {
                                   event.preventDefault();
                                   onJob(item, false);
@@ -996,7 +1007,7 @@ export function Workspace({
             )}
             <small>
               {spec.stages.some((s) => s.kind === "test")
-                ? checks[spec.test]
+                ? inUse && job?.view.caseTest ? "本轮 · " + checks[job.view.caseTest] : checks[spec.test]
                 : "无测试阶段"}{" "}
               · {spec.rules.length} 条模块规则
             </small>

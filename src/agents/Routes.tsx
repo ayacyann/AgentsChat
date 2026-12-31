@@ -1023,6 +1023,7 @@ export async function through(
   requestId: string,
   signal?: AbortSignal,
   uploads?: { images?: import("./pictures").ImageUpload[] },
+  roomId?: string,
 ) {
   const route = requestRoute(selected);
   const start = Date.now();
@@ -1033,15 +1034,15 @@ export async function through(
   // A click can race registration of an asynchronous Tauri command.
   const cancel = async () => {
     const stopped = await invoke<boolean>("route_cancel", {
-      id: requestId,
+      id: requestId, roomId,
     }).catch(() => false);
     if (!stopped && !finished) retry = window.setTimeout(cancel, 150);
   };
   signal?.addEventListener("abort", cancel, { once: true });
   try {
-    text = uploads?.images?.length
-      ? await invoke<string>("route_chat", { route, messages, requestId, images: uploads.images })
-      : await invoke<string>("route_chat", { route, messages, requestId });
+    text = await invoke<string>("route_chat", {
+      route, messages, requestId, roomId, images: uploads?.images,
+    });
     signal?.throwIfAborted();
   } finally {
     finished = true;

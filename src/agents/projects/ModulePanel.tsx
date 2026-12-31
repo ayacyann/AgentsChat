@@ -1,5 +1,7 @@
+import { CaretRight } from "@phosphor-icons/react";
+import { useId, useState } from "react";
 import { assignModule, moduleLayout, moduleWarning } from "./modules";
-import type { Spec, Task, View } from "./schema";
+import { ended, type Spec, type Task, type View } from "./schema";
 
 type Props = {
   view: View; spec: Spec; tasks: Task[];
@@ -13,6 +15,8 @@ const states: Record<string,string> = {
 };
 
 export function ModulePanel({ view:v, spec, tasks, edit, hold, disabled }: Props) {
+  const bodyId = useId();
+  const [expandedRun, setExpandedRun] = useState<string>();
   const plan = v.status === "plan";
   const grouped = moduleLayout(tasks);
   const candidates = tasks.map((t,i)=>({t,i,kind:spec.stages[t.stage-1]?.kind}));
@@ -23,9 +27,22 @@ export function ModulePanel({ view:v, spec, tasks, edit, hold, disabled }: Props
       (!plan || !spec.moduleMode || spec.reportOnFailure || jobs.length<2 || !reviews.length)) return null;
   const integration = tasks[audit]?.integration;
   const member = (t: Task) => spec.members[t.model-1]?.label || "未分配";
-  const handles = ["working","paused","plan","testApproval","needsAction"].includes(v.status);
+  const handles = ["working","paused","plan","implementationApproval","testApproval","needsAction"].includes(v.status);
   const warning = plan && moduleWarning(spec,tasks);
-  const held = !!(v.pausedModules?.length || v.pausedTasks?.length);
+  const finished = ended(v);
+  const held = !finished && !!(v.pausedModules?.length || v.pausedTasks?.length);
+  const expanded = !grouped.size || expandedRun === v.id;
+  const children = tasks.filter(t => t.module).length;
+  const modules = plan ? [] : v.modules || [];
+  const completed = modules.reduce((n, m) => n + m.completed, 0);
+  const blocked = modules.filter(m => m.state === "blocked").length;
+  const verified = modules.length === grouped.size && modules.every(m => m.state === "integrated");
+  const review = v.cells[audit];
+  const reviewProblem = !plan && (review?.review?.blocker ||
+    ["failed", "rejected", "checkpoint", "unverified"].includes(review?.state));
+  const reviewLabel = plan ? `集成审查 #${audit + 1}`
+    : reviewProblem ? "集成审查待处理" : verified ? "集成审查已核验"
+    : !finished && review?.state === "busy" ? "集成审查中" : "集成审查未核验";
   const setReview = (n:number, next: Task["integration"]) =>
     edit(tasks.map((t,i)=>({...t,integration:i===n ? next : undefined})));
   function pauseButton(kind:"task"|"module", key:string, label:string) {
@@ -38,17 +55,33 @@ export function ModulePanel({ view:v, spec, tasks, edit, hold, disabled }: Props
       aria-label={op+label} onClick={()=>hold(kind,key,!paused)}>{op}</button>;
   }
   return <section aria-label="模块协作" className="module-panel">
-    {grouped.size>0 && <strong>模块交付 · {grouped.size} 组</strong>}
+    {grouped.size > 0 && (
+      <button type="button" className="module-toggle" aria-controls={bodyId} aria-expanded={expanded}
+        onClick={() => setExpandedRun(expanded ? undefined : v.id)}>
+        <strong><CaretRight aria-hidden="true" />模块交付 · {grouped.size} 组</strong>
+        <span>{modules.length ? `已交付 ${completed}/${children} 项` : `${children} 项`}</span>
+        {integration && <span className={reviewProblem ? "problem" : undefined}>{reviewLabel}</span>}
+        {blocked > 0 && <span className="problem">{blocked} 组待处理</span>}
+        {held && <span className="module-holds">已暂停 {[
+          v.pausedModules?.length && v.pausedModules.length + " 组",
+          v.pausedTasks?.length && v.pausedTasks.length + " 项",
+        ].filter(Boolean).join("、")}</span>}
+        <span className="module-action">{expanded ? "收起" : "展开"}</span>
+      </button>
+    )}
+    {warning && <p role="status" className="problem">{warning}</p>}
+    <div id={bodyId} className="module-body" hidden={!expanded} key={v.id}>
     {[...grouped].map(([name,positions])=>{
       const leader = positions.find(i=>tasks[i].module?.owner);
       const status = v.modules?.find(m=>m.name===name);
+      const stopped = finished && status && ["working", "pending", "paused"].includes(status.state);
       const paths = [...new Set(positions.flatMap(i=>tasks[i].writes))];
       const reads = [...new Set(positions.flatMap(i=>tasks[i].reads))];
       return <div className="module-group" key={name}>
         <div className="inline spaced">
           <b>{name} · 负责人 {leader==null ? "未指定" : member(tasks[leader])}</b>
           {!plan && status && <span title={status.version || "当前版本尚未形成"}>
-            {states[status.state] || status.state} · {status.completed}/{positions.length}
+            {stopped ? states.stopped : states[status.state] || status.state} · {status.completed}/{positions.length}
             {status.version && " · " + status.version.slice(0,8)}
           </span>}
           {pauseButton("module",name,"模块 "+name)}
@@ -71,7 +104,11 @@ export function ModulePanel({ view:v, spec, tasks, edit, hold, disabled }: Props
         {held && <p>请先恢复已暂停的模块和子任务，再修改分组。集成判据仍可编辑。</p>}
         {jobs.map(({t,i})=><label key={i}>#{i+1} {t.title} · {member(t)}
           <input maxLength={40} disabled={held} placeholder="模块名，留空直派" aria-label={"模块名 "+(i+1)}
-            value={t.module?.name || ""} onChange={e=>edit(assignModule(tasks,i,e.target.value))}/>
+            value={t.module?.name || ""} onChange={e=>{
+              // Keep the editor open when the first group creates its own toggle.
+              setExpandedRun(v.id);
+              edit(assignModule(tasks,i,e.target.value));
+            }}/>
         </label>)}
         {grouped.size>0 && <>
           <label>集成审查任务
@@ -115,6 +152,6 @@ export function ModulePanel({ view:v, spec, tasks, edit, hold, disabled }: Props
         </button>
       </fieldset>
     </details>}
-    {warning && <p role="status" className="problem">{warning}</p>}
+    </div>
   </section>;
 }

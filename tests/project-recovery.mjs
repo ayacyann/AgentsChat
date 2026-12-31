@@ -20,7 +20,7 @@ const exe = path.resolve(
 );
 const legacy = path.resolve(process.env.AGENTSCHAT_LEGACY_EXE || exe);
 const basePort = Number(process.env.AGENTSCHAT_TEST_PORT ?? 19742);
-const scratch = path.resolve(".dev/agent-lab/recovery-desktop");
+const scratch = path.resolve(process.env.AGENTSCHAT_TEST_SHOTS || ".dev/agent-lab/recovery-desktop");
 await mkdir(scratch, { recursive: true });
 const profile = await mkdtemp(path.join(scratch, "profile-"));
 const root = await mkdtemp(path.join(scratch, "project-"));
@@ -88,6 +88,11 @@ const capture = (name) =>
     animations: "disabled",
   });
 const seed = async (list, pr = project) => {
+  // The IPC bridge can be ready before React commits the initial empty
+  // session. A late first save must not overwrite the synthetic fixture.
+  await p.waitForFunction(() => document.querySelector(".shell") &&
+    localStorage.getItem("agentschat.rooms.2") !== null &&
+    localStorage.getItem("agentschat.active-room.1") !== null, undefined, { polling: 100 });
   await p.evaluate(
     ({ pr, list, routes }) => {
       for (const [key, value] of Object.entries({
@@ -138,10 +143,16 @@ async function open(binary) {
     } catch {}
   }
   assert(browser);
-  p = browser.contexts()[0].pages()[0];
+  // When reconnecting a restarted WebView, its provisional blank page
+  // can be replaced before the application receives the Tauri bridge.
+  for (let i = 0; i < 180 && !p; i++) {
+    p = browser.contexts()[0].pages().find(page => /^https?:\/\/tauri\.localhost\//.test(page.url()));
+    if (!p) await pause(100);
+  }
+  assert(p, "missing Tauri application page in the isolated profile");
   p.setDefaultTimeout(18000);
   p.on("pageerror", (e) => errors.push(e.message));
-  await p.waitForFunction(() => window.__TAURI_INTERNALS__?.invoke);
+  await p.waitForFunction(() => !!window.__TAURI_INTERNALS__?.invoke, undefined, { polling: 100 });
   assert.equal((await ipc("inspect_magpie")).base, service.url + "/v1");
 }
 async function close() {
@@ -206,6 +217,35 @@ async function restartEvidence() {
   service.state.version="AAAA";
   const plan=await until(await ipc("flow_plan",{spec}),"plan");
   const a=await until(await action(plan,"approve"),"preview");
+  // A separate project exercises a masked writer and an actual process
+  // boundary without changing the evidence or request counts for version.txt.
+  const folder = await mkdtemp(path.join(scratch, "protected-"));
+  const guarded = path.join(folder,"example.mjs");
+  const source = 'const example = "mode: demo\\napi_key: NEVER_SHARE_THIS_VALUE\\n";\r\nconst n = 1;\r\n';
+  await writeFile(guarded,source);
+  const local = {...spec,projectId:"protected-project",roomId:"protected-room",root:folder,
+    goal:"修改示例中的常量",stages:spec.stages.map((s,i)=>i ? {...s,access:"full"} : s)};
+  const tasks = a.cells.map(taskOnly);
+  tasks[0] = {...tasks[0],reads:["example.mjs"],writes:["example.mjs"]};
+  const restore = () => ipc("flow_restore_plan",{spec:local,tasks});
+  const readAction = (v, id) => ({id:v.id,version:v.version,action:"approve",readGrants:id?[id]:[]});
+  const ask = async (v, oldId) => {
+    const response = await p.evaluate(args => window.__TAURI_INTERNALS__.invoke("flow_action",args)
+      .then(() => null, error => error), readAction(v,oldId));
+    assert(response?.fileAccess, "missing read challenge");
+    assert(!JSON.stringify(response).includes("NEVER_SHARE_THIS"));
+    assert.equal(response.fileAccess[0].items.length, 1);
+    return response.fileAccess[0].items[0].grant;
+  };
+  const protectedPlan = await restore();
+  const oldId = await ask(protectedPlan);
+  const runMasked = (plan, id) => ipc("flow_action",readAction(plan,id)).then(v=>until(v,"preview"));
+  const originalRun = await runMasked(protectedPlan,oldId);
+  const maskedDiff = await ipc("flow_diff",{id:originalRun.id,path:"example.mjs"});
+  assert.match(maskedDiff.before,/api_key: AC_MASK@/);
+  assert.equal(maskedDiff.after,maskedDiff.before.replace("n = 1","n = 2"));
+  assert(!JSON.stringify([maskedDiff,originalRun]).includes("NEVER_SHARE_THIS"));
+  assert.equal(await readFile(guarded,"utf8"),source);
   assert.equal(await after(a),"AAAA");
   assert(a.tests[0].current && a.tests[0].ok && a.cells[2].review.independent);
   assert.equal(await readFile(target,"utf8"),"BASE");
@@ -231,6 +271,9 @@ async function restartEvidence() {
   await currentNotice.filter({hasText:"本轮本地留言"}).waitFor();
   assert.equal(await currentNotice.count(),1);
   assert.doesNotMatch(await p.locator(".conversation-queue").innerText(),/历史本地留言|原轮追加/);
+  assert.equal(await p.locator(".historical-round-body").count(), 0);
+  await p.locator(".historical-round > summary").first().click();
+  await p.locator(".historical-round .user-message").filter({hasText:"历史本地留言"}).waitFor();
   assert.equal(await p.locator(".historical-round .user-message").filter({hasText:"历史本地留言"}).count(),1);
   await capture("pending-current-only");
   console.log("PASS direct resume keeps only the current notice and moves the old message to history");
@@ -256,6 +299,28 @@ async function restartEvidence() {
   assert.equal(done.acceptedSnapshot,b.snapshotId);
   assert.equal(await readFile(target,"utf8"),"BBBB");
   console.log("PASS restart A to B, complete re-review and re-test, prior preview/write rejected, only B applied");
+
+  const count = service.state.requests.length;
+  const resumed = await ipc("flow_resume",{spec:local,tasks:originalRun.cells.map(taskOnly),previous:originalRun});
+  assert.equal(resumed.status,"plan");
+  assert.equal(resumed.calls,0);
+  assert.equal(resumed.sourceRunId,originalRun.id);
+  const freshId = await ask(resumed, oldId);
+  assert.notEqual(freshId,oldId);
+  assert.equal(service.state.requests.length,count);
+  const candidate = await runMasked(resumed,freshId);
+  assert.deepEqual(service.state.protectedEdits,[true,true]);
+  assert(!service.state.leaked);
+  const external = source.replace("NEVER_SHARE_THIS_VALUE","NEVER_SHARE_THIS_OTHER");
+  await writeFile(guarded,external);
+  await assert.rejects(action(candidate,"apply"),/前置检查|外部改动/);
+  assert.equal(await readFile(guarded,"utf8"),external);
+  await writeFile(guarded,source);
+  const checked = await ipc("flow_status",{id:candidate.id});
+  const written = await until(await action(checked,"apply"),"done");
+  assert.equal(await readFile(guarded,"utf8"),source.replace("n = 1","n = 2"));
+  assert(!JSON.stringify(await ipc("flow_diff",{id:written.id,path:"example.mjs"})).includes("NEVER_SHARE_THIS"));
+  console.log("PASS protected writer, fresh receipt after process restart, no automatic request, hidden-field conflict and byte-exact commit");
 
   // A lost reply to a follow-up must never create a second successor, even
   // when the process holding the first successor has gone away.
@@ -434,11 +499,13 @@ async function verifyContinuity() {
   const waitForApproval=async()=>p.getByRole("button",{name:/批准并执行/}).click();
   const current=async()=> (await rooms())[0].job;
   const elapsed=async()=>Number(await p.locator("[data-elapsed-ms]").getAttribute("data-elapsed-ms"));
-  for(const mode of ["switch","restart","offline","stale"]) {
+  for(const mode of ["switch","restart","offline","stale","refresh","intact"]) {
+    const changed = mode==="stale" || mode==="refresh";
+    const allowRefresh = mode==="refresh" || mode==="intact";
     const before=service.state.requests.length;
-    if(mode==="stale") {
+    if(changed || allowRefresh) {
       await writeFile(path.join(root,"continue-guard.txt"), "BEFORE");
-      tasks[0].reads=["continue-guard.txt"];
+      tasks[0].reads=["continue-guard.txt","brief.txt"];
     }
     service.state.outages=mode==="switch"?2:1;
     const view=await ipc("flow_restore_plan",{spec,tasks});
@@ -536,20 +603,50 @@ async function verifyContinuity() {
       await state("plan");
       assert.equal(service.state.requests.length,before+2);
       await p.getByRole("button",{name:"批准并执行 3 项任务",exact:true}).waitFor();
-      if(mode==="stale") {
-        await writeFile(path.join(root,"continue-guard.txt"), "AFTER!");
-        await waitForApproval();
-        await p.getByRole("alert").filter({hasText:"未重复调用模型"}).waitFor();
+      const refresh=p.getByRole("checkbox",{name:/允许按原分工重跑/});
+      assert.equal(await refresh.isChecked(),false);
+      if(changed) await writeFile(path.join(root,"continue-guard.txt"), "AFTER!");
+      if(allowRefresh) {
+        await refresh.check();
+        await p.getByRole("button",{name:"批准并执行最多 4 项任务",exact:true}).waitFor();
         assert.equal(service.state.requests.length,before+2);
-        await click("改为从头执行");
+      }
+      if(mode==="stale") {
+        const version=(await current()).view.version;
+        const draft=p.getByLabel("继续与主控对话",{exact:true});
+        await draft.fill("未发送的复核草稿");
+        await waitForApproval();
+        const notice=p.getByRole("alert").filter({hasText:"未重复调用模型"});
+        await notice.waitFor();
+        assert.match(await notice.innerText(),/continue-guard\.txt/);
+        assert.doesNotMatch(await notice.innerText(),/brief\.txt/);
         await p.getByRole("button",{name:"批准并执行 4 项任务",exact:true}).waitFor();
+        assert.equal(await refresh.count(),0);
+        assert.equal(await p.getByRole("button",{name:"改为从头执行",exact:true}).count(),0);
+        const revised=(await current()).view;
+        assert.equal(revised.status,"plan");
+        assert.ok(revised.version>version);
+        assert.deepEqual(revised.reusableTaskIds,[]);
+        assert.equal(revised.cells[1].model,1);
+        assert.equal(revised.calls,0);
+        assert.equal(await draft.inputValue(),"未发送的复核草稿");
+        await assert.rejects(ipc("flow_action",{id:revised.id,version,action:"approve",tasks:null}),/任务状态已变化/);
+        await click("查看重跑原因 · 任务 1");
+        assert.match(await p.locator('[data-task="0"] .rerun-reason').innerText(),/continue-guard\.txt/);
+        await capture("revised-approval");
+        await p.reload();
+        await state("plan");
+        await notice.waitFor();
+        assert.equal(await draft.inputValue(),"未发送的复核草稿");
         assert.equal(service.state.requests.length,before+2);
       }
       await waitForApproval();
       await state("done");
-      assert.equal(service.state.requests.length,before+(mode==="stale"?6:5));
-      assert.equal(service.state.requests.slice(before).filter(q=>q[0]==="已核对项").length,mode==="stale"?2:1);
-      if(mode==="stale") assert.equal(await readFile(path.join(root,"continue-guard.txt"),"utf8"),"AFTER!");
+      assert.equal(service.state.requests.length,before+(changed?6:5));
+      assert.equal(service.state.requests.slice(before).filter(q=>q[0]==="已核对项").length,changed?2:1);
+      if(changed) assert.equal(await readFile(path.join(root,"continue-guard.txt"),"utf8"),"AFTER!");
+      if(mode==="refresh") assert.ok((await current()).view.events.some(e=>e.text.includes("获准重跑")));
+      assert.equal(await p.locator(".rerun-notice").count(),0);
       assert.equal((await current()).view.sourceRunId,view.id);
     }
     assert(!service.state.leaked);
@@ -631,11 +728,16 @@ try {
     "PASS", legacy===exe ? "same-profile restart" : "cross-version upgrade",
     "six original tasks, fresh evidence, no model requests, locked until approval",
   );
+  await p.getByLabel("任务权限 1", { exact: true }).selectOption("read");
   await p.getByRole("button", { name: /批准并执行/ }).click();
+  if (recovered.spec.deliveryMode === "implement") await click("仅生成候选");
   await p.locator(".scope-blocked").waitFor();
   assert.equal(await toggle.count(), 1, "rejected approval must not consume the old notice");
-  await click("移出读取清单");
+  await p.locator(".scope-choice").getByRole("button", { name:"移除", exact:true }).click();
+  assert.equal(await p.locator(".scope-choice[data-choice=remove]").count(), 1);
+  assert.equal(await readFile(path.join(root, "config.yaml"),"utf8"),example);
   const first = p.locator('.task-card[data-task="0"]');
+  await first.locator(".plan-task-toggle").click();
   await first.locator(".scope-editor summary").click();
   await p
     .getByLabel("执行要求 1", { exact: true })
@@ -666,6 +768,9 @@ try {
     assert.equal(await p.getByRole("button", { name: "核对状态" }).count(), 0);
     assert.equal(await p.locator(".board > .live-collaboration .user-message")
       .filter({hasText:pending.text}).count(), 0, "old text is not a new turn");
+    await p.locator(".historical-round").evaluateAll(rounds => rounds.forEach(round => { round.open = true; }));
+    await p.waitForFunction(() => Array.from(document.querySelectorAll(".historical-round"))
+      .every(round => round.querySelector(".historical-round-body")));
     assert.equal(await p.locator(".historical-round .user-message")
       .filter({hasText:pending.text}).count(), 1, "unconfirmed text survives once in the original round");
     const records = await p.evaluate(key => JSON.parse(localStorage.getItem(key)), pendingKey);
@@ -673,9 +778,17 @@ try {
       [[pending.id,initial.view.id,"archived",pending.text]]);
   };
   await p.getByRole("button", { name: /批准并执行/ }).click();
+  if (finalPlan.spec.deliveryMode === "implement") await click("仅生成候选");
   await state("working");
   await assertRetired();
   await capture("pending-cleared-working");
+  if (finalPlan.spec.deliveryMode === "analyzeThenImplement") {
+    await state("implementationApproval");
+    await assertRetired();
+    assert(!existsSync(path.join(root, "index.html")) && !existsSync(path.join(root, "app.js")));
+    await click("授权实施");
+    await click("仅生成候选");
+  }
   await state("preview");
   await assertRetired();
   assert(!existsSync(path.join(root, "index.html")));
@@ -742,6 +855,7 @@ try {
   assert.equal((await job()).spec.main, 1);
   assertRestoredPlan((await job()).view.cells, initial.view.cells);
   const held = (await job()).view;
+  await p.locator('.task-card[data-task="1"] .plan-task-toggle').click();
   await p.locator('.task-card[data-task="1"] .scope-editor summary').click();
   await p
     .getByLabel("执行要求 2", { exact: true })
@@ -830,11 +944,11 @@ try {
       (c) => c.model === 1 && c.state === "pending" && !c.attempt,
     ),
   );
-  await p.getByRole("button", { name: /批准并执行/ }).click();
-  await p
-    .locator(".action-wrap [role=alert]")
-    .filter({ hasText: "无写权限" })
-    .waitFor();
+  assert.ok(await p.getByRole("button", { name: /批准并执行/ }).isDisabled());
+  await p.locator(".permission-warning").filter({ hasText: "当前权限为只读" }).first().waitFor();
+  await assert.rejects(ipc("flow_action", {
+    id: fresh.view.id, version: fresh.view.version, action: "approve",
+  }), /无写权限|权限不足|只读/);
   assert.equal(service.state.requests.length, 7);
   await discard();
   console.log(

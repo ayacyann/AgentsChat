@@ -12,7 +12,10 @@ import {
   archivedReport,
   elapsedTime,
   interrupt,
+  interruptedPlanning,
   offlineMessage,
+  runningCells,
+  taskDisplayState,
   recoveryMode,
   recoverAssignments,
   taskOnly,
@@ -31,6 +34,43 @@ test("idle and interrupted runs never include time spent awaiting a decision or 
   const legacy = {started:100, cells:[], events:base.events, status:"needsAction"};
   assert.equal(elapsedTime(legacy,99000),650);
   assert.equal(elapsedTime(interrupt(legacy),99000),650);
+});
+
+test("host disappearance ends live indications without rewriting tasks, calls, history or drafts", () => {
+  const { job } = scenario();
+  const states = ["busy", "queued", "pending", "done", "failed", "checkpoint"];
+  const view = {
+    ...job.view, status: "working", started: 100, events: [{ time: 200, text: "正在派发" }],
+    cells: job.view.cells.map((cell, i) => ({
+      ...cell, state: states[i], taskId: String(i), started: i === 0 ? 110 : 0,
+      attempt: i === 0 || i === 3 ? 1 : 0, note: i === 0 ? "正在执行" : "",
+      output: i === 3 ? "完整交付" : "", responses: i === 3 ? [{ kind: "reply", text: "完整交付" }] : [],
+    })),
+    usage: [{ result: "pending", callId: "unconfirmed" }, { result: "ok", callId: "received" }],
+    agentContext: { member: [{ role: "assistant", text: "保留上下文" }] },
+    appendMessages: [{ id: "sent", status: "processing" }],
+  };
+  const draft = view.cells.map(taskOnly);
+  const before = structuredClone(view);
+  assert.deepEqual(runningCells(view), [view.cells[0]]);
+  assert.deepEqual(view.cells.map(c => taskDisplayState(view, c)), states);
+  const offline = interrupt(view);
+  const next = updateView({ ...job, view, draft }, offline);
+  assert.deepEqual(next.draft, draft);
+  assert.deepEqual(next.view.cells.map(c => taskDisplayState(next.view, c)),
+    ["interrupted", "notStarted", "notStarted", "done", "failed", "notReviewed"]);
+  assert.deepEqual(runningCells(next.view), []);
+  assert.match(archivedReport(next.view), /完整交付/);
+  assert.doesNotMatch(archivedReport(next.view), /正在执行/);
+  assert.deepEqual(view, before);
+  for (const key of ["cells", "events", "usage", "agentContext", "appendMessages"])
+    assert.deepEqual(next.view[key], before[key], key);
+  for (const status of ["cancelled", "failed", "partial", "done", "saved", "interrupted"]) {
+    const old = { ...view, status, ended: 0 };
+    assert.equal(runningCells(old).length, 0);
+    assert.notEqual(taskDisplayState(old, old.cells[0]), "busy");
+    assert.notEqual(taskDisplayState(old, old.cells[1]), "queued");
+  }
 });
 
 test("reassigning an interrupted task preserves both member memories in separate contexts", () => {
@@ -221,4 +261,73 @@ test("a saved failure returns to approval and lost preview bytes need manual rec
   assert.match(offlineMessage(v),/待处理问题/);
   assert.doesNotMatch(offlineMessage(v),/尚未开始/);
   assert.match(offlineMessage({...v,previewWritten:true}),/人工核对项目文件/);
+});
+
+test("read-only interruptions explain that nothing will be replayed and writes keep the warning", () => {
+  const v = {status:"interrupted", offlineFrom:"working", stage:1, cells:[{writes:[]}], tests:[], changes:[]};
+  assert.match(offlineMessage(v), /不会自动重跑或发送草稿/);
+  assert.doesNotMatch(offlineMessage(v), /未验收的文件/);
+  assert.match(offlineMessage({...v, cells:[{writes:["sample.txt"]}]}), /未验收的文件/);
+  assert.match(offlineMessage({...v, changes:[{}]}), /未验收的文件/);
+});
+
+test("only planning interrupted before the task list existed replaces task metrics", () => {
+  const { job: { view } } = scenario();
+  const planning = { ...view, status: "planning", started: 100, cells: [],
+    events: [{ time: 250 }], usage: [{ result: "pending", callId: "planning" }] };
+  const stopped = interrupt(planning);
+  assert.equal(interruptedPlanning(stopped), true);
+  assert.equal(interruptedPlanning(planning), false);
+  assert.equal(interruptedPlanning({ ...stopped, cells: view.cells }), false);
+  for (const status of ["working", "applying", "stopping", "needsAction"])
+    assert.equal(interruptedPlanning(interrupt({ ...planning, status })), false);
+  assert.equal(elapsedTime(stopped, 99999), 150);
+  assert.deepEqual(stopped.usage, planning.usage);
+  assert.equal(recoveryMode(stopped), null);
+  assert.equal(archivedReport(stopped), "");
+});
+
+test("dispatch alone is not partial delivery and cannot create a report from unfinished output", () => {
+  const { job: { view } } = scenario();
+  const cells = view.cells.map((task, i) => ({
+    ...task, state: i < 3 ? "busy" : i === 3 ? "queued" : "pending",
+    attempt: i < 3 ? 1 : 0, started: i < 3 ? 100 : 0, ended: 0, note: "", output: "",
+  }));
+  const stopped = interrupt({ ...view, status: "working", started: 100, cells });
+  const before = structuredClone(stopped);
+  assert.equal(archivedReport(stopped), "");
+  assert.deepEqual(stopped, before);
+
+  const mixedCells = structuredClone(cells);
+  Object.assign(mixedCells[2], { state: "done", ended: 19600, output: "仅此项完整" });
+  mixedCells[0].output = "上次未核验的内容";
+  const mixed = interrupt({ ...view, status: "working", started: 100, cells: mixedCells });
+  assert.equal(mixed.ended, 19600);
+  assert.match(archivedReport(mixed), /^## 阶段交付报告[\s\S]*仅此项完整/);
+  assert.doesNotMatch(archivedReport(mixed), /上次未核验的内容/);
+  assert.equal(taskDisplayState(mixed, mixed.cells[0]), "interrupted");
+  assert.equal(mixed.cells[0].ended, 0);
+  assert.equal(taskDisplayState(mixed, mixed.cells[2]), "done");
+});
+
+test("interrupted work keeps file, review and failure records without claiming delivery", () => {
+  const { job: { view } } = scenario();
+  const task = { ...view.cells[0], state: "busy", attempt: 1, output: "不可采纳" };
+  const stopped = interrupt({ ...view, status: "working", started: 100, cells: [task] });
+  for (const patch of [
+    { previewWritten: true }, { filesApplied: true }, { writeDuringRun: true },
+    { changes: [{ path: "a.txt" }] }, { tests: [{ ok: false }] },
+    { blockers: ["待核对"] }, { offlineFrom: "needsAction" }, { offlineFrom: "applying" },
+    { preconditions: [{ status: "failed" }] }, { cells: [{ ...task, attempt: 2 }] },
+    { cells: [{ ...task, state: "failed" }] }, { cells: [{ ...task, state: "checkpoint" }] },
+    { cells: [{ ...task, highRisk: true }] }, { cells: [{ ...task, commandResults: [{}] }] },
+  ]) {
+    const record = archivedReport({ ...stopped, ...patch });
+    assert.match(record, /^## 中断记录/);
+    assert.doesNotMatch(record, /阶段交付报告|不可采纳/);
+  }
+  assert.match(archivedReport({ ...stopped, failures: [{ detail: "仍需授权" }] }), /仍需授权/);
+  assert.equal(archivedReport({ ...stopped, summary: "## 阶段交付报告\n原始报告" }), "");
+  for (const status of ["failed", "saved"])
+    assert.match(archivedReport({ ...stopped, status }), /^## 阶段交付报告/);
 });

@@ -1,0 +1,91 @@
+/* When the model list finishes loading, the outer chat scroller can try
+   both widths. Keep long excerpts at the same line width through that pass. */
+.feed:has(.interrupted-outputs) {
+  scrollbar-gutter: stable;
+}
+.runtime-row.phase-interrupted > [role="status"] {
+  color: var(--warning);
+}
+.interrupted-outputs {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 10px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.interrupted-heading {
+  font-weight: 600;
+  color: var(--warning);
+}
+.interrupted-excerpt {
+  min-width: 0;
+  background: var(--control);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.interrupted-excerpt > summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  color: var(--accent);
+}
+.interrupted-excerpt > summary:hover {
+  background: var(--tint);
+  border-radius: 9px;
+}
+.interrupted-excerpt > summary strong {
+  font-weight: 600;
+}
+.interrupted-outputs .interrupted-excerpt > summary small {
+  display: inline-block;
+  margin-left: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--hint);
+}
+.interrupted-body, .interrupted-excerpt > p {
+  padding: 0 12px 12px;
+}
+.interrupted-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--hint);
+}
+.interrupted-note button {
+  padding: 3px 0;
+  color: var(--accent);
+  font-size: inherit;
+}
+.interrupted-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.interrupted-copy [role="status"] {
+  min-width: 4em;
+}
+.interrupted-scroll {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  padding: 9px 4px 0 0;
+  max-height: min(38vh, 340px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.interrupted-summary b {
+  display: block;
+  font-size: 12px;
+  color: var(--hint);
+}
+.interrupted-summary + .interrupted-text {
+  margin-top: 10px;
+}

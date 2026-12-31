@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { hasDeliveryIdentity, noticeExpanded, reconcileMessage, restoreMessages, sameTarget, retirePriorMessages, queuedTarget } from "../src/agents/projects/delivery.ts";
-import { entryGoal, mergeAppendMessages } from "../src/agents/projects/schema.ts";
+import { describeEntryPaths, entryGoal, mergeAppendMessages } from "../src/agents/projects/schema.ts";
 import { guidanceLabel, incrementalDraft } from "../src/agents/projects/delivery.ts";
 
 const target = { projectId:"p",roomId:"a",runId:"r",nextPlan:false };
@@ -30,6 +30,26 @@ test("execution notices distinguish actual dispatch, unresolved approvals and op
 test("suggest entry detection for UI work only, including an explicit no-reading boundary", () => {
   for (const goal of ["美化排版","修正前端入口","update UI theme","修复 pane.css"]) assert.equal(entryGoal(goal),true);
   for (const goal of ["汇总数字","纯文本讨论界面","不读文件，介绍 CSS","不要读取项目，给出排版建议"]) assert.equal(entryGoal(goal),false);
+});
+
+test("the entry summary keeps styles separate from the page and linked modules", () => {
+  const summary = "本机识别的页面入口 index.html · 关联样式 style.css";
+  assert.deepEqual(describeEntryPaths(["index.html", "style.css"]), {
+    summary, styles: ["style.css"], modules: [],
+  });
+  for (const links of [["style.css", "src/main.tsx"], ["src/main.tsx", "style.css"]]) {
+    assert.deepEqual(describeEntryPaths(["index.html", ...links, "src/App.tsx"]), {
+      summary, styles: ["style.css"], modules: ["src/main.tsx", "src/App.tsx"],
+    });
+  }
+  const styles = ["theme.less", "theme.SCSS", "theme.sass"];
+  assert.deepEqual(describeEntryPaths(["index.html", ...styles]), {
+    summary: "本机识别的页面入口 index.html · 关联样式 3 项", styles, modules: [],
+  });
+  assert.equal(describeEntryPaths(["index.html", "main.js"]).summary, "本机识别的页面入口 index.html");
+  assert.equal(describeEntryPaths(["style.css"]).summary, "未确认页面入口 · 关联样式 style.css");
+  assert.equal(describeEntryPaths([]), undefined);
+  assert.equal(describeEntryPaths(), undefined);
 });
 
 test("only unsent siblings of the confirmed origin follow a plan successor", () => {

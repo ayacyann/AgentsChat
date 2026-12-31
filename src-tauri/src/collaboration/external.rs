@@ -17,7 +17,7 @@ pub(super) fn requested(task: &Task) -> bool {
 }
 
 fn restricted(goal: &str) -> bool {
-    plan::forbids_file_io(goal)
+    plan::file_boundary(goal) != plan::FileBoundary::Normal
         || [
             "禁止读取文件",
             "不读取文件",
@@ -384,6 +384,7 @@ pub(super) fn approve(
     view: &View,
     tasks: &[Task],
     supplied: Option<&str>,
+    action: &str,
 ) -> Result<local_command::Approved, ActionError> {
     let mut entries = Vec::new();
     for (i, t) in tasks
@@ -411,7 +412,7 @@ pub(super) fn approve(
         return Ok(Default::default());
     }
     let id = evidence::digest(
-        serde_json::to_vec(&(&view.id, view.version, tasks, &entries))
+        serde_json::to_vec(&(&view.id, view.version, action, tasks, &entries))
             .map_err(|_| "完全权限清单无法序列化")?,
     );
     if supplied != Some(&id) {

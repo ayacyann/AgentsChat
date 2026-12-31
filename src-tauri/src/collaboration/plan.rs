@@ -11,21 +11,63 @@ use std::collections::{HashMap, HashSet};
 
 const SKILL: &str = include_str!("../../../skills/agentschat-planner/SKILL.md");
 
-/// Detect an explicit user boundary for a text-only task. This is deliberately
-/// narrow and requires all three prohibitions, so ordinary requests such as
-/// "不要读取密钥文件" continue through the normal scope checks.
+// A ban on *other* files still permits the named project inputs. Keep the
+// command and external-access restrictions even when those reads are allowed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileBoundary {
+    Normal,
+    ProjectOnly,
+    TextOnly,
+}
+
+pub(super) fn file_boundary(goal: &str) -> FileBoundary {
+    let text: String = goal.chars().filter(|c| !c.is_whitespace()).collect();
+    // A single prohibition can govern a list, e.g. 禁止读取任何文件、执行命令和联网.
+    let commands = text.contains("执行命令")
+        || (["禁止执行", "不得执行", "不执行", "不要执行", "不运行", "禁止运行"]
+            .iter()
+            .any(|p| text.contains(p))
+            && (text.contains("命令") || text.contains("代码")));
+    if !commands || !(text.contains("联网") || text.contains("不使用网络")) {
+        return FileBoundary::Normal;
+    }
+
+    // Bind the object to each negation, not to a stray 文件 or 任何 elsewhere
+    // in the goal. A separate blanket prohibition always takes precedence.
+    static NO_READ: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:禁止|不得|不要|不能|不允许|不)读(?:取|写)?").unwrap()
+    });
+    let mut boundary = FileBoundary::Normal;
+    // Stop at both punctuation and the next prohibition, even if the
+    // author did not put a comma between them.
+    let mut bans = NO_READ.find_iter(&text).peekable();
+    while let Some(ban) = bans.next() {
+        let end = bans.peek().map_or(text.len(), |next| next.start());
+        let object = text[ban.end()..end]
+            .split(['，', ',', '。', '；', ';', '、', '！', '？', '!', '?'])
+            .next()
+            .unwrap_or_default();
+        let qualifier = match object.split_once("文件") {
+            Some((before, _)) => before,
+            None if object.starts_with("任何") => object,
+            None => continue,
+        };
+        if [
+            "其他", "其它", "其余", "额外", "无关", "未指定", "未列出", "范围外", "以外", "之外",
+        ]
+        .iter()
+        .any(|word| qualifier.contains(word))
+        {
+            boundary = FileBoundary::ProjectOnly;
+        } else {
+            return FileBoundary::TextOnly;
+        }
+    }
+    boundary
+}
+
 pub fn forbids_file_io(goal: &str) -> bool {
-    let text = goal
-        .replace(['\r', '\n', '，', '。', '、', '：'], "")
-        .to_ascii_lowercase();
-    let files = ["禁止读取", "不得读取", "不读取", "不读"].iter().any(|m| text.contains(m))
-        && (text.contains("文件") || text.contains("任何"));
-    let commands = (["禁止执行", "不得执行", "不执行"].iter().any(|m| text.contains(m))
-        || (files && text.contains("执行命令")))
-        && (text.contains("命令") || text.contains("代码"));
-    let network = ["禁止联网", "不得联网", "不联网", "不使用网络"].iter().any(|m| text.contains(m))
-        || (files && text.contains("联网"));
-    files && commands && network
+    file_boundary(goal) == FileBoundary::TextOnly
 }
 
 pub fn prompt(spec: &Spec, work: &Workspace) -> Prompt {
@@ -53,9 +95,11 @@ pub fn prompt(spec: &Spec, work: &Workspace) -> Prompt {
     let module_guide = if spec.module_mode && !spec.report_on_failure {
         super::modules::GUIDE
     } else { "" };
-    let boundary = if forbids_file_io(&spec.goal) {
-        "\n用户明确要求本轮纯文字，不得读取或写入任何文件、执行命令或联网。所有 tasks 的 reads 和 writes 必须为空。若当前工作流要求实际文件或命令测试，必须明确返回无法表示该计划，不能填入默认文件路径。\n"
-    } else { "" };
+    let boundary = match file_boundary(&spec.goal) {
+        FileBoundary::TextOnly => "\n用户明确要求本轮纯文字，不得读取或写入任何文件、执行命令或联网。所有 tasks 的 reads 和 writes 必须为空。若当前工作流要求实际文件或命令测试，必须明确返回无法表示该计划，不能填入默认文件路径。\n",
+        FileBoundary::ProjectOnly => "\n仅在 reads 中列出用户指定范围内的项目文件，按任务分配。不得读取其他文件、执行命令或联网，仍须遵守权限和审批范围。\n",
+        FileBoundary::Normal => "",
+    };
     let mut scope = "read 和 write 只使用项目内相对路径。".to_owned();
     if external::planner_allowed(spec) {
         scope.push_str("项目权限是上限，成员各自独立生效。主控没有 full 时仍可分派给具备 full 的成员。没有外部清单时，把用户给出的路径和核查要求写入该成员的 goal，由其按需列目录和补读，不得因此判为资料缺失。");
@@ -220,13 +264,17 @@ pub(super) fn check_layout(spec: &Spec, tasks: &[Task]) -> Res<()> {
 }
 pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
     check_layout(spec, tasks)?;
-    if forbids_file_io(&spec.goal) {
-        if spec.test != "static" {
-            return Err("用户明确禁止执行命令，当前测试方式无法表示纯文字计划".into());
-        }
-        if tasks.iter().any(|task| !task.reads.is_empty() || !task.writes.is_empty() || !task.commands.is_empty()) {
-            return Err("用户明确禁止文件访问，计划包含读取或写入路径，已阻断且未执行".into());
-        }
+    let boundary = file_boundary(&spec.goal);
+    if boundary != FileBoundary::Normal
+        && spec.test != "static"
+        && (boundary == FileBoundary::TextOnly || spec.stages.iter().any(|s| s.kind == Kind::Test))
+    {
+        return Err("用户明确禁止执行命令，请使用静态检查".into());
+    }
+    if boundary == FileBoundary::TextOnly
+        && tasks.iter().any(|task| !task.reads.is_empty() || !task.writes.is_empty() || !task.commands.is_empty())
+    {
+        return Err("用户明确禁止文件访问，计划包含读取或写入路径，已阻断且未执行".into());
     }
     let mut ids = HashSet::new();
     for task in tasks.iter_mut() {
@@ -263,7 +311,7 @@ pub fn validate(spec: &Spec, work: &Workspace, tasks: &mut [Task]) -> Res<()> {
         }
         local_command::validate(spec, t)?;
         if stage.kind == Kind::Test && spec.test != "static" && cap < Access::Full {
-            return Err(format!("测试任务 {n} 需要选择 full 模型"));
+            return Err(format!("测试任务 #{n} 需要完全权限。请核对项目、测试阶段与执行成员的授权。"));
         }
         if !t.writes.is_empty()
             && (!matches!(stage.kind, Kind::Build | Kind::Slides) || cap < Access::Write)

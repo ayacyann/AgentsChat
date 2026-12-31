@@ -12,7 +12,7 @@ const ACCEPTANCE: &str = "本轮验收记录 ";
 
 #[tokio::test]
 async fn correct_only_the_reference_and_handoff_current_evidence_once() {
-    for analyze_first in [true, false] {
+    for (analyze_first, write) in [(true, false), (false, false), (true, true), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let mut s = spec(dir.path());
         s.test = "static".into();
@@ -79,7 +79,14 @@ async fn correct_only_the_reference_and_handoff_current_evidence_once() {
         })
         .await;
         let run = Run::restore_plan(s, tasks).unwrap();
-        run.decide(None).unwrap();
+        run.approve_plan(None, None, run.snapshot().version, !analyze_first && write).unwrap();
+        if analyze_first {
+            let waiting = execute(&run).await;
+            assert_eq!(waiting.status, "implementationApproval");
+            assert_eq!(waiting.calls, 1);
+            assert_eq!(fs::read_to_string(dir.path().join(path)).unwrap(), "BEFORE_736");
+            run.authorize_implementation(&mut run.view.lock().unwrap(), write).unwrap();
+        }
         let v = execute(&run).await;
         assert_eq!(v.status, "preview", "{} {:?}", v.message, v.blockers);
         assert_eq!((v.calls, v.rollback_count), (4 + n, 0));
@@ -105,9 +112,10 @@ async fn correct_only_the_reference_and_handoff_current_evidence_once() {
         assert!(v.events.iter().any(|e| e.text.contains("校正审查对象编号")));
         assert!(v.blockers.is_empty() && v.cells.last().unwrap().gaps.is_empty());
         assert_eq!(v.summary.matches("仅静态核对").count(), 1);
+        assert_eq!(v.preview_written, write);
         assert_eq!(
             fs::read_to_string(dir.path().join(path)).unwrap(),
-            "BEFORE_736"
+            if write { "AFTER_321" } else { "BEFORE_736" }
         );
         {
             let calls = log.lock().unwrap();
@@ -133,6 +141,30 @@ async fn correct_only_the_reference_and_handoff_current_evidence_once() {
                 .all(|c| !c.text.contains("HISTORY_START")));
             let summary = &calls[n + 3].text;
             let data = record(summary, ACCEPTANCE);
+            let confirmation = &data["implementationApproval"];
+            assert_eq!(confirmation, &scope["implementationApproval"]);
+            assert_eq!(confirmation["mode"], if analyze_first { "analyzeThenImplement" } else { "implement" });
+            assert_eq!(confirmation["writeDuringRun"], write);
+            assert_eq!(confirmation["writtenToProject"], write);
+            assert_eq!(confirmation["accepted"], false);
+            for (i, cell) in v.cells.iter().enumerate() {
+                let item = if i == n + 3 { &data["currentTask"] } else { &data["tasks"][i] };
+                assert_eq!(item["approvedMember"], cell.task.model);
+                assert_eq!(item["executingMember"], cell.task.model);
+                assert!(item["access"].is_string());
+            }
+            assert_eq!(scope["currentTask"]["executingMember"], 1);
+            assert_eq!(scope["supportingEvidence"][0]["approvedMember"], 1);
+            assert_eq!(scope["supportingEvidence"][0]["executingMember"], 1);
+            assert!(scope["supportingEvidence"][0].get("taskId").is_none());
+            assert!(summary.contains(if write { "授权实施并由宿主" } else { "选择仅生成候选" }));
+            assert_eq!(summary.contains("宿主已写入项目源目录"), write);
+            assert_eq!(request.contains("宿主已写入项目源目录"), write);
+            if analyze_first {
+                assert!(!calls[0].text.contains("宿主实施回执"));
+                assert!(calls[1].text.contains("用户已在分析完成后通过界面确认本轮分工"));
+                assert!(summary.contains("用户已在分析完成后通过界面确认本轮分工"));
+            }
             assert_eq!(data["tasks"][n]["goal"], "AUTHOR_GOAL_891");
             assert_eq!(
                 data["tasks"][n + 2]["review"]["taskIds"],

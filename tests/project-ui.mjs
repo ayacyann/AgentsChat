@@ -94,8 +94,8 @@ assert.match(sessionsSource, /export function commitProjectDraft/);
 assert.match(mainSource, /expandedReplies\[thread\.id\]/);
 assert.match(mainSource, /agentschat\.reply-expansion\.1/);
 assert.match(mainSource, /const requestId = crypto\.randomUUID\(\)/);
-assert.match(mainSource, /through\(r, messages, requestId, signal\)/);
-assert.match(readFileSync("src/agents/Routes.tsx", "utf8"), /route_chat", \{ route, messages, requestId \}/);
+assert.match(mainSource, /through\(r, messages, requestId, signal, uploads, solo\?\.roomId\)/);
+assert.match(readFileSync("src/agents/Routes.tsx", "utf8"), /route_chat", \{\s*route, messages, requestId, roomId,/);
 // Failed provider or scheduler requests retain the original text and expose a
 // retry path instead of silently clearing the composer.
 assert.match(mainSource, /retryText/);
@@ -103,7 +103,8 @@ assert.match(mainSource, /重试上一条/);
 // verifyQueue exercises IPC ids, terminal states and retry controls in the
 // running app. The queue survives panel unmounts and is now owned by App.
 assert.match(runPanelSource, /appendMessages/);
-assert.match(runPanelSource, /flow_status/);
+assert.match(runPanelSource, /statusPoll\(v\.id\)/);
+assert.match(readFileSync("src/agents/projects/statusPoll.ts", "utf8"), /flow_status/);
 assert.doesNotMatch(runPanelSource, /if \(!record \|\| record\.status === "applied"/);
 // Completed candidates keep a real snapshot-backed diff entry. The UI labels
 // candidate versus applied state and refuses to fabricate a history diff when
@@ -115,7 +116,9 @@ assert.match(runPanelSource, /c\.nature === "delete"/);
 assert.match(runPanelSource, /disabled=\{!v\.snapshotId\}/);
 assert.match(schemaSource, /"delete"/);
 assert.match(mainSource, /mergeAppendMessages\(current\.view\.appendMessages, updated\.appendMessages, nextView\.appendMessages(?:, syntheticAppend)?\)/);
-assert.match(mainSource, /mergeAppendMessages\(t\.job\.view\.appendMessages, view\.appendMessages\)/);
+assert.match(mainSource, /updateView\(t\.job, view\)/);
+assert.match(readFileSync("src/agents/projects/recovery.ts", "utf8"),
+  /mergeAppendMessages\(job\.view\.appendMessages, view\.appendMessages\)/);
 assert.match(editorSource, /答复上限（字符）/);
 assert.match(editorSource, /Unicode 字符/);
 assert.match(editorSource, /10_000/);
@@ -183,7 +186,8 @@ assert.doesNotMatch(projectCssSource, /\.run-actions[\s\S]*bottom: -13px/);
 assert.match(portraitSource, /label = "用户"/);
 assert.match(mainSource, /agentschat\.user-name\.1/);
 assert.match(runPanelSource, /userName \|\| "用户"/);
-assert.match(runPanelSource, /status: !ended\(v\)/);
+assert.match(runPanelSource, /const showActivity = live && !ended\(v\)/);
+assert.match(runPanelSource, /status: showActivity &&/);
 assert.match(runPanelSource, /summaryText && ended\(v\) && !bodyTexts\.has\(summaryText\)/);
 assert.match(mainSource, /className=\{[\s\S]*?"shell"[\s\S]*?onContextMenu=\{\(event\) => event\.preventDefault\(\)\}/);
 assert.match(appSource, /className=\{`app-shell session-desk-shell[\s\S]*onContextMenu=\{\(event\) => event\.preventDefault\(\)\}/);
@@ -307,7 +311,7 @@ for (const flow of presets) {
 import { mkdir } from "node:fs/promises";
 import assert from "node:assert/strict";
 
-const shots = ".dev/agent-lab/project-ui";
+const shots = process.env.AGENTSCHAT_TEST_SHOTS || ".dev/agent-lab/project-ui";
 await mkdir(shots, { recursive: true });
 const server = await preview({
   configFile: false,

@@ -214,15 +214,27 @@ pub async fn route_chat(
     messages: Vec<Message>,
     request_id: Option<String>,
     images: Option<Vec<crate::pictures::Upload>>,
+    room_id: Option<String>,
 ) -> Result<String, String> {
     let _guard = crate::collaboration::limits::chat(
         &crate::collaboration::limits::account(&route),
         &route.model,
     )?;
-    let chat = crate::live::Chat::register(request_id)?;
-    check(&messages)?;
-    let pictures = crate::pictures::Pictures::prepare(&route, images).await?;
-    infer(route, messages, chat.stop.clone(), chat.live.clone(), pictures).await
+    let chat = crate::live::Chat::register(request_id, room_id)?;
+    let result = async {
+        check(&messages)?;
+        let pictures = crate::pictures::Pictures::prepare(&route, images).await?;
+        infer(
+            route,
+            messages,
+            chat.stop.clone(),
+            chat.live.clone(),
+            pictures,
+        )
+        .await
+    }
+    .await;
+    chat.finish(result)
 }
 
 // Every project inference already holds a scheduler lease. Interactive chat

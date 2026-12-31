@@ -303,7 +303,7 @@ async fn continue_after_pause_releases_original_scheduler_no_extra_dispatch() {
     register(&run).unwrap();
     run.decide(None).unwrap();
     let before = run.snapshot();
-    let paused = flow_action(before.id, before.version, "pause".into(), None, None)
+    let paused = flow_action(before.id, before.version, "pause".into(), None, None, None)
         .await
         .unwrap();
     run.start(None);
@@ -362,6 +362,7 @@ async fn lead_decision_reassigns_only_approved_member_and_spends_budget() {
     let v = execute(&run).await;
     assert_eq!(v.status, "preview", "{} {:?}", v.message, v.blockers);
     assert_eq!(v.rollback_count, 1);
+    assert_eq!(v.cells[0].approved_member, Some(2));
     assert_eq!(v.cells[0].task.model, 3);
     assert_eq!(v.changes[0].author, 3);
     assert_eq!(

@@ -10,7 +10,7 @@ pub fn report(v: &View, reason: &str) -> String {
     }
     let _ = writeln!(
         out,
-        "本轮未通过全部验收，未批准写入。已返工 {} 次{}。\n",
+        "本轮未通过全部验收。已返工 {} 次{}。\n",
         v.rollback_count,
         if v.main_takeover {
             "，主控已接管"
@@ -18,6 +18,9 @@ pub fn report(v: &View, reason: &str) -> String {
             ""
         }
     );
+    if v.preview_written && !v.terminal() {
+        out.push_str("本轮已有文件写入本地，尚未验收。请先核对文件和待处理问题。\n\n");
+    }
     let mut results = String::new();
     let mut gaps = String::new();
     let mut notes = String::new();
@@ -78,7 +81,7 @@ pub fn report(v: &View, reason: &str) -> String {
             .iter()
             .map(|c| c.path.as_str())
             .collect::<Vec<_>>();
-        let _ = writeln!(out, "\n未验收的候选文件 · {}", files.join("、"));
+        let _ = writeln!(out, "\n本轮涉及的文件 · {}", files.join("、"));
     }
     workspace::redact_full(out.trim_end())
 }

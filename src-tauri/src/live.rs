@@ -1,9 +1,10 @@
-//! Ephemeral, per-invocation progress. Never part of an approval snapshot,
-//! saved history, model prompt, or the final reply decoder.
+//! Per-invocation progress. Only a normal process exit archives unfinished
+//! public output, separately from history, approval, prompts and replies.
+pub(crate) mod interrupted;
 use crate::collaboration::{now, redact};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, LazyLock, Mutex,
@@ -91,6 +92,7 @@ struct State {
     last_check: Option<Instant>,
     body: String,
     summary: String,
+    summary_clipped: bool,
 }
 impl State {
     fn note(&mut self, label: &'static str) {
@@ -109,8 +111,7 @@ impl State {
     fn preview(&self) -> Frame {
         let mut frame = self.frame.clone();
         if frame.mode != "finished" {
-            let body = public_text(&self.body);
-            let body = redact(&body, 512_000);
+            let body = redact(&public_text(&self.body), BODY_LIMIT);
             frame.clipped |= body.chars().count() > 12000;
             frame.text = if frame.clipped {
                 let prefix: String = body.chars().take(1800).collect();
@@ -127,6 +128,8 @@ impl State {
         frame
     }
 }
+const BODY_LIMIT: usize = 512_000;
+const SUMMARY_LIMIT: usize = 8_192;
 pub fn public_text(s: &str) -> String {
     // Treat only an outer leading envelope as provider markup. A literal
     // <analysis> string inside a proposed file must survive byte for byte.
@@ -288,10 +291,13 @@ impl Live {
             s.frame.revision += 1;
             return;
         }
+        Self::write_output(&mut s, text, summary, replace);
+    }
+    fn write_output(s: &mut State, text: &str, summary: bool, replace: bool) {
         if replace && s.body.trim() == text.trim() {
             return;
         }
-        let limit: usize = if summary { 8_192 } else { 512_000 };
+        let limit = if summary { SUMMARY_LIMIT } else { BODY_LIMIT };
         let buf = if summary { &mut s.summary } else { &mut s.body };
         if replace {
             buf.clear();
@@ -301,9 +307,12 @@ impl Live {
             keep -= 1;
         }
         buf.push_str(&text[..keep]);
-        if !summary {
+        if summary {
+            s.summary_clipped |= keep < text.len();
+        } else {
             if replace {
                 s.frame.chars = 0;
+                s.frame.clipped = false;
             }
             s.frame.chars += text.chars().count();
             s.frame.clipped |= keep < text.len();
@@ -320,10 +329,14 @@ impl Live {
     }
     pub fn finish(&self, result: &Result<String, String>) {
         if self.2.is_some() { return; }
-        if let Ok(answer) = result {
-            self.replace(answer);
-        }
+        // An exit snapshot must see either the stream or the finished frame,
+        // never the terminal replacement in an apparently active slot.
         let mut s = self.0.lock().unwrap();
+        if let Ok(answer) = result {
+            if !answer.is_empty() {
+                Self::write_output(&mut s, answer, false, true);
+            }
+        }
         s.frame.progress = None;
         s.note(if result.is_ok() {
             "已收到最终答复"
@@ -357,41 +370,183 @@ impl Board {
     }
 }
 
-static CHATS: LazyLock<Mutex<HashMap<String, (Live, Arc<AtomicBool>)>>> =
-    LazyLock::new(Default::default);
-pub struct Chat {
+struct ActiveChat {
+    room_id: Option<String>,
+    live: Live,
+    stop: Arc<AtomicBool>,
+}
+
+// A WebView refresh destroys the original invoke callback. Keep only the
+// validated public result, separate from the clipped progress preview.
+#[derive(Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ChatResult {
+    Running,
+    Completed {
+        text: String,
+        time: u64,
+        elapsed: u64,
+    },
+    Failed,
+    Stopped,
+    Missing,
+}
+
+struct Receipt {
     id: String,
+    room_id: String,
+    result: ChatResult,
+}
+
+#[derive(Default)]
+struct Chats {
+    active: HashMap<String, ActiveChat>,
+    receipts: VecDeque<Receipt>,
+}
+
+impl Chats {
+    // The UI acknowledges after a successful history write. Bound abandoned
+    // receipts in this process, never truncate a reply to fit the preview.
+    fn publish(&mut self, receipt: Receipt) {
+        const MAX_RECEIPTS: usize = 64;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        let bytes = |r: &Receipt| match &r.result {
+            ChatResult::Completed { text, .. } => text.len(),
+            _ => 0,
+        };
+        let mut total = self.receipts.iter().map(bytes).sum::<usize>() + bytes(&receipt);
+        while self.receipts.len() >= MAX_RECEIPTS || total > MAX_BYTES {
+            let Some(old) = self.receipts.pop_front() else {
+                break;
+            };
+            total -= bytes(&old);
+        }
+        self.receipts.push_back(receipt);
+    }
+}
+
+static CHATS: LazyLock<Mutex<Chats>> = LazyLock::new(Default::default);
+pub struct Chat {
+    id: Option<String>,
+    started: Instant,
     pub live: Live,
     pub stop: Arc<AtomicBool>,
 }
 impl Chat {
-    pub fn register(request_id: Option<String>) -> Result<Self, String> {
+    pub fn register(request_id: Option<String>, room_id: Option<String>) -> Result<Self, String> {
+        if room_id
+            .as_ref()
+            .is_some_and(|room| room.trim().is_empty() || room.len() > 256 || request_id.is_none())
+        {
+            return Err("缺少有效的单聊会话或请求编号".into());
+        }
         let id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut map = CHATS.lock().unwrap();
-        if id.is_empty() || id.len() > 100 || map.contains_key(&id) {
+        let mut chats = CHATS.lock().unwrap();
+        if id.is_empty()
+            || id.len() > 100
+            || chats.active.contains_key(&id)
+            || chats.receipts.iter().any(|r| r.id == id)
+        {
             return Err("请求编号无效或重复".into());
         }
         let live = Live::default();
         live.begin(0);
         let stop = Arc::new(AtomicBool::new(false));
-        map.insert(id.clone(), (live.clone(), stop.clone()));
-        Ok(Self { id, live, stop })
+        chats.active.insert(
+            id.clone(),
+            ActiveChat {
+                room_id,
+                live: live.clone(),
+                stop: stop.clone(),
+            },
+        );
+        Ok(Self {
+            id: Some(id),
+            started: Instant::now(),
+            live,
+            stop,
+        })
+    }
+
+    pub fn finish(mut self, result: Result<String, String>) -> Result<String, String> {
+        // No observable gap between live registration and a terminal result.
+        let mut chats = CHATS.lock().unwrap();
+        let id = self.id.take().unwrap();
+        let active = chats.active.remove(&id).unwrap();
+        if let Some(room_id) = active.room_id {
+            let stopped = self.stop.load(std::sync::atomic::Ordering::Acquire);
+            let outcome = match &result {
+                _ if stopped => ChatResult::Stopped,
+                Ok(text) => ChatResult::Completed {
+                    text: text.clone(),
+                    time: now(),
+                    elapsed: self.started.elapsed().as_millis() as u64,
+                },
+                Err(_) => ChatResult::Failed,
+            };
+            chats.publish(Receipt {
+                id,
+                room_id,
+                result: outcome,
+            });
+            if stopped {
+                return Err("已停止请求".into());
+            }
+        }
+        result
     }
 }
 impl Drop for Chat {
     fn drop(&mut self) {
-        CHATS.lock().unwrap().remove(&self.id);
+        if let Some(id) = self.id.take() {
+            CHATS.lock().unwrap().active.remove(&id);
+        }
     }
 }
+
+// Reading is non-destructive. Reloads can happen even between receiving a
+// result and committing the matching runtime row + reply to local storage.
+#[tauri::command]
+pub fn route_chat_result(id: String, room_id: String) -> ChatResult {
+    let chats = CHATS.lock().unwrap();
+    if chats
+        .active
+        .get(&id)
+        .is_some_and(|a| a.room_id.as_ref() == Some(&room_id))
+    {
+        return ChatResult::Running;
+    }
+    chats
+        .receipts
+        .iter()
+        .find(|r| r.id == id && r.room_id == room_id)
+        .map(|r| r.result.clone())
+        .unwrap_or(ChatResult::Missing)
+}
+
+#[tauri::command]
+pub fn route_chat_ack(id: String, room_id: String) {
+    CHATS
+        .lock()
+        .unwrap()
+        .receipts
+        .retain(|r| r.id != id || r.room_id != room_id);
+}
+
 #[tauri::command]
 pub fn route_live(id: String, known: u64) -> Option<Frame> {
-    let live = CHATS.lock().unwrap().get(&id)?.0.clone();
+    let live = CHATS.lock().unwrap().active.get(&id)?.live.clone();
     live.changed(known)
 }
 #[tauri::command]
-pub fn route_cancel(id: String) -> bool {
-    if let Some((_, stop)) = CHATS.lock().unwrap().get(&id) {
-        stop.store(true, std::sync::atomic::Ordering::Release);
+pub fn route_cancel(id: String, room_id: Option<String>) -> bool {
+    if let Some(active) = CHATS.lock().unwrap().active.get(&id) {
+        if active.room_id != room_id {
+            return false;
+        }
+        active
+            .stop
+            .store(true, std::sync::atomic::Ordering::Release);
         true
     } else {
         false
@@ -511,14 +666,92 @@ mod tests {
     }
     #[test]
     fn chat_cancellation_is_scoped_and_self_cleaning() {
-        let a = Chat::register(Some("one".into())).unwrap();
-        let b = Chat::register(Some("two".into())).unwrap();
-        assert!(Chat::register(Some("one".into())).is_err());
-        assert!(route_cancel("one".into()));
+        let a = Chat::register(Some("one".into()), None).unwrap();
+        let b = Chat::register(Some("two".into()), None).unwrap();
+        assert!(Chat::register(Some("one".into()), None).is_err());
+        assert!(route_cancel("one".into(), None));
         assert!(a.stop.load(Relaxed) && !b.stop.load(Relaxed));
         drop(a);
-        assert!(!route_cancel("one".into()));
+        assert!(!route_cancel("one".into(), None));
         assert!(route_live("one".into(), 0).is_none());
         assert!(route_live("two".into(), 0).is_some());
+    }
+
+    #[test]
+    fn solo_result_is_complete_repeatable_and_owned_until_acknowledged() {
+        let id = "long-reply".to_string();
+        let room = "original".to_string();
+        let chat = Chat::register(Some(id.clone()), Some(room.clone())).unwrap();
+        let read = || route_chat_result(id.clone(), room.clone());
+        let wrong = || route_chat_result(id.clone(), "other".into());
+        assert!(matches!(read(), ChatResult::Running));
+        assert!(matches!(wrong(), ChatResult::Missing));
+        assert!(!route_cancel(id.clone(), Some("other".into())));
+        let text = format!("开头\n{}\n结尾\n", "逐字还原🙂".repeat(40_000));
+        chat.live.delta("仅有流式片段，不作答复");
+        chat.live.replace(&text);
+        assert!(route_live(id.clone(), 0).unwrap().clipped);
+        assert!(matches!(read(), ChatResult::Running));
+        assert_eq!(chat.finish(Ok(text.clone())).unwrap(), text);
+        assert!(route_live(id.clone(), 0).is_none());
+        assert!(matches!(wrong(), ChatResult::Missing));
+        assert!(Chat::register(Some(id.clone()), Some(room.clone())).is_err());
+        route_chat_ack(id.clone(), "other".into());
+        for _ in 0..3 {
+            let ChatResult::Completed {
+                text: answer, time, ..
+            } = read()
+            else {
+                panic!()
+            };
+            assert_eq!(answer, text);
+            assert!(time > 0);
+        }
+        route_chat_ack(id.clone(), room.clone());
+        route_chat_ack(id.clone(), room.clone());
+        assert!(matches!(read(), ChatResult::Missing));
+    }
+
+    #[test]
+    fn solo_results_never_publish_partials_errors_or_cancelled_text() {
+        let room = "chat".to_string();
+        for (id, cancel) in [("stopped-reply", true), ("failed-reply", false)] {
+            let chat = Chat::register(Some(id.into()), Some(room.clone())).unwrap();
+            chat.live.delta("错误前的片段");
+            if cancel {
+                assert!(route_cancel(id.into(), Some(room.clone())));
+                assert!(chat.finish(Ok("迟到的结果".into())).is_err());
+            } else {
+                assert!(chat.finish(Err("不写入回执的错误细节".into())).is_err());
+            }
+            let result = route_chat_result(id.into(), room.clone());
+            let status = if cancel { "stopped" } else { "failed" };
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::json!({"status": status})
+            );
+            route_chat_ack(id.into(), room.clone());
+        }
+        let probe = Chat::register(Some("test-only".into()), None).unwrap();
+        probe.finish(Ok("通道连通性测试".into())).unwrap();
+        assert!(matches!(
+            route_chat_result("test-only".into(), room),
+            ChatResult::Missing
+        ));
+    }
+
+    #[test]
+    fn unclaimed_receipts_are_bounded_in_completion_order() {
+        let mut chats = Chats::default();
+        for i in 0..100 {
+            chats.publish(Receipt {
+                id: i.to_string(),
+                room_id: "room".into(),
+                result: ChatResult::Failed,
+            });
+        }
+        assert_eq!(chats.receipts.len(), 64);
+        assert_eq!(chats.receipts.front().unwrap().id, "36");
+        assert_eq!(chats.receipts.back().unwrap().id, "99");
     }
 }

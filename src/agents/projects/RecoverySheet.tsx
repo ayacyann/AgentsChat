@@ -75,7 +75,7 @@ export function RecoverySheet({
       <div className="caption mono-path">{spec.root}</div>
       <p className="caption">改派后使用所选模型在本会话中的记忆，原模型记忆会保留。{spec.brief?.compact && "本轮启用了短交接，不会传入历史记忆。"}</p>
       {reuse && <p className="recovery-hint">
-        将重新核对 {reuse.length} 项只读成果。未核验任务、文件候选、测试和审查会重新执行，可能再次计费。若原请求回执不明，请先核对供应商记录。若材料或权限变化，请选择重新开始。
+        将核对 {reuse.length} 项只读成果。失效的成果会列入重跑，文件候选、测试和审查会重新执行，可能再次计费。若原请求回执不明，请先核对供应商记录。
       </p>}
       {approval && (
         <p className="recovery-hint">
@@ -104,7 +104,7 @@ export function RecoverySheet({
           {entries.map(({ i, task, original, pinned, previous }) => (
             <label key={i} className="recovery-entry">
               <b>
-                #{i + 1}　{task.title}{reuse?.includes(task.taskId || "") && " · 待核对复用"}
+                #{i + 1}　{task.title}{reuse?.includes(task.taskId || "") && (previous && previous === tasks[i].model ? " · 待核对复用" : " · 需重新执行")}
               </b>
               {(!previous || tasks[i].model !== previous) && (
                 <small>
@@ -113,7 +113,7 @@ export function RecoverySheet({
               )}
               <select
                 aria-label={"恢复任务模型 " + (i + 1)}
-                disabled={!!pinned || busy || reuse?.includes(task.taskId || "")}
+                disabled={!!pinned || busy || (!!previous && reuse?.includes(task.taskId || ""))}
                 value={tasks[i].model}
                 onChange={(e) =>
                   choose({ ...choices, [i]: Number(e.target.value) })

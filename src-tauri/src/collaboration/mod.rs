@@ -13,6 +13,7 @@ mod entry;
 mod evidence;
 mod external;
 mod followup;
+mod implementation;
 mod ledger;
 mod local_command;
 pub(crate) mod modules;
@@ -23,6 +24,7 @@ mod pulse;
 mod repair;
 mod review;
 mod slides;
+mod status;
 mod types;
 mod worker;
 mod workspace;
@@ -40,7 +42,7 @@ use std::{
 };
 pub(crate) use types::now;
 use types::*;
-pub(crate) use workspace::redact;
+pub(crate) use workspace::{redact, redact_full};
 use workspace::{Diff, Workspace};
 
 fn verbatim_turn_present(current: &str, turn: &str) -> bool {
@@ -60,11 +62,33 @@ fn verbatim_turn_present(current: &str, turn: &str) -> bool {
 }
 
 static RUNS: LazyLock<Mutex<HashMap<String, Arc<Run>>>> = LazyLock::new(Default::default);
+
+// At real process exit the DOM (and often the active room) has gone away.
+// Inspect the host's current slots, not the last polled copy of a View.
+pub(crate) fn collect_interrupted(outputs: &mut Vec<crate::live::interrupted::Snapshot>) {
+    let Ok(runs) = RUNS.lock() else { return };
+    let active: Vec<_> = runs.values().cloned().collect();
+    drop(runs);
+    for run in active {
+        let Ok(view) = run.view.lock() else { continue };
+        if view.terminal() || run.stop.load(Ordering::Acquire) {
+            continue;
+        }
+        run.live.collect_interrupted(&view.project_id, &view.room_id, &view.id, outputs,
+            |slot, started| {
+                if slot == 0 { return Some(String::new()); }
+                let cell = view.cells.get(slot - 1)?;
+                (cell.state == "busy" && cell.started <= started)
+                    .then(|| cell.task.task_id.clone())
+            });
+    }
+}
+
 struct Run {
     fact_key: Mutex<String>,
     continuation: Mutex<continuation::Verified>,
     spec: Spec,
-    view: Mutex<View>,
+    view: Mutex<status::TrackedView>,
     live: crate::live::Board,
     work: Mutex<Workspace>,
     command_gate: tokio::sync::Mutex<()>,
@@ -125,13 +149,15 @@ impl Run {
         if index.limited {
             view.event("项目较大，文件清单只包含部分可见文件。")
         }
+        let mut work = Workspace::new(dir, index);
+        work.entry = entry;
         Ok(Arc::new(Self {
             fact_key: Default::default(),
             continuation: Default::default(),
             spec,
-            view: Mutex::new(view),
+            view: Mutex::new(status::TrackedView::new(view)),
             live: Default::default(),
-            work: Mutex::new(Workspace {entry, ..Workspace::new(dir, index)}),
+            work: Mutex::new(work),
             command_gate: Default::default(),
             locks: Mutex::new(locks),
             stop: Default::default(),
@@ -204,10 +230,19 @@ impl Run {
             let mut work = run.work.lock().unwrap();
             plan::validate(&run.spec, &work, &mut checked)?;
             review::validate(&run.spec,&mut checked)?;
-            work.freeze_approved(&run.spec, &checked).map_err(ActionError::into_message)?;
-            preconditions = work.preflight(&checked);
+            preconditions = match work.freeze_approved(&run.spec, &checked, 0, &[]) {
+                Ok(()) => Some(work.preflight(&checked)),
+                // An interrupted run cannot supply fresh read receipts. Keep
+                // the history but give the user an editable plan, not a loop
+                // that retries an approval they cannot grant on this screen.
+                Err(ActionError::FileAccess { .. }) => None,
+                Err(error) => return Err(error.into_message()),
+            };
         }
         let mut view = run.view.lock().unwrap();
+        if preconditions.is_none() {
+            view.planned_targets = deliverable::targets(&run.work.lock().unwrap(), &checked);
+        }
         view.cells = checked.into_iter().map(Cell::from).collect();
         view.source_run_id = previous.id.clone();
         // Only public history crosses the process boundary. In particular, a
@@ -239,8 +274,6 @@ impl Run {
         for proof in &mut view.tests { proof.current = false; }
         view.rollback_count = previous.rollback_count.min(run.spec.max_rollback);
         view.round = view.rollback_count;
-        evidence::begin(&run.spec, &mut view, &run.work.lock().unwrap());
-        view.preconditions = preconditions;
         view.conversation = previous.conversation;
         if !run.spec.brief.compact {
             // A restored room can contain earlier, inactive members as well.
@@ -256,12 +289,19 @@ impl Run {
                 turns.sort_by_key(|turn| turn.time);
             }
         }
-        view.set("working", "已恢复原计划，历史答复仅供参考，重新生成候选并核验全部启用任务");
+        if let Some(checks) = preconditions {
+            evidence::begin(&run.spec, &mut view, &run.work.lock().unwrap());
+            view.preconditions = checks;
+            view.set("working", "已恢复原计划，历史答复仅供参考，重新生成候选并核验全部启用任务");
+        } else {
+            view.set("plan", "部分文件需要重新确认。点击批准，选择授权读取或移除文件。尚未调用模型。");
+        }
         drop(view);
         Ok(run)
     }
     fn snapshot(&self) -> View {
         let mut v = self.view.lock().unwrap().clone();
+        v.can_write_held = self.can_write_held(&v);
         if self.spec.module_mode { v.modules = modules::status(&v); }
         v
     }
@@ -452,7 +492,7 @@ impl Run {
     }
     fn checkpoint(&self) -> Res<()> {
         if self.halted() {
-            Err("已停止，未应用候选文件".into())
+            Err("已停止本轮执行".into())
         } else {
             Ok(())
         }
@@ -476,33 +516,35 @@ impl Run {
             {
                 reason.push_str("。已执行的本机命令可能改变真实文件，其影响不能自动撤销。");
             }
-            if status == "failed" || (status == "cancelled" && !v.snapshot_id.is_empty()) {
-                v.summary = delivery::report(&v, &reason);
-            }
-            v.set(status, reason);
             for c in &mut v.cells {
                 if matches!(c.state.as_str(), "busy" | "queued" | "pending" | "checkpoint") {
                     c.state = "cancelled".into();
                     c.ended = now();
                 }
             }
-        }
-        let rollback = {
+            // Expose the terminal result and the rollback outcome together.
+            // A poller stops fetching snapshots once it sees a terminal run.
             let mut work = self.work.lock().unwrap();
-            if matches!(status, "cancelled" | "failed" | "partial" | "interrupted") {
+            let withdraw = matches!(status, "cancelled" | "failed" | "partial" | "interrupted");
+            let rollback = if withdraw {
                 work.rollback_preview()
             } else {
                 work.keep_preview();
                 Ok(())
-            }
-        };
-        {
-            let mut v = self.view.lock().unwrap();
+            };
             if let Err(error) = rollback {
                 v.preview_written = true;
-                v.set(status, format!("预览未完全撤回，请人工核对，已保留外部修改 · {error}"));
+                reason.push_str(&format!("。本轮写入未完全撤回，请人工核对，已保留外部修改 · {error}"));
             } else {
+                if withdraw && v.preview_written {
+                    reason.push_str("。已撤回本轮写入");
+                }
                 v.preview_written = false;
+            }
+            drop(work);
+            v.set(status, reason);
+            if status == "failed" || (status == "cancelled" && !v.snapshot_id.is_empty()) {
+                v.summary = delivery::report(&v, &v.message);
             }
         }
         // A successful terminal run still owns the only authoritative
@@ -525,7 +567,7 @@ impl Run {
     }
     fn release_workspace(&self) {
         let mut w = self.work.lock().unwrap();
-        w.base.clear();
+        w.clear_base();
         w.changes.clear();
         w.slices.clear();
         w.preview_backup.clear();
@@ -535,6 +577,8 @@ impl Run {
     }
     fn release_locks(&self) {
         let mut work = self.work.lock().unwrap();
+        // Completed runs only need the masked before/after pair for diffs.
+        work.forget_protected();
         work.external_locks.clear();
         work.approved_commands.clear();
         drop(work);
@@ -564,7 +608,7 @@ impl Run {
     }
     fn failed(&self, e: String) {
         if self.halted() {
-            self.finish("cancelled", "已停止，未应用候选文件")
+            self.finish("cancelled", "已停止本轮执行")
         } else {
             self.finish("failed", workspace::redact(&e, 1200))
         }
@@ -584,7 +628,7 @@ impl Run {
             match job {
                 Ok(Ok(())) => owner.record_facts(),
                 Ok(Err(e)) => owner.failed(e),
-                Err(_) => owner.failed("执行器意外退出，未应用改动。".into()),
+                Err(_) => owner.failed("执行器意外退出".into()),
             }
         });
     }
@@ -592,10 +636,25 @@ impl Run {
     fn decide(&self, tasks: Option<Vec<Task>>) -> Result<(), ActionError> {
         self.decide_approved(tasks, None)
     }
+    #[cfg(test)]
     fn decide_approved(&self, tasks: Option<Vec<Task>>, grant: Option<&str>) -> Result<(), ActionError> {
+        let version = self.view.lock().unwrap().version;
+        self.approve_plan(tasks, grant, version, false)
+    }
+    #[cfg(test)]
+    fn approve_plan(&self, tasks: Option<Vec<Task>>, grant: Option<&str>, version: u32, write: bool) -> Result<(), ActionError> {
+        self.approve_action(tasks, grant, version, if write { "approve_write" } else { "approve" })
+    }
+    #[cfg(test)]
+    fn approve_action(&self, tasks: Option<Vec<Task>>, grant: Option<&str>, version: u32, action: &str) -> Result<(), ActionError> {
+        self.approve_with_reads(tasks, grant, version, action, &[])
+    }
+    fn approve_with_reads(&self, tasks: Option<Vec<Task>>, grant: Option<&str>, version: u32, action: &str, read_grants: &[String]) -> Result<(), ActionError> {
+        let write = matches!(action, "approve_write" | "approve_write_refresh");
+        let refresh = matches!(action, "approve_refresh" | "approve_write_refresh");
         brief::check(&self.spec)?;
         let mut view = self.view.lock().unwrap();
-        if view.status != "plan" {
+        if view.status != "plan" || view.version != version || self.append_busy.load(Ordering::Acquire) {
             return Err("计划不再等待批准".into());
         }
         let mut tasks =
@@ -606,12 +665,25 @@ impl Run {
             }
         }
         let mut work = self.work.lock().unwrap();
-        plan::validate(&self.spec, &work, &mut tasks)?;
+        let spec = view.execution_spec(&self.spec);
+        plan::validate(&spec, &work, &mut tasks)?;
         modules::check_holds(&view, &tasks)?;
-        review::validate(&self.spec,&mut tasks)?;
-        let commands = external::approve(&self.spec, &view, &tasks, grant)?;
+        review::validate(&spec, &mut tasks)?;
+        if view.case_test.is_some() && !tasks.iter().any(|t| t.enabled && t.criteria.iter().any(|c| c.required)) {
+            return Err("本轮不再需要异常情况测试。请恢复项目测试方式后再批准。".into());
+        }
+        if write {
+            if self.spec.delivery_mode != Some(DeliveryMode::Implement) {
+                return Err("只有直接实施可随计划批准本轮写入".into());
+            }
+            implementation::local_targets(&tasks)?;
+        }
+        if refresh && view.reusable_task_ids.is_empty() {
+            return Err("当前计划没有可复核的只读成果，请按当前分工批准。".into());
+        }
+        let commands = external::approve(&self.spec, &view, &tasks, grant, action)?;
         work.entry.recheck(&self.spec, &work.root, &work.index)?;
-        work.freeze_approved(&self.spec, &tasks)?;
+        work.freeze_approved(&spec, &tasks, version, read_grants)?;
         let preconditions = work.preflight(&tasks);
         // A `candidate` is an explicitly declared output of an earlier task.
         // It is allowed at approval time because the producer has not run yet.
@@ -620,6 +692,8 @@ impl Run {
             (item.status.clone(), item.task, item.path.clone(), item.evidence.clone())
         });
         if let Some((problem_status, problem_task, problem_path, problem_evidence)) = problem {
+            work.clear_base();
+            work.external_locks.clear();
             view.preconditions = preconditions;
             view.event(format!(
                 "关键前置检查{} · 任务 #{} · {}",
@@ -627,7 +701,7 @@ impl Run {
                 problem_task,
                 problem_path
             ));
-            return Err(format!("关键前置检查未通过 · {problem_evidence}").into());
+            return Err(format!("关键前置检查未通过 · 任务 #{problem_task} · {problem_path} · {problem_evidence}").into());
         }
         let mut next = view.clone();
         next.planned_targets = deliverable::targets(&work, &tasks);
@@ -635,59 +709,68 @@ impl Run {
         next.cells = tasks.into_iter().map(Cell::from).collect();
         evidence::begin(&self.spec, &mut next, &work);
         let mut prior = self.continuation.lock().unwrap();
-        if prior.is_empty() {
-            next.set("working", "计划已确认，按依赖准备执行");
+        let message = if prior.is_empty() {
+            "计划已确认，按依赖准备执行".to_owned()
         } else {
-            continuation::reuse(&self.spec, &mut next, &work, &prior)?;
-            next.set("working", format!("已重新核验并沿用 {} 项只读成果，继续剩余任务", prior.len()));
+            let inputs = continuation::Inputs::Approved(&work);
+            let review = continuation::Review::check(&self.spec, &next, &prior, inputs)?;
+            if review.needs_approval(refresh) {
+                // The old click covered fewer calls. Keep the edits, but drop
+                // frozen inputs, locks and the old version's external grant.
+                work.clear_base();
+                work.external_locks.clear();
+                view.cells = next.cells;
+                view.planned_targets = next.planned_targets;
+                view.preconditions = next.preconditions;
+                review.revise(&mut view, &mut prior);
+                return Err(ActionError::Revised(view.message.clone()));
+            }
+            let kept = review.reuse(&self.spec, &mut next, &prior)?;
             prior.clear();
+            format!("已重新核验并沿用 {kept} 项只读成果，继续剩余任务")
+        };
+        next.rerun_reasons.clear();
+        next.reusable_task_ids.clear();
+        next.remember_assignments();
+        if self.spec.delivery_mode == Some(DeliveryMode::Implement) {
+            next.record_implementation(write);
         }
+        next.set("working", message);
         work.approved_commands = commands;
-        *view = next;
+        if write {
+            next.event("已授权直接实施 · 按本次批准的分工写入项目文件，仍需验收");
+        }
+        **view = next;
         Ok(())
     }
     fn commit(&self) -> Res<()> {
-        self.write_candidate(false)
+        self.write_candidate(false, false)
     }
     fn preview_write(&self) -> Res<()> {
-        self.write_candidate(true)
+        self.write_candidate(true, false)
     }
-    fn write_candidate(&self, preview: bool) -> Res<()> {
+    fn write_candidate(&self, preview: bool, held: bool) -> Res<()> {
         // Always take the view before the workspace, including failed writes.
         let mut v = self.view.lock().unwrap();
         let mut w = self.work.lock().unwrap();
         let result = (|| -> Res<()> {
-            self.checkpoint()?;
-            brief::check(&self.spec)?;
-            for cell in v.cells.iter().filter(|c|c.task.integration.is_some()) {
-                if let Some(issue) = modules::mismatch(&v,&w,&cell.task) {
-                    return Err(issue.detail);
-                }
-            }
-            if v.spec_version != evidence::spec_version(&self.spec, &v)
-                || v.snapshot_id != evidence::snapshot(&v, &w) || w.changes.is_empty() {
-                return Err("候选内容或验收条件已变化，请重新核验".into());
-            }
-            let tasks: Vec<_> = v.cells.iter().map(|c| c.task.clone()).collect();
-            for cell in &v.cells {
-                external::verify(&self.spec, &w, cell)?;
-            }
-            let states: Vec<_> = v.cells.iter().map(|c| c.state.clone()).collect();
-            v.preconditions = w.preflight_stage(&tasks, None, Some(&states));
-            if let Some(problem) = v.preconditions.iter().find(|item| item.status != "passed") {
-                return Err(format!("关键前置检查未通过，未写入文件 · {}", problem.evidence));
-            }
+            let tasks = self.check_write(&mut v, &w)?;
             if preview {
                 w.preview_apply(&self.spec, &tasks)?;
                 v.preview_written = true;
-                v.set("preview", "已写入本地预览。仍需验收，放弃或失败会尝试回滚。");
+                if held {
+                    v.summary = delivery::report(&v, "");
+                    v.set("needsAction", "已写入本地预览 · 审查仍待处理，请检查实际效果并补验。");
+                } else {
+                    v.set("preview", "已写入本地预览。仍需验收，放弃或失败会尝试回滚。");
+                }
             } else {
                 v.blockers = evidence::blockers(&self.spec, &v);
                 if !v.blockers.is_empty() {
                     return Err(v.blockers.join("、"));
                 }
                 for p in v.tests.iter().filter(|p| p.current) {
-                    checks::verify(&self.spec, &w, &self.stop, &p.material_id)?;
+                    checks::verify(&v.execution_spec(&self.spec), &w, &self.stop, &p.material_id)?;
                 }
                 w.apply(&self.spec, &tasks)?;
                 v.accepted_snapshot = v.snapshot_id.clone();
@@ -697,7 +780,9 @@ impl Run {
         })();
         if let Err(e) = &result {
             v.preview_written = !w.preview_backup.is_empty();
-            if e.contains("测试副本依赖") {
+            if held {
+                v.set("needsAction", e.clone());
+            } else if e.contains("测试副本依赖") {
                 let issue = Failure::new(&v, FailureKind::TestEvidence, e);
                 repair::hold(&self.spec, &mut v, vec![issue]);
             } else {
@@ -827,11 +912,11 @@ pub async fn flow_plan(
     Ok(view)
 }
 #[tauri::command]
-pub async fn flow_restore_plan(spec: Spec, tasks: Vec<Task>, previous: Option<View>) -> Res<View> {
+pub async fn flow_restore_plan(spec: Spec, tasks: Vec<Task>, previous: Option<View>, reuse_task_ids: Option<Vec<String>>) -> Res<View> {
     let run = tauri::async_runtime::spawn_blocking(move || {
         let run = Run::restore_plan(spec, tasks)?;
         if let Some(old) = previous {
-            continuation::attach(&run, old)?;
+            continuation::attach(&run, old, reuse_task_ids.as_deref())?;
         }
         Ok::<_, String>(run)
     })
@@ -845,7 +930,9 @@ pub async fn flow_resume(spec: Spec, tasks: Vec<Task>, previous: View) -> Res<Vi
         .await
         .map_err(|_| "无法继续检查项目目录，请确认目录仍然可用")??;
     let view = register(&run)?;
-    run.start(None);
+    if view.status == "working" {
+        run.start(None);
+    }
     Ok(view)
 }
 #[tauri::command]
@@ -854,8 +941,8 @@ pub async fn flow_live(id: String, known: Vec<u64>) -> Res<Vec<crate::live::Fram
 }
 
 #[tauri::command]
-pub async fn flow_status(id: String) -> Res<View> {
-    Ok(find(&id)?.public_snapshot())
+pub async fn flow_status(id: String, known: Option<String>) -> Res<Option<status::Status>> {
+    Ok(find(&id)?.poll_status(known.as_deref()))
 }
 
 #[tauri::command]
@@ -1183,23 +1270,39 @@ pub async fn flow_resolve(
 }
 
 #[tauri::command]
+pub async fn flow_acceptance(
+    id: String,
+    version: u32,
+    tasks: Vec<Task>,
+    test: Option<String>,
+    supplement: bool,
+) -> Res<View> {
+    let run = find(&id)?;
+    review::planning::prepare(&run, version, tasks, test, supplement).await
+}
+
+#[tauri::command]
 pub async fn flow_action(
     id: String,
     version: u32,
     action: String,
     tasks: Option<Vec<Task>>,
     snapshot_id: Option<String>,
+    read_grants: Option<Vec<String>>,
 ) -> Result<View, ActionError> {
     let run = find(&id)?;
+    let approving = matches!(action.as_str(), "approve" | "approve_write" | "approve_refresh" | "approve_write_refresh");
     if run.append_busy.load(Ordering::Acquire)
-        && matches!(
+        && (approving || matches!(
             action.as_str(),
-            "approve" | "resume" | "pause" | "apply" | "preview_write" | "save" | "test" | "from_start"
-        )
+            "authorize_implementation" | "stage_implementation"
+                | "resume" | "pause" | "apply" | "preview_write" | "save" | "test" | "from_start"
+        ))
     {
         return Err("追加消息正在处理，当前计划版本暂不能批准、恢复或应用，请等待完成或取消".into());
     }
     let mut close = false;
+    let mut held = false;
     {
         let mut view = run.view.lock().unwrap();
         if view.terminal() {
@@ -1208,15 +1311,23 @@ pub async fn flow_action(
         if view.version != version && action != "cancel" {
             return Err("任务状态已变化，请刷新后重试".into());
         }
-        if matches!(action.as_str(), "apply" | "preview_write" | "test") {
+        if matches!(action.as_str(), "apply" | "preview_write" | "test" | "authorize_implementation" | "stage_implementation") {
             evidence::confirm(&view, snapshot_id.as_deref(), action == "apply")?;
         }
         let old = view.status.clone();
         match (old.as_str(), action.as_str()) {
-            ("plan", "approve") => (),
+            ("plan", _) if approving => (),
+            ("implementationApproval", "authorize_implementation" | "stage_implementation") => {
+                run.authorize_implementation(&mut view, action == "authorize_implementation")?;
+            }
+            ("needsAction", "preview_write") if run.can_write_held(&view) => {
+                held = true;
+                view.set("applying", "正在核对并写入本地预览，保留待处理问题");
+            }
             ("plan", "from_start") if !view.reusable_task_ids.is_empty() => {
                 run.continuation.lock().unwrap().clear();
                 view.reusable_task_ids.clear();
+                view.rerun_reasons.clear();
                 view.main_takeover = false;
                 view.rollback_count = 0;
                 view.round = 0;
@@ -1228,7 +1339,10 @@ pub async fn flow_action(
                 let mut work = run.work.lock().unwrap();
                 work.rollback_preview()?;
                 drop(work);
-                view.preview_written = false;
+                if view.preview_written {
+                    view.preview_written = false;
+                    view.summary = delivery::report(&view, "已撤回本轮写入，保留报告。");
+                }
                 view.set("saved", "已保留失败报告，释放目录。可重新载入计划并调整范围。");
                 run.release_workspace();
             }
@@ -1250,7 +1364,7 @@ pub async fn flow_action(
             ("testApproval", "test") => view.set("working", "已授权本轮副本测试"),
             ("preview", "apply") => view.set("applying", "正在重新核对源文件并应用修改"),
             ("preview", "preview_write") => view.set("applying", "正在写入本地预览，完成后仍需验收"),
-            ("plan" | "preview" | "needsAction", "cancel") => {
+            ("plan" | "preview" | "needsAction" | "implementationApproval", "cancel") => {
                 run.stop.store(true, Ordering::Release);
                 close = true;
                 view.set("stopping", "正在清理候选变更")
@@ -1275,12 +1389,18 @@ pub async fn flow_action(
     if close {
         run.finish("cancelled", "已放弃本轮候选修改")
     }
-    if action == "approve" {
-        let r = run.clone();
-        tauri::async_runtime::spawn_blocking(move || r.decide_approved(tasks, snapshot_id.as_deref()))
-            .await
-            .map_err(|_| "无法确认计划")??;
+    if matches!(action.as_str(), "authorize_implementation" | "stage_implementation") {
         run.start(None);
+    } else if approving {
+        let r = run.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || r.approve_with_reads(tasks, snapshot_id.as_deref(), version, &action, read_grants.as_deref().unwrap_or_default()))
+            .await
+            .map_err(|_| "无法确认计划")?;
+        match result {
+            Ok(()) => run.start(None),
+            Err(ActionError::Revised(_)) => return Ok(run.public_snapshot()),
+            Err(error) => return Err(error),
+        }
     } else if action == "apply" {
         let r = run.clone();
         tauri::async_runtime::spawn_blocking(move || r.commit())
@@ -1288,7 +1408,7 @@ pub async fn flow_action(
             .map_err(|_| "应用文件时发生错误，请核对目录")??;
     } else if action == "preview_write" {
         let r = run.clone();
-        tauri::async_runtime::spawn_blocking(move || r.preview_write())
+        tauri::async_runtime::spawn_blocking(move || if held { r.write_candidate(true, true) } else { r.preview_write() })
             .await
             .map_err(|_| "写入本地预览时发生错误，请核对目录")??;
     }

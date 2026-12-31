@@ -1,12 +1,16 @@
-import { memo, useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import type { Element, Root } from "hast";
 import { UsagePanel } from "./UsagePanel";
-import { DeliverySelect, PlanOverview } from "./DeliveryControls";
-import { canConvert, deliveryOverview, deliveryLabels as modeLabels, prepareDelivery, skippedCheck, type DeliveryMode } from "./deliveryMode";
+import { DeliveryFileList, DeliverySelect, ImplementationScope, PlanOverview } from "./DeliveryControls";
+import { PlanTaskCard } from "./PlanTaskCard";
+import { canConvert, deliveryOverview, deliveryLabels as modeLabels, prepareDelivery, type DeliveryMode } from "./deliveryMode";
 import { ModulePanel } from "./ModulePanel";
 import { AccessConfirmation, CommandEditor, LocalOperations, scopeFromError, type ExternalScope } from "./LocalAccess";
 import { prerequisites } from "./modules";
+import { checkLabel, checksByFile } from "./preconditions";
 import { invoke } from "@tauri-apps/api/core";
+import { InterruptedOutput } from "../InterruptedOutput";
+import { shareSnapshot, statusPoll } from "./statusPoll";
 import {
   CaretRight,
   Clock,
@@ -25,16 +29,18 @@ import {
   Lightning,
   Flask,
 } from "@phosphor-icons/react";
-import { MonitorButton, useFrames, OutputHint, TaskOutput, OutputBody } from "../Monitor";
+import { MonitorButton, useFrameSource, useFrame, useDisplayTime, type FrameSlot, type ReadingPosition, OutputHint, TaskOutput, OutputBody } from "../Monitor";
 import { currentTaskFrame, taskOutputs } from "./taskOutputs";
 import { Portrait, UserPortrait } from "../Portrait";
-import { MarkdownBody } from "../../components/MarkdownBody";
-import { labels, describeRoute, routeModelLabel, ORCHESTRATOR_ID, ORCHESTRATOR_TITLE } from "../engines";
+import { MarkdownBody as Markdown } from "../../components/MarkdownBody";
+import { labels, routeModelLabel, ORCHESTRATOR_ID, ORCHESTRATOR_TITLE } from "../engines";
 import { Sheet, mark } from "./Theme";
-import { archivedReport, elapsedTime, interrupt, offlineMessage, recoveryMode, taskOnly } from "./recovery";
+import {
+  archivedReport, elapsedTime, interrupt, interruptedPlanning, lastRunTime, offlineMessage, recoveryMode,
+  runningCells, taskDisplayState, taskOnly,
+} from "./recovery";
 import {
   commands,
-  needsFullAccess,
   absolutePath,
   taskAccess,
   phases,
@@ -50,19 +56,12 @@ import {
   type ConversationTurn,
   mergeAgentContexts,
   entryGoal,
+  describeEntryPaths,
 } from "./schema";
-type ScopeBlock = { blockedFile: string; line: number; reason: string };
-function isScopeBlock(e: unknown): e is ScopeBlock {
-  if (!e || typeof e !== "object") return false;
-  const b = e as Partial<ScopeBlock>;
-  return (
-    typeof b.blockedFile === "string" &&
-    typeof b.reason === "string" &&
-    typeof b.line === "number" &&
-    Number.isSafeInteger(b.line) &&
-    b.line > 0
-  );
-}
+import { FileReadReview } from "./FileReadReview";
+import { chooseFile, pathKey, readGrants, readReview, reviewedTasks, type FileChoice, type FileReview, type RequestedFile } from "./fileAccess";
+
+const MarkdownBody = memo(Markdown);
 
 const deliveryLabels: Record<PendingUserMessage["status"], string> = {
   unsent: "本机未发送", unknown: "回执未知", nextPlan: "待接续计划", processing: "处理中",
@@ -88,8 +87,9 @@ type LiveChatItem = {
 import { guidanceLabel, incrementalDraft, noticeExpanded, sameTarget, type PendingUserMessage } from "./delivery";
 import { PictureStrip, usePictureComposer, type PictureProps } from "../PictureComposer";
 import type { Outbox } from "./useDeliveryQueue";
-import { ContinueExecution, Issues, Resolution } from "./Resolution";
-import { Acceptance, reviewWarning } from "./Acceptance";
+import { ContinueExecution, Issues, Resolution, reviewOutcome } from "./Resolution";
+import { Acceptance, CaseOptions, reviewWarning } from "./Acceptance";
+import { caseCoverage, casePlan, previewRisk, riskReason, type CaseTest } from "./acceptancePlan";
 
 const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?|css|js|jsx|ts|tsx|json|py|rs|md|mjs|cjs)\s*$/i;
 const structuredLabels: Record<string, string> = {
@@ -157,16 +157,13 @@ function compactAgentReply(raw: string) {
   const text = raw.replace(/\r\n/g, "\n").trim();
   const structured = structuredReply(text);
   if (structured) return structured;
-  const withoutCode = text
+  const lines = text
     .replace(/```[\s\S]*?```/g, "")
     .split("\n")
     .filter((line) => !sourcePathLine.test(line))
     .map((line) => line.trim())
-    .filter(Boolean)
-    .filter((line, index, all) => all.indexOf(line) === index)
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+    .filter(Boolean);
+  const withoutCode = [...new Set(lines)].join("\n");
   return withoutCode || "已完成本阶段工作，结果已写入任务产物。";
 }
 function shortAgentReply(raw: string, limit = 240) {
@@ -223,7 +220,7 @@ const LiveReply = memo(function LiveReply({ id, text, folded }: {
 // The most recent task result belongs to the scrollable output. Only earlier
 // replies appear below the task. Runtime notes and read/checkpoint requests
 // are audit events, so they live behind the execution log.
-function ResponseRecord({ entry, history }: { entry: AgentResponse; history: boolean }) {
+const ResponseRecord = memo(function ResponseRecord({ entry, history }: { entry: AgentResponse; history: boolean }) {
   const [expanded, expand] = useState(false);
   const title = history ? "历史答复" : entry.kind === "read" ? "补读请求"
     : entry.kind === "checkpoint" ? "待裁决问题" : "运行信息";
@@ -250,7 +247,7 @@ function ResponseRecord({ entry, history }: { entry: AgentResponse; history: boo
       }}>{entry.text}</MarkdownBody>
     </>}
   </details>;
-}
+});
 
 function ResponseRecords({ entries, history = false }: {
   entries: AgentResponse[]; history?: boolean;
@@ -268,15 +265,15 @@ function ResponseRecords({ entries, history = false }: {
 
 // A restarted or reused job has its persisted result but no live transport.
 // Don't invent a heartbeat, request count or acceptance for such a result.
-function SavedTaskOutput({ result, events, outcome }: {
-  result: string; events: AgentResponse[]; outcome: string;
+function SavedTaskOutput({ result, events, outcome, reading }: {
+  result: string; events: AgentResponse[]; outcome: string; reading?: ReadingPosition;
 }) {
   if (!result && !events.length) return null;
   const title = outcome === "done" || outcome === "findings" ? "本次输出" : "未采纳的输出";
   return <section className="task-live saved-task-output" aria-label={result ? title : "任务执行记录"}>
     {result && <>
       <div className="live-head"><strong>{title}</strong><span>{result.length} 字</span></div>
-      <OutputBody body={result} />
+      <OutputBody body={result} reading={reading} />
     </>}
     {events.length > 0 && <details className="task-execution-log">
       <summary>执行记录 · {events.length}</summary>
@@ -300,7 +297,7 @@ function cleanRuntimeText(raw: string) {
     .split(/\n+|(?<=[。！？.!?])\s+(?=[A-Z\u4e00-\u9fff])/u)
     .map((part) => part.trim())
     .filter(Boolean);
-  return parts.filter((part, index) => parts.indexOf(part) === index).join("\n\n");
+  return [...new Set(parts)].join("\n\n");
 }
 
 function hasStageReport(v: View) {
@@ -312,35 +309,44 @@ const findingsLabel = "已交付 · 有缺口";
 const hasFindings = (cell: Cell) => cell.enabled !== false && cell.state === "done" && !!cell.gaps?.length;
 const hasReportGaps = (view: View) => view.status === "done" && view.cells.some(hasFindings);
 
-function StageReport({ report, fileStatus }: { report: string; fileStatus: string }) {
+function StageReport({ report, fileStatus, recordOnly }: {
+  report: string; fileStatus: string; recordOnly: boolean;
+}) {
+  const title = recordOnly ? "中断记录" : "阶段交付报告";
+  const noun = recordOnly ? "记录" : "报告";
+  const heading = "## " + title;
   const [copyState, setCopyState] = useState("");
   async function copy() {
     try {
       await navigator.clipboard.writeText(report);
-      setCopyState("报告已复制");
+      setCopyState(noun + "已复制");
     } catch {
-      setCopyState("请选中报告正文手动复制");
+      setCopyState("请选中" + noun + "正文手动复制");
     }
   }
   return (
-    <section className="deliverable stage-report" aria-label="阶段交付报告">
+    <section className="deliverable stage-report" aria-label={title}>
       <div className="inline">
-        <Warning size={18} /> 部分交付 · 未全部验收
-        <button type="button" className="soft compact-copy" onClick={() => void copy()}>复制报告</button>
+        <Warning size={18} /> {recordOnly ? "执行已中断 · 暂无完整答复" : "部分交付 · 未全部验收"}
+        <button type="button" className="soft compact-copy" onClick={() => void copy()}>
+          复制{noun}
+        </button>
         <small role="status">{copyState}</small>
       </div>
       <small>{fileStatus}</small>
       <details open>
-        <summary>阶段交付报告</summary>
-        <div className="stage-report-content" tabIndex={0} role="region" aria-label="报告正文">
-          <MarkdownBody className="rendered-markdown">{report.replace(/^## 阶段交付报告\s*/, "")}</MarkdownBody>
+        <summary>{title}</summary>
+        <div className="stage-report-content" tabIndex={0} role="region" aria-label={noun + "正文"}>
+          <MarkdownBody className="rendered-markdown">
+            {report.startsWith(heading) ? report.slice(heading.length).trimStart() : report}
+          </MarkdownBody>
         </div>
       </details>
     </section>
   );
 }
 
-function LiveCollaboration({
+const LiveCollaboration = memo(function LiveCollaboration({
   job,
   userAvatar,
   userName,
@@ -391,8 +397,17 @@ function LiveCollaboration({
       // A private browsing context may disable storage. The control still works in memory.
     }
   }, [collapsedReplies, collapseKey]);
+  const bodyTexts = useMemo(() => new Set(
+    v.cells.flatMap(cell => (cell.responses || []).map(response => cleanRuntimeText(response.text))),
+  ), [v.cells]);
+  const latestEvent = useMemo(() => {
+    for (let i = v.events.length - 1; i >= 0; i--) {
+      if (/规划|派发|阶段|检查|回退|完成|修订/.test(v.events[i].text)) return v.events[i];
+    }
+  }, [v.events]);
   const lead = spec.members[spec.main - 1];
   if (!lead) return null;
+  const showActivity = live && !ended(v);
   const items: LiveChatItem[] = [];
   const addConversation = (turn: ConversationTurn) => {
     const isUser = turn.role === "user";
@@ -461,14 +476,14 @@ function LiveCollaboration({
         stage: cell.title,
         text: response.text,
         route: author?.route,
-        outcome: response.accepted === false ? "未验收" :
-          response.attempt !== cell.attempt ? "历史答复" :
-            ["unverified", "failed", "rejected"].includes(cell.state) ? "未验收" :
-              hasFindings(cell) ? findingsLabel : undefined,
+        outcome: response.attempt !== cell.attempt || (response.evidence?.runId && response.evidence.runId !== v.id)
+          ? "历史答复"
+          : response.accepted === false || ["unverified", "failed", "rejected"].includes(cell.state)
+            ? reviewOutcome(cell) : hasFindings(cell) ? findingsLabel : undefined,
         final: /定稿|交付/.test(cell.title),
       });
     }
-    if (["busy", "queued"].includes(cell.state)) {
+    if (showActivity && ["busy", "queued"].includes(cell.state)) {
       items.push({
         time: cell.started || v.started,
         side: cell.model === spec.main ? "right" : "left",
@@ -482,13 +497,8 @@ function LiveCollaboration({
       });
     }
   }
-  const latestEvent = [...v.events]
-    .reverse()
-    .find((event) => /规划|派发|阶段|检查|回退|完成|修订/.test(event.text));
-  const bodyTexts = new Set(
-    v.cells.flatMap((cell) => (cell.responses || []).map((response) => cleanRuntimeText(response.text))),
-  );
-  const statusParts = [v.message, latestEvent?.text]
+  // An old dispatch is still in the event log, not a current chat status.
+  const statusParts = (v.status === "interrupted" ? ["原执行进程已结束。"] : [v.message, latestEvent?.text])
     .map((text) => text ? cleanRuntimeText(text) : "")
     .filter((text): text is string => !!text)
     .filter((text, i, all) => all.indexOf(text) === i)
@@ -499,13 +509,13 @@ function LiveCollaboration({
   const statusText = statusParts.join("\n\n");
   if (statusText) {
     items.push({
-      time: latestEvent?.time || v.ended || v.started,
+      time: (v.status === "interrupted" ? v.ended : latestEvent?.time) || v.ended || v.started,
       side: "right",
       label: lead.label || "主控",
       model: lead.route.model,
       text: statusText,
       route: lead.route,
-      status: !ended(v) && !["paused", "plan", "needsAction", "testApproval", "preview"].includes(v.status),
+      status: showActivity && !["paused", "plan", "needsAction", "implementationApproval", "testApproval", "preview"].includes(v.status),
       outcome: hasReportGaps(v) ? findingsLabel : v.status === "done" ? undefined : phases[v.status],
     });
   }
@@ -539,7 +549,7 @@ function LiveCollaboration({
         <strong>{heading}</strong>
         <small>{subheading}</small>
       </div>
-      <div className="live-chat-feed">
+      <div className="live-chat-feed" data-long={sorted.length >= 24 || undefined}>
         {sorted.map((item, index) => {
           const key = `${item.time}-${item.label}-${item.model || ""}-${item.text}`;
           const collapsible = !item.user && item.text.length > 240;
@@ -608,7 +618,123 @@ function LiveCollaboration({
       </div>
     </section>
   );
+});
+
+// Keep native summary keyboard/scroll behavior. Only the visible body parses
+// Markdown or subscribes to live output. Editing controls in a plan are kept
+// mounted separately, since they can contain uncommitted path edits.
+function DeferredDetails({ summary, children, ...props }: Omit<ComponentProps<"details">, "children" | "onToggle"> & {
+  summary: ReactNode;
+  children: () => ReactNode;
+}) {
+  const [visible, setVisible] = useState(!!props.open);
+  return <details {...props} onToggle={event => {
+    if (event.target === event.currentTarget) setVisible(event.currentTarget.open);
+  }}>
+    <summary>{summary}</summary>
+    {visible && children()}
+  </details>;
 }
+
+function RunDuration({ view }: { view: View }) {
+  const now = useDisplayTime(!view.ended && ["planning", "working", "applying"].includes(view.status));
+  const elapsed = elapsedTime(view, now);
+  if (view.status === "interrupted") {
+    // Recovery stops at the last persisted event, sometimes only a few
+    // milliseconds after dispatch. That clock misses subsequent streaming.
+    return <span title="仅记录到上次状态更新，无法确认完整用时" data-elapsed-ms={elapsed}>
+      <Timer />{elapsed >= 1000 ? "已记录 " + seconds(elapsed) : "用时未确认"}
+    </span>;
+  }
+  return <span title="累计执行时间，不含等待确认、暂停和待处理时间" data-elapsed-ms={elapsed}>
+    <Timer />{seconds(elapsed)}
+  </span>;
+}
+
+function PlanningOutput({ slot }: { slot: FrameSlot }) {
+  const frame = useFrame(slot);
+  const now = useDisplayTime(!!frame && frame.mode !== "finished");
+  return frame ? <TaskOutput now={now} frame={frame} /> : null;
+}
+
+const TaskProgress = memo(function TaskProgress({ cell, end, slot }: {
+  cell: Cell; end?: number; slot: FrameSlot;
+}) {
+  const frame = currentTaskFrame(cell, useFrame(slot));
+  const stop = cell.ended || end;
+  const now = useDisplayTime(!stop && (!!cell.started || cell.state === "busy"));
+  return <>
+    {cell.started ? "· " + seconds(Math.max(0, (stop || now) - cell.started)) : ""}
+    {!stop && cell.state === "busy" && <OutputHint frame={frame} now={now} />}
+  </>;
+});
+
+function VisibleTaskOutput({ cell, state, slot, result, events }: {
+  cell: Cell; state: string; slot: FrameSlot; result: string; events: AgentResponse[];
+}) {
+  const latest = useFrame(slot);
+  const frame = currentTaskFrame(cell, latest);
+  // The live frame can be filtered out between two polls. Keep a single
+  // reading position for this request, outside either output presentation.
+  const reading = useMemo<ReadingPosition>(() => ({ current: null }),
+    [slot, cell.taskId, cell.started, cell.attempt, latest?.started, latest?.round]);
+  const now = useDisplayTime(state === "busy" && !!frame && frame.mode !== "finished");
+  const outcome = hasFindings(cell) ? "findings" : state;
+  if (frame) return <TaskOutput
+    key={`${frame.started}:${frame.round}`}
+    reading={reading}
+    frame={frame}
+    now={now}
+    outcome={outcome}
+    result={result}
+    records={<ResponseRecords entries={events} />}
+    publicOnly
+  />;
+  return <>
+    <SavedTaskOutput result={result} events={events} outcome={outcome} reading={reading} />
+    {state === "busy" && <p className="live-empty">正在准备任务上下文，等待客户端…</p>}
+  </>;
+}
+
+const MemoryTurn = memo(function MemoryTurn({ role, text }: Pick<ConversationTurn, "role" | "text">) {
+  const compact = compactAgentReply(text);
+  return <div className="agent-memory-turn">
+    <b>{role === "user" ? "任务" : "答复"}</b>
+    <MarkdownBody className="rendered-markdown">{compact}</MarkdownBody>
+    {role !== "user" && text !== compact && (
+      <DeferredDetails className="raw-agent-response" summary="查看原文">
+        {() => <>
+          <MarkdownBody className="rendered-markdown">{text}</MarkdownBody>
+          <button type="button" className="soft compact-copy"
+            onClick={() => void navigator.clipboard?.writeText(text)}>复制原文</button>
+        </>}
+      </DeferredDetails>
+    )}
+  </div>;
+});
+
+const noHistory: Job[] = [];
+const AgentMemory = memo(function AgentMemory({ history, context }: {
+  history: Job[]; context: View["agentContext"];
+}) {
+  const merged = mergeAgentContexts([...history.map(item => item.view.agentContext), context]);
+  if (!Object.keys(merged).length) return null;
+  return <section className="agent-context-panel" aria-label="各 Agent 会话记忆">
+    <div className="conversation-heading">
+      <strong>各 Agent 会话记忆</strong>
+      <small>同一会话内每个模型独立继承上下文，追加消息会同步保留</small>
+    </div>
+    {Object.entries(merged).map(([routeId, turns]) => (
+      <DeferredDetails key={routeId} className="agent-context-item" summary={<>
+        {turns[0]?.agent || turns[0]?.model || routeId}
+        {turns[0]?.model ? " · " + (turns[0].model === ORCHESTRATOR_ID ? ORCHESTRATOR_TITLE : turns[0].model) : ""}
+      </>}>
+        {() => turns.map((turn, i) =>
+          <MemoryTurn key={i} role={turn.role} text={turn.text} />)}
+      </DeferredDetails>
+    ))}
+  </section>;
+});
 
 function HistoricalRounds({ history, userName, archived, onConvert, nextBase, conversionLocked }: {
   history: Job[]; userName?: string; archived: PendingUserMessage[];
@@ -623,8 +749,7 @@ function HistoricalRounds({ history, userName, archived, onConvert, nextBase, co
       </div>
       <div className="historical-round-list">
         {history.slice().reverse().map((item, index) => (
-          <details key={item.view.id} className="historical-round">
-            <summary>
+          <DeferredDetails key={item.view.id} className="historical-round" summary={<>
               <span className="historical-round-title">
                 <b>{item.spec.title || `第 ${history.length - index} 轮规划`}</b>
                 <small>
@@ -636,11 +761,13 @@ function HistoricalRounds({ history, userName, archived, onConvert, nextBase, co
                   <Portrait key={member.route.id} route={member.route} size={27} />
                 ))}
               </span>
-            </summary>
-            <div className="historical-round-body">
+          </>}>
+            {() => <div className="historical-round-body">
               <MarkdownBody className="historical-round-goal rendered-markdown">
                 {visibleGoal(item.spec.goal)}
               </MarkdownBody>
+              {item.view.status === "interrupted" && <InterruptedOutput job={item}
+                id={item.view.id} projectId={nextBase.projectId} roomId={nextBase.roomId} />}
               {onConvert && canConvert(item, nextBase.projectId, nextBase.roomId, nextBase.root) && (
                 <button className="soft convert-report" disabled={conversionLocked} onClick={() => onConvert(item)}
                   title={conversionLocked ? "请先处理当前草稿或等待消息完成" : "引用本轮报告准备实施草稿，不调用模型"}>
@@ -650,12 +777,13 @@ function HistoricalRounds({ history, userName, archived, onConvert, nextBase, co
               <div className="historical-round-plan" aria-label="上一轮任务规划">
                 {item.view.cells.map((cell, taskIndex) => {
                   const member = item.spec.members[cell.model - 1];
+                  const state = taskDisplayState(item.view, cell);
                   return (
                     <div className="historical-task" key={`${item.view.id}-${taskIndex}`}>
                       {member?.route && <Portrait route={member.route} size={28} />}
                       <span>
                         <b>#{taskIndex + 1} {cell.title}</b>
-                        <small>{member?.label || "未指定模型"} · {hasFindings(cell) ? findingsLabel : cellStatus[cell.state] || cell.state}</small>
+                        <small>{member?.label || "未指定模型"} · {hasFindings(cell) ? findingsLabel : cellStatus[state] || state}</small>
                       </span>
                     </div>
                   );
@@ -669,8 +797,8 @@ function HistoricalRounds({ history, userName, archived, onConvert, nextBase, co
                 subheading="按原轮次保留主控、用户和执行成员消息"
                 live={false}
               />
-            </div>
-          </details>
+            </div>}
+          </DeferredDetails>
         ))}
       </div>
     </section>
@@ -680,20 +808,11 @@ function HistoricalRounds({ history, userName, archived, onConvert, nextBase, co
 function visibleGoal(goal: string) {
   return goal.replace(/\n主控模型建议：[\s\S]*$/u, "").trim();
 }
-const pathKey = (file: string) => file.replace(/\\/g, "/").toLowerCase();
-function affectedTasks(data: Task[], file: string) {
-  const matches = (path: string) => pathKey(path) === pathKey(file);
-  return data.flatMap((t, i) => {
-    const access = t.writes.some(matches)
-      ? "writes"
-      : t.reads.some(matches)
-        ? "reads"
-        : null;
-    return access ? [{ i, access }] : [];
-  });
-}
 const cellStatus: Record<string, string> = {
   pending: "待执行",
+  notStarted: "本次未执行",
+  notReviewed: "未复核",
+  interrupted: "已中断",
   queued: "排队",
   checkpoint: "待主控复核",
   busy: "执行中",
@@ -708,8 +827,17 @@ export const seconds = (n: number) =>
   n >= 60000
     ? Math.floor(n / 60000) + " 分 " + Math.floor((n % 60000) / 1000) + " 秒"
     : (n / 1000).toFixed(1) + " 秒";
-const time = (stamp: number) =>
-  new Date(stamp).toLocaleTimeString("zh-CN", { hour12: false });
+const displayTime = new Intl.DateTimeFormat("zh-CN", {
+  hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit",
+});
+const time = (stamp: number) => displayTime.format(stamp);
+const TraceEvent = memo(function TraceEvent({ at, text }: { at: number; text: string }) {
+  return <div className="trace-event">
+    <time>{time(at)}</time>
+    <i />
+    <span>{text}</span>
+  </div>;
+});
 function DiffPanel({
   data,
   close,
@@ -765,7 +893,7 @@ function DiffPanel({
         <span className={applied ? "diff-state applied" : "diff-state candidate"}>
           {state || (applied ? "已应用" : "候选 · 尚未应用")}
         </span>
-        <span>{nature === "add" ? "新增文件" : nature === "delete" ? "删除文件" : "前后版本"}</span>
+        <span>{nature === "add" ? "新增文件" : nature === "delete" ? "删除文件" : "原始快照与候选"} · 不含当前磁盘内容</span>
         <span className="mono-path" title={data.path}>{data.path}</span>
       </div>
       <div className="diff-view">
@@ -801,8 +929,13 @@ function DiffPanel({
     </Sheet>
   );
 }
-function PreconditionPanel({ items }: { items: PreconditionEvidence[] }) {
+function PreconditionPanel({ items, preview, previewWritten }: {
+  items: PreconditionEvidence[];
+  preview: boolean;
+  previewWritten?: boolean;
+}) {
   const listId = useId();
+  const files = checksByFile(items);
   const passed = items.filter(item => item.status === "passed").length;
   const pending = items.filter(item => item.status === "candidate").length;
   const problems = items.filter(item => !["passed", "candidate"].includes(item.status));
@@ -811,11 +944,14 @@ function PreconditionPanel({ items }: { items: PreconditionEvidence[] }) {
   const [choice, toggle] = useState<{ signature: string; open: boolean }>();
   const open = choice?.signature === signature ? choice.open : problems.length > 0;
   const failed = problems.filter(item => item.status === "failed").length;
-  const unknown = problems.length - failed;
+  const blocked = problems.filter(item => item.status === "blocked").length;
+  const unknown = problems.length - failed - blocked;
   const status = [
+    files.length < items.length && `${files.length} 个文件`,
     `通过 ${passed}/${items.length}`,
     pending && `待生成 ${pending}`,
     failed && `未通过 ${failed}`,
+    blocked && `受阻 ${blocked}`,
     unknown && `未知 ${unknown}`,
   ].filter(Boolean).join(" · ");
   return (
@@ -824,15 +960,38 @@ function PreconditionPanel({ items }: { items: PreconditionEvidence[] }) {
         aria-controls={listId} onClick={() => toggle({ signature, open: !open })}>
         <strong><CaretRight aria-hidden="true" />关键前置检查</strong>
         <span data-problem={problems.length > 0}>{status}</span>
-        <small>最近核对 {time(Math.max(...items.map(item => item.checked)))}</small>
+        <span className="precondition-meta">
+          <small>最近核对 {time(Math.max(...items.map(item => item.checked)))}</small>
+          <span className="precondition-action">{open ? "收起" : "展开"}</span>
+        </span>
       </button>
+      {preview && problems.length > 0 && (
+        <p className="precondition-guidance">
+          请先在编辑器中核对磁盘文件。“查看差异”仅对比原始快照与候选，不含当前磁盘内容。
+          {previewWritten && "放弃会尝试回滚本地预览，请先备份要保留的修改。"}
+          如需保留外部修改，请先“放弃”本轮候选，再点“带入原目标”，按最新文件重新生成计划并审核。
+        </p>
+      )}
       <ul id={listId} hidden={!open}>
-        {items.map(item => (
-          <li key={`${item.task}-${item.operation}-${item.path}`} data-status={item.status}>
-            <b>{item.status === "passed" ? "通过" : item.status === "candidate" ? "待生成" :
-              item.status === "failed" ? "未通过" : "未知"}</b>
-            <span>任务 #{item.task} · {item.operation} · {item.path}</span>
-            <small>{item.evidence}</small>
+        {files.map(({ path, primary, operations, checks }) => (
+          <li key={path} data-status={primary.status}>
+            <b>{checkLabel(primary.status)}</b>
+            <span>{path}</span>
+            {checks.length === 1 ? (
+              <small>任务 #{primary.task} · {primary.operation} · {primary.evidence}</small>
+            ) : (
+              <>
+                {primary.status !== "passed" && <small>{primary.evidence}</small>}
+                <details>
+                  <summary>{operations} · 检查明细</summary>
+                  {checks.map(item => (
+                    <small key={`${item.task}-${item.operation}`}>
+                      任务 #{item.task} · {item.operation} · {checkLabel(item.status)} · {item.evidence}
+                    </small>
+                  ))}
+                </details>
+              </>
+            )}
           </li>
         ))}
       </ul>
@@ -842,12 +1001,15 @@ function PreconditionPanel({ items }: { items: PreconditionEvidence[] }) {
 
 export function RunPanel({
   job,
+  conversationInput,
+  setConversationInput,
   deliveryMode,
   onDeliveryMode,
   nextBase,
   onConvert,
   pictureDraft,
   onPictures,
+  preparation,
   pictureRoute,
   onUpdate,
   onDraft,
@@ -866,6 +1028,8 @@ export function RunPanel({
   history = [],
 }: PictureProps & {
   job: Job;
+  conversationInput: string;
+  setConversationInput: (text: string) => void;
   deliveryMode: DeliveryMode;
   onDeliveryMode: (mode: DeliveryMode) => void;
   nextBase: Job["spec"];
@@ -887,39 +1051,66 @@ export function RunPanel({
   userName?: string;
   history?: Job[];
 }) {
-  const { spec, view: v } = job;
-  const visibleAgentContext = mergeAgentContexts([
-    ...history.map((item) => item.view.agentContext),
-    v.agentContext,
-  ]);
+  const { view: v } = job;
+  const spec = v.caseTest ? { ...job.spec, test: v.caseTest } : job.spec;
   const draft = job.draft;
-  const edit = (tasks: Task[]) => onDraft(tasks.map(taskOnly));
   const mode = recoveryMode(v);
   const stageReport = hasStageReport(v) ? v.summary : archivedReport(v);
   const restartWithReview = !!v.reusableTaskIds?.length || v.status === "partial" ||
     v.status === "failed" || !!v.failures?.length || v.offlineFrom === "needsAction";
   const [tab, pick] = useState<"tasks" | "files" | "events">("tasks");
-  const [acting, set] = useState(false);
+  const [expandedTasks, setExpandedTasks] = useState<Set<number>>(() => new Set());
+  const expandedRun = useRef(v.id);
+  function expandTask(index: number, open: boolean) {
+    setExpandedTasks(current => {
+      const next = new Set(current);
+      if (open) next.add(index);
+      else next.delete(index);
+      return next;
+    });
+  }
+  const [acting, setActing] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const [caseChoice, chooseTest] = useState<CaseTest>();
+  const submitting = useRef(false);
   const loading = acting || savingReasoning;
+  // Two activations in the same event turn see the same React state. Lock
+  // synchronously so only one confirmation reaches the native version check.
+  function beginAction() {
+    if (loading || submitting.current) return false;
+    submitting.current = true;
+    setActing(true);
+    return true;
+  }
+  function endAction() {
+    submitting.current = false;
+    setActing(false);
+  }
   const [confirmation, confirmAction] = useState<{
-    action: string; id: string; version: number; snapshotId?: string; external?: ExternalScope;
+    action: string; id: string; version: number; snapshotId?: string; external?: ExternalScope; refresh?: boolean;
   } | null>(null);
+  const [refreshConsent, setRefreshConsent] = useState<{ id: string; version: number } | null>(null);
+  function edit(tasks: Task[]) {
+    setRefreshConsent(null);
+    setFileReview(null);
+    onDraft(tasks.map(taskOnly));
+  }
   const decision = confirmation?.action;
+  const [resolutionChoice, chooseResolution] = useState("");
+  const implementationDecision = decision === "authorize_implementation" || (decision === "approve_write" && !confirmation?.external);
   const [diff, show] = useState<Diff | null>(null);
-  const [now, clock] = useState(Date.now());
   const [fail, error] = useState("");
   const board = useRef<HTMLDivElement>(null);
-  const [blocked, setBlocked] = useState<ScopeBlock | null>(null);
+  const [fileReview, setFileReview] = useState<FileReview | null>(null);
   const [scopeRevision, refreshScope] = useState(0);
-  const [notice, setNotice] = useState("");
-  const [conversationInput, setConversationInput] = useState("");
+
   const pictures = usePictureComposer({
-    pictureDraft, onPictures, route: pictureRoute, room: queueKey ?? v.id,
+    pictureDraft, onPictures, preparation, route: pictureRoute, room: queueKey ?? v.id,
     text: conversationInput, setText: setConversationInput, locked: savingReasoning,
   });
   const { items: storedMessages, target: deliveryTarget, change: updatePendingMessages, busy: appendActive } = outbox;
-  const pendingUserMessages = storedMessages.filter(item => item.status !== "archived");
-  const archivedMessages = storedMessages.filter(item => item.status === "archived");
+  const pendingUserMessages = useMemo(() => storedMessages.filter(item => item.status !== "archived"), [storedMessages]);
+  const archivedMessages = useMemo(() => storedMessages.filter(item => item.status === "archived"), [storedMessages]);
   const queueDetailsId = useId();
   const queueExpanded = noticeExpanded(pendingUserMessages, v.id);
   const queueTitle = () => {
@@ -934,16 +1125,21 @@ export function RunPanel({
       ? "原轮追加消息未收到确认，未重发" : "追加消息未收到确认，未重发";
   };
   const finished = ended(v);
-  const conversionLocked = loading || restoring || appendActive || !!pictures.value.trim() || !!pictures.ids.length;
+  // The host increments calls only when a sent request settles. A pending
+  // receipt is never proof of a completed call or its billable usage.
+  const unresolvedCalls = v.status === "interrupted" && v.usage?.some(call => call.result === "pending");
+  const receipts = v.appendMessages?.filter(r => r.runId === v.id && (r.guidance || r.execution)).slice(-3) ?? [];
+  const conversionLocked = loading || restoring || appendActive || !!pictures.value || !!pictures.ids.length;
   const next = finished ? prepareDelivery({ ...nextBase, goal: pictures.message }, deliveryMode) : undefined;
   const materialGaps = finished
     ? [...new Set(v.cells.filter(hasFindings).flatMap(c => c.gaps ?? []))]
     : [];
-  const frames = useFrames(
+  const frameSlot = useFrameSource(
     v.id,
     ["planning", "working", "paused", "stopping"].includes(v.status),
   );
   const plan = v.status === "plan",
+    awaitingImplementation = v.status === "implementationApproval",
     testing = v.status === "testApproval",
     preview = v.status === "preview",
     working = v.status === "working";
@@ -957,7 +1153,7 @@ export function RunPanel({
   const acceptanceState = v.filesApplied && v.acceptedSnapshot
     ? outside ? "用户已验收并写入所列位置（含项目外部）" : "用户已验收并写入项目目录"
     : v.previewWritten
-      ? finished ? "预览未完全撤回，请人工核对" : "已写入本地预览，等待验收"
+      ? finished ? "本地写入未验收，请人工核对" : "已写入项目，尚未验收"
       : v.status === "applying"
         ? "正在核对文件"
         : v.status === "done"
@@ -967,12 +1163,21 @@ export function RunPanel({
   const diffState = v.filesApplied && v.acceptedSnapshot
     ? "已应用"
     : v.previewWritten
-      ? "本地预览 · 尚未验收"
+      ? "已写入 · 尚未验收"
       : "候选 · 尚未应用";
   useEffect(() => {
     confirmAction(null);
+    chooseResolution("");
+    setFileReview(null);
     show(null);
-  }, [v.id, v.version, v.snapshotId]);
+    // Supplementing a plan keeps the same tasks in the same order. Keep
+    // the open editor in view so the new test can be inspected in place.
+    if (expandedRun.current !== v.id || !plan || v.acceptanceRevision !== v.version) {
+      setExpandedTasks(current => current.size ? new Set() : current);
+    }
+    expandedRun.current = v.id;
+    chooseTest(undefined);
+  }, [v.id, v.version, v.snapshotId, v.acceptanceRevision, plan]);
   useEffect(() => {
     if (testing || preview || v.status === "needsAction") pick("files");
     if (finished || v.status === "failed") pick("tasks");
@@ -980,23 +1185,23 @@ export function RunPanel({
   useEffect(() => {
     if (finished || loading) return;
     let stop = false;
-    let seen = JSON.stringify(v);
+    const read = statusPoll(v.id);
+    let seen = v;
     let timer = 0;
     async function poll() {
       try {
-        const next = await invoke<View>("flow_status", { id: v.id });
+        const next = await read();
         if (stop) return;
-        clock(Date.now());
-        const fingerprint = JSON.stringify(next);
-        if (fingerprint !== seen) {
-          seen = fingerprint;
-          onUpdate(next);
+        if (next && next.version >= seen.version) {
+          const updated = shareSnapshot(seen, next);
+          if (updated !== seen) onUpdate(updated);
+          seen = updated;
+          if (ended(next)) return;
         }
-        if (ended(next)) return;
       } catch (e) {
         if (stop) return;
         if (String(e).includes("离线")) {
-          onUpdate(interrupt(v));
+          onUpdate(interrupt(seen));
           return;
         }
         error("无法刷新进度 · " + String(e));
@@ -1004,7 +1209,7 @@ export function RunPanel({
       if (!stop)
         timer = window.setTimeout(
           poll,
-          plan || testing || preview ? 2000 : 650,
+          plan || testing || awaitingImplementation || preview || v.status === "needsAction" ? 2000 : 650,
         );
     }
     timer = window.setTimeout(poll, 400);
@@ -1014,45 +1219,50 @@ export function RunPanel({
     };
   }, [v.id, finished, loading, v.version]);
   async function act(action: string) {
-    if (loading) return;
-    if (["cancel", "test", "apply", "preview_write"].includes(action) && action !== decision) {
-      confirmAction({ action, id: v.id, version: v.version, snapshotId: v.snapshotId });
+    if (loading || submitting.current) return;
+    const approving = action === "approve" || action === "approve_write";
+    const refresh = approving && (confirmation?.refresh ?? allowRefresh);
+    if (["cancel", "test", "apply", "preview_write", "approve_write", "authorize_implementation"].includes(action) && action !== decision && action !== fileReview?.action) {
+      confirmAction({ action, id: v.id, version: v.version, snapshotId: v.snapshotId, refresh });
       return;
     }
+    if (!beginAction()) return;
     confirmAction(null);
-    if (action === "cancel") outbox.stop();
-    set(true);
     error("");
-    setBlocked(null);
-    setNotice("");
+    const grants = approving ? readGrants(fileReview) : [];
+    const externalId = confirmation?.external?.id ?? (approving ? fileReview?.externalId : undefined);
     report("");
     try {
+      if (action === "cancel") outbox.stop();
       const updated = await invoke<View>("flow_action", {
         id: confirmation?.id ?? v.id,
         version: confirmation?.version ?? v.version,
-        snapshotId: confirmation?.external?.id ?? confirmation?.snapshotId ?? v.snapshotId ?? null,
-        action,
-        tasks: action === "approve" ? (draft ?? null) : null,
+        snapshotId: externalId ?? confirmation?.snapshotId ?? v.snapshotId ?? null,
+        ...(grants.length ? { readGrants: grants } : {}),
+        action: refresh ? action + "_refresh" : action,
+        tasks: approving ? (draft ?? null) : null,
       });
       onUpdate(updated);
     } catch (e) {
-      const external = action === "approve" && scopeFromError(e);
+      const external = approving && scopeFromError(e);
+      const files = approving && readReview(e, data.map(taskOnly), action, grants, spec.root, externalId);
       if (external) {
-        confirmAction({ action, id: v.id, version: v.version, external });
+        confirmAction({ action, id: v.id, version: v.version, external, refresh });
       } else if (String(e).includes("执行已离线")) {
         onUpdate(interrupt(v));
-      } else if (action === "approve" && isScopeBlock(e)) {
+      } else if (files) {
         pick("tasks");
-        setBlocked(e);
+        setFileReview(files);
+      } else if (approving && e && typeof e === "object" && "fileAccess" in e) {
+        error("无法匹配任务文件，请核对路径后重新批准。");
       } else error(String(e));
     } finally {
-      set(false);
+      endAction();
     }
   }
   async function resolveIssue(action: string, taskIds: string[], assignments?: Record<string,number>) {
     if (action === "save") return act("save");
-    if (loading) return;
-    set(true);
+    if (!beginAction()) return;
     error("");
     try {
       if (action === "restart") {
@@ -1069,17 +1279,16 @@ export function RunPanel({
     } catch (e) {
       if (String(e).includes("执行已离线")) onUpdate(interrupt(v));
       else error(String(e));
-    } finally { set(false); }
+    } finally { endAction(); }
   }
   async function holdScope(kind: "module" | "task", key: string, paused: boolean) {
-    if (loading || appendActive) return;
-    set(true);
+    if (appendActive || !beginAction()) return;
     error("");
     try {
       onUpdate(await invoke<View>("flow_scope", {
         id: v.id, version: v.version, snapshotId: v.snapshotId ?? "", kind, key, paused,
       }));
-    } catch (e) { error(String(e)); } finally { set(false); }
+    } catch (e) { error(String(e)); } finally { endAction(); }
   }
   async function inspect(path: string) {
     try {
@@ -1090,24 +1299,70 @@ export function RunPanel({
   }
   const done = v.cells.filter((c) => c.state === "done").length;
   const reuse = plan ? v.reusableTaskIds || [] : [];
-  const running = v.cells.filter((c) => c.state === "busy").length;
+  const running = runningCells(v).length;
+  const planInterrupted = interruptedPlanning(v);
+  const runEnd = v.ended || (finished ? lastRunTime(v) : 0);
   const last = v.tests.slice().reverse().find(p => p.current && p.evidence?.runId === v.id);
   const progress = v.cells.length ? (100 * done) / v.cells.length : 0;
-  const data = plan || mode === "plan" ? (draft ?? v.cells) : v.cells;
+  const checklist = plan || mode === "plan" ? (draft ?? v.cells) : v.cells;
+  const data = plan ? checklist.map((t, i) => previewRisk(spec, t, v.cells[i])) : checklist;
+  const acceptance = plan ? casePlan(spec, data, v.caseTest) : null;
+  const needCases = acceptance && !acceptance.problem && (acceptance.missing.length || acceptance.choose);
+  async function prepareAcceptance(test?: Job["spec"]["test"], supplement = false) {
+    if (!plan || appendActive || !beginAction()) return;
+    setPreparing(true);
+    setRefreshConsent(null);
+    confirmAction(null);
+    error("");
+    try {
+      const updated = await invoke<View>("flow_acceptance", {
+        id: v.id, version: v.version, tasks: data.map(taskOnly), test: test ?? null, supplement,
+      });
+      onUpdate(updated);
+    } catch (e) {
+      if (String(e).includes("执行已离线")) onUpdate(interrupt(v));
+      else error("验收安排未更新，已保留原计划。" + String(e));
+    } finally { setPreparing(false); endAction(); }
+  }
+  const allowRefresh = reuse.length > 0 && refreshConsent?.id === v.id && refreshConsent.version === v.version;
+  const count = data.filter(t => t.enabled !== false && !reuse.includes(t.taskId || "")).length;
+  const revised = plan ? data.flatMap((task, i) => {
+    const reason = v.rerunReasons?.[task.taskId || ""];
+    return reason ? [{ i, reason }] : [];
+  }) : [];
+  function locateRevised(i: number) {
+    pick("tasks");
+    requestAnimationFrame(() => {
+      const card = board.current?.querySelector<HTMLElement>('[data-task="' + i + '"]');
+      card?.querySelector<HTMLButtonElement>(".plan-task-toggle")?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: "center" });
+    });
+  }
   const overview = deliveryOverview(spec, data, v);
+  const externalWrites = data.some(t => t.enabled !== false && t.writes.some(absolutePath));
+  const directWrite = spec.deliveryMode === "implement" && overview.write > 0 && !externalWrites;
+  function locateIssues() {
+    const panel = board.current?.querySelector<HTMLElement>(".resolution-panel");
+    panel?.focus({ preventScroll: true });
+    panel?.scrollIntoView({ block: "start" });
+  }
   const reviewNote = plan ? reviewWarning(spec, data) : "";
+  const entry = plan && spec.detectEntry ? describeEntryPaths(v.entryPaths) : undefined;
   const unavailable =
     plan && job.restoredFrom
-      ? data.filter(t => !reuse.includes(t.taskId || "")).map((t) => routeProblem(t.model)).find(Boolean)
+      ? data.filter(t => t.enabled !== false && (allowRefresh || !reuse.includes(t.taskId || ""))).map((t) => routeProblem(t.model)).find(Boolean)
       : "";
-  const affected = blocked ? affectedTasks(data, blocked.blockedFile) : [];
+  const pendingReads = fileReview?.files.some(file => file.items.some(row => !row.choice && !!row.grant));
+  const missingRead = fileReview && spec.reportOnFailure && !data.some(task => task.enabled !== false && task.reads.length);
+  const invalidScope = missingRead ? "诊断至少需要一个读取文件，请恢复或更换路径。" : overview.problem;
+  const fileProblem = invalidScope || (pendingReads ? "请为待处理任务授权读取或移除文件" : "");
   function cancelQueuedConversation(id: string) {
     updatePendingMessages(items => items.filter(item => item.id !== id || item.status === "processing"));
   }
   function restoreUnsent(item: PendingUserMessage) {
     if (item.status !== "unsent" || !pictures.canRestore) return;
     setConversationInput(item.text);
-    if (item.imageIds?.length) onPictures({ ids: item.imageIds, caption: item.text });
+    if (item.imageIds?.length) onPictures(item.imageIds);
     cancelQueuedConversation(item.id);
     error("");
   }
@@ -1120,31 +1375,23 @@ export function RunPanel({
     error("");
     pictures.clear();
   }
-  const canExclude =
-    blocked &&
-    affected.length > 0 &&
-    affected.every(({ access }) => access === "reads") &&
-    (!spec.reportOnFailure ||
-      data.some((t) =>
-        t.reads.some((p) => pathKey(p) !== pathKey(blocked.blockedFile)),
-      ));
-  function locate(i: number, access: string) {
+  function locate(i: number, access: "reads" | "writes", path: string) {
     pick("tasks");
+    expandTask(i, true);
     requestAnimationFrame(() => {
-      const card = board.current?.querySelector<HTMLDetailsElement>(
-        '[data-task="' + i + '"]',
+      const editor = board.current?.querySelector<HTMLDetailsElement>(
+        '[data-task="' + i + '"] .scope-editor',
       );
-      const editor = card?.querySelector<HTMLDetailsElement>(".scope-editor");
       const field = editor?.querySelector<HTMLTextAreaElement>(
         '[data-access="' + access + '"]',
       );
-      if (!card || !editor || !field) return;
-      card.open = editor.open = true;
+      if (!editor || !field) return;
+      editor.open = true;
       field.focus({ preventScroll: true });
       const start = field.value
         .split("\n")
         .findIndex(
-          (p) => blocked && pathKey(p.trim()) === pathKey(blocked.blockedFile),
+          (p) => pathKey(p, spec.root) === pathKey(path, spec.root),
         );
       if (start >= 0) {
         const lines = field.value.split("\n");
@@ -1156,31 +1403,23 @@ export function RunPanel({
       field.scrollIntoView({ block: "center" });
     });
   }
-  function excludeReads() {
-    if (!blocked || !canExclude || loading) return;
-    edit(
-      data.map((t) => ({
-        ...t,
-        reads: t.reads.filter(
-          (p) => pathKey(p) !== pathKey(blocked.blockedFile),
-        ),
-      })),
-    );
-    refreshScope((n) => n + 1);
-    setNotice(
-      "已从 " +
-        affected.length +
-        " 项任务的读取清单移除该路径。磁盘文件未改动，请核对计划后重新批准。",
-    );
-    setBlocked(null);
-    pick("tasks");
+  function decideFile(file: RequestedFile, choice: FileChoice, task?: number) {
+    if (!fileReview || loading || submitting.current) return;
+    const next = chooseFile(fileReview, file, choice, task);
+    const tasks = reviewedTasks(next);
+    if (tasks.some((item, i) => (["reads", "writes"] as const).some(key =>
+      item[key].join("\n") !== data[i][key].join("\n")))) {
+      setRefreshConsent(null);
+      onDraft(tasks.map(taskOnly));
+      refreshScope(n => n + 1);
+    }
+    error("");
+    setFileReview(next);
   }
   function change(i: number, patch: Partial<Task>) {
+    if (submitting.current) return;
     const next = data.map((t, n) => (i === n ? { ...t, ...patch } : t));
     edit(next);
-    setNotice("");
-    if (blocked && !affectedTasks(next, blocked.blockedFile).length)
-      setBlocked(null);
   }
   return (
     <>
@@ -1205,20 +1444,20 @@ export function RunPanel({
           <div className="run-metrics">
             <span>
               <GitBranch />
-              {done} / {v.cells.length} 项
+              {planInterrupted ? "规划未完成" : `${done} / ${v.cells.length} 项`}
             </span>
-            <span>
+            {!planInterrupted && <span>
               <Lightning />
               {running ? running + " 项运行中" : "并发峰值 " + v.peak}
-            </span>
+            </span>}
             <span>
               <ArrowsClockwise />
-              {v.calls} 次请求{!!v.checkpointCalls && " · 事件复核 " + v.checkpointCalls + " 次"}
+              {unresolvedCalls
+                ? v.calls ? `${v.calls} 次请求已结束` : "请求结果未确认"
+                : `${v.calls} 次请求`}
+              {!!v.checkpointCalls && " · 事件复核 " + v.checkpointCalls + " 次"}
             </span>
-            <span title="累计执行时间，不含等待确认、暂停和待处理时间" data-elapsed-ms={elapsedTime(v, now)}>
-              <Timer />
-              {seconds(elapsedTime(v, now))}
-            </span>
+            <RunDuration view={v} />
             {!!(v.rollbackCount || v.mainTakeover) && (
               <span title="整轮自动修订批次，同批任务只扣一次">
                 <ArrowsClockwise />
@@ -1231,22 +1470,26 @@ export function RunPanel({
           <UsagePanel view={v} />
           <ModulePanel spec={spec} view={v} tasks={data} edit={edit} hold={holdScope}
             disabled={loading || appendActive} />
-          <div
-            className={
-              "progress-line " + (v.status === "planning" ? "shimmer" : "")
-            }
-          >
+          {!planInterrupted && <div className={"progress-line " + (v.status === "planning" ? "shimmer" : "")}>
             <i style={{ width: progress + "%" }} />
-          </div>
+          </div>}
           <div className="phase-msg">
             {v.status === "interrupted" ? offlineMessage(v) : v.message}
           </div>
+          {v.status === "interrupted" && <InterruptedOutput job={job}
+            id={v.id} projectId={nextBase.projectId} roomId={nextBase.roomId} />}
           {reviewNote && <p role="status" className="caption">{reviewNote}</p>}
+          {awaitingImplementation && <p className="callout" role="status">
+            <ShieldCheck />分析已结束，尚未派发写入任务。核对下方分析结果后，点击“授权实施”确认分工和写入范围。
+          </p>}
           {v.status === "needsAction" && <Resolution key={v.id + v.version}
+            decision={resolutionChoice} choose={chooseResolution}
             view={v} spec={spec} disabled={loading || appendActive} resolve={resolveIssue} />}
           {stageReport && <StageReport key={"report-" + v.id + v.version}
+            recordOnly={v.status === "interrupted" && !v.summary && stageReport.startsWith("## 中断记录")}
             report={stageReport} fileStatus={acceptanceState} />}
-          {preconditions.length > 0 && <PreconditionPanel key={v.id} items={preconditions} />}
+          {preconditions.length > 0 && <PreconditionPanel key={v.id} items={preconditions}
+            preview={preview} previewWritten={v.previewWritten} />}
         </div>
         <div className="run-tabs">
           {(
@@ -1285,17 +1528,17 @@ export function RunPanel({
                 </div>
               </div>
             )}
-            {frames[0] && v.status === "planning" && (
-              <TaskOutput now={now} frame={frames[0]} />
-            )}
+            {v.status === "planning" && <PlanningOutput slot={frameSlot(0)} />}
             {plan && (
-              <PlanOverview spec={spec} stats={overview} />
+              <PlanOverview spec={spec} stats={overview} expanded={expandedTasks.size === data.length}
+                onExpand={open => setExpandedTasks(new Set(open ? data.map((_, i) => i) : []))} />
             )}
-            {plan && spec.detectEntry && (v.entryPaths?.length ? (
-              <details className="caption">
-                <summary>本机识别的界面入口 · {v.entryPaths[1] ?? v.entryPaths[0]}</summary>
-                <p>从 index.html 追踪的入口与样式路径。动态加载或别名可能未列出，请核对写入清单。</p>
-                <p style={{overflowWrap: "anywhere"}}>{v.entryPaths.join("、")}</p>
+            {plan && spec.detectEntry && (entry ? (
+              <details className="caption" style={{ overflowWrap: "anywhere" }}>
+                <summary>{entry.summary}</summary>
+                {entry.styles.length > 0 && <p>关联样式 · {entry.styles.join("、")}</p>}
+                {entry.modules.length > 0 && <p>关联脚本与组件 · {entry.modules.join("、")}</p>}
+                <p>本机仅静态追踪可见路径。动态加载或别名可能未列出，请核对写入清单。</p>
               </details>
             ) : <p className="caption">未能从静态导入确认界面入口，请核对任务中的实际文件路径。</p>)}
             {plan && (
@@ -1303,7 +1546,8 @@ export function RunPanel({
                 <ShieldCheck />
                 {spec.reportOnFailure
                   ? "请核对读取清单和负责检查的模型。本轮只做诊断，不改项目文件。"
-                  : "批准后按分工提供文件正文、相关上游消息和变更。可改派模型或收窄读写范围。写入文件仍需单独确认。"}
+                  : "批准后按分工提供文件正文、相关上游消息和变更。可改派模型或收窄读写范围。"}
+                {externalWrites && "本轮含项目外写入，将先生成候选，验收时单独确认写入。"}
                 {spec.permission === "full" && "完全权限成员可按需补读本机外部文件，申请的本机命令须另行确认。"}
                 超过通道或自定义上限的长输入将分段核对后汇总，可能增加模型调用和费用。
                 {spec.repair && `可修复问题最多返工 ${spec.maxRollback ?? 2} 次，达到上限后由主控在已授权范围内接管剩余任务。`}
@@ -1326,7 +1570,7 @@ export function RunPanel({
                 <div className="acceptance-current">
                   <strong>当前文件状态 · {acceptanceState}</strong>
                   <small>
-                    {v.ended ? `程序记录时间 ${time(v.ended)}` : "程序仍在执行"} ·
+                    {runEnd ? `程序记录时间 ${time(runEnd)}` : finished ? "未记录结束时间" : "程序仍在执行"} ·
                     {v.changes.length ? ` 候选 ${v.changes.length} 个文件` : " 无候选文件"}
                   </small>
                   {spec.deliveryMode && <small>
@@ -1341,10 +1585,10 @@ export function RunPanel({
                   </details>
                 )}
                 {v.summary && (
-                  <details className="raw-model-summary" open={false}>
-                    <summary>{materialGaps.length ? "报告与待核验项" : "模型原始摘要（生成时保留）"}</summary>
-                    <MarkdownBody className="rendered-markdown">{v.summary}</MarkdownBody>
-                  </details>
+                  <DeferredDetails className="raw-model-summary"
+                    summary={materialGaps.length ? "报告与待核验项" : "模型原始摘要（生成时保留）"}>
+                    {() => <MarkdownBody className="rendered-markdown">{v.summary}</MarkdownBody>}
+                  </DeferredDetails>
                 )}
               </div>
             )}
@@ -1365,169 +1609,31 @@ export function RunPanel({
                   </div>
                   {group.map(({ t, i }) => {
                     const cell = v.cells[i];
-                    const frame = !plan ? currentTaskFrame(cell, frames[i + 1]) : undefined;
-                    const { result, history: pastReplies, events } = taskOutputs(cell);
-                    const outcome = hasFindings(cell) ? "findings" : cell.state;
+                    const state = taskDisplayState(v, cell);
                     const m = spec.members[t.model - 1];
-                    const plannedAccess = taskAccess(spec, { ...t, access: undefined }, m);
-                    const reviewedAccess = taskAccess(spec, t, m);
-                    const dependencies = prerequisites(data, i);
-                    const pinned = phase.pinned > 0 || phase.kind === "summary";
                     const keep = reuse.includes(t.taskId || "");
-                    const dur = cell.started
-                      ? seconds(
-                          Math.max(
-                            0,
-                            (cell.ended || v.ended || now) - cell.started,
-                          ),
-                        )
-                      : "";
-                    return (
-                      <details
-                        key={i}
-                        className="task-card"
-                        data-task={i}
-                        style={mark(m?.route)}
-                        data-state={cell.state}
-                        open={
-                          plan ||
-                          cell.state === "failed" ||
-                          cell.state === "rejected"
-                            ? true
-                            : undefined
-                        }
-                      >
-                        <summary>
-                          <Portrait route={m.route} size={34} />
-                          <div className="flex-text">
-                            <strong>
-                              #{i + 1}　{t.title}
-                            </strong>
-                            <small>
-                              {m.label} · {labels[m.route.engine]}{" "}
-                              {cell.attempt > 1 && "· 执行 " + cell.attempt + " 次 "}
-                              {!!cell.repairs && "· 修订 " + cell.repairs + " 次 "}
-                              {!!cell.corrections && "· 补交 " + cell.corrections + " 次 "}
-                              {!!cell.checkpoints && "· 提请复核 " + cell.checkpoints + " 次 "}
-                              {dur ? "· " + dur : ""}
-                              {cell.state === "busy" && (
-                                <OutputHint frame={frame} now={now} />
-                              )}
-                            </small>
-                          </div>
-                          {!plan && (
-                            <span className={"state " + (hasFindings(cell) ? "unverified" : cell.state)}>
-                              {hasFindings(cell) ? findingsLabel : cellStatus[cell.state]}
-                            </span>
-                          )}
-                          <CaretRight className="chevron" />
-                        </summary>
-                        {!!cell.note && <p className="waiting">{cell.note}</p>}
+                    const body = () => {
+                      const { result, history: pastReplies, events } = taskOutputs(cell);
+                      const plannedAccess = taskAccess(spec, { ...t, access: undefined }, m);
+                      const reviewedAccess = taskAccess(spec, t, m);
+                      const dependencies = prerequisites(data, i);
+                      return <>
+                        {!!cell.note && (state === cell.state
+                          ? <p className="waiting">{cell.note}</p>
+                          : <details className="waiting"><summary>停止前的任务备注</summary>{cell.note}</details>)}
                         <div className="task-body">
-                          {frame ? (
-                            <TaskOutput
-                              key={frame.started || frame.round}
-                              frame={frame}
-                              now={now}
-                              outcome={outcome}
-                              result={result}
-                              records={<ResponseRecords entries={events} />}
-                              publicOnly
-                            />
-                          ) : (
-                            <SavedTaskOutput result={result} events={events} outcome={outcome} />
-                          )}
-                          {cell.state === "busy" && !frame && (
-                            <p className="live-empty">
-                              正在准备任务上下文，等待客户端…
-                            </p>
-                          )}
+                          {plan
+                            ? expandedTasks.has(i) && <SavedTaskOutput result={result} events={events} outcome={hasFindings(cell) ? "findings" : cell.state} />
+                            : <VisibleTaskOutput cell={cell} state={state} slot={frameSlot(i + 1)} result={result} events={events} />}
                           {plan && keep && <p className="caption">批准后重新核对这项只读成果。若要重新执行或改派此项，请选择“改为从头执行”。</p>}
-                          {plan && !keep && (
-                            <div className="task-assignment-controls">
-                              <label className="task-enable">
-                                <input
-                                  type="checkbox"
-                                  aria-label={"本轮执行任务 " + (i + 1)}
-                                  disabled={pinned || loading}
-                                  checked={t.enabled !== false}
-                                  onChange={(e) =>
-                                    change(i, {
-                                      enabled: e.target.checked,
-                                      why: e.target.checked
-                                        ? "用户重新纳入本轮执行"
-                                        : "用户暂不执行，可在下一轮重新启用",
-                                    })
-                                  }
-                                />
-                                本轮执行
-                              </label>
-                              <label>
-                                执行模型
-                                <select
-                                  aria-label={"任务模型 " + (i + 1)}
-                                  disabled={pinned || loading || t.enabled === false}
-                                  value={t.model}
-                                  onChange={(e) =>
-                                    change(i, {
-                                      model: Number(e.target.value),
-                                      why: reuse.length ? t.why : "用户手动指定",
-                                    })
-                                  }
-                                >
-                                  {spec.members.map((member, j) => (
-                                    <option key={member.route.id} value={j + 1}
-                                      disabled={needsFullAccess(t) && taskAccess(spec, { ...t, access: undefined }, member) !== "full"}>
-                                      {member.label} ·{" "}
-                                      {describeRoute(member.route)} · 上限
-                                      {levels[taskAccess(spec, t, member)]}
-                                    </option>
-                                  ))}
-                                </select>
-                              </label>
-                              <label>
-                                任务权限
-                                <select
-                                  aria-label={"任务权限 " + (i + 1)}
-                                  disabled={loading || t.enabled === false || (pinned && plannedAccess !== "full")}
-                                  value={reviewedAccess}
-                                  onChange={(e) =>
-                                    change(i, {
-                                      access: e.target.value as Task["access"],
-                                      why: "用户手动指定任务权限",
-                                    })
-                                  }
-                                >
-                                  {Object.entries(levels).map(([id, label]) => {
-                                    const candidate = id as Task["access"];
-                                    const allowed = candidate && taskAccess(spec, { ...t, access: candidate }, m) === candidate;
-                                    return (
-                                      <option key={id} value={id} disabled={!allowed}>
-                                        {label}{!allowed ? " · 超出上限" : ""}
-                                      </option>
-                                    );
-                                  })}
-                                </select>
-                                {needsFullAccess(t) && reviewedAccess !== "full" && (
-                                  <small className="permission-warning" role="note">
-                                    此任务含外部文件或本机命令，需要完全权限。可调整分工或移除对应项目。
-                                  </small>
-                                )}
-                                {!needsFullAccess(t) && !t.writes.length && t.access && reviewedAccess !== "read" && (
-                                  <small className="permission-warning" role="note">
-                                    无写入路径，当前审核权限为“{levels[reviewedAccess]}”。原计划建议“{levels[plannedAccess]}”，请确认确有命令或文件写入需求。
-                                  </small>
-                                )}
-                              </label>
-                            </div>
-                          )}
                           <p>{t.goal}</p>
-                          <Acceptance task={t} cell={cell} plan={plan} kind={phase.kind} change={patch => change(i,patch)} />
+                          <Acceptance task={t} cell={cell} plan={plan} kind={phase.kind}
+                            disabled={loading || keep} reason={riskReason(spec,t)} change={patch => change(i,patch)} />
                           <dl>
                             <dt>选择依据</dt>
                             <dd>{t.why}</dd>
-                            <dt>验收标准</dt>
-                            <dd>{t.accept}</dd>
+                            <dt className="acceptance-copy">验收标准</dt>
+                            <dd className="acceptance-copy">{t.accept}</dd>
                             <dt>权限</dt>
                             <dd>
                               {levels[reviewedAccess]}
@@ -1611,9 +1717,53 @@ export function RunPanel({
                                 update={commands => change(i, {commands})} />
                             </details>
                           )}
-                          <ResponseRecords entries={pastReplies} history />
+                          {(!plan || expandedTasks.has(i)) && <ResponseRecords entries={pastReplies} history />}
                         </div>
-                      </details>
+                      </>;
+                    };
+                    if (plan) {
+                      return (
+                        <PlanTaskCard key={i} index={i} task={t} state={cell.state} spec={spec} reuse={reuse} loading={loading}
+                          rerunReason={v.rerunReasons?.[t.taskId || ""]}
+                          expanded={expandedTasks.has(i)} onToggle={() => expandTask(i, !expandedTasks.has(i))}
+                          onChange={patch => change(i, patch)}>
+                          {body()}
+                        </PlanTaskCard>
+                      );
+                    }
+                    return (
+                      <DeferredDetails
+                        key={i}
+                        className="task-card"
+                        data-task={i}
+                        style={mark(m?.route)}
+                        data-state={state}
+                        open={cell.state === "failed" || cell.state === "rejected" ? true : undefined}
+                        summary={<>
+                          <Portrait route={m.route} size={34} />
+                          <div className="flex-text">
+                            <strong>
+                              #{i + 1}　{t.title}
+                            </strong>
+                            <small>
+                              {m.label} · {labels[m.route.engine]}{" "}
+                              {cell.attempt > 1 && "· 执行 " + cell.attempt + " 次 "}
+                              {!!cell.repairs && "· 修订 " + cell.repairs + " 次 "}
+                              {!!cell.corrections && "· 补交 " + cell.corrections + " 次 "}
+                              {!!cell.checkpoints && "· 提请复核 " + cell.checkpoints + " 次 "}
+                              {state === "interrupted" && !cell.ended
+                                ? <span title="退出前没有记录这项任务的结束时间">· 用时未确认</span>
+                                : <TaskProgress cell={cell} end={runEnd} slot={frameSlot(i + 1)} />}
+                            </small>
+                          </div>
+                          <span className={"state " + (hasFindings(cell) ? "unverified" : state)}>
+                            {hasFindings(cell) ? findingsLabel : state === "unverified" ? reviewOutcome(cell) : cellStatus[state]}
+                          </span>
+                          <CaretRight className="chevron" />
+                        </>}
+                      >
+                        {body}
+                      </DeferredDetails>
                     );
                   })}
                 </section>
@@ -1710,30 +1860,33 @@ export function RunPanel({
             )}
             {!!v.blockers?.length && <p className="notice" role="alert">{v.blockers.join("、")}</p>}
             <h3>本机测试 · {v.tests.length}</h3>
-            {v.tests.map((p, i) => (
-              <details
+            {v.tests.map((p, i) => {
+              const coverage = caseCoverage(v, p);
+              return <details
                 className="proof"
                 key={i}
                 open={i === v.tests.length - 1}
               >
                 <summary>
-                  <span className={"state " + (skippedCheck(p) ? "skipped" : p.ok ? "done" : "failed")}>
-                    {!p.current && "历史 · "}{skippedCheck(p) ? "未执行" : p.ok ? "通过" : "失败"}
+                  <span className={"state " + coverage.state}>
+                    {!p.current && "历史 · "}{coverage.label}
                   </span>
                   <span>{p.command}</span>
                   <small>{seconds(p.elapsed)}</small>
                 </summary>
                 {p.evidence && <p className="caption" title={p.materialId}>
-                  {p.environment} · {p.fileCount} 份输入 · 候选 {p.evidence.snapshotId.slice(0, 12)}
+                  {p.environment && p.environment + " · "}{p.fileCount != null && p.fileCount + " 份输入 · "}候选 {p.evidence.snapshotId.slice(0, 12)}
                   {" · 证据 "}{p.evidence.evidenceId.slice(0, 8)} · {p.current ? "当前版本" : "仅供参考"}
                 </p>}
-                {!!p.verifiedCases?.length && <p>已核验反例 · {p.verifiedCases.join("、")}</p>}
-                {p.current && v.cells.flatMap(c => c.criteria ?? []).filter(c =>
-                  !p.verifiedCases?.includes(c.caseName)).map(c =>
+                {coverage.state === "unverified" && <p className="attention">命令执行成功，仍有必测用例缺少通过记录。</p>}
+                {!!coverage.verified.length && <p>已核验用例 · {coverage.verified.join("、")}</p>}
+                {coverage.failed.map(c =>
+                  <p className="attention" key={c.caseName}>{c.required ? "必测" : "可选"}失败 · {c.caseName} · {c.source}</p>)}
+                {coverage.missing.map(c =>
                     <p className="caption" key={c.caseName}>{c.required ? "必测" : "可选"}未验 · {c.caseName}</p>)}
                 <pre>{p.text || "历史记录未保存终端正文"}</pre>
-              </details>
-            ))}
+              </details>;
+            })}
             {!v.tests.length && <p className="caption">还没有本机测试结果。</p>}
             {preview && v.summary && (
               <div className="deliverable">
@@ -1766,54 +1919,10 @@ export function RunPanel({
         {tab === "events" && (
           <div className="trace">
             {!!v.resolved?.length && <Issues items={v.resolved} />}
-            {v.events.map((e, i) => (
-              <div key={i}>
-                <time>{time(e.time)}</time>
-                <i />
-                <span>{e.text}</span>
-              </div>
-            ))}
+            {v.events.map((e, i) => <TraceEvent key={i} at={e.time} text={e.text} />)}
           </div>
         )}
-        {!!Object.keys(visibleAgentContext).length && (
-          <section className="agent-context-panel" aria-label="各 Agent 会话记忆">
-            <div className="conversation-heading">
-              <strong>各 Agent 会话记忆</strong>
-              <small>同一会话内每个模型独立继承上下文，追加消息会同步保留</small>
-            </div>
-            {Object.entries(visibleAgentContext).map(([routeId, turns]) => (
-              <details key={routeId} className="agent-context-item">
-                <summary>
-                  {turns[0]?.agent || turns[0]?.model || routeId}
-                  {turns[0]?.model ? " · " + (turns[0].model === ORCHESTRATOR_ID ? ORCHESTRATOR_TITLE : turns[0].model) : ""}
-                </summary>
-                {turns.map((turn, i) => (
-                  <div key={i}>
-                    <b>{turn.role === "user" ? "任务" : "答复"}</b>
-                    <MarkdownBody className="rendered-markdown">
-                      {compactAgentReply(turn.text)}
-                    </MarkdownBody>
-                    {turn.role !== "user" && turn.text !== compactAgentReply(turn.text) && (
-                      <details className="raw-agent-response">
-                        <summary>查看原文</summary>
-                        <MarkdownBody className="rendered-markdown">
-                          {turn.text}
-                        </MarkdownBody>
-                        <button
-                          type="button"
-                          className="soft compact-copy"
-                          onClick={() => void navigator.clipboard?.writeText(turn.text)}
-                        >
-                          复制原文
-                        </button>
-                      </details>
-                    )}
-                  </div>
-                ))}
-              </details>
-            ))}
-          </section>
-        )}
+        <AgentMemory history={history.length ? history : noHistory} context={v.agentContext} />
         <LiveCollaboration
           job={job}
           userAvatar={userAvatar}
@@ -1826,6 +1935,35 @@ export function RunPanel({
           <div className="continuation-info">
             {fail && <p role="alert">{fail}</p>}
             {unavailable && <p role="alert">{unavailable}</p>}
+            {acceptance && <CaseOptions key={v.id + "-" + v.version} state={acceptance} spec={spec}
+              selected={v.caseTest} original={job.spec.test} busy={preparing} disabled={loading || appendActive || !!unavailable}
+              choice={caseChoice} chooseTest={chooseTest} reset={() => prepareAcceptance(job.spec.test)} locate={i => {
+                expandTask(i, true);
+                locateRevised(i);
+                requestAnimationFrame(() => {
+                  const details = board.current?.querySelector<HTMLDetailsElement>('[data-task="' + i + '"] details.acceptance-editor');
+                  if (details) {
+                    details.open = true;
+                    details.querySelector("textarea")?.scrollIntoView({ block: "center", behavior: "instant" });
+                  }
+                });
+              }} />}
+            {revised.length > 0 && <div className="rerun-notice" role="alert">
+              <span className="rerun-links">
+                {revised.map(({ i, reason }) => <button type="button" key={i} className="soft"
+                  title={reason} aria-label={"查看重跑原因 · 任务 " + (i + 1)}
+                  onClick={() => locateRevised(i)}>查看 #{i + 1}</button>)}
+              </span>
+              <span className="rerun-cause" title={revised[0].reason}>
+                {revised.length > 1 && "#" + (revised[0].i + 1) + " · "}{revised[0].reason}
+              </span>
+              <span>已更新执行范围，未重复调用模型。批准后按新范围执行，重跑可能再次计费。</span>
+            </div>}
+            {reuse.length > 0 && <label className="rerun-option">
+              <input type="checkbox" checked={allowRefresh} disabled={loading || appendActive}
+                onChange={e => setRefreshConsent(e.target.checked ? { id: v.id, version: v.version } : null)} />
+              <span>允许按原分工重跑受文件变化影响的只读任务（最多增加 {reuse.length} 项，可能再次计费）</span>
+            </label>}
             {mode && (
               <div className="recovery-hint">
                 <ArrowsClockwise size={17} />
@@ -1836,59 +1974,15 @@ export function RunPanel({
                     ? "已保留 " +
                       v.cells.length +
                       " 项分工和文件路径。恢复不调用模型，批准后才执行。"
-                    : "可在当前会话中复用清单，从头执行。未验收的改动无法从这条记录还原。"}
+                    : "可在当前会话中复用原清单，从第 1 项重新执行。重跑可能再次计费。"}
                 </span>
               </div>
             )}
-            {plan && blocked && (
-              <div className="scope-blocked">
-                <div role="alert">
-                  <strong>
-                    <Warning weight="fill" />
-                    {blocked.blockedFile} · 第 {blocked.line} 行
-                  </strong>
-                  <span>{blocked.reason}。正文未发送，计划尚未执行。</span>
-                </div>
-                <p>如需此文件，请将任务路径改为已脱敏的 UTF-8 副本。</p>
-                <div className="scope-options">
-                  {affected.map(({ i, access }) => (
-                    <button
-                      key={i}
-                      className="soft"
-                      disabled={loading}
-                      onClick={() => locate(i, access)}
-                    >
-                      定位任务 #{i + 1} · {access === "reads" ? "读取" : "写入"}
-                    </button>
-                  ))}
-                  {canExclude && (
-                    <button
-                      className="soft"
-                      disabled={loading}
-                      onClick={excludeReads}
-                    >
-                      移出读取清单
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-            {plan && notice && <p role="status">{notice}</p>}
-            {v.appendMessages?.filter(r => r.runId === v.id && (r.guidance || r.execution)).slice(-3).map(r => {
-              const draft = incrementalDraft(v, r);
-              return <p key={r.id} className="caption" role="status">
-                {time(r.sentAt || r.time)} · {guidanceLabel(r, finished)}
-                {draft && !finished && " 新增范围待单独批准，本轮结束后可带入增量计划。"}
-                {draft && finished && <button className="soft compact-copy" type="button"
-                  disabled={conversionLocked || !pictures.canRestore}
-                  title="仅放入输入框，检查后再发送，不会自动调用模型"
-                  onClick={() => {
-                    setConversationInput(draft.text);
-                    if (draft.ids?.length) onPictures({ ids: draft.ids, caption: draft.text });
-                    onDeliveryMode("implement");
-                  }}>带入增量计划</button>}
-              </p>;
-            })}
+            {plan && fileReview && <>
+              <FileReadReview review={fileReview} disabled={loading || appendActive} direct={directWrite}
+                locate={locate} choose={decideFile} />
+              {invalidScope && <p role="alert">{invalidScope}</p>}
+            </>}
             {pendingUserMessages.length > 0 && (
               <div className="conversation-queue" role="status" aria-live="polite">
                 <button type="button" className="queue-disclosure" aria-expanded={queueExpanded}
@@ -1929,16 +2023,36 @@ export function RunPanel({
                 </div>
               </div>
             )}
-          {finished && next && (
-            <div className="conversation-next-round">
-              <DeliverySelect mode={deliveryMode} onChange={onDeliveryMode} disabled={restoring} />
-              <span role="status" title={next.hint} className={next.problem ? "delivery-problem" : ""}>
-                {next.problem || "当前轮已结束，发送后会在同一会话创建下一轮计划，预计至少调用主控模型 1 次。历史规划和答复会保留。"}
-                {!next.problem && next.spec.deliveryMode !== deliveryMode && " " + next.hint}
-                {entryGoal(pictures.message) && nextBase.stages.some(stage => stage.kind === "build") &&
-                  " 规划前在本机检查界面入口和静态导入，仅提供路径。"}
-              </span>
-            </div>
+            {(next || receipts.length > 0) && (
+              <div className={next ? "conversation-next-round" : "conversation-receipts"}>
+                {next && <>
+                  <DeliverySelect mode={deliveryMode} onChange={onDeliveryMode} disabled={restoring} />
+                  <span role="status" title={next.hint} className={next.problem ? "delivery-problem" : ""}>
+                    {next.problem || "发送后至少调用主控 1 次，保留历史。批准计划后才执行。"}
+                    {!next.problem && next.spec.deliveryMode !== deliveryMode && " " + next.hint}
+                    {entryGoal(pictures.message) && nextBase.stages.some(stage => stage.kind === "build") &&
+                      " 规划前在本机检查界面入口和静态导入，仅提供路径。"}
+                  </span>
+                </>}
+                {receipts.map(r => {
+                  const draft = incrementalDraft(v, r);
+                  const stamp = time(r.sentAt || r.time);
+                  return <div key={r.id} className="conversation-receipt" role="status" title={stamp}>
+                    <span>
+                      {receipts.length > 1 && stamp + " · "}{guidanceLabel(r, finished)}
+                      {draft && !finished && " 新增范围待单独批准，本轮结束后可带入增量计划。"}
+                    </span>
+                    {draft && finished && <button className="soft compact-copy" type="button"
+                      disabled={conversionLocked || !pictures.canRestore}
+                      title="仅放入输入框，检查后再发送，不会自动调用模型"
+                      onClick={() => {
+                        setConversationInput(draft.text);
+                        if (draft.ids?.length) onPictures(draft.ids);
+                        onDeliveryMode("implement");
+                      }}>带入增量计划</button>}
+                  </div>;
+                })}
+              </div>
             )}
             {pictures.tray}
           </div>
@@ -1969,6 +2083,9 @@ export function RunPanel({
           </button>
         </div>
         <div className="run-actions">
+          {v.previewWritten && !finished && !preview && (
+            <span className="pending-write">已写入 · 待验收</span>
+          )}
           {!finished && v.status !== "applying" && (
             <button
               disabled={loading || v.status === "stopping"}
@@ -1976,7 +2093,22 @@ export function RunPanel({
               onClick={() => act("cancel")}
             >
               <Stop />
-              {plan || preview || v.status === "needsAction" ? "放弃" : "停止"}
+              {plan || awaitingImplementation || preview || v.status === "needsAction" ? "放弃" : "停止"}
+            </button>
+          )}
+          {awaitingImplementation && (
+            <button type="button" className="strong" disabled={loading || appendActive} aria-haspopup="dialog"
+              onClick={() => act("authorize_implementation")}>
+              <Play weight="fill" />授权实施
+            </button>
+          )}
+          {v.status === "needsAction" && (
+            <button type="button" className="soft" onClick={locateIssues}>查看待处理</button>
+          )}
+          {v.status === "needsAction" && !resolutionChoice && v.canWriteHeld && !v.previewWritten && (
+            <button type="button" className="strong" disabled={loading || appendActive || !v.snapshotId}
+              aria-haspopup="dialog" onClick={() => act("preview_write")}>
+              <Play weight="fill" />授权实施
             </button>
           )}
           {working && (
@@ -2000,7 +2132,7 @@ export function RunPanel({
               继续执行
             </button>
           )}
-          {v.status === "needsAction" && v.resolutionActions?.includes("continue") && (
+          {v.status === "needsAction" && !resolutionChoice && v.resolutionActions?.includes("continue") && (
             <ContinueExecution
               key={JSON.stringify([v.id, v.version, v.snapshotId])}
               view={v}
@@ -2030,15 +2162,25 @@ export function RunPanel({
               改为从头执行
             </button>
           )}
-          {plan && (
+          {needCases && acceptance ? (
+            <button type="button" className="strong prepare-acceptance"
+              disabled={loading || appendActive || !!unavailable || !!overview.problem}
+              title={overview.problem || undefined}
+              onClick={() => prepareAcceptance(acceptance.choose ? acceptance.matched ?? caseChoice ?? acceptance.suggested : undefined,
+                acceptance.missing.length > 0)}>
+              {preparing ? "正在更新验收…" : acceptance.missing.length ? "让主控补齐验收" : "确认本轮测试方式"}
+            </button>
+          ) : plan && (
             <button
-              disabled={loading || !!unavailable || appendActive || !!overview.problem}
-              title={overview.problem || (appendActive ? "追加消息正在处理，当前计划版本暂不能批准" : undefined)}
+              disabled={loading || !!unavailable || appendActive || !!fileProblem || acceptance?.blocked}
+              title={fileProblem || acceptance?.problem || (acceptance?.blocked ? "请先确认本轮验收安排" :
+                appendActive ? "追加消息正在处理，当前计划版本暂不能批准" : undefined)}
               className="strong"
-              onClick={() => act("approve")}
+              aria-haspopup={directWrite && !fileReview ? "dialog" : undefined}
+              onClick={() => act(directWrite ? fileReview?.action ?? "approve_write" : "approve")}
             >
               <Play weight="fill" />
-              批准并执行 {data.filter(t => t.enabled !== false && !reuse.includes(t.taskId || "")).length} 项任务
+              {allowRefresh ? "批准并执行最多 " + (count + reuse.length) + " 项任务" : "批准并执行 " + count + " 项任务"}
             </button>
           )}
           {testing && (
@@ -2058,7 +2200,7 @@ export function RunPanel({
               onClick={() => act("apply")}
             >
               <Check />
-              验收并应用 {v.changes.length} 个文件
+              {v.previewWritten ? "验收已写入的" : "验收并应用"} {v.changes.length} 个文件
             </button>
           )}
           {finished && (
@@ -2114,12 +2256,13 @@ export function RunPanel({
       {decision && (
         <Sheet
           title={
-            decision === "approve"
-              ? "核对外部文件与本机命令"
+            implementationDecision
+              ? decision === "approve_write" ? "直接实施 · 核对写入范围" : "授权实施 · 核对分工与文件"
+              : confirmation?.external ? "核对外部文件与本机命令"
               : decision === "preview_write"
-              ? "确认写入本地预览"
+              ? v.status === "needsAction" ? "授权实施 · 写入待核验文件" : "确认写入本地预览"
               : decision === "apply"
-              ? outside ? "确认写入所列位置（含项目外部）" : "确认写入项目"
+              ? v.previewWritten ? "确认验收已写入文件" : outside ? "确认写入所列位置（含项目外部）" : "确认写入项目"
               : decision === "test"
                 ? "确认运行本机测试"
                 : "确认放弃本轮"
@@ -2128,17 +2271,24 @@ export function RunPanel({
           footer={
             <>
               <button onClick={() => confirmAction(null)}>返回检查</button>
+              {implementationDecision && !externalWrites && (
+                <button className="soft" disabled={loading || appendActive}
+                  onClick={() => act(decision === "approve_write" ? "approve" : "stage_implementation")}>
+                  仅生成候选
+                </button>
+              )}
               <button
                 className={decision === "cancel" ? "danger" : "strong"}
-                disabled={loading}
-                onClick={() => act(decision)}
+                disabled={loading || (decision !== "cancel" && appendActive)}
+                onClick={() => act(implementationDecision && externalWrites ? "stage_implementation" : decision)}
               >
-                {decision === "approve"
-                  ? "确认授权并执行"
+                {implementationDecision
+                  ? externalWrites ? "确认生成候选" : "确认执行并写入"
+                  : confirmation?.external ? "确认授权并执行"
                   : decision === "preview_write"
-                  ? "确认写入预览"
+                  ? v.status === "needsAction" ? "确认写入待核验文件" : "确认写入预览"
                   : decision === "apply"
-                  ? "确认写入"
+                  ? v.previewWritten ? "确认验收" : "确认写入"
                   : decision === "test"
                     ? "确认运行"
                     : "确认放弃"}
@@ -2147,9 +2297,14 @@ export function RunPanel({
           }
         >
           {confirmation?.snapshotId && decision !== "cancel" && (
-            <p className="caption">本次确认仅适用于候选 {confirmation.snapshotId.slice(0, 12)}</p>
+            <p className="caption">本次确认仅适用于{awaitingImplementation ? "分析快照" : "候选"} {confirmation.snapshotId.slice(0, 12)}</p>
           )}
-          {decision === "approve" && confirmation?.external ? (
+          {confirmation?.refresh && <p className="caption">
+            本次还允许按原分工重跑输入变化及受影响的只读任务，最多增加 {reuse.length} 项，可能再次计费。
+          </p>}
+          {implementationDecision ? (
+            <ImplementationScope tasks={data} spec={spec} analysis={awaitingImplementation ? v.cells : undefined} />
+          ) : confirmation?.external ? (
             <AccessConfirmation scope={confirmation.external} />
           ) : decision === "test" ? (
             <>
@@ -2161,22 +2316,22 @@ export function RunPanel({
             </>
           ) : decision === "preview_write" ? (
             <>
+              {v.status === "needsAction" && <p role="note" className="implementation-caution">
+                本次只写入现有候选供你核验，保留待处理问题。不会重新调用模型，也不会标记为验收通过。
+              </p>}
               <p>
-                将把以下 {v.changes.length} 个候选改动写入所列位置，绝对路径指向项目外部。任务仍保持待验收状态，放弃或失败时会尝试回滚。
+                将把以下 {v.changes.length} 个改动写入{outside ? "所列位置，绝对路径指向项目外部" : "项目目录"}。放弃或失败时会尝试撤回，退出应用后无法自动撤回。
               </p>
               <code className="cmd">{spec.root}</code>
-              {v.changes.map((c) => (
-                <p className="mono-path" key={c.path}>
-                  {c.nature === "add" ? "新增" : "修改"}　{c.path}
-                </p>
-              ))}
+              <DeliveryFileList changes={v.changes} />
             </>
           ) : decision === "apply" ? (
             <>
               <p>
-                应用以下 {v.changes.length}{" "}
-                个改动。若源文件已有变化，本次写入将停止。
-                {outside && "绝对路径将直接写入项目外的文件。"}
+                {v.previewWritten
+                  ? "重新核对以下文件与候选差异，内容一致才会验收。不会再次写入。"
+                  : "应用以下 " + v.changes.length + " 个改动。若源文件已有变化，本次写入将停止。"}
+                {outside && !v.previewWritten && "绝对路径将直接写入项目外的文件。"}
               </p>
               <code className="cmd">{spec.root}</code>
               {!!v.afterTest?.length && (
@@ -2184,15 +2339,11 @@ export function RunPanel({
                   注意，{v.afterTest.join("、")} 在最近一次检查以后有变更。
                 </p>
               )}
-              {v.changes.map((c) => (
-                <p className="mono-path" key={c.path}>
-                  {c.nature === "add" ? "新增" : "修改"}　{c.path}
-                </p>
-              ))}
+              <DeliveryFileList changes={v.changes} />
             </>
           ) : (
             <p>
-              停止本轮并丢弃候选修改。{hasCommands && "已执行的本机命令可能改变真实文件，放弃任务无法撤销这些操作。"}已提交的模型请求可能产生费用。
+              停止本轮并丢弃候选修改。{(v.previewWritten || v.writeDuringRun) && "会尝试撤回本轮写入，遇外部改动将保留现场，需人工核对。"}{hasCommands && "已执行的本机命令可能改变真实文件，放弃任务无法撤销这些操作。"}已提交的模型请求可能产生费用。
             </p>
           )}
         </Sheet>

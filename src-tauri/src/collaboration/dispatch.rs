@@ -57,7 +57,7 @@ pub(crate) fn constrained_agent_request(text: &str, response_limit: usize) -> St
     )
 }
 
-async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, mut request: Prompt) -> Res<Reply> {
+pub(super) async fn ask(run: &Run, slot: usize, member: usize, purpose: &str, mut request: Prompt) -> Res<Reply> {
     run.ready().await?;
     let route = run.spec.member(member)?.route.clone();
     let route_model = route.model.clone();
@@ -151,7 +151,8 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32, pi
     prompt.query = format!("{}\n追加要求 {}",run.spec.goal,request);
     prompt.attach(pictures);
     let raw = ask(&run, 0, run.spec.main, "revision", prompt).await?.text;
-    let tasks = plan::decode(&run.spec, &run.work.lock().unwrap(), &raw)?;
+    let mut tasks = plan::decode(&run.spec, &run.work.lock().unwrap(), &raw)?;
+    let cases = review::planning::during_planning(&run, &mut tasks, true).await?;
     let targets = super::deliverable::targets(&run.work.lock().unwrap(), &tasks);
     let count = tasks.len();
     {
@@ -163,6 +164,8 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32, pi
         view.paused_tasks.clear();
         run.continuation.lock().unwrap().clear();
         view.reusable_task_ids.clear();
+        view.rerun_reasons.clear();
+        view.case_test = None;
         view.main_takeover = false;
         view.rollback_count = 0;
         view.round = 0;
@@ -170,7 +173,7 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32, pi
         view.cells = tasks.into_iter().map(Cell::from).collect();
         view.set(
             "plan",
-            format!("主控已根据追加要求重新生成计划，共 {count} 项任务。请继续核对后批准。"),
+            format!("主控已根据追加要求重新生成计划，共 {count} 项任务。{cases}"),
         );
     }
     Ok(format!(
@@ -215,13 +218,16 @@ pub async fn generate(run: Arc<Run>, pictures: crate::pictures::Pictures) -> Res
         run.live.slot(0).note("检查计划、依赖和权限");
         let result = plan::decode(spec, &run.work.lock().unwrap(), &raw);
         match result {
-            Ok(tasks) => {
+            Ok(mut tasks) => {
+                // The original plan and all its corrections share three
+                // planning turns. Never start an unbounded repair loop.
+                let cases = review::planning::during_planning(&run, &mut tasks, i < 2).await?;
                 run.checkpoint()?;
                 let targets = super::deliverable::targets(&run.work.lock().unwrap(), &tasks);
                 let mut v = run.view.lock().unwrap();
                 v.planned_targets = targets;
                 v.cells = tasks.into_iter().map(Cell::from).collect();
-                v.set("plan", "计划已生成。核对模型、依赖和读写范围后开始执行。");
+                v.set("plan", format!("计划已生成。核对模型、依赖和读写范围后开始执行。{cases}"));
                 return Ok(());
             }
             Err(e) if i < 2 => {
@@ -263,7 +269,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
         && task.dependencies().any(|n| {
             let parent = &view.cells[*n - 1];
             !matches!(parent.state.as_str(), "done" | "skipped")
-                && repair::requires_complete_inputs(&run.spec, task, &parent.task)
+                && repair::requires_complete_inputs(&view.execution_spec(&run.spec), task, &parent.task)
         })
     {
         return Err("前置检查未完成，禁止执行依赖它的文件或测试操作".into());
@@ -1013,7 +1019,8 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
 }
 
 async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
-    let cmd = checks::command_label(&run.spec.test).ok_or("未知的测试方式")?;
+    let spec = run.view.lock().unwrap().execution_spec(&run.spec);
+    let cmd = checks::command_label(&spec.test).ok_or("未知的测试方式")?;
     loop {
         run.ready().await?;
         let mut v = run.view.lock().unwrap();
@@ -1021,7 +1028,7 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
             continue;
         }
         run.checkpoint()?;
-        if run.spec.test != "static" {
+        if spec.test != "static" {
             v.set("testApproval", format!("需要确认测试 · {cmd}"));
         }
         break;
@@ -1035,10 +1042,11 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     let round = sent.tests.iter().filter(|p| p.stage == stage && p.evidence.run_id == sent.id).count() + 1;
     let r = run.clone();
     let requested = review::requested_cases(&sent,&r.work.lock().unwrap(),stage);
+    let test_spec = spec.into_owned();
     let mut proof = tokio::task::spawn_blocking(move || -> Res<Proof> {
-        let mut m = checks::material(&r.spec, &r.work.lock().unwrap(), &r.stop)?;
+        let mut m = checks::material(&test_spec, &r.work.lock().unwrap(), &r.stop)?;
         m.requested = requested;
-        Ok(checks::run(&r.spec.test, stage, round, m, r.stop.clone()))
+        Ok(checks::run(&test_spec.test, stage, round, m, r.stop.clone()))
     })
     .await
     .map_err(|_| "测试进程异常")??;
@@ -1073,12 +1081,24 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         run.ready().await?;
         let (stage,feedback,takeover) = {
             let mut v = run.view.lock().unwrap();
+            run.checkpoint()?;
+            if v.status == "paused" { continue; }
+            if let Err(reason) = run.publish_implementation(&mut v) {
+                let issue = Failure::new(&v, FailureKind::Permission, &reason);
+                repair::hold(&run.spec, &mut v, vec![issue]);
+                v.set("needsAction", format!("实施写入已停止 · {reason}"));
+                return Ok(());
+            }
             if v.main_takeover {
                 repair::protect_dependencies(&run.spec, &mut v);
             }
             let Some(stage) = v.cells.iter()
                 .filter(|c| c.task.enabled && matches!(c.state.as_str(),"pending"|"queued"))
                 .map(|c|c.task.stage).min() else { break; };
+            if run.needs_implementation(&v, stage) {
+                v.set("implementationApproval", "分析阶段已结束 · 请核对分析结果和分工，授权后再实施。");
+                return Ok(());
+            }
             v.stage = stage;
             let phase = run.spec.stage(stage)?;
             repair::assign_reviewers(&run,&mut v,stage)?;
@@ -1186,7 +1206,8 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
     }
     let missing = review::missing(&v);
     if !missing.is_empty() {
-        let issue = Failure::new(&v,FailureKind::Counterexample,&format!("缺少必测反例 · {}",missing.join("、")));
+        let mut issue = Failure::new(&v,FailureKind::Counterexample,&format!("缺少异常情况测试的通过记录 · {}",missing.join("、")));
+        issue.target_tests(&v);
         repair::hold(&run.spec,&mut v,vec![issue]);
         return Ok(());
     }
@@ -1196,7 +1217,12 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         let issue = Failure::new(&v,FailureKind::Clarify,&v.blockers.join("、"));
         repair::hold(&run.spec,&mut v,vec![issue]);
     } else if !v.changes.is_empty() {
-        v.set("preview", "执行完成，请核对文件差异和验收证据");
+        let message = if v.preview_written {
+            "已按授权写入项目文件，请核对差异和证据后确认验收"
+        } else {
+            "执行完成，请核对文件差异和验收证据"
+        };
+        v.set("preview", message);
     } else {
         drop(v);
         run.finish("done", if diagnostic_failed {
