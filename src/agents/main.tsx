@@ -1248,6 +1248,7 @@ function App() {
       inheritedContext,
       project.config.members,
       updated.cells,
+      updated.id,
     );
     const baseSpec = getSpec(
       project,

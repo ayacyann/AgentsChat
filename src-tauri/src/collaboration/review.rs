@@ -269,6 +269,9 @@ pub fn identity(spec: &Spec, v: &View, task: &Task) -> Res<(bool, bool)> {
 
 pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> Res<ReviewReport> {
     (report.independent, report.correlated) = identity(spec, v, task)?;
+    let can_correct = report.decision == "pass" && report.unverified.is_empty()
+        && (!requirements(v, task) || report.independent) && missing(v).is_empty();
+    report.retry_reference = false;
     // Older yes/no review replies lack task IDs. With a single text
     // deliverable the target is unambiguous. Never guess among several.
     if report.legacy && report.decision == "rework" && v.changes.is_empty() {
@@ -282,6 +285,7 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
     }
     if let Err(reason) = references::validate(spec, v, task, &mut report) {
         report.blocker = Some(FailureKind::Clarify);
+        report.retry_reference = can_correct;
         report.unverified.push(reason.into());
     } else if report.decision == "escalate" {
         report.blocker = Some(FailureKind::Clarify);
@@ -300,6 +304,7 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
             report.blocker = Some(FailureKind::IndependentReview);
         } else if task.integration.is_some() && !super::modules::covers(v,&report) {
             report.unverified.push("集成结论缺少当前子交付的证据编号".into());
+            report.retry_reference = can_correct;
             report.blocker = Some(FailureKind::Clarify);
         } else if report.decision == "findings" && !findings_allowed(v, task) {
             report.unverified.push("已保留审查发现，材料缺口不能替代本轮验收".into());
@@ -323,6 +328,7 @@ pub fn assess(spec: &Spec, v: &View, task: &Task, mut report: ReviewReport) -> R
         {
             if report.unverified.is_empty() {
                 report.unverified.push("独立审查须明确引用本轮验收所需的当前证据".into());
+                report.retry_reference = can_correct;
             }
             report.blocker = Some(FailureKind::Clarify);
         }

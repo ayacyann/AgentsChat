@@ -1,0 +1,59 @@
+.delivery-choices {
+  display: grid;
+  gap: 10px;
+  line-height: 1.55;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.delivery-head b { font-size: 14px; }
+.delivery-choices small { display: block; margin-top: 3px; color: var(--hint); line-height: 1.6; }
+.delivery-option {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--control);
+  padding: 13px 14px;
+}
+.delivery-option > div { min-width: 0; flex: 1 1 230px; }
+.delivery-option > button { flex: 0 0 auto; }
+.delivery-option details { margin-top: 6px; }
+.delivery-option summary { color: var(--accent); cursor: pointer; font-size: 12px; }
+.delivery-option details button {
+  display: block;
+  padding: 4px 0;
+  text-align: left;
+  white-space: normal;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.studio-sheet .delivery-summary {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  margin: 2px 0 6px;
+  color: inherit;
+  cursor: pointer;
+}
+.studio-sheet .delivery-summary input[type="checkbox"] { width: 16px; margin-top: 3px; }
+.delivery-summary + .delivery-head { border-top: 1px solid var(--line); padding-top: 14px; }
+.sheet-actions .delivery-problem { flex: 1 1 200px; overflow-wrap: anywhere; color: var(--accent); }
+
+/* Keep the delivery and repair actions together at the desktop minimum.
+   Extra versions, expanded file lists and long assignments can still scroll. */
+@media (max-height: 700px) {
+  .studio-sheet:has(.delivery-choices) { width: min(700px, 94vw); }
+  .studio-sheet:has(.delivery-choices) .sheet-title { padding: 10px 18px; }
+  .studio-sheet:has(.delivery-choices) .sheet-actions { padding: 7px 18px; }
+  .sheet-content:has(> .delivery-choices) { padding: 10px 18px; }
+  .delivery-choices { gap: 6px; }
+  .delivery-head:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+  .delivery-choices small { margin-top: 1px; }
+  .delivery-option { padding: 7px 12px; }
+  .delivery-option details { margin-top: 2px; }
+  .studio-sheet .delivery-summary { margin: 1px 0; }
+  .delivery-summary + .delivery-head { padding-top: 5px; }
+}

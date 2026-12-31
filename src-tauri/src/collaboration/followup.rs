@@ -142,7 +142,7 @@ pub fn apply(
     } else {
         match view.status.as_str() {
             "needsAction" => match action(&view) {
-                Some(op) if view.calls < super::context::segments::CALL_LIMIT => {
+                Some(op) if view.calls < view.call_limit() => {
                     let approved = evidence::confirm(&view, Some(&before.snapshot_id), false)
                         .and_then(|_| repair::prepare(run, &mut view, op, &[]));
                     match approved {
@@ -153,6 +153,9 @@ pub fn apply(
                         }
                         Err(reason) => ("blocked", format!("未恢复派发 · {reason}")),
                     }
+                }
+                _ if view.resolution_actions.iter().any(|a| a == "continueBudget") => {
+                    ("blocked", "本轮剩余调用额度不足，请点击“继续执行”确认剩余额度与分工，未重复派发。".into())
                 }
                 _ => {
                     let why = view

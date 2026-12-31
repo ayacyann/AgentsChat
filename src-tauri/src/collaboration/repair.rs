@@ -1,6 +1,6 @@
 //! Recovery is a host decision. Scheduling-only waits are deliberately absent
 //! from the dependency closure. A whole-file write chain replays from base.
-use super::{evidence, plan, types::*, workspace, Run};
+use super::{context::segments, evidence, plan, types::*, workspace, Run};
 use std::collections::BTreeSet;
 
 impl Failure {
@@ -10,8 +10,12 @@ impl Failure {
             FailureKind::Technical => ("执行成员", "按文件续做并定位必要原文，保留已核对的批次"),
             FailureKind::TestEvidence => ("主控", "核对测试环境与用例，满足运行条件后再申请复验"),
             FailureKind::Clarify => ("用户", "核对实际与期望，选择需要修订的任务或重新规划"),
-            FailureKind::Protocol => ("执行成员", "格式补交次数已用尽，请调整计划或输出要求"),
+            FailureKind::Protocol => ("执行成员", "原答复未采纳，需按当前证据重新提交完整结果"),
             FailureKind::Permission => ("用户", "检查权限、文件和目录后重新规划"),
+            FailureKind::Handoff if segments::oversized(detail) =>
+                ("主控", "单批所需请求超过上限，需拆分任务或减少单批材料后再执行"),
+            FailureKind::Handoff if segments::is_budget(detail) =>
+                ("用户", "剩余调用额度不足，请点击“继续执行”确认额度与分工，已完成的工作会保留"),
             FailureKind::Handoff if detail.contains(super::context::TOO_SMALL) =>
                 ("用户", "保留报告后，在项目设置中提高或清空输入上下文 Token 上限，再重新规划"),
             FailureKind::Handoff if detail.contains(super::context::segments::INCOMPLETE) =>
@@ -84,6 +88,12 @@ impl Failure {
         let c = &v.cells[index];
         if let Some(r) = &c.review {
             if let Some(kind) = r.blocker {
+                // Only the host can identify an invalid citation. Do not turn
+                // a genuine escalation or missing test into a format retry.
+                if r.retry_reference {
+                    return Self::worker(v, index, FailureKind::Protocol,
+                        &format!("审查引用未通过核对，请用当前证据重新审查 · {}", r.unverified.join("、")));
+                }
                 let mut issue = Self::worker(
                     v,
                     index,
@@ -235,18 +245,177 @@ pub fn can_rework(issue: &Failure) -> bool {
 
 fn recoverable(spec: &Spec, v: &View) -> bool {
     spec.repair
-        && !v.main_takeover
         && !v.failures.is_empty()
         && v.failures.iter().all(can_rework)
-        && v.calls < super::context::segments::CALL_LIMIT
+        && v.calls < v.call_limit()
 }
 
 pub fn automatic(spec: &Spec, v: &View) -> bool {
-    recoverable(spec, v) && v.rollback_count < spec.max_rollback
+    !v.main_takeover && recoverable(spec, v) && v.rollback_count < spec.max_rollback
 }
 
 pub fn takeover_due(spec: &Spec, v: &View) -> bool {
-    recoverable(spec, v) && v.rollback_count >= spec.max_rollback
+    !v.main_takeover && recoverable(spec, v) && v.rollback_count >= spec.max_rollback
+}
+
+// A takeover can keep the same member. If that member already retried the
+// same failed packet on this version, another automatic correction merely
+// repeats the takeover. A new assignee or a different split still gets a try.
+fn repeated_handoff(v: &View, issue: &Failure) -> bool {
+    let [id] = issue.tasks.as_slice() else { return false };
+    if issue.kind != FailureKind::Handoff || !can_rework(issue) || issue.snapshot_id.is_empty() {
+        return false;
+    }
+    let Some(c) = v.cells.iter().find(|c| c.task.task_id == *id) else { return false };
+    c.attempt >= 2
+        && v.resolved.iter().rev().find(|f| f.tasks.contains(id)).is_some_and(|prior| {
+            prior.kind == issue.kind && prior.detail == issue.detail
+                && prior.snapshot_id == issue.snapshot_id
+        })
+        && v.failed_on_current_member(c, c.attempt - 1)
+        && v.failed_on_current_member(c, c.attempt)
+}
+
+/// One bounded completion pass for a newly identified, correctable issue.
+/// A manual takeover keeps the user's selected writers and pinned roles.
+pub fn lead_correction(spec: &Spec, v: &View, issues: &[Failure]) -> bool {
+    v.main_takeover && spec.repair && v.calls < v.call_limit()
+        && !issues.is_empty() && issues.iter().all(|issue| can_rework(issue) && !repeated_handoff(v, issue)
+            && issue.tasks.iter().all(|id| !v.lead_corrections.contains(id)
+                && v.cells.iter().any(|c| c.task.task_id == *id && c.attempt > 0
+                    && c.task.commands.is_empty())))
+}
+
+pub fn budget_block(issue: &Failure) -> bool {
+    matches!(issue.kind, FailureKind::Handoff | FailureKind::Unknown)
+        && segments::is_budget(&issue.detail)
+}
+
+fn failed_check(v: &View, stage: usize) -> bool {
+    v.tests.iter().any(|p| p.current && !p.ok && !p.skipped && p.stage == stage
+        && p.evidence.run_id == v.id && p.evidence.snapshot_id == v.snapshot_id
+        && p.evidence.spec_version == v.spec_version)
+}
+
+fn retry_cell(spec: &Spec, v: &View, c: &Cell) -> bool {
+    c.task.enabled && (matches!(c.state.as_str(), "failed" | "rejected" | "unverified" | "checkpoint")
+        || (spec.stage(c.task.stage).is_ok_and(|s| s.kind == Kind::Test) && failed_check(v, c.task.stage))
+        || (c.state == "done" && ((!c.gaps.is_empty() && !v.changes.is_empty())
+            || v.failures.iter().any(|f| f.kind == FailureKind::Defect
+                && f.tasks.contains(&c.task.task_id)))))
+}
+
+fn resume_seeds(spec: &Spec, v: &View) -> BTreeSet<usize> {
+    v.cells.iter().enumerate().filter_map(|(i, c)| retry_cell(spec, v, c).then_some(i)).collect()
+}
+
+fn resume_scope(spec: &Spec, v: &View, seeds: BTreeSet<usize>) -> BTreeSet<usize> {
+    let mut affected = closure(spec, v, seeds);
+    affected.extend(v.cells.iter().enumerate().filter_map(|(i,c)|
+        (c.task.enabled && matches!(c.state.as_str(), "pending" | "queued")).then_some(i)));
+    affected
+}
+
+fn resume_takeover(spec: &Spec, v: &View) -> bool {
+    !v.main_takeover && spec.repair && v.rollback_count >= spec.max_rollback
+        && v.failures.iter().all(|f| can_rework(f) || budget_block(f))
+}
+
+// A user-requested completion is separate from automatic rework. In
+// particular, "main_takeover" may already be true after a previous attempt.
+pub(super) struct LeadPlan {
+    seeds: BTreeSet<usize>,
+    pub tasks: Vec<usize>,
+    pub independent: Vec<usize>,
+    pub extra_budget: bool,
+}
+
+pub(super) fn lead_plan(spec: &Spec, v: &View) -> Option<LeadPlan> {
+    if v.status != "needsAction" || v.failures.is_empty() || v.failures.iter().any(|f|
+        matches!(f.kind, FailureKind::Permission | FailureKind::Cancelled)
+            || (f.kind == FailureKind::Unknown && !budget_block(f))
+            || (f.kind == FailureKind::Handoff && (segments::oversized(&f.detail)
+                || f.detail.contains(super::context::TOO_SMALL)))) {
+        return None;
+    }
+    let spec = &*v.execution_spec(spec);
+    let mut seeds = resume_seeds(spec, v);
+    let targets: BTreeSet<_> = v.failures.iter().flat_map(|f| &f.tasks).collect();
+    let failed_test = v.tests.iter().any(|p| failed_check(v, p.stage));
+    // If the host could not even start the test process there is no Proof
+    // to retry. Keep its pending interpretation and explicit authorization.
+    for f in v.failures.iter().filter(|f| f.kind == FailureKind::TestEvidence) {
+        seeds.extend(v.cells.iter().enumerate().filter_map(|(i, c)|
+            (c.task.enabled && c.task.stage == f.stage &&
+             spec.stage(f.stage).is_ok_and(|s| s.kind == Kind::Test)).then_some(i)));
+    }
+    let missing_case = v.failures.iter().any(|f| f.kind == FailureKind::Counterexample);
+    // A failed test may carry no file-level attribution. With explicit user
+    // approval, let the lead inspect the implementation instead of merely
+    // repeating that test. Never infer a target from untrusted log text.
+    let writers: Vec<_> = v.cells.iter().enumerate().filter(|(_, c)|
+        c.task.enabled && c.attempt > 0 && !c.task.writes.is_empty()).collect();
+    let localized = writers.iter().any(|(_, c)| targets.contains(&c.task.task_id));
+    for (i, c) in writers {
+        if targets.contains(&c.task.task_id) || (!localized && (failed_test || missing_case)) {
+            seeds.insert(i);
+        }
+    }
+    if seeds.is_empty() { return None; }
+    let mut tasks = Vec::new();
+    let mut independent = Vec::new();
+    let affected = resume_scope(spec, v, seeds.clone());
+    for i in &affected {
+        let task = &v.cells[*i].task;
+        if !task.commands.is_empty() || task.writes.iter().any(|p| super::external::absolute(p)) {
+            return None;
+        }
+        if keep_reviewer(spec, v, task).ok()? {
+            independent.push(i + 1);
+        } else if transfer_problem(spec, task).ok()?.is_some() {
+            return None;
+        } else {
+            tasks.push(i + 1);
+        }
+    }
+    if tasks.is_empty() { return None; }
+    let left = v.call_limit().saturating_sub(v.calls);
+    let extra_budget = left < segments::CALL_LIMIT && (left < affected.len() || v.failures.iter().any(budget_block));
+    Some(LeadPlan { seeds, tasks, independent, extra_budget })
+}
+
+fn keep_reviewer(spec: &Spec, v: &View, task: &Task) -> Res<bool> {
+    let stage = spec.stage(task.stage)?;
+    Ok(stage.kind == Kind::Review
+        && (v.cells.iter().any(|c| c.task.enabled && !c.task.writes.is_empty())
+            || super::review::requirements(v, task))
+        && (stage.pinned != 0 || super::review::identity(spec, v, task)?.0))
+}
+
+// Do not offer the same operation for a batch the host has already established
+// cannot fit even a fresh allowance. A complete retry is a new user decision.
+fn continuation(spec: &Spec, v: &View) -> Option<&'static str> {
+    if v.failures.is_empty() || v.failures.iter().any(|f| match f.kind {
+        FailureKind::Handoff => segments::oversized(&f.detail) || f.detail.contains(super::context::TOO_SMALL),
+        FailureKind::Permission | FailureKind::IndependentReview | FailureKind::Cancelled => true,
+        _ => false,
+    }) {
+        return None;
+    }
+    let retry = resume_seeds(spec, v);
+    if retry.is_empty() {
+        return None;
+    }
+    // A failed test alone keeps its explicit retest/repair actions. It may
+    // also need to be rechecked before a rejected review can be resumed.
+    let minimum = resume_scope(spec, v, retry.clone()).len();
+    let remaining = v.call_limit().saturating_sub(v.calls);
+    if remaining < segments::CALL_LIMIT && (v.failures.iter().any(budget_block) || remaining < minimum) {
+        return Some("continueBudget");
+    }
+    retry.iter().any(|i| !matches!(v.cells[*i].state.as_str(), "done" | "pending" | "queued")
+        || !v.cells[*i].gaps.is_empty())
+        .then_some("continue")
 }
 
 fn transfer_problem(spec: &Spec, task: &Task) -> Res<Option<&'static str>> {
@@ -389,14 +558,8 @@ fn actions(spec: &Spec, v: &View) -> Vec<String> {
     let mut result = vec![];
     // A deliberate retry is distinct from automatic repair. In particular,
     // a transport error may already have incurred a charge.
-    if v.calls < super::context::segments::CALL_LIMIT
-        && v.failures.iter().any(|f| !f.tasks.is_empty() &&
-            matches!(f.kind, FailureKind::Unknown | FailureKind::Handoff | FailureKind::Protocol | FailureKind::Technical))
-        && v.failures.iter().all(|f| matches!(f.kind,
-            FailureKind::Unknown | FailureKind::Handoff | FailureKind::Protocol | FailureKind::Technical | FailureKind::Clarify))
-        && v.cells.iter().any(|c| c.task.enabled && c.state == "failed")
-    {
-        result.push("continue".into());
+    if let Some(action) = continuation(spec, v) {
+        result.push(action.into());
     }
     if !v.failures.is_empty()
         && v.failures
@@ -468,9 +631,31 @@ fn actions(spec: &Spec, v: &View) -> Vec<String> {
     result
 }
 
-pub fn hold(spec: &Spec, v: &mut View, issues: Vec<Failure>) {
+pub fn hold(spec: &Spec, v: &mut View, mut issues: Vec<Failure>) {
+    if v.main_takeover {
+        for issue in &mut issues {
+            if repeated_handoff(v, issue) {
+                issue.next = "同一成员连续两次在相同位置核对失败，已停止自动补交。可选择交付，或调整后继续。".into();
+            }
+        }
+    }
     v.failures = issues;
+    v.failures.sort_by_key(|f| !budget_block(f));
     v.resolution_actions = actions(spec, v);
+    v.resume_models.clear();
+    if v.resolution_actions.iter().any(|a| matches!(a.as_str(), "continue" | "continueBudget")) {
+        let takeover = resume_takeover(spec, v);
+        for i in resume_scope(spec, v, resume_seeds(spec, v)) {
+            let task = &v.cells[i].task;
+            let model = if takeover && matches!(keep_reviewer(spec, v, task), Ok(false))
+                && matches!(transfer_problem(spec, task), Ok(None)) {
+                spec.main
+            } else {
+                task.model
+            };
+            v.resume_models.insert(task.task_id.clone(), model);
+        }
+    }
     v.blockers = v.failures.iter().map(|e| e.next.clone()).collect();
     v.summary = super::delivery::report(v, "");
     let mut why = v
@@ -501,16 +686,26 @@ pub fn prepare_assigned(
     run.checkpoint()?;
     let spec = &*v.execution_spec(&run.spec);
     let auto = action == "auto";
-    let continuing = action == "continue";
+    let lead = matches!(action, "lead" | "leadBudget");
+    let manual = if lead {
+        let proposal = lead_plan(spec, v).ok_or("当前任务无法安全转交主控，请核对权限或调用状态")?;
+        if !selected.is_empty() || proposal.extra_budget != (action == "leadBudget") {
+            return Err("主控接管的范围或调用额度已变化，请重新确认".into());
+        }
+        Some(proposal)
+    } else { None };
+    let continuing = matches!(action, "continue" | "continueBudget");
     if !continuing && !assignments.is_empty() {
         return Err("只有手动继续执行时可以改派未完成任务".into());
     }
-    let take_remaining = auto && takeover_due(spec, v);
+    let finishing = auto && lead_correction(spec, v, &v.failures);
+    let take_remaining = lead || (auto && takeover_due(spec, v)) || (continuing && resume_takeover(spec, v));
     if v.status != "needsAction"
         || !(if auto {
-            automatic(spec, v) || take_remaining
+            automatic(spec, v) || take_remaining || finishing
         } else {
-            v.resolution_actions.iter().any(|s| s == action)
+            lead || v.resolution_actions.iter().any(|s| s == action)
+                && (!continuing || continuation(spec, v) == Some(action))
         })
     {
         return Err("该问题不能通过本操作继续，请检查处理条件".into());
@@ -519,9 +714,10 @@ pub fn prepare_assigned(
     let reviewer = action
         .strip_prefix("reviewer-")
         .and_then(|s| s.parse::<usize>().ok());
-    if continuing {
-        seeds.extend(v.cells.iter().enumerate().filter_map(|(i,c)|
-            (c.task.enabled && matches!(c.state.as_str(), "failed" | "rejected" | "unverified" | "checkpoint")).then_some(i)));
+    if let Some(plan) = manual {
+        seeds = plan.seeds;
+    } else if continuing {
+        seeds = resume_seeds(spec, v);
     } else if reviewer.is_some() {
         for id in v.failures.iter().flat_map(|f| &f.tasks) {
             seeds.insert(
@@ -584,7 +780,7 @@ pub fn prepare_assigned(
         .unwrap();
     let mut tasks: Vec<_> = v.cells.iter().map(|c| c.task.clone()).collect();
     let mut restricted = Vec::new();
-    if auto && !take_remaining {
+    if auto && !take_remaining && !finishing {
         for &i in &seeds {
             if let Some(model)=v.cells[i].suggested_member.filter(|m|can_reassign(spec,v,&tasks[i],*m)){
                 tasks[i].model=model;
@@ -601,19 +797,20 @@ pub fn prepare_assigned(
         affected.insert(i);
     }
     if take_remaining {
-        let needs_independent = tasks.iter().any(|t| t.enabled && !t.writes.is_empty());
         for &i in &affected {
+            if assignments.contains_key(&tasks[i].task_id) {
+                continue;
+            }
             // Preserve a genuinely independent reviewer. If the previous
             // reviewer was a writer, the lead takes the self-check and we
             // look for a fresh reviewer once the replacement is staged.
-            let stage = spec.stage(tasks[i].stage)?;
-            if needs_independent && stage.kind == Kind::Review {
-                if stage.pinned != 0 || super::review::identity(spec, v, &tasks[i])?.0 {
-                    continue;
-                }
+            if keep_reviewer(spec, v, &tasks[i])? {
+                continue;
             }
             if let Some(reason) = transfer_problem(spec, &tasks[i])? {
-                restricted.push((i, reason));
+                // Manual continuation explicitly confirms the shown original
+                // assignee for tasks the lead cannot take on.
+                if auto { restricted.push((i, reason)); }
             } else {
                 tasks[i].model = spec.main;
             }
@@ -652,24 +849,36 @@ pub fn prepare_assigned(
     {
         return Err("验收版本已变化，不能使用旧修订指令".into());
     }
-    if v.preview_written {
+    w.check_resume()?;
+    let replay_writes = affected.iter().any(|i| !tasks[*i].writes.is_empty());
+    if replay_writes {
+        super::settlement::preserve(spec, v, &mut w);
+    }
+    if v.preview_written && replay_writes {
         w.rollback_preview()?;
         v.preview_written = false;
+        w.check_resume()?;
     }
-    for p in w.base.keys() {
-        if !w.original_unchanged(p)? {
-            return Err(format!("基线已变化，请核对并重新规划 · {p}"));
-        }
+    if action == "continueBudget" || action == "leadBudget" {
+        v.call_limit = v.calls.saturating_add(segments::CALL_LIMIT);
+        v.event(format!("用户确认继续执行 · 累计已用 {} 次，本轮还可调用最多 {} 次", v.calls, segments::CALL_LIMIT));
+    }
+    if finishing {
+        v.lead_corrections.extend(v.failures.iter().flat_map(|f| f.tasks.iter().cloned()));
     }
     let problems = v.failures.iter()
         .map(|issue| format!("第 {} 阶段 · {}", issue.stage, issue.detail))
         .collect::<Vec<_>>().join("\n");
     v.repair_feedback = if action == "retest" || reviewer.is_some() {
         String::new()
-    } else if continuing {
-        format!("用户确认从中断处继续。使用当前模型自己的会话记录和本次已核对材料，不得假定上次未确认的请求已成功。\n{problems}")
+    } else if finishing {
+        format!("主控正在补齐未完成的交付。根据已核对的材料解决以下问题，重新提交完整结果。审查者独立作出判断，不得把未采纳的输出当作证据。\n{problems}")
+    } else if lead {
+        format!("用户授权主控继续完成未通过的任务。核对失败证据和原要求，修复实现及必要的测试，保留有效成果，不得弱化或跳过验收。独立审查者仍需独立判断。\n{problems}")
     } else if take_remaining {
         format!("返工次数已用尽。你作为主控接管失败项与其余任务，依照各项原授权重新交付。只使用已核对的材料，明确未核验项，不采纳失败的回复。\n{problems}")
+    } else if continuing {
+        format!("用户确认从中断处继续。使用当前模型自己的会话记录和本次已核对材料，不得假定上次未确认的请求已成功。\n{problems}")
     } else {
         format!(
             "这是第 {} 次修订。按当前完整输入和原授权重新交付。不要沿用未通过核对的结果。只读任务只交付文字。\n{}",
@@ -684,7 +893,7 @@ pub fn prepare_assigned(
             w.slices.remove(&c.task.task_id);
         }
         c.external_reads.clear();
-        if !auto || c.task.model != tasks[i].model || v.failures.len() != 1 || !seeds.contains(&i) {
+        if !(auto || continuing) || c.task.model != tasks[i].model || v.failures.len() != 1 || !seeds.contains(&i) {
             c.extraction = None;
         }
         names.push(format!("#{}", i + 1));
@@ -714,8 +923,9 @@ pub fn prepare_assigned(
     }
     v.resolved.append(&mut v.failures);
     v.resolution_actions.clear();
+    v.resume_models.clear();
     v.main_takeover |= action == "takeover" || take_remaining;
-    v.auto_batch = auto && !take_remaining;
+    v.auto_batch = auto && !take_remaining && !finishing;
     v.stage = first;
     v.summary.clear();
     v.blockers.clear();
@@ -732,10 +942,14 @@ pub fn prepare_assigned(
         v.cells[i].ended = now();
         v.failures.push(Failure::worker(v,i,FailureKind::Permission,reason));
     }
-    let event = if continuing {
-        "已按用户确认的分工继续，保留各模型独立记忆".into()
+    let event = if finishing {
+        "主控组织补交未通过核对的结果，重新核验关联任务".into()
+    } else if lead {
+        "用户已授权主控继续完成，保留独立审查和测试确认".into()
     } else if take_remaining {
         format!("已用尽 {} 次返工额度，主控接管后续可执行任务", v.rollback_count)
+    } else if continuing {
+        "已按用户确认的分工继续，保留各模型独立记忆".into()
     } else if auto {
         format!("准备第 {}/{} 次返工", v.rollback_count + 1, spec.max_rollback)
     } else {

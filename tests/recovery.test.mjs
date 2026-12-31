@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fromClient, fromMagpie } from "../src/agents/engines.ts";
+import { canRecheckWritten } from "../src/agents/projects/writtenRecheck.ts";
 import {
   getSpec,
   initialConfig,
@@ -10,6 +11,7 @@ import {
 } from "../src/agents/projects/schema.ts";
 import {
   archivedReport,
+  continuationIds,
   elapsedTime,
   interrupt,
   interruptedPlanning,
@@ -21,6 +23,34 @@ import {
   taskOnly,
   updateView,
 } from "../src/agents/projects/recovery.ts";
+
+test("closing during a delivery summary keeps the user's decision and never restores a write grant", () => {
+  const { job } = scenario();
+  const view = { ...job.view, status:"reporting", started:100, events:[], changes:[{path:"a.txt"}],
+    summary:"合成测试未通过", deferredDelivery:{ disposition:"written", byLead:false,previous:false },
+    filesApplied:true,acceptedSnapshot:"",deliveryOptions:{writeCurrent:true} };
+  const recovered = interrupt(view);
+  assert.equal(recovered.status,"partial");
+  assert.equal(recovered.summary,view.summary);
+  assert.equal(recovered.deliveryOptions,undefined);
+  assert.equal(recoveryMode(recovered),null);
+  assert.equal(canRecheckWritten(recovered),true);
+  assert.equal(canRecheckWritten({...recovered,filesApplied:false,deferredDelivery:{disposition:"report"}}),false);
+  assert.equal(canRecheckWritten({...recovered,acceptedSnapshot:"accepted"}),false);
+  assert.equal(interrupt({...view,status:"testApproval",deferredDelivery:undefined}).status,"interrupted");
+});
+
+test("an old per-run test choice can suggest rechecking only the original room's receipts", () => {
+  const spec = {projectId:"j",roomId:"r",root:"sample",test:"static"};
+  const old = {spec,view:{id:"original",reusableTaskIds:["r1","r2","r3"],caseTest:"node"}};
+  const view = {sourceRunId:"original",snapshotId:"",cells:[{taskId:"r1"},{taskId:"r2"}],
+    reusableTaskIds:[],rerunReasons:{r1:"计划、权限或交接版本与原轮不一致",r2:"当前清单缺少文件"}};
+  const job = {spec,view};
+  assert.deepEqual(continuationIds(job,[old]),["r1"]);
+  assert.deepEqual(continuationIds(job,[{...old,spec:{...spec,roomId:"other"}}]),[]);
+  assert.deepEqual(continuationIds(job,[{...old,view:{...old.view,filesApplied:true}}]),[]);
+  assert.deepEqual(continuationIds({...job,view:{...view,snapshotId:"approved"}},[old]),[]);
+});
 
 test("idle and interrupted runs never include time spent awaiting a decision or offline", () => {
   const base = { started: 100, ended: 0, events: [{time: 750}], cells: [], elapsedMs: 260, activeSince: 500 };

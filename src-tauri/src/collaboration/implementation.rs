@@ -148,13 +148,20 @@ impl Run {
     }
 
     pub(super) fn check_write(&self, v: &mut View, w: &Workspace) -> Res<Vec<Task>> {
-        self.checkpoint()?;
-        brief::check(&self.spec)?;
         for cell in v.cells.iter().filter(|c| c.task.integration.is_some()) {
             if let Some(issue) = modules::mismatch(v, w, &cell.task) {
                 return Err(issue.detail);
             }
         }
+        self.check_write_safety(v, w, false)
+    }
+
+    // A partial delivery may omit a different, unfinished task's inputs.
+    // Every file being written still needs a verified producer, unchanged
+    // baseline, effective permission, and exact host snapshot.
+    pub(super) fn check_write_safety(&self, v: &mut View, w: &Workspace, partial: bool) -> Res<Vec<Task>> {
+        self.checkpoint()?;
+        brief::check(&self.spec)?;
         if v.spec_version != evidence::spec_version(&self.spec, v)
             || v.snapshot_id != evidence::snapshot(v, w)
             || w.changes.is_empty()
@@ -167,7 +174,10 @@ impl Run {
         }
         let states: Vec<_> = v.cells.iter().map(|c| c.state.clone()).collect();
         v.preconditions = w.preflight_stage(&tasks, None, Some(&states));
-        if let Some(p) = v.preconditions.iter().find(|p| p.status != "passed") {
+        if let Some(p) = v.preconditions.iter().find(|p| {
+            p.status != "passed" && !(partial && p.status == "blocked" && p.operation == "读取"
+                && !w.changes.contains_key(&p.path) && states.get(p.task - 1).is_some_and(|s| s != "done"))
+        }) {
             let outcome = if v.preview_written {
                 "验收前检查未通过，保留磁盘现状，未再次写入"
             } else {

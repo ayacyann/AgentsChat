@@ -31,16 +31,20 @@ import {
 } from "@phosphor-icons/react";
 import { MonitorButton, useFrameSource, useFrame, useDisplayTime, type FrameSlot, type ReadingPosition, OutputHint, TaskOutput, OutputBody } from "../Monitor";
 import { currentTaskFrame, taskOutputs } from "./taskOutputs";
+import { canRecheckWritten } from "./writtenRecheck";
+import { DeliveryChoices, fileOutcome } from "./DeliveryChoices";
 import { Portrait, UserPortrait } from "../Portrait";
 import { MarkdownBody as Markdown } from "../../components/MarkdownBody";
 import { labels, routeModelLabel, ORCHESTRATOR_ID, ORCHESTRATOR_TITLE } from "../engines";
 import { Sheet, mark } from "./Theme";
 import {
   archivedReport, elapsedTime, interrupt, interruptedPlanning, lastRunTime, offlineMessage, recoveryMode,
-  runningCells, taskDisplayState, taskOnly,
+  continuationIds, runningCells, taskDisplayState, taskOnly,
 } from "./recovery";
 import {
   commands,
+  taskBudgetReason,
+  PROJECT_CALL_ALLOWANCE,
   absolutePath,
   taskAccess,
   phases,
@@ -301,7 +305,7 @@ function cleanRuntimeText(raw: string) {
 }
 
 function hasStageReport(v: View) {
-  return !!v.summary && (v.status === "partial" || v.status === "needsAction" ||
+  return !!v.summary && (v.status === "partial" || v.status === "reporting" || v.status === "needsAction" ||
     (ended(v) && v.status !== "done" && v.summary.startsWith("## 阶段交付报告")));
 }
 
@@ -1037,7 +1041,7 @@ export function RunPanel({
   pictureRoute?: Job["spec"]["members"][number]["route"];
   onUpdate: (v: View) => void;
   onDraft: (tasks: Task[]) => void;
-  onRestore: (intent?: "continue" | "restart") => void;
+  onRestore: (intent?: "continue" | "restart" | "recheck") => void;
   restoring: boolean;
   savingReasoning: boolean;
   onActivity: (active: boolean) => void;
@@ -1055,6 +1059,11 @@ export function RunPanel({
   const spec = v.caseTest ? { ...job.spec, test: v.caseTest } : job.spec;
   const draft = job.draft;
   const mode = recoveryMode(v);
+  const recoverIds = mode ? continuationIds(job, history) : [];
+  const oldDelivery = !v.snapshotId && v.sourceRunId && (mode || v.status === "plan")
+    ? history.find(h => h.view.id === v.sourceRunId && h.view.status === "partial" &&
+      h.spec.projectId === job.spec.projectId && h.spec.roomId === job.spec.roomId && h.spec.root === job.spec.root)?.view
+    : undefined;
   const stageReport = hasStageReport(v) ? v.summary : archivedReport(v);
   const restartWithReview = !!v.reusableTaskIds?.length || v.status === "partial" ||
     v.status === "failed" || !!v.failures?.length || v.offlineFrom === "needsAction";
@@ -1097,6 +1106,9 @@ export function RunPanel({
   }
   const decision = confirmation?.action;
   const [resolutionChoice, chooseResolution] = useState("");
+  const [choosingDelivery, chooseDelivery] = useState(false);
+  const [showOldReport, setOldReport] = useState(false);
+  const [priorDiff, setPriorDiff] = useState(false);
   const implementationDecision = decision === "authorize_implementation" || (decision === "approve_write" && !confirmation?.external);
   const [diff, show] = useState<Diff | null>(null);
   const [fail, error] = useState("");
@@ -1143,6 +1155,18 @@ export function RunPanel({
     testing = v.status === "testApproval",
     preview = v.status === "preview",
     working = v.status === "working";
+  const scopedNode = testing && v.caseTest === "node" && job.spec.test !== "node";
+  const caseFiles = scopedNode ? [...new Set(v.cells.flatMap(c => c.enabled && c.stage < v.stage
+    ? (c.criteria ?? []).filter(item => item.required).map(item => item.source) : []))] : [];
+  const testScope = testing && <>
+    <code className="cmd">{commands[spec.test]}{scopedNode && " -- <本轮反例文件>"}</code>
+    {scopedNode && <>
+      <p>仅运行本轮必测反例所在文件中的测试，未覆盖全项目。文件缺失或用例不匹配时不能通过验收。</p>
+      <details><summary>本轮测试文件 · {caseFiles.length} 个</summary>
+        {caseFiles.map(path => <code className="cmd" key={path}>{path}</code>)}
+      </details>
+    </>}
+  </>;
   useEffect(() => {
     onActivity(acting || appendActive);
     return () => onActivity(false);
@@ -1150,7 +1174,7 @@ export function RunPanel({
   const preconditions = v.preconditions || [];
   const outside = v.changes.some(c => absolutePath(c.path));
   const hasCommands = v.cells.some(c => c.commands?.length || c.commandResults?.length);
-  const acceptanceState = v.filesApplied && v.acceptedSnapshot
+  const acceptanceState = v.deferredDelivery ? fileOutcome(v) : v.filesApplied && v.acceptedSnapshot
     ? outside ? "用户已验收并写入所列位置（含项目外部）" : "用户已验收并写入项目目录"
     : v.previewWritten
       ? finished ? "本地写入未验收，请人工核对" : "已写入项目，尚未验收"
@@ -1160,7 +1184,7 @@ export function RunPanel({
           ? v.snapshotId ? hasCommands ? "报告已完成，本机命令结果见任务记录" : "报告已完成，无文件写入" : "历史记录缺少写入凭据"
           : preview ? outside ? "待验收，尚未应用外部候选改动" : "待验收，尚未写入项目目录"
             : v.changes.length ? "候选变更已生成，尚未应用" : "尚未产生候选变更";
-  const diffState = v.filesApplied && v.acceptedSnapshot
+  const diffState = priorDiff ? "返工前候选 · 未验收" : v.deferredDelivery ? fileOutcome(v) : v.filesApplied && v.acceptedSnapshot
     ? "已应用"
     : v.previewWritten
       ? "已写入 · 尚未验收"
@@ -1168,6 +1192,9 @@ export function RunPanel({
   useEffect(() => {
     confirmAction(null);
     chooseResolution("");
+    chooseDelivery(false);
+    setOldReport(false);
+    setPriorDiff(false);
     setFileReview(null);
     show(null);
     // Supplementing a plan keeps the same tasks in the same order. Keep
@@ -1218,7 +1245,7 @@ export function RunPanel({
       clearTimeout(timer);
     };
   }, [v.id, finished, loading, v.version]);
-  async function act(action: string) {
+  async function act(action: string, deliverySnapshot?: string) {
     if (loading || submitting.current) return;
     const approving = action === "approve" || action === "approve_write";
     const refresh = approving && (confirmation?.refresh ?? allowRefresh);
@@ -1237,7 +1264,7 @@ export function RunPanel({
       const updated = await invoke<View>("flow_action", {
         id: confirmation?.id ?? v.id,
         version: confirmation?.version ?? v.version,
-        snapshotId: externalId ?? confirmation?.snapshotId ?? v.snapshotId ?? null,
+        snapshotId: deliverySnapshot ?? externalId ?? confirmation?.snapshotId ?? v.snapshotId ?? null,
         ...(grants.length ? { readGrants: grants } : {}),
         action: refresh ? action + "_refresh" : action,
         tasks: approving ? (draft ?? null) : null,
@@ -1292,6 +1319,7 @@ export function RunPanel({
   }
   async function inspect(path: string) {
     try {
+      setPriorDiff(path.startsWith(":before-repair:"));
       show(await invoke<Diff>("flow_diff", { id: v.id, path }));
     } catch (e) {
       error("历史候选快照不可用，未读取当前磁盘内容。请在原运行实例中查看前后版本。\n" + String(e));
@@ -1367,7 +1395,7 @@ export function RunPanel({
     error("");
   }
   function sendConversation() {
-    if (pictures.disabled || next?.problem) return;
+    if (pictures.disabled || next?.problem || v.status === "reporting") return;
     if (!outbox.enqueue(pictures.message, pictures.ids.length ? pictures.ids : undefined, pictures.allowPlanner(), deliveryMode)) {
       error("本地存储空间不足，消息还在输入框中，未发送。");
       return;
@@ -1455,6 +1483,8 @@ export function RunPanel({
               {unresolvedCalls
                 ? v.calls ? `${v.calls} 次请求已结束` : "请求结果未确认"
                 : `${v.calls} 次请求`}
+              {!finished && !plan && (v.mainTakeover || v.status === "needsAction" || v.callLimit || v.calls >= PROJECT_CALL_ALLOWANCE - 8)
+                ? " · 上限 " + Math.max(PROJECT_CALL_ALLOWANCE, v.callLimit || 0) + " 次" : ""}
               {!!v.checkpointCalls && " · 事件复核 " + v.checkpointCalls + " 次"}
             </span>
             <RunDuration view={v} />
@@ -1475,6 +1505,7 @@ export function RunPanel({
           </div>}
           <div className="phase-msg">
             {v.status === "interrupted" ? offlineMessage(v) : v.message}
+            {canRecheckWritten(v) && " 可按当前磁盘内容创建复验计划，重新批准后才运行。旧记录会保留。"}
           </div>
           {v.status === "interrupted" && <InterruptedOutput job={job}
             id={v.id} projectId={nextBase.projectId} roomId={nextBase.roomId} />}
@@ -1610,6 +1641,7 @@ export function RunPanel({
                   {group.map(({ t, i }) => {
                     const cell = v.cells[i];
                     const state = taskDisplayState(v, cell);
+                    const budgetReason = state === "failed" && taskBudgetReason(v, cell);
                     const m = spec.members[t.model - 1];
                     const keep = reuse.includes(t.taskId || "");
                     const body = () => {
@@ -1619,15 +1651,18 @@ export function RunPanel({
                       const dependencies = prerequisites(data, i);
                       return <>
                         {!!cell.note && (state === cell.state
-                          ? <p className="waiting">{cell.note}</p>
+                          ? <p className="waiting">{budgetReason || cell.note}</p>
                           : <details className="waiting"><summary>停止前的任务备注</summary>{cell.note}</details>)}
                         <div className="task-body">
-                          {plan
+                          {budgetReason && !result
+                            ? <SavedTaskOutput result="" events={events} outcome={state} />
+                            : plan
                             ? expandedTasks.has(i) && <SavedTaskOutput result={result} events={events} outcome={hasFindings(cell) ? "findings" : cell.state} />
                             : <VisibleTaskOutput cell={cell} state={state} slot={frameSlot(i + 1)} result={result} events={events} />}
                           {plan && keep && <p className="caption">批准后重新核对这项只读成果。若要重新执行或改派此项，请选择“改为从头执行”。</p>}
                           <p>{t.goal}</p>
                           <Acceptance task={t} cell={cell} plan={plan} kind={phase.kind}
+                            usage={budgetReason && !cell.review ? { items: [] } : undefined}
                             disabled={loading || keep} reason={riskReason(spec,t)} change={patch => change(i,patch)} />
                           <dl>
                             <dt>选择依据</dt>
@@ -1756,8 +1791,8 @@ export function RunPanel({
                                 : <TaskProgress cell={cell} end={runEnd} slot={frameSlot(i + 1)} />}
                             </small>
                           </div>
-                          <span className={"state " + (hasFindings(cell) ? "unverified" : state)}>
-                            {hasFindings(cell) ? findingsLabel : state === "unverified" ? reviewOutcome(cell) : cellStatus[state]}
+                          <span className={"state " + (budgetReason || hasFindings(cell) ? "unverified" : state)}>
+                            {budgetReason ? "本批未派发" : hasFindings(cell) ? findingsLabel : state === "unverified" ? reviewOutcome(cell) : cellStatus[state]}
                           </span>
                           <CaretRight className="chevron" />
                         </>}
@@ -1778,8 +1813,8 @@ export function RunPanel({
                 <Flask />
                 <div>
                   <b>等待你确认测试</b>
-                  <code className="cmd">{commands[spec.test]}</code>
-                  {spec.reportOnFailure
+                  {testScope}
+                  {scopedNode ? null : spec.reportOnFailure
                     ? "将在临时副本运行现有测试。"
                     : "请核对下面的变更。"}
                   只在信任项目代码时运行，临时副本不提供系统级沙箱。
@@ -1968,8 +2003,8 @@ export function RunPanel({
               <div className="recovery-hint">
                 <ArrowsClockwise size={17} />
                 <span>
-                  {v.reusableTaskIds?.length
-                    ? "可核对并复用 " + v.reusableTaskIds.length + " 项只读成果，也可重新开始。两种方式都可调整后续分工。"
+                  {recoverIds.length
+                    ? "可重新核对 " + recoverIds.length + " 项只读成果，也可重新开始。两种方式都可调整后续分工。"
                     : mode === "plan"
                     ? "已保留 " +
                       v.cells.length +
@@ -2076,17 +2111,24 @@ export function RunPanel({
           />
           <button
             className="strong"
-            disabled={pictures.disabled || !!next?.problem}
+            disabled={pictures.disabled || !!next?.problem || v.status === "reporting"}
             onClick={sendConversation}
           >
             {appendActive ? "继续发送" : finished ? "发送并生成下一轮计划" : plan ? "重新生成计划" : "发送给主控"}
           </button>
         </div>
         <div className="run-actions">
+          {oldDelivery?.summary && <button className="soft" type="button" aria-haspopup="dialog"
+            onClick={() => setOldReport(true)}>查看上轮报告</button>}
           {v.previewWritten && !finished && !preview && (
             <span className="pending-write">已写入 · 待验收</span>
           )}
-          {!finished && v.status !== "applying" && (
+          {v.status === "reporting" && (
+            <button type="button" className="strong" disabled={loading} onClick={() => act("finish_report")}>
+              直接使用本机报告
+            </button>
+          )}
+          {!finished && v.status !== "applying" && v.status !== "reporting" && (
             <button
               disabled={loading || v.status === "stopping"}
               className="danger"
@@ -2105,8 +2147,16 @@ export function RunPanel({
           {v.status === "needsAction" && (
             <button type="button" className="soft" onClick={locateIssues}>查看待处理</button>
           )}
+          {v.deliveryOptions && !finished && (
+            <button type="button" aria-haspopup="dialog" disabled={loading || appendActive}
+              className={testing ? "soft" : "strong"}
+              onClick={() => { error(""); chooseDelivery(true); }}>
+              交付与继续
+            </button>
+          )}
           {v.status === "needsAction" && !resolutionChoice && v.canWriteHeld && !v.previewWritten && (
-            <button type="button" className="strong" disabled={loading || appendActive || !v.snapshotId}
+            <button type="button" className="soft" disabled={loading || appendActive || !v.snapshotId}
+              title="仅写入本地预览，保留待处理问题。如需结束本轮，请选择交付与继续。"
               aria-haspopup="dialog" onClick={() => act("preview_write")}>
               <Play weight="fill" />授权实施
             </button>
@@ -2132,9 +2182,9 @@ export function RunPanel({
               继续执行
             </button>
           )}
-          {v.status === "needsAction" && !resolutionChoice && v.resolutionActions?.includes("continue") && (
+          {v.status === "needsAction" && !resolutionChoice && v.resolutionActions?.some(a => a === "continue" || a === "continueBudget") && (
             <ContinueExecution
-              key={JSON.stringify([v.id, v.version, v.snapshotId])}
+              key={JSON.stringify([v.id, v.version, v.snapshotId, v.resolutionActions, v.calls, v.callLimit])}
               view={v}
               spec={spec}
               busy={acting}
@@ -2221,21 +2271,28 @@ export function RunPanel({
                 带入原目标
               </button>
               <button
-                className={mode ? "soft" : "strong"}
+                className={mode || canRecheckWritten(v) ? "soft" : "strong"}
                 disabled={restoring || appendActive}
                 onClick={() => again("")}
               >
                 新项目任务
                 <ArrowRight />
               </button>
-              {mode && !!v.reusableTaskIds?.length && (
+              {canRecheckWritten(v) && (
+                <button className="strong" disabled={restoring || appendActive || unsaved}
+                  title="依据当前文件创建只读复验计划。保留原记录，重新批准后才运行。"
+                  onClick={() => onRestore("recheck")}>
+                  <ShieldCheck />{restoring ? "准备复验中…" : "复验已写入文件"}
+                </button>
+              )}
+              {mode && !!recoverIds.length && (
                 <button className="strong" disabled={restoring || appendActive} onClick={() => onRestore("continue")}>
                   <Play weight="fill" />继续执行
                 </button>
               )}
               {mode && (
                 <button
-                  className={v.reusableTaskIds?.length ? "soft" : "strong"}
+                  className={recoverIds.length ? "soft" : "strong"}
                   disabled={restoring || appendActive}
                   onClick={() => onRestore(restartWithReview ? "restart" : undefined)}
                 >
@@ -2253,6 +2310,18 @@ export function RunPanel({
           )}
         </div>
       </div>
+      {showOldReport && oldDelivery?.summary && <Sheet
+        title="上轮交付记录" hint="这是历史记录。原候选已离线，不会根据历史答复覆盖磁盘。"
+        onClose={() => setOldReport(false)}
+        footer={<button type="button" className="soft" onClick={() => setOldReport(false)}>返回</button>}>
+        <StageReport recordOnly={false} fileStatus={fileOutcome(oldDelivery) || "上轮未全部验收"}
+          report={oldDelivery.summary} />
+      </Sheet>}
+      {choosingDelivery && v.deliveryOptions && !finished && (
+        <DeliveryChoices view={v} hidden={!!diff} disabled={loading || appendActive} error={fail}
+          close={() => chooseDelivery(false)} inspect={inspect} act={act}
+          lead={action => resolveIssue(action, [])} />
+      )}
       {decision && (
         <Sheet
           title={
@@ -2309,7 +2378,7 @@ export function RunPanel({
           ) : decision === "test" ? (
             <>
               <p>将在临时项目副本中运行以下命令。请只执行你信任的代码。</p>
-              <code className="cmd">{commands[spec.test]}</code>
+              {testScope}
               <p className="caption">
                 副本无法阻止不可信程序访问系统或网络。脱敏后会将测试摘要提供给本轮获准的模型。
               </p>
@@ -2350,7 +2419,7 @@ export function RunPanel({
       )}
       {diff && <DiffPanel
         data={diff}
-        nature={v.changes.find((item) => item.path === diff.path)?.nature || diff.nature}
+        nature={diff.nature || v.changes.find((item) => item.path === diff.path)?.nature}
         applied={!!(v.filesApplied && v.acceptedSnapshot)}
         state={diffState}
         close={() => show(null)}

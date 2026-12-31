@@ -351,6 +351,9 @@ pub struct ReviewReport {
     pub correlated: bool,
     pub legacy: bool,
     pub blocker: Option<FailureKind>,
+    /// Set by the host when the reviewer can repair a malformed citation.
+    #[serde(skip)]
+    pub retry_reference: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -649,6 +652,10 @@ pub struct View {
     pub resolved: Vec<Failure>,
     #[serde(default)]
     pub resolution_actions: Vec<String>,
+    /// Host proposal for the next manual continuation. A saved transcript
+    /// cannot choose an assignee or extend the request allowance.
+    #[serde(default, skip_deserializing, skip_serializing_if = "HashMap::is_empty")]
+    pub resume_models: HashMap<String, usize>,
     #[serde(skip)]
     pub auto_batch: bool,
     #[serde(skip)]
@@ -673,6 +680,11 @@ pub struct View {
     pub accepted_snapshot: String,
     #[serde(default)]
     pub files_applied: bool,
+    // Only the running host can offer a candidate or record a user decision.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub delivery_options: Option<super::settlement::Options>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub deferred_delivery: Option<super::settlement::Decision>,
     pub id: String,
     pub status: String,
     pub message: String,
@@ -695,6 +707,12 @@ pub struct View {
     pub stage: usize,
     pub peak: usize,
     pub calls: usize,
+    /// Explicitly approved ceiling, including previous attempts. Old runs use the default.
+    #[serde(default, skip_deserializing)]
+    pub call_limit: usize,
+    /// Outstanding reservations belong to live workers only.
+    #[serde(skip)]
+    pub reserved_calls: usize,
     #[serde(default)]
     pub usage: Vec<super::accounting::Call>,
     /// Current run only. Saved views never re-authorize a request on restore.
@@ -716,6 +734,9 @@ pub struct View {
     pub max_rollback: usize,
     #[serde(default)]
     pub main_takeover: bool,
+    /// One correction per affected task during lead completion, not another rollback loop.
+    #[serde(skip)]
+    pub lead_corrections: std::collections::BTreeSet<String>,
     /// Candidate files may be materialized for local inspection before the
     /// final acceptance. This flag is informational and never replaces the
     /// acceptance transition.

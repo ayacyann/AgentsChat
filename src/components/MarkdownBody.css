@@ -1,5 +1,36 @@
+:is(.rendered-markdown, .agent-reply-details) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+:is(.rendered-markdown, .agent-reply-details) :not(pre) > code {
+  overflow-wrap: anywhere;
+}
+:is(.rendered-markdown, .agent-reply-details) img {
+  max-width: 100%;
+  height: auto;
+}
+:is(.rendered-markdown, .agent-reply-details) table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+:is(.rendered-markdown, .agent-reply-details) :is(th, td),
+:is(.rendered-markdown, .agent-reply-details) :is(th, td) code {
+  overflow-wrap: break-word;
+}
+:is(.rendered-markdown, .agent-reply-details) pre {
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+}
 .markdown-code-block {
   margin: 10px 0;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--line, #d8d0c8) 85%, transparent);
   border-radius: 10px;
@@ -9,6 +40,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
   min-height: 30px;
   padding: 3px 8px 3px 12px;
   color: var(--hint, #69707c);
@@ -16,20 +49,38 @@
   font-size: 11px;
   letter-spacing: .02em;
 }
+.markdown-code-head > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .markdown-code-head button {
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 3px 7px;
   border-radius: 6px;
   color: inherit;
   font-size: 11px;
 }
 .markdown-code-head button:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+.markdown-code-head button:focus-visible {
+  outline: 2px solid var(--accent, #b0522d);
+  outline-offset: 1px;
+}
 .markdown-code-block pre,
 .rendered-markdown .markdown-code-block pre,
+.agent-reply-details .markdown-code-block pre,
+.live-content-body .markdown-code-block pre,
+.task-live .live-content-body .markdown-code-block pre,
 article .markdown-code-block pre {
   margin: 0;
   max-width: 100%;
+  box-sizing: border-box;
   overflow-x: auto;
   padding: 12px 14px;
+  border: 0;
+  border-radius: 0;
   white-space: pre;
   overflow-wrap: normal;
   background: transparent;
@@ -37,6 +88,8 @@ article .markdown-code-block pre {
 .markdown-code-block pre code {
   display: block;
   min-width: max-content;
+  white-space: pre;
+  overflow-wrap: normal;
   font: 12px/1.65 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
 }
 

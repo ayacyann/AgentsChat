@@ -17,10 +17,41 @@ pub fn final_marks_only(detail: &str) -> bool {
     detail.strip_prefix("分段汇总 · ") == Some(WRONG_MARKS)
 }
 pub fn can_reextract(detail: &str) -> bool {
-    detail.contains(BAD_RECEIPT) || detail.contains("Antigravity 报告输入或回复被截断")
-        || detail == "回复被截断" || detail.ends_with(" · 回复被截断")
+    !is_budget(detail) && (detail.contains(BAD_RECEIPT) || detail.contains("Antigravity 报告输入或回复被截断")
+        || detail == "回复被截断" || detail.ends_with(" · 回复被截断"))
 }
 pub const CALL_LIMIT: usize = 64;
+const BUDGET: &str = "本轮剩余调用额度不足";
+const OVERSIZED: &str = "单批所需请求超过完整额度";
+
+// Older reports cannot tell us whether the batch would fit a fresh allowance.
+pub fn is_budget(detail: &str) -> bool {
+    detail.contains(BUDGET) || detail.contains(OVERSIZED)
+        || detail.contains("所需分段及汇总超过本轮剩余调用额度")
+        || detail.contains("达到本轮 64 次调用上限")
+}
+
+pub fn oversized(detail: &str) -> bool {
+    detail.contains(OVERSIZED)
+}
+
+pub(crate) fn budget_error(available: usize, needed: usize, completed: usize) -> String {
+    if needed == 1 && completed == 0 {
+        return format!("{INCOMPLETE} · {BUDGET}，剩余 {available} 次，本次至少需要 1 次，未发送。");
+    }
+    let total = completed.saturating_add(needed);
+    let reason = if total > CALL_LIMIT { OVERSIZED } else { BUDGET };
+    let mut message = format!("{INCOMPLETE} · {reason}，剩余 {available} 次，");
+    if completed > 0 {
+        message.push_str(&format!("此前已发送 {completed} 次，计入用量。合并与汇总至少还需要 {needed} 次，未发送本层。"));
+    } else {
+        message.push_str(&format!("分段及汇总至少需要 {needed} 次，未发送这一批。"));
+    }
+    if total > CALL_LIMIT {
+        message.push_str(&format!("本批合计至少需要 {total} 次，超过单批上限 {CALL_LIMIT} 次。请拆分任务或缩小材料范围。"));
+    }
+    message
+}
 // Agy 1.6.4 was observed to drop the tail at ~192 kB of serialized input.
 // This is a conservative transport packet size, not a model token window.
 // Keep the existing conservative fallback on other uncharacterized routes.
@@ -41,11 +72,21 @@ impl Budget {
             && self.packet_bytes.is_none_or(|n| serialize(&input.messages, self.cli).len() <= n)
     }
 
-    fn too_small(&self) -> String {
-        match self.limit {
+    fn too_small(&self, over_tokens: bool) -> String {
+        match self.limit.filter(|_| over_tokens) {
             Some(n) => format!("{TOO_SMALL}完整指令、审查证据与分段核对信息（设置上限 {n} Token），未发送。请提高或清空输入上下文上限。"),
-            None => format!("{INCOMPLETE} · 必须完整传递的指令或证据无法装入单个传输包，未发送。请拆分任务。"),
+            None => format!("{INCOMPLETE} · 必须完整传递的指令或证据超出客户端单包传输上限 {} KiB，未发送。请拆分任务。", PACKET_BYTES / 1024),
         }
+    }
+
+    fn exhausted(&self) -> String {
+        let limit = match (self.packet_bytes, self.limit) {
+            (Some(bytes), None) => format!("客户端单包传输上限 {} KiB", bytes / 1024),
+            (Some(bytes), Some(n)) => format!("单包传输 {} KiB 与输入 {n} Token 的双重限制", bytes / 1024),
+            (None, Some(n)) => format!("输入上限 {n} Token"),
+            _ => "本次输入容量".to_string(),
+        };
+        format!("{INCOMPLETE} · 自动压缩后仍超出{limit}。已保留原始记录，请减少单次引用的文件或拆分任务。")
     }
 }
 
@@ -100,7 +141,10 @@ pub struct Series {
     pub sources: usize,
     pub source_bytes: usize,
     pub level: usize,
+    pub completed: usize,
     expected: usize,
+    note_room: usize,
+    previous_size: Option<usize>,
 }
 
 pub struct Packet {
@@ -275,24 +319,33 @@ fn batches(
     query: &str,
     budget: Budget,
     available: usize,
+    completed: usize,
 ) -> Res<VecDeque<Packet>> {
     let mut cursor = Cursor::default();
     let mut result = VecDeque::new();
     let mut sent = 0;
     let prefix = format!("{MAP}\n{RECEIPT}\n任务参考（只提取所需资料）\n{query}\n");
     let suffix = "\n请按宿主传输协议返回三个原码、传输标志与本包提取字符串。";
+    // Size up to one full allowance even when the current remainder is low.
+    // Include the final synthesis and any already-paid extraction levels.
+    let expected: usize = docs.iter().map(|d| d.text.len()).sum();
+    let floor = expected.div_ceil(budget.source_bytes.max(1)) + 1;
+    if completed + floor > CALL_LIMIT {
+        return Err(budget_error(available, floor, completed));
+    }
     while cursor.doc < docs.len() {
-        if result.len() + 1 >= available {
-            return Err(format!("{INCOMPLETE} · 所需分段及汇总超过本轮剩余调用额度，未发送这一批。请缩小范围或提高自定义 Token 上限。"));
+        if completed + result.len() + 2 > CALL_LIMIT {
+            return Err(budget_error(available, result.len() + 2, completed));
         }
         let seal = Seal::new(true);
         let mut cap = budget.source_bytes;
+        let mut over_tokens = false;
         // The envelope and source can have very different encoding densities.
         // Size the *actual* serialized candidate, never just the unescaped text.
         let packet = loop {
             let part = chunk(docs, cursor, cap);
             if part.bytes == 0 {
-                return Err(budget.too_small());
+                return Err(budget.too_small(over_tokens));
             }
             let cut = boundary(&part.text, part.text.len() / 2);
             let body = format!(
@@ -331,13 +384,16 @@ fn batches(
             let by_tokens = budget.limit.map_or(part.bytes, |n| {
                 part.bytes.saturating_mul(n as usize) / tokens.max(1)
             });
+            over_tokens = budget.limit.is_some_and(|n| tokens > n as usize) && by_tokens <= by_size;
             cap = by_size.min(by_tokens).min(part.bytes) * 94 / 100;
         };
         result.push_back(packet);
     }
-    let expected: usize = docs.iter().map(|d| d.text.len()).sum();
     if result.is_empty() || sent != expected || cursor.byte != 0 {
         return Err(format!("{INCOMPLETE} · 分段未覆盖全部材料，未发送"));
+    }
+    if result.len() + 1 > available {
+        return Err(budget_error(available, result.len() + 1, completed));
     }
     Ok(result)
 }
@@ -474,6 +530,7 @@ impl Prompt {
         // files. Only fold long review material if the rest still cannot fit.
         let mut strategies = vec![(false, false, false, 0)];
         if !self.edit_paths.is_empty() {
+            strategies.push((true, false, true, 4096));
             strategies.push((true, true, true, 4096));
         }
         if self.windows.len() > 1 || !self.edit_paths.is_empty() {
@@ -483,6 +540,8 @@ impl Prompt {
             }
         }
         strategies.extend([(true, false, false, 0), (true, true, false, 0)]);
+        let mut fallback: Option<Series> = None;
+        let mut too_small = budget.too_small(limit.is_some_and(|n| original > n as usize));
         for (files, evidence, keep_edits, window) in strategies {
             let (base, docs, excerpts) = self.split_base(files, evidence, keep_edits, window);
             if docs.is_empty() {
@@ -500,16 +559,19 @@ impl Prompt {
                 source_bytes: docs.iter().map(|d| d.text.len()).sum(),
                 batches: VecDeque::new(),
                 level: 0,
+                completed: 0,
                 expected: 0,
+                note_room: 0,
+                previous_size: None,
             };
             // Refuse before any paid call if the fixed instructions alone
             // leave no room for receipts, even after removing source bodies.
             // A packet with only a few bytes left for notes cannot be used
             // even if it technically fits. Keep headroom for verified notes.
-            let reserve = if keep_edits || window > 0 { "记录".repeat(512) } else { "分段核对记录".into() };
-            if series.final_packet(&reserve, false).is_err() {
-                continue;
-            }
+            let probe = match series.final_packet("分段核对记录", false) {
+                Ok(packet) => packet,
+                Err(e) => { too_small = e; continue; }
+            };
             if let Some(prior) = self.memo.0.lock().unwrap().as_ref() {
                 if prior.key == series.key {
                     if let Ok(input) = series.final_packet(&prior.merged, false) {
@@ -517,9 +579,39 @@ impl Prompt {
                     }
                 }
             }
-            series.batches = batches(&docs, &records, &self.query, budget, available)?;
+            // A tiny probe is not a realistic synthesis. Leave space for the
+            // actual notes before paying to extract history. Account for both
+            // transport escaping and the independent token ceiling. These
+            // estimates only rank strategies. Every packet is still measured.
+            let wire_room = packet_bytes.map_or(usize::MAX, |n| {
+                n.saturating_sub(serialize(&probe.input.messages, cli).len())
+            });
+            let token_room = limit.map_or(usize::MAX, |n| {
+                (n as usize).saturating_sub(probe.input.tokens).saturating_mul(2)
+            });
+            series.note_room = wire_room.min(token_room);
+            let desired = (series.source_bytes / 3 + 2048).min(36 * 1024)
+                .min(limit.map_or(usize::MAX, |n| n as usize / 2));
+            if fallback.as_ref().is_some_and(|best| best.note_room >= series.note_room)
+                && series.note_room < desired {
+                continue;
+            }
+            if fallback.is_some() && series.source_bytes.div_ceil(budget.source_bytes.max(1)) + 1 > available {
+                continue;
+            }
+            series.batches = match batches(&docs, &records, &self.query, budget, available, 0) {
+                Ok(packets) => packets,
+                Err(_) if fallback.is_some() => continue,
+                Err(reason) => return Err(reason),
+            };
             series.expected = series.batches.len();
-            return Ok(Dispatch::Split(Box::new(series)));
+            if series.note_room >= desired {
+                return Ok(Dispatch::Split(Box::new(series)));
+            }
+            fallback = Some(series);
+        }
+        if let Some(best) = fallback {
+            return Ok(Dispatch::Split(Box::new(best)));
         }
         // A smaller extraction size is an adaptive hint. A compact prompt
         // with no splittable sources may still fit the authorized budget.
@@ -527,7 +619,7 @@ impl Prompt {
             let full = self.prepare(records, cli, None)?;
             if budget.fits(&full) { return Ok(Dispatch::Single(full)); }
         }
-        Err(budget.too_small())
+        Err(too_small)
     }
 }
 
@@ -554,7 +646,8 @@ impl Series {
             task.text,seal.end());
         let mut input = task.prepare(self.records.clone(), self.budget.cli, self.budget.limit)?;
         if !self.budget.fits(&input) {
-            return Err(self.budget.too_small());
+            // prepare() has already measured the configured token limit.
+            return Err(self.budget.too_small(false));
         }
         input.original = self.original;
         for path in &self.excerpts {
@@ -580,6 +673,7 @@ impl Series {
         if notes.len() != self.expected || notes.is_empty() || !self.batches.is_empty() {
             return Err(format!("{INCOMPLETE} · 尚有未核对分段"));
         }
+        self.completed += notes.len();
         let merged = notes
             .iter()
             .enumerate()
@@ -595,9 +689,17 @@ impl Series {
             }
             return Ok(Some(packet));
         }
-        if self.level >= MAX_REDUCTIONS {
-            return Err(format!("{INCOMPLETE} · 合并后仍无法完整交付，保留原始记录。请拆分任务或提高自定义 Token 上限。"));
+        let size = if self.budget.packet_bytes.is_some() {
+            merged.len()
+        } else {
+            o200k_base_singleton().count_ordinary(&merged)
+        };
+        if self.level >= MAX_REDUCTIONS || self.previous_size.is_some_and(|prior| size >= prior) {
+            return Err(self.budget.exhausted());
         }
+        self.previous_size = Some(size);
+        let total = (self.note_room.saturating_mul(3) / 4).min(merged.len() / 2);
+        let per_packet = (total / merged.len().div_ceil(self.budget.source_bytes.max(1))).max(96);
         let docs: Vec<_> = notes
             .into_iter()
             .enumerate()
@@ -611,11 +713,12 @@ impl Series {
             &docs,
             &self.records,
             &format!(
-                "合并压缩已核对的分段记录。去除重复解释并保留指定原值、顺序及未核验项。\n{}",
+                "合并压缩已核对的分段记录。正文目标不超过 {per_packet} UTF-8 字节。去除重复解释并保留指定原值、顺序及未核验项。不能为缩短记录伪造核验结果。\n{}",
                 self.base.query
             ),
             self.budget,
             available,
+            self.completed,
         )?;
         self.expected = self.batches.len();
         Ok(None)
@@ -872,6 +975,40 @@ mod tests {
     }
 
     #[test]
+    fn full_references_do_not_crowd_out_verified_history_on_byte_limited_routes() {
+        let mut p = Prompt::new("核对约束后只修改目标".into());
+        p.history = "早先的指令".repeat(3500);
+        p.material("上游交付", &"上游资料".repeat(3300));
+        p.edit_paths.push("target.css".into());
+        let target = "body { margin: 0 }\n".repeat(500);
+        p.file("target.css", &target);
+        p.file("ref.ts", &"参考资料".repeat(10000));
+        let mut flow = split(p, true, None);
+        assert!(flow.note_room >= 36 * 1024);
+        let notes = flow.batches.drain(..).map(|_| "事实".repeat(4300)).collect();
+        let packet = flow.combine(notes, false, 5).unwrap().unwrap();
+        assert!(content(&packet).contains(&target));
+        assert_eq!(packet.input.excerpts, ["ref.ts"]);
+        assert!(flow.budget.fits(&packet.input));
+        assert_eq!(flow.level, 0);
+    }
+
+    #[test]
+    fn repeated_unshrinkable_receipts_explain_the_transport_limit() {
+        let mut flow = split(source(2000), true, None);
+        let huge = "资料".repeat(28000);
+        let mut notes = vec!["已核对".to_owned(); flow.batches.len()];
+        notes[0] = huge.clone();
+        flow.batches.clear();
+        assert!(flow.combine(notes, false, 50).unwrap().is_none());
+        let mut notes = vec!["已核对".to_owned(); flow.batches.len()];
+        notes[0] = huge.repeat(2);
+        flow.batches.clear();
+        let detail = flow.combine(notes, false, 45).err().unwrap();
+        assert!(detail.contains("144 KiB") && !detail.contains("提高"));
+    }
+
+    #[test]
     fn editing_preserves_targets_and_accumulates_noncontiguous_windows() {
         let mut p = Prompt::new("只改目标文件".into());
         p.query = "edit".into();
@@ -918,11 +1055,36 @@ mod tests {
         );
         let too_small = source(2).dispatch(vec![], "antigravity", Some(1), 64).err().unwrap();
         assert!(too_small.contains(TOO_SMALL));
+        let huge_fixed = Prompt::new("固定要求".repeat(15000));
+        let wire_only = huge_fixed.dispatch(vec![], "antigravity", Some(200000), 64).err().unwrap();
+        assert!(wire_only.contains("144 KiB") && !wire_only.contains("提高"), "{wire_only}");
         let insufficient = source(500)
             .dispatch(vec![], "antigravity", Some(2200), 2)
             .err()
             .unwrap();
         assert!(insufficient.contains("剩余调用额度"));
+    }
+
+    #[test]
+    fn batch_budget_distinguishes_replenishment_from_oversized_material() {
+        let budget = Budget { cli: false, limit: None, packet_bytes: None, source_bytes: 4 };
+        let docs = [Document { label: "test".into(), text: "abcdefgh".into() }];
+        assert_eq!(batches(&docs, &[], "query", budget, 3, 0).unwrap().len(), 2);
+        let short = batches(&docs, &[], "query", budget, 2, 0).err().unwrap();
+        assert!(short.contains("剩余 2 次") && short.contains("至少需要 3 次"));
+        let overflow = batches(&docs, &[], "query", budget, 2, CALL_LIMIT - 2).err().unwrap();
+        assert!(oversized(&overflow) && overflow.contains("合计至少需要 65 次"));
+        let large = [Document { label: "large".into(), text: "x".repeat(4 * CALL_LIMIT) }];
+        let overflow = batches(&large, &[], "query", budget, 1, 0).err().unwrap();
+        assert!(is_budget(&overflow) && oversized(&overflow) && !can_reextract(&overflow));
+        for detail in [
+            short.as_str(),
+            "达到本轮 64 次调用上限，已停止。",
+            "分段完整性核对失败 · 所需分段及汇总超过本轮剩余调用额度，未发送这一批。",
+        ] {
+            assert!(is_budget(detail) && !oversized(detail) && !can_reextract(detail));
+        }
+        assert!(can_reextract(WRONG_MARKS) && !is_budget(WRONG_MARKS));
     }
 
     #[test]

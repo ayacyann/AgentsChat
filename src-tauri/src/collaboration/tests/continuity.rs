@@ -22,6 +22,10 @@ mod editor_flow;
 mod continuation_recheck;
 #[path = "acceptance_planning.rs"]
 mod acceptance_planning;
+#[path = "lead_completion.rs"]
+mod lead_completion;
+#[path = "delivery_choices.rs"]
+mod delivery_choices;
 
 #[derive(Clone)]
 struct Call {
@@ -618,7 +622,7 @@ async fn retry_splits_finer_and_transfers_all_remaining_tasks_without_replaying_
         assert_eq!(v.calls, calls.len());
         assert_eq!(v.cells[0].attempt, 1);
         assert_eq!(v.cells[0].output, "FIRST_RESULT");
-        assert_eq!(v.cells[1].attempt, if reject == "once" { 2 } else { 3 });
+        assert_eq!(v.cells[1].attempt, match reject { "once" => 2, "always" => 4, _ => 3 });
         assert_eq!(v.cells[1].repairs, v.cells[1].attempt - 1);
         assert!(calls
             .iter()
@@ -661,6 +665,8 @@ async fn retry_splits_finer_and_transfers_all_remaining_tasks_without_replaying_
         assert!(v.cells[2..].iter().all(|c| c.attempt == 1), "{trace:?}");
         assert_eq!(v.active_since, 0);
         if reject == "always" {
+            assert_eq!(v.lead_corrections.len(), 1);
+            assert_eq!(lengths[3], 0, "reuse verified notes for the final correction");
             assert_eq!(v.status, "partial", "{trace:?}");
             assert!(v.summary.contains("FIRST_RESULT") && v.summary.contains("QUALIFIED_WITH_GAP"));
             assert!(

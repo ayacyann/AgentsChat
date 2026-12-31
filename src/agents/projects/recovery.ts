@@ -85,8 +85,15 @@ export function archivedReport(v: View): string {
 
 export function interrupt(view: View): View {
   const stopped = view.ended || lastRunTime(view) || Date.now();
+  if (view.status === "reporting" && view.deferredDelivery && view.summary) {
+    return {
+      ...view, status: "partial", ended: stopped, activeSince: 0, deliveryOptions: undefined,
+      message: "主控摘要中断，已保留本机报告和原交付选择。本轮未验收。",
+    };
+  }
   return {
     ...view,
+    deliveryOptions: undefined,
     offlineFrom: view.offlineFrom ?? view.status,
     status: "interrupted",
     ended: stopped,
@@ -120,7 +127,22 @@ export function updateView(job: Job, view: View): Job {
 
 // Old saves already marked "interrupted" have no offlineFrom field. Only a
 // completely untouched checklist can replace its original room in place.
+// Early builds compared a restored static plan to the old, per-run Node
+// recipe before the user could confirm it. Offer a fresh *check* of those
+// IDs only. The host still validates its ledger and all approved inputs.
+export function continuationIds(job: Job, history: Job[]): string[] {
+  const v = job.view;
+  if (v.reusableTaskIds?.length || v.snapshotId || !v.sourceRunId ||
+      v.cells.some(c => c.attempt || c.started) || !v.rerunReasons) return v.reusableTaskIds ?? [];
+  const old = history.find(h => h.view.id === v.sourceRunId && h.spec.root === job.spec.root &&
+    h.spec.roomId === job.spec.roomId && h.spec.projectId === job.spec.projectId)?.view;
+  if (!old?.caseTest || old.filesApplied || old.previewWritten || old.caseTest === job.spec.test) return [];
+  return (old.reusableTaskIds ?? []).filter(id =>
+    v.rerunReasons?.[id] === "计划、权限或交接版本与原轮不一致" && v.cells.some(c => c.taskId === id));
+}
+
 export function recoveryMode(v: View) {
+  if (v.deferredDelivery && (v.filesApplied || v.deferredDelivery.disposition === "disk")) return null;
   if (v.previewWritten && !v.filesApplied) return null;
   // Legacy, unversioned records sometimes flag a test verdict as a worker
   // failure. Only offer a replay for a known invocation or a client error.

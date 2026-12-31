@@ -16,6 +16,11 @@ use std::{
     time::Instant,
 };
 
+mod scoped;
+
+pub(super) const SCOPED_NODE_LABEL: &str =
+    "node --permission --allow-fs-read=<副本> --test --test-isolation=none -- <本轮反例文件>";
+
 pub fn command_label(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "static" => "静态检查 · 文本、JSON、冲突标记与 PPTX 结构",
@@ -34,6 +39,8 @@ pub struct Material {
     environment: String,
     failed_path: Option<String>,
     pub requested: Vec<Counterexample>,
+    /// Only the host can select this for a run-specific Node acceptance check.
+    pub(crate) scoped_node: bool,
 }
 fn check_text(path: &str, text: &str) -> Res<()> {
     if text
@@ -106,6 +113,7 @@ fn collect(spec: &Spec, w: &Workspace, stop: &AtomicBool, copy_files: bool) -> R
         total: 0,
         failed_path: None,
         requested: Vec::new(),
+        scoped_node: false,
         id: String::new(),
         environment: format!("{} / {} · {}", std::env::consts::OS, std::env::consts::ARCH, spec.test),
     };
@@ -217,12 +225,60 @@ fn without_temp_dir(mut output: String, dir: &std::path::Path) -> String {
         .replace(&path.replace('\\', "/"), "<临时目录>")
 }
 
+// A long test list used to crowd the first diagnostic out of the stored
+// log. These lines are for human inspection only, never evidence of a pass.
+fn public_log(output: &str, success: bool) -> String {
+    let first = workspace::redact(output, 3600);
+    if success || !first.ends_with("…（已截断）") {
+        return first;
+    }
+    let mut errors = Vec::new();
+    let mut cases = Vec::new();
+    for line in output.lines().map(str::trim) {
+        let lines = if cases.len() < 2 && (line.starts_with("✖ ") || line.starts_with("not ok ")) {
+            &mut cases
+        } else if errors.len() < 2 && ["SyntaxError", "TypeError", "ReferenceError", "AssertionError",
+            "Error:", "Error [", "ModuleNotFoundError", "ImportError", "error[", "error:"]
+            .iter().any(|prefix| line.starts_with(prefix)) {
+            &mut errors
+        } else {
+            continue;
+        };
+        let line = workspace::redact(line, 240);
+        if !first.contains(&line) && !lines.contains(&line) {
+            lines.push(line);
+        }
+        if errors.len() == 2 && cases.len() == 2 { break; }
+    }
+    errors.extend(cases);
+    if errors.is_empty() { first }
+    else { format!("失败日志摘录（未核验）\n{}\n\n{first}", errors.join("\n")) }
+}
+
+#[test]
+fn long_failures_keep_redacted_diagnostics_beyond_the_log_preview() {
+    let output = format!("{}\nSyntaxError [ERR_INVALID_TYPESCRIPT_SYNTAX]: invalid sample\nError: api_key: SAMPLE_SECRET_123456789\n",
+        "✔ sample passed\n".repeat(360) + "✖ a\n✖ b\n✖ c\n✖ d\n✖ e");
+    let short = public_log(&output, false);
+    assert!(short.contains("ERR_INVALID_TYPESCRIPT_SYNTAX"));
+    assert!(short.contains("✖ a"));
+    assert!(!short.contains("✖ c"));
+    assert!(!short.contains("SAMPLE_SECRET"));
+    assert!(!public_log(&output, true).contains("ERR_INVALID_TYPESCRIPT_SYNTAX"));
+}
+
 fn execute(case: &str, proof: Material, stop: &AtomicBool, results: &mut TestResults) -> Res<String> {
     let preflight = proof.static_result?;
     let Some(dir) = proof.snapshot else {
+        if case == "node" && proof.scoped_node {
+            return Err("缺少本轮反例文件的测试副本，未执行 Node 测试".into());
+        }
         return Ok(preflight);
     };
     let root = dir.path().join("task");
+    let node_files = (case == "node" && proof.scoped_node)
+        .then(|| scoped::node_files(&root, &proof.requested))
+        .transpose()?;
     let exe = program(match case {
         "node" | "npm" => "node",
         "python" => "python",
@@ -255,11 +311,22 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool, results: &mut TestRes
         .env("CI", "true")
         .env("PYTHONUTF8", "1")
         .env("CARGO_NET_OFFLINE", "true");
+    let mut scope = String::new();
     match case {
         "node" => {
             cmd.arg("--permission")
                 .arg(format!("--allow-fs-read={}", root.display()))
                 .args(["--test", "--test-isolation=none"]);
+            if let Some(files) = node_files {
+                cmd.arg("--").args(&files);
+                scope = format!(
+                    "仅运行本轮反例文件（{} 份），未运行项目全套测试。\n{}\n",
+                    files.len(),
+                    files.join("、")
+                );
+            } else {
+                scope = "按 Node 默认规则发现并运行项目测试。\n".into();
+            }
         }
         "python" => {
             cmd.args(["-I", "-B", "-m", "unittest", "discover", "-v"]);
@@ -313,7 +380,7 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool, results: &mut TestRes
                 .lines()
                 .any(|s| s.starts_with("test result: ok.") && !s.contains(" 0 passed;")));
     let text = format!(
-            "测试副本含 {} 份文件，仅覆盖项目内文件。{}\n{}",
+        "{scope}测试副本含 {} 份文件，仅覆盖项目内文件。{}\n{}",
         proof.total,
         if !out.success {
             "测试进程失败"
@@ -322,7 +389,7 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool, results: &mut TestRes
         } else {
             "进程退出码为 0"
         },
-        workspace::redact(&output, 3600)
+        public_log(&output, out.success)
     );
     if out.success && !no_tests {
         results.passed.extend(proof.requested.iter().filter(|c| super::review::passed(case,&output,c))
@@ -332,8 +399,16 @@ fn execute(case: &str, proof: Material, stop: &AtomicBool, results: &mut TestRes
         Err(text)
     }
 }
-pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<AtomicBool>) -> Proof {
+pub fn run(case: &str, stage: usize, attempt: usize, mut m: Material, stop: Arc<AtomicBool>) -> Proof {
     let start = Instant::now();
+    let command = if case == "node" && m.scoped_node {
+        // Optional cases cannot widen the set of executable files or receive
+        // credit for a matching name in a different test file.
+        m.requested.retain(|c| c.required);
+        SCOPED_NODE_LABEL
+    } else {
+        command_label(case).unwrap_or("未知检查")
+    };
     let failed_path = m.failed_path.clone();
     let material_id = m.id.clone();
     let file_count = m.total;
@@ -355,7 +430,7 @@ pub fn run(case: &str, stage: usize, attempt: usize, m: Material, stop: Arc<Atom
         verified_cases, failed_cases, cases, failure, failed_path, material_id, file_count, environment,
         stage,
         attempt,
-        command: command_label(case).unwrap_or("未知检查").into(),
+        command: command.into(),
         skipped,
         ok: !skipped && res.is_ok(),
         text: res.unwrap_or_else(|e| e),

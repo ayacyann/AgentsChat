@@ -1,6 +1,39 @@
 use super::*;
 
 const SECRET: &str = "SYNTHETIC_VALUE_1029384";
+
+#[test]
+fn regexp_scanner_is_executable_in_the_copy_but_credentials_remain_protected() {
+    let (dir, mut spec, mut w) = setup();
+    let source = "export function count(text: string) {\n  const strings = /abc/g;\n  let token: RegExpExecArray | null;\n  let total = 0;\n  while ((token = strings.exec(text))) {\n    total += token[0].length;\n  }\n  return total;\n}\n";
+    let test = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {count} from './sample.ts';\ntest('regex scanner',()=>assert.equal(count('abc abc'), 6));\n";
+    fs::write(dir.path().join("sample.ts"), source).unwrap();
+    fs::write(dir.path().join("scan.test.mjs"), test).unwrap();
+    spec.stages[0].access = Access::Full;
+    let mut t = task(1, 1, &["sample.ts"]);
+    t.reads = vec!["sample.ts".into(), "scan.test.mjs".into()];
+    w.index = workspace::scan(&w.root, &[]).unwrap();
+    let mut tasks = [t];
+    plan::validate(&spec, &w, &mut tasks).unwrap();
+    w.freeze_approved(&spec, &tasks, 1, &[]).unwrap();
+    assert_eq!(w.text("sample.ts"), Some(source));
+    assert!(!w.masked("sample.ts"));
+    assert_eq!(fs::read_to_string(dir.path().join("sample.ts")).unwrap(), source);
+    let stop = Arc::new(AtomicBool::new(false));
+    let copy = checks::material(&spec, &w, &stop).unwrap();
+    let proof = checks::run("node", 1, 1, copy, stop);
+    assert!(proof.ok && !proof.skipped, "{}", proof.text);
+    for line in [
+        "token: SYNTHETIC_VALUE_1029384",
+        "token = 'SYNTHETIC_VALUE_1029384';",
+        "let token: RegExpExecArray | null; const token = 'SYNTHETIC_VALUE_1029384';",
+        "while ((token = strings.exec(text))) { // api_key: SYNTHETIC_VALUE_1029384",
+        "while ((token = SYNTHETIC_VALUE_1029384)) {",
+        "const note = 'let token: RegExpExecArray | null;';",
+    ] {
+        assert!(workspace::sensitive(line));
+    }
+}
 const EXAMPLE: &str =
     "const sample = \"mode: demo\\napi_key: SYNTHETIC_VALUE_1029384\\n\";\r\nconst n = 1;\r\n";
 

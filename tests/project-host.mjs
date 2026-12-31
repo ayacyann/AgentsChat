@@ -38,6 +38,51 @@ export async function projectHost() {
     if (state.mode==="brief") (state.briefs??=[]).push(messages.map(m=>m.content).join("\n"));
     if (/NEVER_SHARE_THIS|personal-notes\.txt/.test(raw))
       state.leaked = true;
+    if (state.mode === "delivery-capacity") {
+      const input = messages.map(m=>m.content).join("\n");
+      const part = input.includes("【分段提取】");
+      const final = input.includes("【分段汇总】");
+      const reduction = part && input.includes("合并压缩已核对的分段记录");
+      const checks = ["START","MID","END"].map(k=>input.split("<AC-"+k+":")[1]?.split(">")[0]);
+      const signs = ["HISTORY_BEGIN","HISTORY_END","REFERENCE_END"].filter(k=>input.includes(k));
+      state.requests.push({model,part,final,reduction,signs,bytes:Buffer.byteLength(JSON.stringify(messages))});
+      const answer = part ? signs.join(" ")+" 合成".repeat(2150)
+        : {summary:"完成资料核对 "+signs.join(" ")};
+      const result = checks[0] ? {checks,transportComplete:true,answer} : answer;
+      return reply(200,{model,choices:[{message:{role:"assistant",content:JSON.stringify(result)},finish_reason:"stop"}]});
+    }
+    if (state.mode === "lead-completion") {
+      const input = messages.map(m => m.content).join("\n");
+      if (input.includes("交付报告摘要。用户选择暂缓后续核验。")) {
+        state.requests.push({title:"交付报告摘要", model});
+        state.deliveryFacts = input;
+        if (state.reportDelay) await sleep(state.reportDelay);
+        const report = state.invalidReport ? {approved:true} : {summary:"合成核验尚未完成，可稍后单独复验。"};
+        return reply(200,{model,choices:[{message:{role:"assistant",content:JSON.stringify(report)},finish_reason:"stop"}]});
+      }
+      const entry = label => {
+        const row = input.split("\n").find(line => line.startsWith(label));
+        return row && JSON.parse(row.slice(label.length));
+      };
+      const checks = ["START","MID","END"].map(k => input.split("<AC-"+k+":")[1]?.split(">")[0]);
+      const part = input.includes("【分段提取】") || input.includes("【合并分段】");
+      const task = part ? null : entry("本次任务 ");
+      state.requests.push({title:part ? "part" : task?.title, model});
+      if (task?.writes?.length && state.rejectRepair)
+        return reply(200,{model,choices:[{message:{role:"assistant",content:"{}"},finish_reason:"stop"}]});
+      let answer = {summary: "核对完成 · " + (task?.title ?? "汇总")};
+      if (task?.writes?.length)
+        answer.files = task.writes.map(path => ({path,content:state.contents[path]}));
+      if (!part && input.includes("【宿主审查协议】")) {
+        const scope = entry("本轮已确认标准与证据 ");
+        Object.assign(answer,{decision:state.escalateReview?"escalate":"pass",
+          taskIds:scope.allowedTaskIds,paths:scope.allowedPaths,
+          evidenceRefs:scope.allowedEvidenceRefs,unverified:state.escalateReview?["待独立核对的记录"]:[]});
+      }
+      if (part) answer = "合成材料已核对";
+      const result = checks[0] ? {checks,complete:true,answer} : answer;
+      return reply(200,{model,choices:[{message:{role:"assistant",content:JSON.stringify(result)},finish_reason:"stop"}]});
+    }
     if (state.mode === "paper-repair") {
       const input = messages.map(m=>m.content).join("\n");
       const markers = ["LANTERN_938","MINT_472","SAIL_615"];

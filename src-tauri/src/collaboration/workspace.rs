@@ -303,6 +303,21 @@ pub fn lock_root(p: &Path) -> Res<Vec<File>> {
     }
     Ok(locks)
 }
+// In a TypeScript regex scanner "token" can be a match object, not a
+// credential. Match only a complete declaration or iteration expression.
+// Quotes, literals, comments and any other statements still go through the
+// ordinary checks. In particular never unmask a file to make a test pass.
+fn regex_match_variable(line: &str) -> bool {
+    static STATEMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:let\s+token\s*:\s*RegExp(?:Exec|Match)Array(?:\s*\|\s*null)?\s*;?",
+            r"|while\s*\(\s*\(\s*token\s*=\s*[A-Za-z_$][\w$]*\.exec\s*\(",
+            r"\s*[A-Za-z_$][\w$]*\s*\)\s*\)\s*\)\s*\{)$"
+        )).expect("regex scanner syntax")
+    });
+    STATEMENT.is_match(line.trim())
+}
+
 // The optional byte position marks the start of a credential-like value.
 // Binary files and private key blocks cannot be handled a line at a time.
 fn finding(s: &str) -> Option<(&'static str, Option<usize>)> {
@@ -358,6 +373,9 @@ fn finding(s: &str) -> Option<(&'static str, Option<usize>)> {
             let trim = [' ', '\t', '\'', '"'];
             let v = v.trim_start_matches(trim);
             if !v.starts_with([':', '=']) {
+                continue;
+            }
+            if key == "token" && regex_match_variable(s) {
                 continue;
             }
             let v = v[1..].trim_start_matches(trim);
@@ -628,6 +646,7 @@ pub struct Workspace {
     read_nonce: uuid::Uuid,
     pub changes: BTreeMap<String, Artifact>,
     pub(super) slices: HashMap<String, super::editing::Progress>,
+    pub(super) before_repair: Option<super::settlement::Candidate>,
     /// Files materialized for the optional local preview. The original bytes
     /// stay in memory until the run is accepted or rolled back.
     pub preview_backup: BTreeMap<String, Option<Vec<u8>>>,
@@ -656,6 +675,7 @@ impl Workspace {
             read_nonce: uuid::Uuid::new_v4(),
             changes: Default::default(),
             slices: Default::default(),
+            before_repair: None,
             preview_backup: Default::default(),
         }
     }
@@ -669,6 +689,7 @@ impl Workspace {
         external::file(&self.root, path)
     }
     pub(super) fn clear_base(&mut self) {
+        self.before_repair = None;
         self.base.clear();
         self.protected.clear();
     }
@@ -728,6 +749,21 @@ impl Workspace {
     pub(super) fn original_unchanged(&self, path: &str) -> Res<bool> {
         let bytes = self.current(path).map_err(ActionError::into_message)?;
         Ok(self.matches_base(path, bytes.as_deref()))
+    }
+    /// Check the entire working set before withdrawing any files. A retry of
+    /// an inspection can leave the approved on-disk preview and backup intact.
+    pub(super) fn check_resume(&self) -> Res<()> {
+        for path in self.base.keys() {
+            if self.preview_backup.contains_key(path) {
+                let bytes = self.current(path).map_err(ActionError::into_message)?;
+                if !self.matches_candidate(path, bytes.as_deref()) {
+                    return Err(format!("预览文件已被外部修改，保留磁盘现状 · {path}"));
+                }
+            } else if !self.original_unchanged(path)? {
+                return Err(format!("基线已变化，请核对并重新规划 · {path}"));
+            }
+        }
+        Ok(())
     }
     #[cfg(test)]
     pub fn freeze(&mut self, tasks: &[Task]) -> Result<(), ActionError> {
@@ -908,7 +944,11 @@ impl Workspace {
         })
     }
     pub fn diff(&self, path: &str) -> Res<Diff> {
-        let a = self.changes.get(path).ok_or_else(|| {
+        let (changes, path) = match path.strip_prefix(":before-repair:") {
+            Some(name) => (&self.before_repair.as_ref().ok_or("返工前的快照已释放")?.changes, name),
+            None => (&self.changes, path),
+        };
+        let a = changes.get(path).ok_or_else(|| {
             if self.changes.is_empty() {
                 // A completed run may have been restored in a new process, or
                 // a failed/cancelled run may have released its overlay. Never

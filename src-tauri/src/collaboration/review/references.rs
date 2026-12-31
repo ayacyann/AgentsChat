@@ -328,7 +328,8 @@ pub fn append_context(spec: &Spec, v: &View, task: &Task, request: &mut Prompt) 
         data["implementationApproval"] = json!({
             "mode":spec.delivery_mode, "version":approved.version, "confirmedAt":approved.confirmed_at,
             "beforeSnapshot":approved.snapshot_id, "writeDuringRun":v.write_during_run,
-            "writtenToProject":v.preview_written, "accepted":v.files_applied,
+            "writtenToProject":v.preview_written || v.files_applied,
+            "accepted":v.files_applied && !v.accepted_snapshot.is_empty() && v.accepted_snapshot == v.snapshot_id,
         });
     }
     if reviewer {

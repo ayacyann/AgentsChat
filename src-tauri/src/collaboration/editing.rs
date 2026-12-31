@@ -62,7 +62,7 @@ pub fn technical(kind: &str, detail: &str) -> bool {
         .any(|key| detail.contains(key))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Progress {
     key: String,
     files: BTreeMap<String, Artifact>,

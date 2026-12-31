@@ -342,7 +342,7 @@ async function exerciseModules(base) {
   assert.match(notice,/可修复问题最多返工 1 次，达到上限后由主控在已授权范围内接管剩余任务/);
   assert.match(notice,/文件正文、相关上游消息和变更/);
   assert.match(notice,/长输入将分段核对后汇总，可能增加模型调用和费用/);
-  assert.match(notice,/写入文件仍需单独确认/);
+  assert.equal(spec.deliveryMode,"implement");
   assert.deepEqual(plan.cells[1].moduleAfter,[1]);
   assert.deepEqual(plan.cells[1].after,[]);
   assert.deepEqual(plan.cells[4].moduleAfter,[1,2,3]);
@@ -373,6 +373,13 @@ async function exerciseModules(base) {
   await panel.getByLabel("集成判据").fill("完整匹配两份交付");
   await panel.locator("summary").click();
   await p.getByRole("button",{name:/批准并执行/}).click();
+  // Direct implementation asks for write consent in the approval sheet.
+  // Keep the candidate-only path so we can verify the final apply below.
+  const permission = p.getByRole("dialog",{name:"直接实施 · 核对写入范围"});
+  await permission.getByRole("button",{name:"确认执行并写入",exact:true}).waitFor();
+  assert.equal((await call("flow_status",{id})).status,"plan");
+  assert(!existsSync(path.join(root,"export")) && !existsSync(path.join(root,"index.json")));
+  await permission.getByRole("button",{name:"仅生成候选",exact:true}).click();
   const first=await until(v=>v.cells[2].state==="done");
   assert.equal(first.cells[4].integration.criterion,"完整匹配两份交付");
   assert.deepEqual(first.cells.slice(0,3).map(c=>c.attempt),[0,0,1]);

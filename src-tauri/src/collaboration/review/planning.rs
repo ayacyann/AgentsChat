@@ -67,7 +67,7 @@ fn suggested_test<'a>(spec: &'a Spec, tasks: &[Task]) -> &'a str {
 
 // Only infer a runner from a conventional, unambiguous test path. A source
 // used by a custom suite need not itself be a discoverable test.
-pub(super) fn known_test(path: &str) -> Option<&'static str> {
+pub(in crate::collaboration) fn known_test(path: &str) -> Option<&'static str> {
     if workspace::relative(path).is_err() {
         return None;
     }

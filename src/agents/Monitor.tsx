@@ -24,6 +24,7 @@ import { Sheet } from "./projects/Theme";
 import { taskDisplay } from "./projects/taskOutputs";
 import { MarkdownBody as Markdown } from "../components/MarkdownBody";
 import {
+  buildRecoveryGuidance,
   defaults,
   loadMonitor,
   monitorKey,
@@ -407,7 +408,9 @@ export function OutputHint({ frame, now }: { frame?: Frame; now: number }) {
       {status.lagging
         ? "心跳待确认"
         : frame.progress
-          ? progressText(frame)
+          ? status.remind
+            ? progressText(frame) + " · " + status.quiet + " 秒无新活动"
+            : progressText(frame)
           : status.remind
             ? status.quiet + " 秒无新输出"
             : frame.chars
@@ -475,6 +478,11 @@ export const OutputBody = memo(function OutputBody({ body, reading }: { body: st
   );
 });
 
+type RecoveryInput = Parameters<typeof buildRecoveryGuidance>[0];
+type RecoveryResult = ReturnType<typeof buildRecoveryGuidance>;
+const recoveryStepHint = /超时|timeout|中断|取消|失败|限流|429|额度|回执|写盘/i;
+const settledOutcomes = new Set(["done", "finished", "ok", "completed", "passed"]);
+
 export function TaskOutput({
   frame,
   now,
@@ -484,6 +492,8 @@ export function TaskOutput({
   result = "",
   records,
   reading,
+  recovery,
+  onRecoveryAction,
 }: {
   frame: Frame;
   now: number;
@@ -493,6 +503,8 @@ export function TaskOutput({
   result?: string;
   records?: ReactNode;
   reading?: ReadingPosition;
+  recovery?: RecoveryInput;
+  onRecoveryAction?: (guidance: RecoveryResult) => void;
 }) {
   const { options, configure } = useContext(MonitorContext);
   // The last frame can outlive the host. Keep its text and log visible, but
@@ -506,11 +518,82 @@ export function TaskOutput({
     !!outcome &&
     ["failed", "cancelled", "interrupted", "rejected", "unverified"].includes(outcome);
   const findings = !active && outcome === "findings";
-  const heading = interrupted ? "停止前的输出 · 未确认" : active
-    ? "实时输出"
-    : incomplete
-      ? "未采纳的输出"
-      : "本次输出";
+  const normalizedOutcome = outcome ? outcome.trim().toLowerCase() : "";
+  const needsRecovery =
+    !!recovery ||
+    interrupted ||
+    incomplete ||
+    findings ||
+    lagging ||
+    remind ||
+    (!active && !!normalizedOutcome && !settledOutcomes.has(normalizedOutcome));
+  const guidance = useMemo(() => {
+    if (!needsRecovery) return null;
+    const baseChars = result ? result.length : frame.chars ?? 0;
+    const lastStep = frame.steps?.[frame.steps.length - 1]?.[1] || "";
+    const derivedStatus = interrupted
+      ? outcome === "cancelled"
+        ? "cancelled"
+        : "interrupted"
+      : active && (lagging || remind)
+        ? "running"
+        : outcome === "findings"
+          ? "needsAction"
+          : outcome === "unverified"
+            ? "incomplete"
+            : outcome === "rejected"
+              ? "failed"
+              : outcome;
+    const derivedReason =
+      outcome === "findings"
+        ? "审查发现待处理问题"
+        : outcome === "unverified"
+          ? "输出尚未通过校验"
+          : outcome === "rejected"
+            ? "输出未通过验收，未被采纳"
+            : recoveryStepHint.test(lastStep)
+              ? lastStep
+              : "";
+    return buildRecoveryGuidance({
+      ...(derivedStatus ? { status: derivedStatus } : {}),
+      ...(derivedReason ? { reason: derivedReason } : {}),
+      ...(interrupted ? { interruptedChars: frame.chars ?? 0 } : {}),
+      ...(recovery?.chars == null && recovery?.interruptedChars == null
+        ? { chars: baseChars }
+        : {}),
+      quietSeconds: quiet,
+      lagging,
+      remind,
+      clipped: Boolean(frame.clipped),
+      ...(frame.mode ? { mode: frame.mode } : {}),
+      ...(recovery ?? {}),
+    });
+  }, [
+    needsRecovery,
+    result,
+    frame.chars,
+    frame.steps,
+    frame.clipped,
+    frame.mode,
+    interrupted,
+    outcome,
+    active,
+    lagging,
+    remind,
+    quiet,
+    recovery,
+  ]);
+  const needsAttention =
+    remind || lagging || incomplete || findings || (!!guidance && guidance.level !== "info");
+  const heading = interrupted
+    ? "停止前的输出 · 未确认"
+    : active
+      ? "实时输出"
+      : incomplete
+        ? "未采纳的输出"
+        : findings
+          ? "存在待处理问题"
+          : "本次输出";
   const [log, showLog] = useState(false);
   const preview = useMemo(() => {
     if (publicOnly) {
@@ -533,13 +616,13 @@ export function TaskOutput({
       className="task-live"
       aria-label={heading}
       data-mode={interrupted ? "interrupted" : frame.mode}
-      data-quiet={remind || lagging || incomplete || findings}
+      data-quiet={needsAttention}
     >
       <div className="live-head">
         <strong>
           {active ? (
             <Pulse size={17} />
-          ) : incomplete || findings ? (
+          ) : incomplete || findings || (!!guidance && guidance.level !== "info") ? (
             <WarningCircle size={16} />
           ) : (
             <CheckCircle size={16} />
@@ -572,6 +655,47 @@ export function TaskOutput({
             ? "尚未收到新的心跳，正在查询本机状态。"
             : quiet + (frame.progress ? " 秒没有新活动。" : " 秒没有新输出。") + "可继续等待或手动停止。"}
         </p>
+      )}
+      {guidance && (
+        <div
+          className="ux-recovery-card"
+          data-level={guidance.level}
+          role={guidance.level === "error" ? "alert" : "status"}
+        >
+          <div className="ux-recovery-head">
+            <strong className="ux-recovery-headline">
+              {guidance.level === "info" ? (
+                <CheckCircle size={16} aria-hidden="true" />
+              ) : (
+                <WarningCircle size={16} aria-hidden="true" />
+              )}
+              <span>{guidance.headline}</span>
+            </strong>
+            <span className="ux-recovery-level">
+              {guidance.level === "error"
+                ? "异常"
+                : guidance.level === "warning"
+                  ? "注意"
+                  : "提示"}
+            </span>
+          </div>
+          {guidance.detail && (
+            <p className="ux-recovery-detail">{guidance.detail}</p>
+          )}
+          <button
+            type="button"
+            className="ux-recovery-action"
+            onClick={() => {
+              if (onRecoveryAction) {
+                onRecoveryAction(guidance);
+                return;
+              }
+              showLog(true);
+            }}
+          >
+            {guidance.actionLabel}
+          </button>
+        </div>
       )}
       {!!progress && (
         <div className="live-abstract">

@@ -167,6 +167,7 @@ pub async fn revise_plan(run: Arc<Run>, request: &str, expected_version: u32, pi
         view.rerun_reasons.clear();
         view.case_test = None;
         view.main_takeover = false;
+        view.lead_corrections.clear();
         view.rollback_count = 0;
         view.round = 0;
         view.planned_targets = targets;
@@ -296,12 +297,12 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
         let batches = editing::batches(&run.spec, &view, &mut w, idx, &stamp)?;
         (stamp, batches)
     };
-    if view.cells[idx].repairs > 0
-        && view
-            .resolved
-            .iter()
-            .any(|f| f.kind == FailureKind::Handoff && f.tasks.contains(&task.task_id))
-    {
+    // A rejected receipt may benefit from smaller packets. An unsent batch
+    // must use the normal packet size, even after an earlier bad receipt.
+    let reextract = view.cells[idx].repairs > 0 && view.resolved.iter().rev()
+        .find(|f| f.tasks.contains(&task.task_id))
+        .is_some_and(|f| f.kind == FailureKind::Handoff && super::context::segments::can_reextract(&f.detail));
+    if reextract {
         run.view
             .lock()
             .unwrap()
@@ -386,12 +387,7 @@ async fn work(run: Arc<Run>, idx: usize, feedback: String) -> Res<Delivery> {
                 context.reuse_extraction(&notes);
             }
         }
-        if view.cells[idx].repairs > 0
-            && view
-                .resolved
-                .iter()
-                .any(|f| f.kind == FailureKind::Handoff && f.tasks.contains(&task.task_id))
-        {
+        if reextract {
             context.rework = view.cells[idx].repairs;
             context.text.push_str("\n前次未能完整交付。优先保留用户要求的具体结果与必要证据，精简重复说明。严格按协议完整闭合，缺失材料须如实指出。\n");
         }
@@ -814,7 +810,7 @@ fn permission_failure(error: &str) -> bool {
 
 fn worker_failure(error: &str) -> FailureKind {
     if error.starts_with(editing::TECHNICAL) { FailureKind::Technical }
-    else if incomplete_handoff_error(error) { FailureKind::Handoff }
+    else if incomplete_handoff_error(error) || super::context::segments::is_budget(error) { FailureKind::Handoff }
     else if permission_failure(error) { FailureKind::Permission }
     else if error.contains("需用户裁决") { FailureKind::Clarify }
     else if error.starts_with("结构化交付未通过") { FailureKind::Protocol }
@@ -1018,9 +1014,14 @@ async fn one_stage(run: &Arc<Run>, stage: usize, reason: &str) -> Res<Vec<Failur
     Ok(issues)
 }
 
-async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
+async fn test(run: &Arc<Run>, stage: usize) -> Res<Option<Proof>> {
     let spec = run.view.lock().unwrap().execution_spec(&run.spec);
-    let cmd = checks::command_label(&spec.test).ok_or("未知的测试方式")?;
+    // A per-plan Node choice is for the required acceptance cases only.
+    // A project configured for Node still requests the whole test suite.
+    let scoped_node = spec.test == "node" && run.spec.test != "node";
+    let cmd = if scoped_node { checks::SCOPED_NODE_LABEL } else {
+        checks::command_label(&spec.test).ok_or("未知的测试方式")?
+    };
     loop {
         run.ready().await?;
         let mut v = run.view.lock().unwrap();
@@ -1033,8 +1034,16 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
         }
         break;
     }
-    while run.view.lock().unwrap().status == "testApproval" {
-        run.checkpoint()?;
+    loop {
+        {
+            let v = run.view.lock().unwrap();
+            // Leaving the confirmation screen is not a test grant.
+            if v.deferred_delivery.is_some() { return Ok(None); }
+            // A later decision can cancel *only* the optional summary.
+            // Observe the stop flag under the same lock as the decision.
+            run.checkpoint()?;
+            if v.status != "testApproval" { break; }
+        }
         sleep(Duration::from_millis(150)).await;
     }
     run.ready().await?;
@@ -1046,6 +1055,7 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     let mut proof = tokio::task::spawn_blocking(move || -> Res<Proof> {
         let mut m = checks::material(&test_spec, &r.work.lock().unwrap(), &r.stop)?;
         m.requested = requested;
+        m.scoped_node = scoped_node;
         Ok(checks::run(&test_spec.test, stage, round, m, r.stop.clone()))
     })
     .await
@@ -1067,13 +1077,13 @@ async fn test(run: &Arc<Run>, stage: usize) -> Res<Proof> {
     for old in v.tests.iter_mut().filter(|p| p.stage == stage) { old.current = false; }
     v.event(format!(
         "{} · 第 {} 次检查{}",
-        cmd,
+        proof.command,
         round,
         if proof.skipped { "未执行（无候选文件）" } else if proof.ok { "通过" } else { "失败" }
     ));
     v.after_test.clear();
     v.tests.push(proof.clone());
-    Ok(proof)
+    Ok(Some(proof))
 }
 pub async fn execute(run: Arc<Run>) -> Res<()> {
     let mut tested_on_takeover = None;
@@ -1112,10 +1122,15 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         if run.spec.stage(stage)?.kind == Kind::Test && tested_on_takeover != Some(stage) {
             if takeover { tested_on_takeover = Some(stage); }
             match test(&run,stage).await {
-                Ok(proof) if proof.skipped => (),
-                Ok(proof) if !proof.ok && !run.spec.report_on_failure =>
-                    issues.push(Failure::host_test(&run.snapshot(),&proof)),
-                Ok(proof) if !proof.ok =>
+                Ok(None) => return Ok(()),
+                Ok(Some(proof)) if proof.skipped => (),
+                Ok(Some(proof)) if !proof.ok && !run.spec.report_on_failure => {
+                    issues.push(Failure::host_test(&run.snapshot(),&proof));
+                    // A verdict is already available locally. Do not require
+                    // a paid interpretation or a repair to reach the choice.
+                    interpret = false;
+                }
+                Ok(Some(proof)) if !proof.ok =>
                     run.view.lock().unwrap().event("检查未通过，继续只读诊断并汇总报告"),
                 Ok(_) => (),
                 Err(e) => {
@@ -1125,6 +1140,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
                 }
             }
         }
+        let waiting_for_choice = !interpret && !run.spec.report_on_failure;
         if interpret {
             match one_stage(&run,stage,&feedback).await {
                 Ok(failures) => issues.extend(failures),
@@ -1140,9 +1156,18 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         // No worker, account or file lease is retained while awaiting input.
         let mut v = run.view.lock().unwrap();
         run.checkpoint()?;
-        // A lead gets one attempt per remaining task. Continue from intact
-        // sources and never rerun an ambiguous send or a rejected task.
+        // Correct definite rejected results before sending dependent tasks.
+        // A rejected reservation is not an answer: stop before dispatching
+        // more tasks that would encounter the very same exhausted allowance.
+        if waiting_for_choice {
+            issues.extend(std::mem::take(&mut v.failures));
+            repair::hold(&run.spec, &mut v, issues);
+            v.message = "本次检查未通过或未能执行。请在“交付与继续”中选择交付或修订。".into();
+            return Ok(());
+        }
+        let correct = v.failures.is_empty() && repair::lead_correction(&run.spec, &v, &issues);
         if v.main_takeover && interpret && !v.cells.iter().any(|c| c.state == "checkpoint")
+            && !correct && !issues.iter().any(repair::budget_block)
             && issues.iter().all(|f|
             !matches!(f.kind, FailureKind::Permission | FailureKind::Unknown | FailureKind::Cancelled))
         {
@@ -1152,15 +1177,17 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
         }
         issues.extend(std::mem::take(&mut v.failures));
         repair::hold(&run.spec,&mut v,issues);
-        if !repair::automatic(&run.spec,&v) && !repair::takeover_due(&run.spec,&v) { return Ok(()); }
+        if !correct && !repair::automatic(&run.spec,&v) && !repair::takeover_due(&run.spec,&v) { return Ok(()); }
         if let Err(reason) = repair::prepare(&run,&mut v,"auto",&[]) {
             let issue = Failure::new(&v,FailureKind::Permission,&reason);
             v.failures.push(issue);
             v.resolution_actions.clear();
+            v.resume_models.clear();
             v.summary = super::delivery::report(&v, "");
             v.set("needsAction",format!("已生成阶段报告 · {reason}"));
             return Ok(());
         }
+        tested_on_takeover = None;
     }
     run.ready().await?;
     let mut v = run.view.lock().unwrap();
@@ -1168,7 +1195,7 @@ pub async fn execute(run: Arc<Run>) -> Res<()> {
     if !v.failures.is_empty() {
         let issues = std::mem::take(&mut v.failures);
         repair::hold(&run.spec, &mut v, issues);
-        if v.changes.is_empty() && (v.resolution_actions.is_empty() ||
+        if v.changes.is_empty() && run.work.lock().unwrap().before_repair.is_none() && (v.resolution_actions.is_empty() ||
             (v.resolution_actions == ["continue"] && super::continuation::eligible(&run.spec, &v).next().is_some())) {
             drop(v);
             run.finish("partial", "已交付阶段报告，仍有未核验项，未应用文件");

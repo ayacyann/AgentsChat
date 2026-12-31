@@ -195,7 +195,25 @@ impl Review {
         let mut review = Self::default();
         let version = match inputs {
             Inputs::Approved(_) => v.spec_version.clone(),
-            Inputs::Plan(..) => evidence::spec_version(spec, v),
+            Inputs::Plan(..) => {
+                let version = evidence::spec_version(spec, v);
+                // A per-run recipe is deliberately not restored as a grant.
+                // Keep the receipts provisional if that one choice explains
+                // the entire mismatch. Approval checks the actual new choice
+                // and every input again before any output can be reused.
+                if v.case_test.is_none() && spec.test == "static" && !prior.is_empty()
+                    && prior.values().all(|(stamp, _, _)| stamp.spec_version != version) {
+                    v.cells.iter().filter(|c| c.task.enabled)
+                        .flat_map(|c| &c.task.criteria)
+                        .filter(|c| c.required)
+                        .find_map(|c| super::review::planning::known_test(&c.source))
+                        .map(|test| evidence::spec_version(&Spec {
+                            test: test.into(), ..spec.clone()
+                        }, v))
+                        .filter(|id| prior.values().all(|(stamp, _, _)| stamp.spec_version == *id))
+                        .unwrap_or(version)
+                } else { version }
+            },
         };
         let mut seen = HashSet::new();
         for (index, cell) in v.cells.iter().enumerate() {

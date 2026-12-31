@@ -46,7 +46,8 @@ import {
   type ReasoningMeta,
 } from "./reasoning";
 import type { Selection } from "./brief";
-import { recoverAssignments, recoveryMode, runningCells } from "./recovery";
+import { continuationIds, recoverAssignments, recoveryMode, runningCells } from "./recovery";
+import { writtenRecheck } from "./writtenRecheck";
 import {
   type Task,
   type Config,
@@ -339,6 +340,24 @@ export function Workspace({
   const [intent, setIntent] = useState<"continue" | "restart" | undefined>();
   const mode = job && recoveryMode(job.view);
   const recovery = mode && job ? recoverAssignments(project, flow, job, queueKey, brief) : null;
+  async function recheckWritten() {
+    if (!job || busy || starting.current) return;
+    starting.current = true;
+    report("");
+    wait(true);
+    lock(true);
+    try {
+      const { spec, tasks } = writtenRecheck(job, base);
+      const view = await invoke<View>("flow_restore_plan", { spec, tasks });
+      onJob({ spec, view, restoredFrom: job.view.id }, false);
+    } catch (error) {
+      report(String(error));
+    } finally {
+      starting.current = false;
+      wait(false);
+      lock(false);
+    }
+  }
   async function restore(tasks?: Task[], choice?: "continue" | "restart") {
     if (!job || !recovery || busy) return;
     report("");
@@ -379,7 +398,7 @@ export function Workspace({
         resume
           ? { spec: runtimeSpec, tasks: restoredTasks, previous: job.view }
           : { spec: runtimeSpec, tasks: restoredTasks, previous: source,
-            reuseTaskIds: source ? job.view.reusableTaskIds : undefined },
+            reuseTaskIds: source ? continuationIds(job, history) : undefined },
       );
       onJob(
         { spec: boundSpec, view, restoredFrom: job.view.id },
@@ -504,7 +523,9 @@ export function Workspace({
             onUpdate={onView}
             onDraft={(draft) => onJob({ ...job, draft })}
             onRestore={choice => {
-              if (choice === "restart" && job.view.status === "needsAction") {
+              if (choice === "recheck") {
+                void recheckWritten();
+              } else if (choice === "restart" && job.view.status === "needsAction") {
                 setIntent("restart");
                 show("recover");
               } else void restore(undefined, choice);
@@ -1073,7 +1094,7 @@ export function Workspace({
           plan={recovery}
           busy={busy}
           reviewFirst={!!intent || mode !== "restart" || recovery.changed}
-          reuse={intent === "continue" ? job?.view.reusableTaskIds : undefined}
+          reuse={intent === "continue" && job ? continuationIds(job, history) : undefined}
           error={error}
           close={() => {
             report("");

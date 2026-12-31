@@ -14,6 +14,9 @@ import {
   reasoningInProgress,
   updateProjectReasoning,
   appendPublicAgentRepliesForMembers,
+  continuationDetails,
+  isCurrentReply,
+  taskBudgetReason,
 } from "../src/agents/projects/schema.ts";
 import {
   DEFAULT_REASONING,
@@ -417,4 +420,97 @@ test("next-round public replies are carried to every member without duplicating 
       "按书脊颜色渐变排列，每格留白更清爽",
     ]);
   }
+});
+
+test("only the current accepted reply is shared, while failed attempts stay in the author's own history", () => {
+  const members = [member(route("codex", "author")), member(route("antigravity", "reviewer"))];
+  const owner = agentContextKey(members[0]), other = agentContextKey(members[1]);
+  const source = { [owner]: [{ time: 1, role: "assistant", text: "原成员保留的未采纳答复" }] };
+  const stamp = { runId: "now", taskId: "a", attempt: 2, accepted: true };
+  const reply = { kind: "reply", time: 8, attempt: 2, accepted: true, model: "model-a", text: "核对后的答复" };
+  const cell = {
+    taskId: "a", model: 1, state: "done", attempt: 2, evidence: stamp,
+    responses: [
+      { ...reply, attempt: 1, text: "旧尝试" },
+      { ...reply, evidence: { ...stamp, attempt: 1 }, text: "旧尝试凭据" },
+      { ...reply, evidence: { ...stamp, runId: "previous" }, text: "旧轮凭据" },
+      { ...reply, evidence: { ...stamp, taskId: "b" }, text: "其他任务凭据" },
+      { ...reply, accepted: false, text: "明确未采纳" },
+      { ...reply, evidence: { ...stamp, accepted: false }, text: "凭据未采纳" },
+      { ...reply, kind: "runtime", text: "未派发" },
+      { ...reply, evidence: stamp },
+    ],
+  };
+  const cells = [
+    cell,
+    { ...cell, evidence: { ...stamp, accepted: false }, responses: [{ ...reply, text: "任务结果未采纳" }] },
+    { ...cell, evidence: undefined, responses: [{ ...reply, evidence: { ...stamp, runId: "old" }, text: "恢复前答复" }] },
+    ...["failed", "unverified", "rejected", "checkpoint", "pending", "cancelled"].map(state =>
+      ({ ...cell, state, evidence: undefined, responses: [{ ...reply, accepted: undefined, text: state }] })),
+    { model: 2, state: "done", responses: [{ time: 10, kind: "reply", text: "旧版正常答复" }] },
+  ];
+  const before = structuredClone({ source, cells });
+  const first = appendPublicAgentRepliesForMembers(source, members, cells, "now");
+  const repeated = appendPublicAgentRepliesForMembers(first, members, cells, "now");
+  assert.deepEqual(repeated[owner].map(t => t.text), ["原成员保留的未采纳答复", "核对后的答复", "旧版正常答复"]);
+  assert.deepEqual(repeated[other].map(t => t.text), ["核对后的答复", "旧版正常答复"]);
+  assert.deepEqual({ source, cells }, before);
+  assert.equal(isCurrentReply(cell, cell.responses[2]), false);
+  assert.equal(isCurrentReply(cell, cell.responses[4]), true, "a current rejected reply is still visible in its task");
+  assert.equal(isCurrentReply(cell, cell.responses[6]), false, "a runtime note is not a public reply");
+});
+
+test("a budget extension must be offered explicitly and preserves the cumulative call count", () => {
+  const base = { id: "run", calls: 63, resolutionActions: ["continue"] };
+  assert.deepEqual(continuationDetails(base), {
+    action: "continue", limit: 64, used: 63, remaining: 1, pending: 0, unsent: 0,
+  });
+  assert.equal(continuationDetails({ ...base, callLimit: 0 }).limit, 64);
+  for (const resolutionActions of [["continueBudget"], ["continue", "continueBudget"]]) {
+    const details = continuationDetails({ ...base, resolutionActions });
+    assert.equal(details.action, "continueBudget");
+    assert.equal(details.remaining, 1);
+    assert.equal(details.used, 63);
+  }
+  const after = continuationDetails({ ...base, callLimit: 127, calls: 65 });
+  assert.equal(after.action, "continue");
+  assert.equal(after.used, 65);
+  assert.equal(after.remaining, 62);
+  const exhausted = continuationDetails({ id: "run", calls: 64, resolutionActions: ["repair"] });
+  assert.equal(exhausted.action, undefined);
+  assert.equal(exhausted.remaining, 0);
+});
+
+test("continuation counts pending reservations separately from unsent requests and earlier runs", () => {
+  const row = { runId: "run", callId: "1", result: "pending", sent: false };
+  const view = {
+    id: "run", calls: 62, resolutionActions: ["continueBudget"], usage: [
+      row, { ...row, result: "rejected" }, { ...row, result: "rejected" },
+      { ...row, callId: "2" }, { ...row, callId: "3", result: "failed", sent: true },
+      { ...row, callId: "4", runId: "previous", result: "rejected" },
+    ],
+  };
+  assert.deepEqual(continuationDetails(view), {
+    action: "continueBudget", used: 62, limit: 64, pending: 1, remaining: 1, unsent: 1,
+  });
+});
+
+test("a budget reason belongs only to the latest unsent request of the same run, task and attempt", () => {
+  const task = { taskId: "task", attempt: 2 };
+  const refusal = { runId: "now", targets: [task], sent: false, result: "rejected", budgetReason: "本层未派发" };
+  const view = { id: "now", usage: [
+    refusal,
+    { ...refusal, targets: [{ ...task, attempt: 1 }], budgetReason: "旧尝试" },
+    { ...refusal, runId: "old", budgetReason: "旧轮" },
+    { ...refusal, targets: [{ ...task, taskId: "peer" }], budgetReason: "其他成员" },
+  ] };
+  assert.equal(taskBudgetReason(view, task), "本层未派发");
+  const legacy = { ...task, note:"分段完整性核对失败 · 所需分段及汇总超过本轮剩余调用额度，未发送这一批。" };
+  assert.match(taskBudgetReason({id:view.id,usage:[{...refusal,budgetReason:undefined}]}, legacy), /未发送/);
+  assert.equal(taskBudgetReason({id:view.id,usage:[{...refusal,sent:true,budgetReason:undefined}]}, legacy), undefined);
+  assert.equal(taskBudgetReason({id:view.id},legacy), undefined);
+  assert.equal(taskBudgetReason(view, { ...task, attempt: 3 }), undefined);
+  assert.equal(taskBudgetReason({ id: view.id }, task), undefined);
+  view.usage.push({ ...refusal, sent: true, result: "failed" });
+  assert.equal(taskBudgetReason(view, task), undefined, "a sent failure supersedes an earlier local refusal");
 });

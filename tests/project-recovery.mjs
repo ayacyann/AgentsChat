@@ -5,7 +5,7 @@ import { chromium } from "playwright";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import assert from "node:assert/strict";
-import { mkdir, writeFile, readFile, mkdtemp } from "node:fs/promises";
+import { mkdir, writeFile, readFile, mkdtemp, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -103,7 +103,7 @@ const seed = async (list, pr = project) => {
       }))
         localStorage.setItem(key, JSON.stringify(value));
     },
-    { pr, list, routes },
+    { pr, list, routes: pr.config.members.map(m => m.route) },
   );
   await p.reload();
 };
@@ -374,10 +374,10 @@ async function verifyPaperRecovery() {
     assert.equal(run.calls,calls.length);
     assert.equal(run.rollbackCount,2);
     assert(run.mainTakeover);
-    assert.deepEqual(run.cells.map(t=>t.attempt),[1,1,4,1,1,1,1,1]);
+    assert.deepEqual(run.cells.map(t=>t.attempt),[1,1,rejectLead ? 5 : 4,1,1,1,1,1]);
     assert.deepEqual(run.cells.map(t=>t.model),[2,2,1,1,1,1,1,1]);
     const merges=calls.filter(c=>c.title==="merge");
-    assert.deepEqual(merges.map(c=>c.model),[models[1],models[1],models[1],models[0]]);
+    assert.deepEqual(merges.map(c=>c.model),[models[1],models[1],models[1],models[0],...(rejectLead ? [models[0]] : [])]);
     for (const c of merges) assert.deepEqual(c.found,["LANTERN_938","MINT_472","SAIL_615"]);
     assert.deepEqual(calls.filter(c=>c.title!=="part"&&c.title!=="merge").map(c=>c.title),
       titles.filter((_,i)=>i!==2));
@@ -654,7 +654,599 @@ async function verifyContinuity() {
   }
 }
 
-try {
+const phase = (kind, access = "read", parallel = false) => ({
+  kind, title: kind, access, instruction: "按阶段核对合成记录", parallel, pinned: kind === "summary" ? 1 : 0,
+});
+const item = (title, stage, model, reads = [], writes = [], after = []) => ({
+  title, stage, model, reads, writes, after, enabled: true, goal: "核对并完成合成记录",
+  accept: "满足本轮交付要求", why: "合成样本分工",
+});
+
+// A reviewer escalates after ten files are written. Check both a live retry
+// and a new process without any of the prior native approvals or file backups.
+async function verifyWrittenRecheck(restart, budget = false, upgrade = false) {
+  const dir = await mkdtemp(path.join(scratch,"written-"));
+  const pr = { ...project, path: dir };
+  const spec = {
+    ...getSpec(pr,workflow,"生成项目说明和回归测试",{},room.id),
+    stages: [phase("analysis","read",true),phase("build","write",true),phase("test","full"),
+      phase("review"),phase("summary")], deliveryMode:"implement",
+  };
+  service.state.mode = "lead-completion";
+  service.state.escalateReview = !budget;
+  const contents = service.state.contents = {};
+  await mkdir(path.join(dir,"tests"));
+  const unrelated = upgrade ? "// The previous runner automatically discovers this file.\n"
+    : "throw Error('must not run during targeted verification');\n";
+  await writeFile(path.join(dir,"unrelated.test.mjs"),unrelated);
+  const tasks = Array.from({length:4},(_,i)=>item("核对需求 "+i,1,1));
+  for (let i=0; i<3; i++) {
+    const source = "tests/acceptance-"+i+".test.mjs";
+    let text = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n";
+    const criteria = Array.from({length:3},(_,j)=>{
+      const name = "missing-field-"+i+"-"+j;
+      const input = (21+i+j)+" * 2", expected = String((21+i+j)*2);
+      text += "test('"+name+"',()=>assert.equal("+input+", "+expected+"));\n";
+      return {caseName:name, source, input, expected, required:true};
+    });
+    contents[source] = text;
+    const writes = [source];
+    for (let k=0; k<(i===2 ? 3 : 2); k++) {
+      const file = "artifact-"+i+"-"+k+".txt";
+      contents[file] = "approved content "+i+" "+k+"\n";
+      writes.push(file);
+    }
+    tasks.push({...item("完成交付 "+i,2,1,[],writes,[1,2,3,4]), criteria, independentRequired:true});
+  }
+  tasks.push(item("测试证据",3,1,[],[],[5,6,7]),
+    item("独立审查",4,2,Object.keys(contents),[],[5,6,7,8]),item("交付",5,1,[],[],[9]));
+  if (budget) {
+    // Reserve enough material for the first eight tasks to consume 62 of
+    // 64 physical requests at the current 144 KiB transport boundary.
+    const files = [];
+    for (const size of [455000,455000,455000,455000,190000]) {
+      const name = "analysis-"+files.length+".txt";
+      await writeFile(path.join(dir,name),"A small lamp with three blue bulbs. ".repeat(14000).slice(0,size));
+      files.push(name);
+    }
+    for (const entry of tasks.slice(0,3)) entry.reads=files.slice(0,4);
+    tasks[3].reads=[...files.slice(0,3),files[4]];
+    tasks[8].reads=[...tasks[8].reads.slice(0,8),...files.slice(0,2)];
+    spec.maxRollback=0;
+  }
+  const draft = await ipc("flow_restore_plan",{spec,tasks});
+  const ready = await ipc("flow_acceptance",{
+    id:draft.id,version:draft.version,tasks:draft.cells.map(taskOnly),test:"node",supplement:false,
+  });
+  const view = await ipc("flow_action",{id:ready.id,version:ready.version,action:"approve_write",tasks:null});
+  await seed([{...room,job:{spec,view}}],pr);
+  await p.locator('.board[data-phase="testApproval"]').waitFor({timeout:budget?90000:22000});
+  await click("授权本次测试");
+  if (!upgrade) {
+    const scope = p.getByRole("dialog");
+    assert.match(await scope.innerText(),/-- <本轮反例文件>/);
+    await scope.getByText("本轮测试文件 · 3 个",{exact:true}).click();
+    for (const name of Object.keys(contents).filter(p=>p.endsWith(".test.mjs")))
+      await scope.getByText(name,{exact:true}).waitFor();
+    assert.doesNotMatch(await scope.innerText(),/unrelated\.test/);
+  }
+  await click("确认运行");
+  await state("needsAction");
+  const written = (await job()).view;
+  assert(written.previewWritten && !written.filesApplied);
+  assert.equal(written.changes.length,10);
+  assert.equal(written.tests[0].verifiedCases.length,9);
+  if (budget) {
+    assert.equal(written.calls,62);
+    assert.equal(written.cells[8].state,"failed");
+    assert.equal(written.usage.at(-1).sent,false);
+    assert(written.resolutionActions.includes("continueBudget"));
+    assert.match(await p.locator('.resolution-panel .proof summary').first().innerText(),/调用额度不足/);
+    await capture("written-before-budget-resume");
+    // A held run opens Changes & tests. The task cards mount on the task tab.
+    await p.locator(".run-tabs button").first().click();
+    const row = p.locator('.task-card[data-task="8"]');
+    await row.scrollIntoViewIfNeeded();
+    assert.match(await row.locator("summary .state").first().innerText(),/本批未派发/);
+    await row.getByText("待核验",{exact:true}).waitFor();
+    assert.doesNotMatch(await row.innerText(), /未采纳的输出|需修复阻断项/);
+    await capture("written-budget-task");
+  } else assert.equal(written.cells[8].review.decision,"escalate");
+  assert.equal(written.cells[9].attempt,0);
+  service.state.escalateReview = false;
+  const versions = async () => Promise.all(Object.keys(contents).map(async name => {
+    const {ino,mtimeNs} = await stat(path.join(dir,name),{bigint:true});
+    return [ino,mtimeNs];
+  }));
+  const original = await versions();
+  const unchanged = async () => {
+    for(const [name,content] of Object.entries({...contents,"unrelated.test.mjs":unrelated}))
+      assert.equal(await readFile(path.join(dir,name),"utf8"),content);
+    assert.deepEqual(await versions(),original);
+  };
+  await unchanged();
+  const count = service.state.requests.length;
+  if (!restart) {
+    await click("继续执行");
+    await p.getByRole("dialog").waitFor();
+    assert.equal(await p.locator(".continue-review select").count(),2);
+    if (budget) {
+      assert.equal(await p.getByLabel("继续任务模型 9",{exact:true}).inputValue(),"2");
+      await capture("written-confirm-budget");
+    }
+    await click("确认继续执行");
+    await state("preview");
+    const completed = (await job()).view;
+    assert(completed.previewWritten && !completed.filesApplied);
+    assert.equal(completed.tests.length,1);
+    assert(completed.tests[0].ok && completed.tests[0].current);
+    assert.equal(completed.cells[8].attempt,2);
+    assert(completed.cells[8].review.independent && completed.cells[8].review.decision==="pass");
+    assert.equal(completed.cells[9].attempt,1);
+    assert.equal(service.state.requests.length,count+completed.calls-written.calls);
+    if (budget) {
+      assert(completed.mainTakeover && completed.calls>64);
+      assert(completed.cells.slice(0,8).every(c=>c.attempt===1));
+      assert.equal(completed.callLimit,126);
+    } else assert.equal(completed.calls-written.calls,2);
+    await unchanged();
+    await click("验收已写入的 10 个文件");
+    await click("确认验收");
+    await state("done");
+    assert((await job()).view.filesApplied);
+    await unchanged();
+    console.log("PASS WebView2 live rejected review continued to acceptance without replaying writers, tests or rewriting 10 files,",written.calls,"->",completed.calls);
+    return;
+  }
+  await close();
+  await open(exe);
+  await state("interrupted");
+  await capture("interrupted-with-files");
+  await click("复验已写入文件");
+  await state("plan");
+  const recheck = (await job()).view;
+  assert.notEqual(recheck.id,written.id);
+  assert.equal(recheck.cells.length,6);
+  assert.equal(recheck.cells.filter(c=>c.writes.length).length,0);
+  assert.equal(recheck.cells.flatMap(c=>c.criteria??[]).filter(c=>c.required).length,9);
+  assert.equal(recheck.tests.length,0);
+  assert.equal(recheck.cells[4].model,2);
+  await click("确认本轮测试方式");
+  await p.getByRole("button",{name:"批准并执行 6 项任务",exact:true}).waitFor();
+  assert.equal(service.state.requests.length,count);
+  await click("批准并执行 6 项任务");
+  await state("testApproval");
+  await click("授权本次测试");
+  assert.match(await p.getByRole("dialog").innerText(),/-- <本轮反例文件>/);
+  await capture("scoped-node-confirmation");
+  await click("确认运行");
+  await state("done");
+  const result = (await job()).view;
+  assert.equal(result.tests.length,1);
+  assert.ok(result.tests[0].current && result.tests[0].ok);
+  assert.equal(result.tests[0].verifiedCases.length,9);
+  assert(result.cells[4].review.independent);
+  assert.equal(result.cells[4].review.decision,"pass");
+  assert.equal(result.cells[5].model,1);
+  assert(result.cells.every(c=>c.state==="done" && c.attempt===1));
+  assert.deepEqual(result.changes,[]);
+  assert(!result.filesApplied);
+  assert.equal(service.state.requests.length,count+6);
+  const previous = (await rooms()).find(r=>r.id===room.id).jobHistory.find(j=>j.view.id===written.id);
+  assert(previous.view.previewWritten && !previous.view.filesApplied && previous.view.status==="interrupted");
+  assert.equal(previous.view.changes.length,10);
+  await unchanged();
+  await capture("rechecked-written");
+  console.log("PASS WebView2 interrupted 10-file delivery, 9 verified cases, fresh review and report; no rewrites",upgrade?"after upgrade":"after restart");
+}
+
+// Real WebView2 + the packaged Rust scheduler. Only a local HTTP fixture
+// supplies model replies. Node actually executes the synthetic failed test.
+// Long history with a nearly full reference leaves an unrealistically small
+// space for a model's receipts if only the history is split.
+async function verifyDeliveryCapacity(before) {
+  const dir = await mkdtemp(path.join(scratch,"capacity-"));
+  const flow = presets.find(f=>f.id==="general");
+  const pr = {...project, path:dir, config:initialConfig(routes,flow.id)};
+  const ref = "unit abc 015 ".repeat(10300)+"REFERENCE_END";
+  const past = "HISTORY_BEGIN "+"早先记录".repeat(7800)+" HISTORY_END";
+  await writeFile(path.join(dir,"ref.txt"),ref);
+  const m = pr.config.members[1];
+  const key = agentContextKey(m);
+  const history = {[key]:[{time:100,role:"assistant",agent:m.label,model:m.route.model,text:past}]};
+  const spec = {...getSpec(pr,flow,"读取参考并汇总资料",history,room.id),repair:false,
+    stages:[phase("analysis"),phase("summary")]};
+  const tasks = [item("资料提取",1,2,["ref.txt"]),item("汇总",2,1,[],[],[1])];
+  service.state.mode = "delivery-capacity";
+  const draft = await ipc("flow_restore_plan",{spec,tasks});
+  let view = await ipc("flow_action",{id:draft.id,version:draft.version,action:"approve",tasks:null});
+  for (let i=0;i<450 && view.status==="working";i++) {
+    await pause(100);
+    view = await ipc("flow_status",{id:draft.id});
+  }
+  const sent = service.state.requests;
+  const parts = sent.filter(r=>r.part);
+  console.log("capacity",before?"before":"after",view.status,view.message,view.cells[0].note,
+    Buffer.byteLength(ref),Buffer.byteLength(past),sent.map(r=>[r.part?"part":r.final?"final":"task",r.bytes]));
+  assert.equal(view.agentContext[key][0].text,past,"archived history remains intact");
+  assert.equal(await readFile(path.join(dir,"ref.txt"),"utf8"),ref);
+  assert(sent.every(r=>r.bytes<=144*1024));
+  if (before) {
+    assert.equal(view.status,"needsAction");
+    assert.match(view.cells[0].note,/分段完整性核对失败/);
+  } else {
+    assert.equal(view.status,"done");
+    assert(parts.length>=2 && !parts.some(r=>r.reduction));
+    assert.deepEqual(sent.find(r=>r.final)?.signs,["HISTORY_BEGIN","HISTORY_END","REFERENCE_END"]);
+    assert.match(view.summary,/HISTORY_BEGIN HISTORY_END REFERENCE_END/);
+    assert(view.usage.some(u=>u.beforeCompression>u.estimatedInputTokens));
+  }
+  console.log("PASS delivery capacity",before?"reproduced legacy failure":"preserved all references");
+}
+
+// A full-access read still goes through masking. Corrupting a TypeScript
+// match declaration in the test copy fails the whole file before assertions.
+async function verifyScannerCopy(before) {
+  const dir = await mkdtemp(path.join(scratch,"scanner-"));
+  const scanner = "export function scan(text: string) {\n"+
+    "  const strings = /abc/g;\n  let token: RegExpExecArray | null;\n  let n=0;\n"+
+    "  while ((token = strings.exec(text))) {\n    n+=token[0].length;\n  }\n  return n;\n}\n";
+  const sample = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"+
+    "import {scan} from './sample.ts';\ntest('match scanner',()=>assert.equal(scan('abc abc'),6));\n";
+  await writeFile(path.join(dir,"sample.ts"),scanner);
+  await writeFile(path.join(dir,"sample.test.mjs"),sample);
+  await writeFile(path.join(dir,"sample.yaml"),example);
+  const spec = {...getSpec({...project,path:dir},workflow,"核对合成扫描器",{},room.id),
+    repair:false, test:"node",stages:[phase("analysis","full"),phase("test","full"),phase("summary")]};
+  const tasks = [item("只读核对",1,1,["sample.ts","sample.test.mjs","sample.yaml"]),
+    item("核对运行",2,1,[],[],[1]),item("汇总",3,1,[],[],[2])];
+  service.state.mode = "lead-completion";
+  const draft = await ipc("flow_restore_plan",{spec,tasks});
+  const action = (v,action) => ipc("flow_action",{id:v.id,version:v.version,snapshotId:v.snapshotId,action,tasks:null});
+  const wait = async v => {
+    for(let i=0;i<180 && v.status==="working";i++){
+      await pause(80);
+      v = await ipc("flow_status",{id:v.id});
+    }
+    return v;
+  };
+  const approval = await wait(await action(draft,"approve"));
+  assert.equal(approval.status,"testApproval",approval.message);
+  const end = await wait(await action(approval,"test"));
+  assert.equal(end.tests.length,1);
+  const proof = end.tests[0];
+  assert(!proof.skipped);
+  assert.equal(proof.ok,!before,proof.text);
+  assert.equal(await readFile(path.join(dir,"sample.ts"),"utf8"),scanner);
+  assert.equal(await readFile(path.join(dir,"sample.yaml"),"utf8"),example);
+  assert(!service.state.leaked && !JSON.stringify(end).includes("NEVER_SHARE_THIS_VALUE"));
+  if (before) assert.match(proof.text,/sample\.test\.mjs/);
+  else {
+    assert.match(proof.text,/match scanner/);
+    assert.equal(end.status,"done",end.message);
+  }
+  console.log("PASS delivery scanner",before?"reproduced file failure":"ran real Node test",end.status,proof.ok,
+    proof.text.split("\n").filter(l=>/SyntaxError|sample\.test\.mjs|match scanner/.test(l)).slice(0,4));
+}
+
+async function verifyDeliveryChoice(variant) {
+  const dir = await mkdtemp(path.join(scratch,"delivery-"+variant+"-"));
+  const independently = ["lead","previous","review"].includes(variant);
+  const auditor = fromMagpie("direct","mockdev/model-beta","saved-audit",service.url+"/v1");
+  const members = independently ? initialConfig([...routes,auditor],workflow.id).members.map(m=>({...m,access:"full"}))
+    : config.members;
+  const pr = { ...project, path:dir, config:{...config,members} };
+  const spec = {
+    ...getSpec(pr,workflow,"生成合成说明与测试",{},room.id),
+    stages:[phase("analysis"),phase("build","write"),phase("test","full"),phase("review"),phase("summary")],
+    deliveryMode:"implement", maxRollback:1,
+  };
+  const source = "tests/math.test.mjs";
+  const title = "missing-field";
+  const valid = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"+
+    "test('missing-field',()=>assert.equal(21 * 2, 42));\n";
+  const broken = valid.replace("21 * 2,", "21 * 2 + 1,");
+  const original = "ORIGINAL_DELIVERY_TEXT\n";
+  const written = "CANDIDATE_DELIVERY_TEXT\n";
+  const output = path.join(dir,"result.txt");
+  const testPath = path.join(dir,source);
+  await mkdir(path.join(dir,"tests"));
+  await writeFile(output, original);
+  const contents = {"result.txt":written,[source]:variant==="review"?valid:broken};
+  const tasks = [
+    item("只读分析",1,1),
+    {...item("修正合成内容",2,independently?2:1,["result.txt"],Object.keys(contents),[1]), independentRequired:true,
+      criteria:[{caseName:title,source,input:"21 * 2",expected:"42",required:true}]},
+    item("检查测试结果",3,1,[],[],[2]),
+    item("复核测试与内容",4,independently?3:2,Object.keys(contents),[],[2,3]),
+    item("说明交付情况",5,1,[],[],[4]),
+  ];
+  const serviceState = service.state;
+  const firstCall = serviceState.requests.length;
+  const requestsFor = title => serviceState.requests.slice(firstCall).filter(r => r.title===title).map(r => r.model);
+  Object.assign(serviceState,{mode:"lead-completion",contents,escalateReview:variant==="review",invalidReport:false,
+    rejectRepair:false,reportDelay:0,deliveryFacts:undefined});
+  const preview = variant==="keep" || variant==="previous" || variant==="external";
+  const draft = await ipc("flow_restore_plan",{spec,tasks});
+  const ready = await ipc("flow_acceptance",{id:draft.id,version:draft.version,tasks:draft.cells.map(taskOnly),test:"node",supplement:false});
+  const view = await ipc("flow_action",{id:ready.id,version:ready.version,action:preview?"approve_write":"approve",tasks:null});
+  await seed([{...room,job:{spec,view}}],pr);
+  await state("testApproval");
+  const button = (name) => p.getByRole("dialog").getByRole("button",{name,exact:true});
+  const authorize = async () => { await click("授权本次测试"); await click("确认运行"); };
+  const early = ["skip","cancelReport","invalidReport"].includes(variant);
+  if (!early) {
+    await authorize();
+    await state("needsAction");
+  }
+  const waiting = (await job()).view;
+  assert.equal(waiting.previewWritten, preview);
+  assert.equal(waiting.changes.length,2);
+  assert.equal(waiting.tests.length,early?0:1);
+  if (variant==="review") {
+    assert.equal(waiting.tests[0].ok,true);
+    assert.equal(waiting.cells[3].review.decision,"escalate");
+  } else if (!early) {
+    assert(!waiting.tests[0].ok && waiting.tests[0].current);
+    assert.equal(waiting.cells[1].attempt,1, "no implicit writer retry");
+    assert.equal(waiting.cells[2].attempt,0,"no paid test interpretation before user choice");
+    assert.deepEqual(requestsFor("检查测试结果"),[]);
+  }
+  const calls = serviceState.requests.length;
+  assert.equal(await readFile(output,"utf8"),preview?written:original);
+  const openChoice = async () => {
+    await click("交付与继续");
+    const modal = p.getByRole("dialog",{name:"交付与继续"});
+    await modal.waitFor();
+    const fits = await modal.evaluate(node => [node,...node.querySelectorAll(".sheet-content,.delivery-option,.delivery-summary")].every(el => el.scrollWidth <= el.clientWidth + 1));
+    assert(fits,"delivery dialog should fit the viewport");
+    return modal;
+  };
+  const originalSize = await p.evaluate(() => ({width:innerWidth,height:innerHeight}));
+  if (variant==="lead") await p.setViewportSize({width:820,height:540});
+  const modal = await openChoice();
+  if (variant==="lead") {
+    const allVisible = await modal.evaluate(el => {
+      const body = el.querySelector(".sheet-content").getBoundingClientRect();
+      return [...el.querySelectorAll(".delivery-option > button")].every(button => {
+        const r = button.getBoundingClientRect();
+        return r.top >= body.top-1 && r.bottom <= body.bottom+1;
+      });
+    });
+    await capture("delivery-compact");
+    assert(allVisible,"the minimum window must show all three primary choices");
+  }
+  const useLocal = () => modal.getByRole("checkbox").uncheck();
+  if (variant==="skip") {
+    await useLocal();
+    await modal.getByText("核对 2 个文件的差异").click();
+    await button("result.txt").click();
+    await p.getByRole("dialog",{name:"result.txt"}).waitFor();
+    await button("返回").click();
+    assert.equal(await modal.getByRole("checkbox").isChecked(),false,"diff keeps local report choice");
+    await button("仅交付报告").click();
+  } else if (variant==="exitReport") {
+    serviceState.reportDelay = 6000;
+    await button("写入当前修改").click();
+    await state("reporting");
+    for(let i=0;i<75 && !serviceState.deliveryFacts;i++) await pause(20);
+    assert(serviceState.deliveryFacts);
+    await p.waitForFunction(() => JSON.parse(localStorage.getItem("agentschat.rooms.2"))[0].job.view.status==="reporting");
+    const localReport = (await job()).view.summary;
+    await close();
+    await open(exe);
+    await state("partial");
+    const restored = (await job()).view;
+    assert.match(restored.message,/主控摘要中断/);
+    assert.equal(restored.summary,localReport);
+    assert(!restored.deferredDelivery.byLead && !restored.deliveryOptions);
+    assert(restored.filesApplied && !restored.acceptedSnapshot);
+    assert.equal(await readFile(output,"utf8"),written);
+    assert.equal(await readFile(testPath,"utf8"),broken);
+    assert.equal(serviceState.requests.length,calls+1);
+    console.log("PASS summary interrupted after write, recovered the local report without resending");
+    return;
+  } else if (variant==="cancelReport") {
+    serviceState.reportDelay = 2200;
+    await button("仅交付报告").click();
+    await state("reporting");
+    for(let i=0;i<75 && !serviceState.deliveryFacts;i++) await pause(20);
+    assert(serviceState.deliveryFacts);
+    await click("直接使用本机报告");
+  } else if (variant==="invalidReport") {
+    serviceState.invalidReport = true;
+    await button("仅交付报告").click();
+  } else if (variant==="write") {
+    await capture("delivery-options");
+    assert(waiting.deliveryOptions.leadTasks.includes(2));
+    assert(waiting.deliveryOptions.independent.includes(4));
+    await button("写入当前修改").click();
+  } else if (variant==="review") {
+    assert(waiting.deliveryOptions.writeCurrent);
+    assert(waiting.deliveryOptions.independent.includes(4));
+    await useLocal();
+    await button("写入当前修改").click();
+  } else if (variant==="keep") {
+    const before = await stat(output,{bigint:true});
+    await useLocal();
+    await button("保留当前写入").click();
+    await state("partial");
+    const after = await stat(output,{bigint:true});
+    assert.equal(after.ino,before.ino);
+    assert.equal(after.mtimeNs,before.mtimeNs);
+  } else if (variant==="external" || variant==="conflict") {
+    await writeFile(output,"EXTERNAL_MODIFICATION");
+    await useLocal();
+    await button(preview?"保留当前写入":"写入当前修改").click();
+    await modal.getByRole("alert").waitFor();
+    assert.match(await modal.innerText(),/变化|外部修改|未写入/);
+    assert.equal(existsSync(testPath),preview);
+    await button("仅交付报告").click();
+  } else if (variant==="lead" || variant==="previous") {
+    assert.deepEqual(requestsFor("修正合成内容"),[models[1]]);
+    serviceState.rejectRepair = variant==="previous";
+    if (!serviceState.rejectRepair) contents[source] = valid;
+    assert(waiting.deliveryOptions.leadTasks.includes(2));
+    await button("授权主控继续").click();
+    if (variant==="lead") {
+      await p.setViewportSize(originalSize);
+      await state("testApproval");
+      const again = (await job()).view;
+      assert(again.mainTakeover);
+      assert.equal(again.cells[0].attempt,1,"does not replay accepted analysis");
+      assert.equal(again.cells[1].attempt,2);
+      assert.equal(again.cells[1].model,spec.main);
+      // The initial member handles both files together. During rework the
+      // two writes are batched separately and both must go to the lead.
+      assert.deepEqual(requestsFor("修正合成内容"),[models[1],models[0],models[0]]);
+      assert.equal(again.tests.length,1,"requires fresh test consent");
+      assert(!again.tests[0].current);
+      await authorize();
+      await state("preview");
+      const done = (await job()).view;
+      assert(done.tests.length===2 && done.tests[1].ok && done.tests[1].current);
+      assert.deepEqual(done.tests[1].verifiedCases,["missing-field"]);
+      assert(done.cells[3].review.independent && done.cells[3].review.decision==="pass");
+      assert.deepEqual(requestsFor("复核测试与内容"),["mockdev/model-beta"]);
+      await click("验收并应用 2 个文件");
+      await click("确认写入");
+      await state("done");
+      assert.equal(await readFile(testPath,"utf8"),valid);
+      assert.equal(await readFile(output,"utf8"),written);
+      console.log("PASS delivery lead repaired a failed Node test, freshly authorized, independent review, accepted two files");
+      return;
+    }
+    await p.getByRole("button",{name:"交付与继续",exact:true}).waitFor();
+    await state("needsAction");
+    const rejected = (await job()).view;
+    assert.equal(rejected.deliveryOptions.previous.snapshotId,waiting.snapshotId);
+    assert.equal(rejected.changes.length,0);
+    assert.equal(await readFile(output,"utf8"),original);
+    await openChoice();
+    await modal.getByText("核对 2 个文件的差异").click();
+    await button("result.txt").click();
+    await p.getByText("返工前候选 · 未验收",{exact:true}).waitFor();
+    await button("返回").click();
+    await useLocal();
+    await capture("delivery-previous");
+    await button("写入返工前版本").click();
+  }
+  await state("partial");
+  await pause(350);
+  const end = (await job()).view;
+  const wrote = ["write","keep","previous","review"].includes(variant);
+  const conflict = ["external","conflict"].includes(variant);
+  const reportCall = ["write","invalidReport","cancelReport"].includes(variant);
+  assert.equal(end.filesApplied,wrote);
+  assert(!end.previewWritten && !end.acceptedSnapshot && !end.deliveryOptions);
+  assert.equal(end.deferredDelivery.previous,variant==="previous");
+  assert.equal(end.deferredDelivery.byLead,variant==="write");
+  assert.equal(end.tests.length,early?0:1);
+  if (early) assert.match(end.summary,/未授权，未运行/);
+  else assert.match(end.summary,/未通过/);
+  if (reportCall) {
+    assert.equal(end.usage.at(-1).purpose,"delivery-report");
+    assert(!serviceState.deliveryFacts.includes("CANDIDATE_DELIVERY_TEXT"));
+    assert(!serviceState.deliveryFacts.includes("ORIGINAL_DELIVERY_TEXT"));
+  }
+  if (variant!=="previous") assert.equal(serviceState.requests.length,calls+(reportCall?1:0));
+  if (variant==="write") {
+    assert.match(end.summary,/合成核验尚未完成/);
+    assert.match(end.summary,/missing-field/);
+    await p.getByText("已写入当前修改 · 未验收",{exact:true}).first().waitFor();
+    await capture("delivery-written");
+  }
+  if (variant==="cancelReport") {
+    await pause(2400);
+    assert.equal((await job()).view.summary,end.summary,"late summary must not replace a local report");
+  }
+  assert.equal(await readFile(output,"utf8"),conflict?"EXTERNAL_MODIFICATION":wrote?written:original);
+  assert.equal(existsSync(testPath),wrote||preview);
+  if (wrote) assert.equal(await readFile(testPath,"utf8"),contents[source]);
+  await assert.rejects(ipc("flow_action",{id:end.id,version:waiting.version,snapshotId:waiting.snapshotId,
+    action:"deliver_write_local",tasks:null}));
+  if (variant==="skip") {
+    // The old per-plan Node choice must not spoil the read-only receipt
+    // and must not itself authorize tests on a new native plan.
+    const restored = await ipc("flow_restore_plan",{spec,tasks:end.cells.map(taskOnly),previous:end,
+      reuseTaskIds:end.reusableTaskIds});
+    assert.equal(restored.reusableTaskIds.length,1);
+    assert(!restored.caseTest);
+    await ipc("flow_action",{id:restored.id,version:restored.version,action:"save",tasks:null});
+    assert.equal(serviceState.requests.length,calls);
+  }
+  if (variant==="write") {
+    await close();
+    await open(exe);
+    await state("partial");
+    assert.equal((await job()).view.summary,end.summary);
+    await p.getByRole("button",{name:"复验已写入文件",exact:true}).waitFor();
+    await click("复验已写入文件");
+    await state("plan");
+    const recheck = (await job()).view;
+    assert(recheck.cells.length>0 && recheck.cells.every(c=>!c.writes.length && !c.attempt));
+    assert.equal(recheck.tests.length,0);
+    assert.equal(await readFile(output,"utf8"),written);
+    await click("暂存计划");
+    await state("saved");
+    assert.equal(serviceState.requests.length,calls+1);
+  }
+  console.log("PASS delivery choice",variant,end.status,end.deferredDelivery.disposition,end.tests.length,"tests");
+}
+
+async function verifyBudget() {
+  const dir = await mkdtemp(path.join(scratch,"budget-"));
+  const pr = { ...project, path:dir };
+  const spec = {
+    ...getSpec(pr,workflow,"核对多组合成记录并汇总",{},room.id),
+    stages:[phase("analysis","read",true),phase("summary")],parallel:1,maxRollback:0,
+  };
+  service.state.mode = "lead-completion";
+  const files = ["one.txt","two.txt"];
+  for (const file of files)
+    await writeFile(path.join(dir,file),("Sample of a handoff between two approved members.\n").repeat(7200));
+  const tasks = Array.from({length:12},(_,i)=>item("核对长材料 "+(i+1),1,2,files,[],i?[i]:[]));
+  tasks.push(item("交付最终汇总",2,1,[],[],[12]));
+  const before=service.state.requests.length;
+  const view=await ipc("flow_restore_plan",{spec,tasks});
+  await seed([{...room,job:{spec,view}}],pr);
+  await state("plan");
+  await click("批准并执行 13 项任务");
+  await p.locator('.board[data-phase="needsAction"]').waitFor({timeout:90000});
+  const held=(await job()).view;
+  assert(held.calls>50 && held.calls<=64,held.message);
+  assert.equal(held.calls,service.state.requests.length-before);
+  assert.equal(held.cells.at(-1).attempt,0);
+  const blocked=held.cells.findIndex(c=>c.state==="failed");
+  assert(blocked>0 && blocked<12);
+  assert(held.resolutionActions.includes("continueBudget"));
+  assert(held.usage.some(r=>r.result==="rejected" && !r.sent && r.budgetReason));
+  await click("继续执行");
+  const dialog=p.getByRole("dialog");
+  assert.match(await dialog.innerText(),/剩余额度不足/);
+  assert.equal(await p.getByLabel("继续任务模型 "+(blocked+1),{exact:true}).inputValue(),"1");
+  await capture("continue-budget");
+  assert.equal(service.state.requests.length, before+held.calls);
+  await click("确认继续执行");
+  await p.locator('.board[data-phase="done"]').waitFor({timeout:90000});
+  const result=(await job()).view;
+  assert(result.mainTakeover);
+  assert.equal(result.callLimit,held.calls+64);
+  assert.equal(result.calls,service.state.requests.length-before);
+  assert(result.calls>64 && result.calls<=result.callLimit);
+  assert(result.cells.slice(0,blocked).every(c=>c.attempt===1 && c.model===2));
+  assert(result.cells.slice(blocked).every(c=>c.state==="done" && c.model===1));
+  assert(result.cells[blocked].attempt===2);
+  assert.equal(result.cells.at(-1).attempt,1);
+  assert.deepEqual(result.usage.slice(0,held.usage.length),held.usage);
+  assert.match(result.summary,/核对完成/);
+  assert(!service.state.leaked);
+  await capture("continued-delivery");
+  console.log("PASS WebView2 request allowance with explicit confirmation,",held.calls,"->",result.calls,
+    "sent requests, retained",blocked,"deliveries and completed the rest under lead");
+}
+
+async function verifyExistingRecovery() {
   await open(legacy);
   await seed([room]);
   await p.getByLabel("项目目标").fill(goal);
@@ -1031,6 +1623,33 @@ try {
   await verifyContinuity();
   await verifyPaperRecovery();
   await verifySavedReplies();
+}
+
+try {
+  if (process.argv.includes("--delivery-capacity")) {
+    const before = process.argv.includes("--legacy-capacity");
+    await open(before ? legacy : exe);
+    await verifyDeliveryCapacity(before);
+    await verifyScannerCopy(before);
+  } else if (process.argv.includes("--delivery-choice")) {
+    await open(exe);
+    const only = process.argv.find(arg => arg.startsWith("--scenario="))?.slice(11);
+    for (const variant of only ? only.split(",") :
+      ["skip","write","keep","external","conflict","invalidReport","cancelReport","lead","previous","review","exitReport"]) {
+      await verifyDeliveryChoice(variant);
+    }
+  } else if (process.argv.includes("--upgrade-written")) {
+    assert.notEqual(legacy,exe,"provide an earlier build with implementation support");
+    await open(legacy);
+    await verifyWrittenRecheck(true,false,true);
+  } else {
+    if (!process.argv.includes("--lead-completion")) await verifyExistingRecovery();
+    else await open(exe);
+    await verifyWrittenRecheck(false);
+    await verifyWrittenRecheck(false,true);
+    await verifyWrittenRecheck(true);
+    await verifyBudget();
+  }
   assert.deepEqual(errors, []);
 } catch (e) {
   if (p && !p.isClosed()) {

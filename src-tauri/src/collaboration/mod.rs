@@ -23,6 +23,7 @@ mod plan;
 mod pulse;
 mod repair;
 mod review;
+mod settlement;
 mod slides;
 mod status;
 mod types;
@@ -302,6 +303,7 @@ impl Run {
     fn snapshot(&self) -> View {
         let mut v = self.view.lock().unwrap().clone();
         v.can_write_held = self.can_write_held(&v);
+        v.delivery_options = self.delivery_options(&v);
         if self.spec.module_mode { v.modules = modules::status(&v); }
         v
     }
@@ -577,6 +579,7 @@ impl Run {
     }
     fn release_locks(&self) {
         let mut work = self.work.lock().unwrap();
+        work.before_repair = None;
         // Completed runs only need the masked before/after pair for diffs.
         work.forget_protected();
         work.external_locks.clear();
@@ -998,7 +1001,7 @@ pub async fn flow_message(
         tokio::time::sleep(Duration::from_millis(250)).await;
         before = run.snapshot();
     }
-    if before.terminal() || matches!(before.status.as_str(),"stopping"|"applying") {
+    if before.terminal() || matches!(before.status.as_str(),"stopping"|"applying"|"reporting") {
         run.append_status(&append_id,"stopped",before.version,"原轮已停止，未投递");
         return Err("原轮已停止，未投递".into());
     }
@@ -1291,6 +1294,9 @@ pub async fn flow_action(
     read_grants: Option<Vec<String>>,
 ) -> Result<View, ActionError> {
     let run = find(&id)?;
+    if action.starts_with("deliver_") || action == "finish_report" {
+        return settlement::decide(run, version, action, snapshot_id).await.map_err(Into::into);
+    }
     let approving = matches!(action.as_str(), "approve" | "approve_write" | "approve_refresh" | "approve_write_refresh");
     if run.append_busy.load(Ordering::Acquire)
         && (approving || matches!(
@@ -1329,6 +1335,7 @@ pub async fn flow_action(
                 view.reusable_task_ids.clear();
                 view.rerun_reasons.clear();
                 view.main_takeover = false;
+                view.lead_corrections.clear();
                 view.rollback_count = 0;
                 view.round = 0;
                 view.set("plan", "已改为从头执行，原轮记录保留。请重新核对分工和范围，批准后才发起调用。");

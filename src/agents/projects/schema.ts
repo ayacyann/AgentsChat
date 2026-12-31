@@ -17,6 +17,7 @@ import {
 } from "../engines.ts";
 import { familyFor } from "../catalog.ts";
 import { references, type Selection } from "./brief.ts";
+import { usageReport } from "./usage.ts";
 export type Access = "read" | "write" | "full";
 export const DEFAULT_USER_NAME = "用户";
 export const MAX_USER_NAME_LENGTH = 40;
@@ -367,25 +368,39 @@ export function appendAgentContextForMembers(
   return next;
 }
 
+type ReplyCell = Pick<Cell, "model" | "responses"> &
+  Partial<Pick<Cell, "taskId" | "enabled" | "state" | "attempt" | "evidence">>;
+
+export function isCurrentReply(cell: ReplyCell, reply: AgentResponse, runId?: string) {
+  const stamp = reply.evidence;
+  const currentRun = runId || cell.evidence?.runId;
+  const attempt = cell.attempt ?? cell.evidence?.attempt;
+  return reply.kind === "reply" && !!reply.text.trim() &&
+    (attempt == null || reply.attempt == null || reply.attempt === attempt) &&
+    (attempt == null || stamp?.attempt == null || stamp.attempt === attempt) &&
+    (!currentRun || !stamp?.runId || stamp.runId === currentRun) &&
+    (!cell.taskId || !stamp?.taskId || stamp.taskId === cell.taskId);
+}
+
 /**
- * Carry the prior round's public Agent replies into every member's next-round
- * context. Private provider history remains keyed by member and route, while
- * a new task can still inspect the complete, ordered public results that the
- * user explicitly carried into the same conversation. The backend applies
- * its lossless size check before sending, so an oversized carry-over is
- * blocked instead of clipped.
+ * Share the prior round's accepted replies without editing task history or
+ * private member memory. Older saves may lack verdicts and evidence.
  */
 export function appendPublicAgentRepliesForMembers(
   source: Record<string, ConversationTurn[]> | undefined,
   members: Member[],
-  cells: Array<Pick<Cell, "model" | "responses">>,
+  cells: ReplyCell[],
+  runId?: string,
 ) {
   const next = mergeAgentContexts([source]);
   for (const cell of cells) {
     const member = members[cell.model - 1];
-    if (!member) continue;
+    if (!member || cell.enabled === false || (cell.state && cell.state !== "done") ||
+        cell.evidence?.accepted === false ||
+        (runId && cell.evidence?.runId && cell.evidence.runId !== runId)) continue;
     for (const response of cell.responses ?? []) {
-      if (response.kind !== "reply" || !response.text.trim()) continue;
+      if (response.accepted === false || response.evidence?.accepted === false ||
+          !isCurrentReply(cell, response, runId)) continue;
       const entry: ConversationTurn = {
         time: response.time,
         role: "assistant",
@@ -458,6 +473,7 @@ export const phases = {
   paused: "已暂停",
   implementationApproval: "等待实施授权",
   testApproval: "等待测试授权",
+  reporting: "主控整理报告中",
   needsAction: "待处理",
   preview: "待验收",
   applying: "应用中",
@@ -491,6 +507,7 @@ export type View = {
   failures?: Failure[];
   resolved?: Failure[];
   resolutionActions?: string[];
+  resumeModels?: Record<string, number>;
   projectId?: string;
   roomId?: string;
   id: string;
@@ -510,7 +527,8 @@ export type View = {
   stage: number;
   peak: number;
   calls: number;
-  usage?: import("./usage").Call[];
+  callLimit?: number;
+  usage?: Array<import("./usage").Call & { budgetReason?: string }>;
   reasoningOverrides?: Record<string, string | null>;
   checkpointCalls?: number;
   version: number;
@@ -531,6 +549,19 @@ export type View = {
   blockers?: string[];
   acceptedSnapshot?: string;
   filesApplied?: boolean;
+  deliveryOptions?: {
+    writeCurrent: boolean;
+    previous?: { snapshotId: string; changes: Change[] } | null;
+    leadTasks: number[];
+    independent: number[];
+    leadBudget: boolean;
+  };
+  deferredDelivery?: {
+    disposition: "written" | "kept" | "report" | "disk";
+    previous: boolean;
+    byLead: boolean;
+    skippedStage?: number | null;
+  };
   entryPaths?: string[];
   fileCount: number;
   summary: string;
@@ -538,6 +569,36 @@ export type View = {
   agentContext?: Record<string, ConversationTurn[]>;
   appendMessages?: AppendMessage[];
 };
+export const PROJECT_CALL_ALLOWANCE = 64;
+
+// Only attribute a preflight rejection to the matching task's latest attempt.
+export function taskBudgetReason(view: Pick<View, "id" | "usage">, cell: Pick<Cell, "taskId" | "attempt"> & { note?: string }) {
+  if (!cell.taskId) return;
+  const rows = view.usage ?? [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.runId !== view.id || !row.targets?.some(t => t.taskId === cell.taskId && t.attempt === cell.attempt)) continue;
+    if (row.result !== "rejected" || row.sent !== false) return;
+    if (row.budgetReason) return row.budgetReason.replace(/^分段完整性核对失败 · /, "");
+    // Older local records have the preflight reason only in the task note.
+    // This is a display fallback. It never enables a new request.
+    if (/所需分段及汇总超过本轮剩余调用额度|达到本轮 64 次调用上限/.test(cell.note ?? ""))
+      return "本批请求超过原轮剩余调用额度，未发送。";
+    return;
+  }
+}
+
+// Only the native scheduler can offer a top-up. A rejected reservation never
+// consumed a call, while pending requests still occupy their slots.
+export function continuationDetails(view: Pick<View, "id" | "resolutionActions" | "calls" | "callLimit" | "usage">) {
+  const action = view.resolutionActions?.includes("continueBudget") ? "continueBudget"
+    : view.resolutionActions?.includes("continue") ? "continue" : undefined;
+  const limit = Math.max(PROJECT_CALL_ALLOWANCE, view.callLimit ?? 0);
+  const { rows, pending } = usageReport(view.id, view.usage ?? []);
+  const unsent = rows.filter(r => r.result === "rejected" && r.sent === false).length;
+  return { action, limit, used: view.calls, pending, unsent, remaining: Math.max(0, limit - view.calls - pending) };
+}
+
 export type Job = {
   spec: Spec;
   view: View;

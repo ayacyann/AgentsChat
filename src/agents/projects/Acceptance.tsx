@@ -1,5 +1,6 @@
 import { checks, type Task, type Spec, type Cell, type Counterexample } from "./schema";
 import { casePlan, type CaseTest } from "./acceptancePlan";
+import { summarizeAcceptanceUsage, type AcceptanceUsageInput, type AcceptanceUsageItem } from "./usage";
 
 export function CaseOptions({ state, spec, selected, original, disabled, busy, choice, chooseTest, reset, locate }: {
   state: ReturnType<typeof casePlan>; spec: Spec; selected?: CaseTest; original: Spec["test"];
@@ -33,7 +34,7 @@ export function CaseOptions({ state, spec, selected, original, disabled, busy, c
               <option key={key} value={key}>{checks[key]}</option>)}
           </select>}
         </label>
-        <span><span className="case-context">{checks[spec.test]}无法核验用例，</span>运行前另行授权</span>
+        <span><span className="case-context">{checks[spec.test]}无法核验用例，</span>确认方式不会运行测试，届时可暂缓并交付</span>
       </> : required.length > 0 && <span>
         {selected ? "仅本轮使用 " : ""}{checks[spec.test]} · <span className="case-context">在副本中测试，</span>运行前另行授权
       </span>}
@@ -60,19 +61,93 @@ export function reviewWarning(spec: Spec, tasks: Task[]) {
     (required ? "请改派其他已授权成员，否则会等待独立复验。" : "可保留带限制的报告。");
 }
 
-export function Acceptance({ task, cell, plan, kind, reason, disabled, change }: {
+function deriveAcceptanceItems(task: Task, cell: Cell): AcceptanceUsageItem[] {
+  const report = cell.review;
+  const cellState = cell.state ? String(cell.state) : "";
+  const items: AcceptanceUsageItem[] = [];
+  if (report) {
+    const blocked = !!report.blocker || report.decision === "rework";
+    if (blocked) {
+      items.push({ status: "failed" });
+    } else if (report.decision === "pass") {
+      const needsIndependent = !report.independent && (!!task.highRisk || !!task.independentRequired);
+      items.push({ status: needsIndependent ? "unverified" : "pass" });
+    } else if (!report.unverified.length) {
+      items.push({ status: "unverified" });
+    }
+    for (let i = 0; i < report.unverified.length; i++) {
+      items.push({ status: "unverified" });
+    }
+    if (!blocked && (cellState === "failed" || cellState === "rejected")) {
+      items.push({ status: "failed" });
+    } else if (!blocked && !report.unverified.length && (cellState === "unverified" || cellState === "testApproval")) {
+      items.push({ status: "unverified" });
+    }
+    return items;
+  }
+  if (cellState === "failed" || cellState === "rejected") {
+    items.push({ status: "failed" });
+  } else if (cellState === "unverified" || cellState === "testApproval") {
+    items.push({ status: "unverified" });
+  } else if (cellState === "done" && cell.gaps && cell.gaps.length) {
+    for (let i = 0; i < cell.gaps.length; i++) {
+      items.push({ status: "unverified" });
+    }
+  }
+  return items;
+}
+
+export function Acceptance({ task, cell, plan, kind, reason, disabled, change, usage }: {
   task: Task; cell: Cell; plan: boolean; kind: string; reason?: string; disabled?: boolean;
   change: (patch: Partial<Task>) => void;
+  usage?: AcceptanceUsageInput;
 }) {
   const criteria = task.criteria ?? [];
   const report = cell.review;
   const eligible = !!task.writes.length || kind === "review";
+  const cellState = cell.state ? String(cell.state) : "";
+  const showSummary = Boolean(
+    usage || report || criteria.length || eligible || cell.gaps?.length ||
+    cellState === "failed" || cellState === "rejected" || cellState === "unverified" || cellState === "testApproval",
+  );
+  const summary = showSummary
+    ? summarizeAcceptanceUsage(
+      usage
+        ? (usage.items ? usage : { ...usage, items: deriveAcceptanceItems(task, cell) })
+        : { items: deriveAcceptanceItems(task, cell) },
+    )
+    : null;
+  const verdictTone = !summary ? "pending"
+    : summary.failedCount > 0 ? "failed"
+    : summary.unverifiedCount > 0 ? "unverified"
+    : summary.verifiedCount > 0 ? "verified"
+    : "pending";
+  const countParts: string[] = [];
+  if (summary) {
+    if (summary.verifiedCount > 0) countParts.push("已核验 " + summary.verifiedCount);
+    if (summary.unverifiedCount > 0) countParts.push("未核验 " + summary.unverifiedCount);
+    if (summary.failedCount > 0) countParts.push("阻断 " + summary.failedCount);
+  }
+  const requiredCount = criteria.filter(c => task.highRisk || c.required).length;
+  if (summary && !countParts.length && criteria.length) {
+    countParts.push(requiredCount ? "必测 " + requiredCount + "/" + criteria.length : "用例 " + criteria.length);
+  }
+  const decisionLabel = report
+    ? (report.decision === "findings" ? "已交付发现，材料待核验"
+      : report.decision === "pass" ? "通过"
+      : report.decision === "rework" ? "返工" : "需裁决")
+    : "";
   const update = (i:number,patch:Partial<Counterexample>) =>
     change({ criteria: criteria.map((c,n) => i===n ? {...c,...patch} : c) });
   return <>
     {task.highRisk && <p className="caption">
       涉及{reason || "高风险操作"}，需验证异常情况并由其他成员独立审查。
     </p>}
+    {summary && <div className="ux-summary-strip" role="group" aria-label="验收结论与用量摘要">
+      <span className="ux-verdict-pill" data-verdict={verdictTone}>{summary.verdictLabel}</span>{" "}
+      {countParts.length > 0 && <><span className="caption">{countParts.join(" · ")}</span>{" "}</>}
+      <span className="ux-usage-metric" title="Token 用量摘要">{summary.tokenLabel}</span>
+    </div>}
     {plan && eligible && <details className="acceptance-editor">
       <summary>验收要求{criteria.length ? " · " + criteria.length + " 个测试用例" : ""}</summary>
       <label className="acceptance-standard">
@@ -103,27 +178,28 @@ export function Acceptance({ task, cell, plan, kind, reason, disabled, change }:
             </label>)}
           <label className="inline"><input type="checkbox" checked={task.highRisk || c.required}
             disabled={task.highRisk} onChange={e=>update(i,{required:e.target.checked})}/>必测</label>
-          <button className="soft" onClick={()=>change({criteria:criteria.filter((_,n)=>n!==i)})}>移除反例</button>
+          <button type="button" className="soft" onClick={()=>change({criteria:criteria.filter((_,n)=>n!==i)})}>移除反例</button>
         </fieldset>)}
-        {criteria.length<4 && <button className="soft" disabled={disabled} onClick={()=>change({criteria:[
+        {criteria.length<4 && <button type="button" className="soft" disabled={disabled} onClick={()=>change({criteria:[
           ...criteria,{source:"",caseName:"",input:"",expected:"",required:true},
         ]})}>添加反例</button>}
       </>}
       </details>
     </details>}
     {!plan && criteria.map((c,i)=><p className="caption" key={i}>
-      {c.required ? "必测" : "可选"} · {c.source} · {c.caseName} · {c.input} → {c.expected}
+      {task.highRisk || c.required ? "必测" : "可选"} · {c.source} · {c.caseName} · {c.input} → {c.expected}
     </p>)}
     {report && <div className="acceptance-editor">
-      <strong>{report.independent ? "独立审查" : "仅自检"} · {report.blocker ? "待核验" :
-        report.decision === "findings" ? "已交付发现，材料待核验" :
-        report.decision === "pass" ? "通过" : report.decision === "rework" ? "返工" : "需裁决"}</strong>
+      <strong>{report.independent ? "独立审查" : "仅自检"} · {decisionLabel}{report.blocker ? " · 存在阻断项" : ""}</strong>
       {report.correlated && <p>使用相同模型，结论来源可能相关。</p>}
       {report.legacy && <p className="caption">旧版审查意见，未提供结构化证据引用。</p>}
       {!!report.paths.length && <p>涉及 {report.paths.join("、")}</p>}
       {report.repro && <p>复现条件 · {report.repro}</p>}
       {!!report.evidenceRefs.length && <p>证据 · {report.evidenceRefs.map(r=>r.slice(0,8)).join("、")}</p>}
-      {report.unverified.map((text,i)=><p key={i}>未验证 · {text}</p>)}
+      {!!report.unverified.length && <>
+        {report.unverified.map((text,i)=><p key={i}>未验证 · {text}</p>)}
+        <p className="caption">以上未验证项尚缺实测或复验依据，请补齐验证记录后再签收。</p>
+      </>}
     </div>}
   </>;
 }

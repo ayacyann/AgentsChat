@@ -107,7 +107,7 @@ export type ThreadActivityInput = {
   createdAt?: number;
 };
 
-const runningProjectStatuses = new Set(["planning", "working", "applying", "stopping"]);
+const runningProjectStatuses = new Set(["planning", "working", "applying", "reporting", "stopping"]);
 const stoppedProjectStatuses = new Set(["cancelled", "interrupted", "saved"]);
 
 function finiteTime(value: unknown): number | undefined {
@@ -188,6 +188,12 @@ function latestRuntimeRow(rows: readonly Pick<Row, "kind" | "runKey" | "phaseSta
 export function threadActivity(thread: ThreadActivityInput): ThreadActivity {
   if (thread.job) {
     const status = thread.job.view.status;
+    if (status === "partial" && thread.job.view.deferredDelivery) {
+      const view = thread.job.view;
+      const label = view.filesApplied ? "已写入，未验收" : view.deferredDelivery?.disposition === "disk"
+        ? "已保留现场，未验收" : "已交付报告，暂缓核验";
+      return { state: "stopped", label };
+    }
     if (status === "done") return { state: "completed", label: phases.done };
     if (status === "partial") return { state: "failed", label: "部分交付，未全部验收" };
     if (status === "failed") return { state: "failed", label: phases.failed };
