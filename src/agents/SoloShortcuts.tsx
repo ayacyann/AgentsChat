@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowsClockwise,
@@ -43,7 +43,7 @@ type Props = {
   revision: number;
   onDelete?: (route: Route, label: string) => Promise<boolean>;
 };
-export function SoloShortcuts({
+export const SoloShortcuts = memo(function SoloShortcuts({
   routes,
   current,
   start,
@@ -283,4 +283,4 @@ export function SoloShortcuts({
         )}
     </>
   );
-}
+});

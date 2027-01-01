@@ -1,8 +1,7 @@
 import { useState, useRef, useEffect, useLayoutEffect, useMemo, type CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { InterruptedOutput } from "./InterruptedOutput";
-import { PictureStrip, usePictureComposer, usePicturePreparation } from "./PictureComposer";
+import { usePictureComposer, usePicturePreparation } from "./PictureComposer";
 import { imageArgs, imageIssue, pictureReferences, releasePictures } from "./pictures";
 import {
   ArrowUp,
@@ -17,11 +16,10 @@ import {
   Flask,
   ArrowsLeftRight,
   Stop,
-  Copy,
   Gear,
   SidebarSimple,
+  DownloadSimple,
 } from "@phosphor-icons/react";
-import { MarkdownBody } from "../components/MarkdownBody";
 import { validate, type Model, type Message } from "./workbuddy.ts";
 import { Routes, through } from "./Routes";
 import {
@@ -108,6 +106,10 @@ import {
   normalizeUserName,
 } from "./projects/schema";
 import { composerKey } from "./composer";
+import { allowNativeContextMenu } from "./contextMenu";
+import { useConfirm } from "./ConfirmSheet";
+import { CommandPalette, type CommandItem } from "./CommandPalette";
+import { exportSoloMarkdown } from "./exportMarkdown";
 import { interrupt, updateView } from "./projects/recovery";
 import { shareSnapshot, statusPoll } from "./projects/statusPoll";
 import "./projects/project.css";
@@ -129,6 +131,7 @@ import {
   changeDraftPictures,
   editMessageDraft,
   createSessionWriter,
+  pruneOrphanRunStorage,
   retainProjectThreads,
   commitProjectDraft,
   recordProjectDraftError,
@@ -141,6 +144,7 @@ import {
 const [firstSeat, secondSeat] = seats;
 
 import { Portrait } from "./Portrait";
+import { SoloChatRow } from "./SoloChatRow";
 import { SoloShortcuts } from "./SoloShortcuts";
 import appIcon from "../../src-tauri/agentschat-icons/128x128.png";
 import "./picker.css";
@@ -228,6 +232,28 @@ function App() {
   );
   const [threads, setThreads] = useState(() => initial(projects, templates));
   const [writer] = useState(createSessionWriter);
+  const sqliteHydrated = useRef(false);
+  const userMutatedRooms = useRef(false);
+  useEffect(() => {
+    if (!native || sqliteHydrated.current) return;
+    sqliteHydrated.current = true;
+    void invoke<string | null>("rooms_store_load")
+      .then((raw) => {
+        if (!raw || userMutatedRooms.current) return;
+        const parsed = JSON.parse(raw) as Thread[];
+        if (!Array.isArray(parsed) || !parsed.length) return;
+        setThreads((current) => {
+          const existing = new Set(current.map((t) => t.id));
+          const missing = parsed
+            .filter((t) => t && typeof t.id === "string" && !existing.has(t.id))
+            .map((t) => restoreSoloChat(restoreThread(t), native));
+          return missing.length ? [...current, ...missing] : current;
+        });
+      })
+      .catch(() => {
+        /* Mocked or first-run environments may not have a SQLite store yet. */
+      });
+  }, []);
   const removedRooms = useRef(new Map<string, string>());
   const removedNotes = useRef<{ projectId: string; roomId?: string }[]>([]);
   const savedPictures = useRef<Set<string>>(new Set());
@@ -427,6 +453,7 @@ function App() {
   const reviewer = lead === firstSeat ? secondSeat : firstSeat;
 
   const setInput = (text: string) => change(t => editMessageDraft(t, "chatDraft", text), thread.id);
+  const { confirm: confirmDialog, modal: confirmModal } = useConfirm();
   const [channelSearch, setChannelSearch] = useState("");
   const [deleteConfirmation, setDeleteConfirmation] = useState<{ id: string } | null>(null);
   const [defaultClearConfirmation, setDefaultClearConfirmation] = useState<{ ids: string[] } | null>(null);
@@ -458,6 +485,7 @@ function App() {
   const [removalNotice, setRemovalNotice] = useState("");
   const [pool, setPool] = useState(window.innerWidth >= 1080);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [reading, setReading] = useState(loadReading);
   const [navWidth, setNavWidth] = useState(() =>
     Math.max(180, Math.min(420, readStorage<number>("agentschat.nav-width.1", 230))),
@@ -599,6 +627,14 @@ function App() {
     ? projectMembers.members[projectMembers.main - 1]?.route
     : slots[team ? lead : mode];
   const appearance = usePalette(theme, focusRoute);
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.dataset.mode = appearance["data-mode"];
+    root.dataset.palette = appearance["data-palette"];
+    const vars = appearance.style as Record<string, string> | undefined;
+    if (vars?.["--tone"]) root.style.setProperty("--tone", vars["--tone"]);
+    if (vars?.["--tone2"]) root.style.setProperty("--tone2", vars["--tone2"]);
+  }, [appearance]);
   // Runtime state belongs to the selected conversation. A busy conversation
   // must not disable navigation or execution in other projects.
   const busy = !!status || !!runtime.starting;
@@ -613,10 +649,19 @@ function App() {
   const identical =
     new Set(participating.map((r) => r.id)).size !== participating.length;
   const ready = !incomplete && !identical && participating.every(routeReady);
-  const onPictures = (ids?: string[]) => change(t => changeDraftPictures(t, thread, ids), thread.id);
+  const onPictures = (ids?: string[], captionOverride?: string) => {
+    change((t) => changeDraftPictures(t, thread, ids, captionOverride), thread.id);
+  };
   const preparation = usePicturePreparation();
+  const soloExternalDraft = thread.pictureDraft?.caption ?? thread.chatDraft ?? "";
+  const soloDraft = {
+    value: soloExternalDraft,
+    update: setInput,
+    flush: () => soloExternalDraft,
+    syncNow: setInput,
+  };
   const pictures = usePictureComposer({
-    room: thread.id, text: thread.chatDraft ?? "", setText: setInput, route: slots[team ? lead : mode],
+    room: thread.id, text: soloExternalDraft, setText: setInput, route: slots[team ? lead : mode],
     pictureDraft: project ? undefined : thread.pictureDraft, onPictures, preparation,
   });
   const activeRoom = useRef(thread.id);
@@ -664,8 +709,9 @@ function App() {
       !prefs[r.id];
     const confirmed =
       reversible ||
-      confirm(
-        [
+      (await confirmDialog({
+        title: "从模型池删除",
+        lines: [
           "从模型池删除「" + label + "」？",
           describeRoute(r) +
             " · " +
@@ -684,10 +730,11 @@ function App() {
             : discoveryKey(r)
               ? "不会卸载客户端或修改供应商。默认项可恢复，其他模型可重新添加。"
               : "不会修改外部供应商配置。",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      );
+        ].filter(Boolean),
+        confirmLabel: "确定删除",
+        cancelLabel: "取消",
+        danger: true,
+      }));
     if (!confirmed) return false;
     const keys = removeFromDiscovery(excluded, r);
     const routes = custom.filter((c) => !matches(c));
@@ -752,16 +799,6 @@ function App() {
   }
   async function testRoute(route: Route, preview = false) {
     if (busy || (preview ? !!routeIssue(route) : !routeReady(route))) return;
-    if (
-      !confirm(
-        "向 " +
-          describeRoute(route) +
-          " · " +
-          title(route) +
-          " 发送一条随机短码进行测试？仅发送测试文字，可能消耗少量额度。",
-      )
-    )
-      return;
     const control = new AbortController();
     probe.current = control;
     test(route.id);
@@ -837,10 +874,8 @@ function App() {
     select(id);
     setError("");
   }
-  function renameRoom(room: { id: string; title?: string }) {
-    const next = prompt("重命名会话", room.title || "");
-    if (next == null) return;
-    const title = next.trim();
+  function renameRoom(room: { id: string; title?: string }, nextTitle?: string) {
+    const title = nextTitle?.trim();
     if (!title) return;
     setThreads((prev) => prev.map((item) => item.id === room.id ? { ...item, title } : item));
   }
@@ -1151,9 +1186,12 @@ function App() {
     .join(",");
   useEffect(() => {
     if (!background) return;
-    const readers = background.split(",").map(id => ({ id, read: statusPoll(id) }));
+    const ids = new Set(background.split(","));
+    const readers = [...ids].map(id => ({ id, read: statusPoll(id) }));
     let stop = false,
-      timer = 0;
+      timer = 0,
+      receivedPush = false,
+      unlisten: (() => void) | undefined;
     const tick = async () => {
       await Promise.all(
         readers.map(async ({ id, read }) => {
@@ -1180,12 +1218,29 @@ function App() {
           });
         }),
       );
-      if (!stop) timer = window.setTimeout(tick, 2200);
+      if (!stop) timer = window.setTimeout(tick, receivedPush ? 4000 : 2200);
     };
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ id: string }>("agentschat:flow-changed", (event) => {
+          if (stop || !ids.has(event.payload?.id)) return;
+          receivedPush = true;
+          clearTimeout(timer);
+          timer = window.setTimeout(() => void tick(), 120);
+        }),
+      )
+      .then((fn) => {
+        if (stop) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        /* Mocked environments may omit Tauri event internals. */
+      });
     void tick();
     return () => {
       stop = true;
       clearTimeout(timer);
+      unlisten?.();
     };
   }, [background]);
   function saveJob(job: Job, separate = false) {
@@ -1312,7 +1367,30 @@ function App() {
       // and test evidence. Raw prompts, credentials and hidden reasoning are
       // never part of the View model, so there is no lossy "reduced" copy.
       const retained = retainProjectThreads(threads, active);
-      writer.rooms(storage, retained, pendingAcks.current.size > 0);
+      let serializedRooms: string | null = null;
+      let localFailed = false;
+      try {
+        serializedRooms = writer.rooms(storage, retained, pendingAcks.current.size > 0);
+      } catch (err) {
+        localFailed = true;
+        if (err && typeof err === "object" && "payload" in err && typeof err.payload === "string") {
+          serializedRooms = err.payload;
+        }
+      }
+      if (native && serializedRooms) {
+        userMutatedRooms.current = true;
+        void invoke("rooms_store_save", { roomsJson: serializedRooms })
+          .then(() => {
+            if (localFailed) setUnsaved(false);
+          })
+          .catch(() => {
+            if (localFailed) setUnsaved(true);
+          });
+      } else if (localFailed) {
+        setUnsaved(true);
+      }
+      if (localFailed) return;
+      if (removedRooms.current.size) pruneOrphanRunStorage(retained);
       // The preflight never deletes anything. Recheck the committed list
       // before releasing notes, including when a local write had to be retried.
       for (const notes of removedNotes.current.splice(0)) {
@@ -1345,7 +1423,7 @@ function App() {
       const dropped = [...savedPictures.current].filter(id => !references.has(id));
       savedPictures.current = references;
       void releasePictures(dropped, storage, retained.map(t => t.id)).catch(() => { /* preserve data on storage errors */ });
-      setUnsaved(false);
+      if (!localFailed) setUnsaved(false);
     } catch {
       setUnsaved(true);
     }
@@ -1359,6 +1437,98 @@ function App() {
   useEffect(() => {
     setVisibleRows(40);
   }, [thread.id]);
+  const shortcutRef = useRef({
+    createNew: () => {
+      if (project) projectTask(project);
+      else create("team");
+    },
+    togglePool: () => setPool((p) => !p),
+    openSettings: () => setSettingsOpen(true),
+    togglePalette: () => setPaletteOpen((o) => !o),
+    stopActive: () => {
+      const ctrl = abortByThread.current.get(activeRoom.current);
+      if (ctrl) {
+        ctrl.abort();
+        updateRuntime(activeRoom.current, { status: "正在停止当前请求" });
+      }
+    },
+  });
+  shortcutRef.current = {
+    createNew: () => {
+      if (project) projectTask(project);
+      else create("team");
+    },
+    togglePool: () => setPool((p) => !p),
+    openSettings: () => setSettingsOpen(true),
+    togglePalette: () => setPaletteOpen((o) => !o),
+    stopActive: () => {
+      const ctrl = abortByThread.current.get(activeRoom.current);
+      if (ctrl) {
+        ctrl.abort();
+        updateRuntime(activeRoom.current, { status: "正在停止当前请求" });
+      }
+    },
+  };
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || !(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "k") {
+        event.preventDefault();
+        shortcutRef.current.togglePalette();
+      } else if (key === "n" && !event.shiftKey) {
+        event.preventDefault();
+        shortcutRef.current.createNew();
+      } else if (key === "b" || key === "\\") {
+        event.preventDefault();
+        shortcutRef.current.togglePool();
+      } else if (key === ",") {
+        event.preventDefault();
+        shortcutRef.current.openSettings();
+      } else if (key === ".") {
+        event.preventDefault();
+        shortcutRef.current.stopActive();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+  const commandItems = useMemo<CommandItem[]>(() => {
+    const list: CommandItem[] = [
+      { id: "act-new-team", group: "动作", title: "新建双模型协作", shortcut: "Ctrl+N", run: () => create("team") },
+      { id: "act-pool", group: "动作", title: pool ? "收起模型池" : "展开模型池", shortcut: "Ctrl+B", run: () => setPool((p) => !p) },
+      { id: "act-settings", group: "动作", title: "打开设置中心", shortcut: "Ctrl+,", run: () => setSettingsOpen(true) },
+      { id: "act-theme", group: "动作", title: "外观与配色", run: () => paint(true) },
+    ];
+    if (native) {
+      list.push(
+        { id: "act-open-project", group: "动作", title: "打开项目文件夹", run: () => pick("") },
+        { id: "act-providers", group: "动作", title: "配置供应商与客户端", run: () => show("codex") },
+      );
+    }
+    for (const p of projects) {
+      list.push({
+        id: `proj-${p.id}`,
+        group: "项目",
+        title: `新建任务 · ${p.name}`,
+        subtitle: p.path,
+        run: () => projectTask(p),
+      });
+    }
+    for (const r of threads) {
+      const label = r.title?.trim() || r.job?.spec.goal?.split(/\r?\n/)[0]?.trim().slice(0, 40) || r.job?.spec.title || r.rows[0]?.text?.trim().slice(0, 40) || r.seed?.trim().slice(0, 40) || "新会话";
+      const proj = projects.find((p) => p.id === threadProjectId(r));
+      list.push({
+        id: `room-${r.id}`,
+        group: "会话",
+        title: label,
+        subtitle: proj ? proj.name : r.mode === "team" ? "双模型协作" : "单聊",
+        keywords: `${r.job?.spec.title ?? ""} ${r.job?.spec.goal ?? ""}`,
+        run: () => visit(r.id),
+      });
+    }
+    return list;
+  }, [projects, threads, pool, native]);
   function create(
     next: Thread["mode"],
     selected?: Route,
@@ -1390,7 +1560,8 @@ function App() {
     ));
   }
   async function run(_authorized = false, suppliedTask?: string) {
-    const task = (suppliedTask ?? pictures.message).trim();
+    const flushed = suppliedTask === undefined ? soloDraft.flush() : undefined;
+    const task = (suppliedTask ?? (pictures.ids.length ? pictures.message : flushed ?? pictures.message)).trim();
     const threadId = thread.id;
     const imageIds = suppliedTask ? runtime.retryImageIds : pictures.ids;
     const allowPlanner = pictures.allowPlanner() && pictures.ids.join() === imageIds?.join();
@@ -1411,7 +1582,10 @@ function App() {
         imageIds: imageIds?.length ? imageIds : undefined }],
     }), threadId);
     setError("");
-    if (!suppliedTask || (pictures.message === task && pictures.ids.join() === (imageIds ?? []).join())) pictures.clear();
+    if (!suppliedTask || (pictures.message === task && pictures.ids.join() === (imageIds ?? []).join())) {
+      soloDraft.syncNow("");
+      pictures.clear();
+    }
     let solo: SoloRequest | undefined;
     try {
       if (team) {
@@ -1557,7 +1731,9 @@ function App() {
       className={
         "shell" + (pool ? " open" : "") + (project ? " project-mode" : "")
       }
-      onContextMenu={(event) => event.preventDefault()}
+      onContextMenu={(event) => {
+        if (!allowNativeContextMenu(event.nativeEvent)) event.preventDefault();
+      }}
     >
       <nav className={dialog ? "has-dialog" : undefined}>
         <div className="logo">
@@ -1627,7 +1803,7 @@ function App() {
               onFold={(p) => updateProject({ ...p, folded: !p.folded })}
               onConfigureProject={(p) => setProjectConfig(p)}
               onOpenDirectory={openProjectDirectory}
-              onRenameRoom={(room) => renameRoom(room)}
+              onRenameRoom={(room, title) => renameRoom(room, title)}
               onDeleteRoom={(room) => requestDeleteRoom(room)}
               onClearDefaultRooms={(rooms) => requestClearDefaultRooms(rooms)}
               onClearProjectRooms={(project, rooms) => requestClearProjectRooms(project, rooms)}
@@ -1675,7 +1851,7 @@ function App() {
         </div>
         <footer className="app-footer">
           <span>本机保存 · {native ? "桌面版" : "Web 版"}<br />基于 CrewVela · MIT</span>
-          <button type="button" className="settings-entry" aria-label="设置" title="设置"
+          <button type="button" className="settings-entry" aria-label="设置" title="设置 (Ctrl+,)"
             aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}>
             <Gear size={20} />
           </button>
@@ -1785,6 +1961,16 @@ function App() {
                     : "双模型协作"
                   : name(mode)}
               </strong>
+              {rows.length > 0 && (
+                <button
+                  type="button"
+                  title="导出对话为 Markdown"
+                  aria-label="导出对话"
+                  onClick={() => exportSoloMarkdown(thread, title)}
+                >
+                  <DownloadSimple size={18} />
+                </button>
+              )}
               <button
                 aria-label="删除会话"
                 disabled={busy}
@@ -1792,7 +1978,7 @@ function App() {
               >
                 <Trash size={18} />
               </button>
-              <button aria-label="切换模型池" onClick={() => setPool(!pool)}>
+              <button title="切换模型池 (Ctrl+B)" aria-label="切换模型池" onClick={() => setPool(!pool)}>
                 <SidebarSimple size={21} />
               </button>
             </header>
@@ -1942,7 +2128,7 @@ function App() {
                         ? "已有草稿，请先处理当前文字或图片再使用示例。"
                         : "正在准备图片，请稍候。"}
                       onClick={() =>
-                        setInput(
+                        soloDraft.syncNow(
                           team
                             ? "为一个待办清单应用设计三个验收用例，包含边界情况。"
                             : "请用一句话介绍你可以帮我做什么。",
@@ -1969,104 +2155,52 @@ function App() {
               )}
               {shownRows.map((r, i) => {
                 const rowIndex = rows.length - shownRows.length + i;
-                // Older local sessions did not persist a phase status. Infer
-                // completion from the following public reply without mutating
-                // the saved row, so legacy history is readable and intact.
-                const legacyCompleted =
-                  r.kind === "runtime" &&
-                  !r.phaseStatus &&
-                  rows.some(
-                    (candidate, candidateIndex) =>
-                      candidateIndex > rowIndex &&
-                      candidate.kind === "reply" &&
-                      candidate.stage === r.stage &&
-                      (!r.model || candidate.model === r.model),
-                  );
-                if (r.kind === "runtime") {
-                  const phaseStatus = r.phaseStatus || (legacyCompleted ? "completed" : "running");
-                  const statusLabel = phaseStatus === "failed" ? "异常" : phaseStatus === "stopped" ? "已停止" : phaseStatus === "interrupted" ? "已中断" : phaseStatus === "completed" ? "已完成" : "进行中";
-                  let displayText = phaseStatus === "interrupted"
-                    ? "未收到完整回复，未自动重发。"
-                    : legacyCompleted
-                    ? r.text.replace(/正在(起草|评审|定稿|回复)/, "已完成")
-                    : r.text;
-                  // Solo receipts already end in the status shown by the badge.
-                  if (!team && (r.phaseStatus === "completed" || r.phaseStatus === "stopped") &&
-                      displayText.endsWith(" " + statusLabel)) {
-                    displayText = displayText.slice(0, -statusLabel.length - 1);
-                  }
-                  return (
-                    <div className={`runtime-row phase-${phaseStatus}`} key={rowIndex}>
-                      <div role="status" aria-live="polite">
-                        <span>{statusLabel}</span> {displayText}
-                        {r.elapsed ? <small> · {(r.elapsed / 1000).toFixed(1)} 秒</small> : null}
-                      </div>
-                      {phaseStatus === "interrupted" && r.id && <InterruptedOutput roomId={thread.id} id={r.id} />}
-                    </div>
-                  );
-                }
-                const speaker = r.extra ?? (r.model && slots[r.model]);
-                return speaker ? (
-                  <article key={rowIndex} className={`agent-reply${r.stage === "定稿" ? " final-reply" : ""}`} style={mark(withPref(speaker))}>
-                    <Portrait route={withPref(speaker)} size={46} />
-                    <div>
-                      <details
-                        className="agent-reply-details"
-                        open={expandedReplies[thread.id]?.[r.id || `${thread.id}:${rowIndex}`] ?? true}
-                        onToggle={(event) => {
-                          const open = (event.currentTarget as HTMLDetailsElement).open;
-                          const key = r.id || `${thread.id}:${rowIndex}`;
-                          setExpandedReplies((current) => ({
-                            ...current,
-                            [thread.id]: { ...(current[thread.id] || {}), [key]: open },
-                          }));
-                        }}
-                      >
-                        <summary>
-                          <b>{title(speaker)}</b> {r.stage && <em>{r.stage}</em>}{" "}
-                          <small title={describeRoute(speaker)}>
-                            {describeRoute(speaker)} · {((r.elapsed || 0) / 1000).toFixed(1)} s{" "}
-                            {r.usage ? " · " + r.usage + " tokens" : ""}
-                          </small>
-                          <span className="reply-toggle-label" aria-hidden="true">
-                            <span className="reply-toggle-collapsed">展开答复</span>
-                            <span className="reply-toggle-expanded">收起答复</span>
-                          </span>
-                        </summary>
-                        <MarkdownBody
-                          components={{
-                            img: () => null,
-                            a: ({ children }) => <span>{children}</span>,
-                          }}
-                        >
-                          {r.text}
-                        </MarkdownBody>
-                        <button
-                          className="copy"
-                          onClick={async () => {
-                            try {
-                              await navigator.clipboard.writeText(r.text);
-                              setCopied(rowIndex);
-                            } catch {
-                              setError("请选中文本手动复制");
-                            }
-                          }}
-                        >
-                          <Copy />
-                          {copied === rowIndex ? "已复制" : "复制整条回复"}
-                        </button>
-                      </details>
-                    </div>
-                  </article>
-                ) : r.imageIds?.length ? (
-                  <div className="mine image-message" key={r.id || rowIndex}>
-                    <PictureStrip ids={r.imageIds} />
-                    <MarkdownBody className="rendered-markdown">{r.text}</MarkdownBody>
-                  </div>
-                ) : (
-                  <MarkdownBody className="mine rendered-markdown" key={rowIndex}>
-                    {r.text}
-                  </MarkdownBody>
+                const expandKey = r.id || `${thread.id}:${rowIndex}`;
+                return (
+                  <SoloChatRow
+                    key={rowIndex}
+                    row={r}
+                    rowIndex={rowIndex}
+                    totalRows={rows.length}
+                    allRows={rows}
+                    threadId={thread.id}
+                    team={team}
+                    busy={busy}
+                    slots={slots}
+                    copied={copied}
+                    expanded={expandedReplies[thread.id]?.[expandKey] ?? true}
+                    canSwitchModel={projectOptions.length > 1}
+                    titleOf={title}
+                    withPref={withPref}
+                    onToggleExpand={(key, open) => {
+                      setExpandedReplies((current) => ({
+                        ...current,
+                        [thread.id]: { ...(current[thread.id] || {}), [key]: open },
+                      }));
+                    }}
+                    onCopy={async (text, idx) => {
+                      try {
+                        await navigator.clipboard.writeText(text);
+                        setCopied(idx);
+                      } catch {
+                        setError("请选中文本手动复制");
+                      }
+                    }}
+                    onRegenerate={(text) => void run(false, text)}
+                    onSwitchModel={(speaker) => {
+                      const nextRoute = projectOptions.find((o) => o.id !== speaker.id && !reason(o));
+                      if (!nextRoute) return;
+                      const cloned: Thread = {
+                        ...fresh(firstSeat, lead),
+                        slots: { [firstSeat]: nextRoute },
+                        rows: rows.filter((item) => item.kind !== "runtime").slice(-16),
+                        title: (thread.title || rows[0]?.text?.slice(0, 20) || "对话") + " · 续聊",
+                      };
+                      setThreads((prev) => [cloned, ...prev]);
+                      visit(cloned.id);
+                    }}
+                    onEditResend={(text) => soloDraft.syncNow(text)}
+                  />
                 );
               })}
               {status &&
@@ -2591,6 +2725,10 @@ function App() {
           close={() => show(null)}
         />
       )}
+      {paletteOpen && (
+        <CommandPalette items={commandItems} onClose={() => setPaletteOpen(false)} />
+      )}
+      {confirmModal}
     </div>
   );
 }

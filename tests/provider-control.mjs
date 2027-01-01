@@ -135,7 +135,27 @@ const row = (id) =>
   page.locator(
     '.channel-detail .model-choice[data-inpool=true][data-route="' + id + '"]',
   );
-const remove = (id) => row(id).locator("input[type=checkbox]").click();
+async function confirmSheet(shouldAccept = true) {
+  const dlg = page.locator("dialog.studio-sheet").last();
+  await dlg.waitFor({ state: "visible" });
+  const text = await dlg.innerText();
+  dialogs.push(text);
+  if (shouldAccept) await dlg.locator(".sheet-actions button.strong, .sheet-actions button.danger").first().click();
+  else await dlg.getByRole("button", { name: "取消", exact: true }).click();
+  await dlg.waitFor({ state: "hidden" }).catch(() => {});
+  return text;
+}
+const remove = async (id, shouldAccept = true) => {
+  await row(id).locator("input[type=checkbox]").click();
+  const dlg = page.locator("dialog.studio-sheet").last();
+  if (await dlg.isVisible({ timeout: 300 }).catch(() => false)) {
+    const text = await dlg.innerText();
+    dialogs.push(text);
+    if (shouldAccept) await dlg.locator(".sheet-actions button.strong, .sheet-actions button.danger").first().click();
+    else await dlg.getByRole("button", { name: "取消", exact: true }).click();
+    await dlg.waitFor({ state: "hidden" }).catch(() => {});
+  }
+};
 const option = (id) => page.locator('.model-option[data-route="' + id + '"]');
 const read = (key) =>
   page.evaluate(
@@ -525,12 +545,12 @@ async function legacyOrchestration() {
   const mode = page.locator(".model-choice").filter({ hasText: "编排模式" });
   assert.equal(await mode.count(), 1);
   assert.equal(await mode.locator("input").isChecked(), true);
-  accept = false;
   await mode.locator("input").click();
-  assert.match(dialogs.at(-1), /Neon 和 Carbon/);
+  const aliasText = await confirmSheet(false);
+  assert.match(aliasText, /Neon 和 Carbon/);
   assert.equal((await read("routes")).length, 2);
-  accept = true;
   await mode.locator("input").click();
+  await confirmSheet(true);
   assert.equal(await mode.locator("input").isChecked(), false);
   assert.deepEqual(await read("routes"), []);
   assert.deepEqual(await read("solo.1"), []);
@@ -552,7 +572,7 @@ async function workbuddyPortrait() {
   const png = await page.request.get(url);
   assert.deepEqual(
     await png.body(),
-    await readFile("src/assets/characters/hunyuan.png"),
+    await readFile("src/assets/characters/hunyuan.webp"),
   );
   const actual = async (locator) => {
     const src = await locator.evaluate(async (img) => {
@@ -649,12 +669,12 @@ async function placeholder() {
   await settings("direct");
   await button("自定义 API").click();
   await usesAppIcon(row("no-art"));
-  await page.route("**/assets/llama-*.png", (req) => req.abort());
+  await page.route("**/assets/llama-*.webp", (req) => req.abort());
   let resume;
   const held = new Promise((resolve) => {
     resume = resolve;
   });
-  await page.route("**/assets/gemma-*.png", async (req) => {
+  await page.route("**/assets/gemma-*.webp", async (req) => {
     await held;
     await req.continue();
   });
@@ -715,12 +735,10 @@ async function removals() {
   assert.equal(await row(wbGlm.id).locator('[data-family="glm"]').count(), 1);
   await page.locator(".channel-detail").evaluate((n) => (n.scrollTop = 0));
   await snap("agent-remove");
-  accept = false;
-  await remove(work.id);
-  accept = true;
+  await remove(work.id, false);
   assert.match(dialogs.at(-1), /2 个项目/);
   assert.equal(await row(work.id).count(), 1);
-  await remove(work.id);
+  await remove(work.id, true);
   await row(work.id).waitFor({ state: "detached" });
   assert.equal(
     await page.locator('.solo-row[data-route="native-workbuddy"]').count(),
@@ -842,6 +860,7 @@ async function removals() {
   assert.equal(await option(wbGlm.id).count(), 1);
   await page.locator('[data-filter="native"]').click();
   await option(codex.id).locator(".remove-choice").click();
+  await confirmSheet(true);
   await option(codex.id).waitFor({ state: "detached" });
   assert.equal(
     await page.locator('.solo-row[data-route="native-codex"]').count(),
@@ -901,6 +920,7 @@ async function removals() {
     .filter({ has: page.getByLabel("显示名 native-workbuddy") })
     .locator(".delete-route")
     .click();
+  await confirmSheet(true);
   await button("执行通道").click();
   assert.equal(await row(work.id).count(), 0);
   assert.deepEqual(await page.evaluate(() => window.installs), []);
@@ -947,13 +967,13 @@ async function installs(width, height, light) {
   await button("安装说明").click();
   assert.deepEqual(await page.evaluate(() => window.docs), ["kimi"]);
   await snap("missing-" + width);
-  accept = false;
   await button("自动安装").click();
-  accept = true;
-  assert.match(dialogs.at(-1), /runtimes/);
+  const installText = await confirmSheet(false);
+  assert.match(installText, /runtimes/);
   assert.deepEqual(await page.evaluate(() => window.installs), []);
   await page.evaluate(() => (window.setup = "fail"));
   await button("自动安装").click();
+  await confirmSheet(true);
   await page.locator(".cli-install [role=alert]").waitFor();
   assert.match(
     await page.locator(".cli-install [role=alert]").innerText(),
@@ -961,6 +981,7 @@ async function installs(width, height, light) {
   );
   await page.evaluate(() => (window.setup = "wait"));
   await button("自动安装").click();
+  await confirmSheet(true);
   await page.locator(".install-stage").waitFor();
   assert(await button("保存并关闭").isDisabled());
   assert(await cli("antigravity").isDisabled());
@@ -971,6 +992,7 @@ async function installs(width, height, light) {
   assert.deepEqual(await page.evaluate(() => window.probes), []);
   await page.evaluate(() => (window.setup = "missing"));
   await button("自动安装").click();
+  await confirmSheet(true);
   await page.locator(".dialog-feedback[role=alert]").waitFor();
   assert.match(
     await page.locator(".dialog-feedback").innerText(),
@@ -978,6 +1000,7 @@ async function installs(width, height, light) {
   );
   await page.evaluate(() => (window.setup = "ok"));
   await button("自动安装").click();
+  await confirmSheet(true);
   await page.locator(".cli-install").waitFor({ state: "detached" });
   await page.locator(".audit-actions [data-status=login]").waitFor();
   assert.match(await page.locator(".dialog-feedback").innerText(), /需要登录/);

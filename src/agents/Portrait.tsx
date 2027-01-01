@@ -61,7 +61,7 @@ export function Portrait({
         }}
         draggable={false}
         alt={title}
-        decoding={family === "hunyuan" || !hasArt ? "sync" : "auto"}
+        decoding={family === "hunyuan" || !hasArt ? "sync" : "async"}
         src={hasArt ? url : appIcon}
         onError={hasArt ? () => setFailed(url) : undefined}
       />

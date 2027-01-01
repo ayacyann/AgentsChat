@@ -334,8 +334,16 @@ export function useFrameSource(id: string, running: boolean, chat = false) {
   useEffect(() => {
     if (!id || !isTauri()) return;
     let stopped = false,
-      timer = 0;
+      timer = 0,
+      receivedPush = false,
+      unlisten: (() => void) | undefined;
     const known: number[] = [];
+    const applyFrame = (frame: Frame | null | undefined) => {
+      if (!frame) return;
+      while (known.length <= frame.slot) known.push(0);
+      known[frame.slot] = Math.max(known[frame.slot], frame.revision);
+      slot(frame.slot).publish(frame);
+    };
     const poll = async () => {
       try {
         const changes = chat
@@ -347,21 +355,33 @@ export function useFrameSource(id: string, running: boolean, chat = false) {
             ]
           : await invoke<Frame[]>("flow_live", { id, known });
         if (stopped) return;
-        for (const frame of changes ?? []) {
-          if (!frame) continue;
-          while (known.length <= frame.slot) known.push(0);
-          known[frame.slot] = frame.revision;
-          slot(frame.slot).publish(frame);
-        }
+        for (const frame of changes ?? []) applyFrame(frame);
       } catch {
         /* Preview availability is independent of workflow authorization. */
       }
-      if (!stopped && running) timer = window.setTimeout(poll, 350);
+      if (!stopped && running)
+        timer = window.setTimeout(poll, receivedPush ? 2500 : 350);
     };
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ id: string; chat: boolean; frame: Frame }>("agentschat:live", (event) => {
+          if (stopped || event.payload?.id !== id || Boolean(event.payload.chat) !== chat) return;
+          receivedPush = true;
+          applyFrame(event.payload.frame);
+        }),
+      )
+      .then((fn) => {
+        if (stopped) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        /* Mocked environments may omit Tauri event internals. */
+      });
     void poll();
     return () => {
       stopped = true;
       clearTimeout(timer);
+      unlisten?.();
     };
   }, [id, running, chat, slot]);
   return slot;
@@ -420,11 +440,51 @@ export function OutputHint({ frame, now }: { frame?: Frame; now: number }) {
   );
 }
 
+export function splitMarkdownBlocks(body: string): string[] {
+  if (!body || body.length < 600) return [body];
+  const lines = body.split("\n");
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      if (!inFence) {
+        inFence = true;
+        fenceChar = fence[1][0];
+      } else if (fence[1][0] === fenceChar) {
+        inFence = false;
+        fenceChar = "";
+      }
+    }
+    if (!inFence && line.trim() === "" && current.length > 0) {
+      current.push(line);
+      blocks.push(current.join("\n"));
+      current = [];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) blocks.push(current.join("\n"));
+  return blocks.length ? blocks : [body];
+}
+
+const STREAM_MD_COMPONENTS = {
+  img: () => null,
+};
+
+const MemoMarkdownBlock = memo(function MemoMarkdownBlock({ text }: { text: string }) {
+  return <MarkdownBody components={STREAM_MD_COMPONENTS}>{text}</MarkdownBody>;
+});
+
 export type ReadingPosition = { current: number | null };
 
 export const OutputBody = memo(function OutputBody({ body, reading }: { body: string; reading?: ReadingPosition }) {
   const box = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(() => reading?.current == null);
+  const blocks = useMemo(() => splitMarkdownBlocks(body), [body]);
   // A status update can briefly replace the live card with its saved result.
   // Restore only on handoff. Never force a position on each text update.
   useLayoutEffect(() => {
@@ -457,14 +517,9 @@ export const OutputBody = memo(function OutputBody({ body, reading }: { body: st
           setFollow(atEnd);
         }}
       >
-        <MarkdownBody
-          components={{
-            img: () => null,
-            a: ({ children }) => <span>{children}</span>,
-          }}
-        >
-          {body}
-        </MarkdownBody>
+        {blocks.map((block, index) => (
+          <MemoMarkdownBlock key={index} text={block} />
+        ))}
       </div>
       {!follow && (
         <button className="follow" onClick={() => {

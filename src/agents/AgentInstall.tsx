@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { useConfirm } from "./ConfirmSheet";
 import {
   ArrowsClockwise,
   ArrowSquareOut,
@@ -98,6 +99,7 @@ export function AgentInstall({
   const [stopping, stop] = useState(false);
   const [warning, warn] = useState("");
   const [rechecking, check] = useState(false);
+  const { confirm: confirmDialog, modal: confirmModal } = useConfirm();
   const active = !!progress;
   if (!missing && !active) return null;
   const source = spec.package
@@ -109,23 +111,22 @@ export function AgentInstall({
         : new URL((installers[client] as { url: string }).url).hostname;
   const install = async () => {
     if (busy || active || inventory.checking) return;
-    if (
-      !confirm(
-        [
-          "安装 " + labels[client] + "（" + spec.version + "）？",
-          "来源  " + source,
-          "安装到当前用户的 %LOCALAPPDATA%\\AgentsChat\\runtimes\\managed，不修改系统 PATH。",
-          spec.package || client === "zcode"
-            ? "将按需下载独立 Node.js，安装过程可能运行第三方包脚本。"
-            : "将下载并校验第三方安装包，运行安装所需工具。",
-          spec.note || "",
-          "安装后会复检客户端、登录和代理，不会自动登录或发送对话。",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      )
-    )
-      return;
+    const confirmed = await confirmDialog({
+      title: "安装 " + labels[client],
+      lines: [
+        "安装 " + labels[client] + "（" + spec.version + "）？",
+        "来源  " + source,
+        "安装到当前用户的 %LOCALAPPDATA%\\AgentsChat\\runtimes\\managed，不修改系统 PATH。",
+        spec.package || client === "zcode"
+          ? "将按需下载独立 Node.js，安装过程可能运行第三方包脚本。"
+          : "将下载并校验第三方安装包，运行安装所需工具。",
+        spec.note || "",
+        "安装后会复检客户端、登录和代理，不会自动登录或发送对话。",
+      ].filter(Boolean),
+      confirmLabel: "确认安装",
+      cancelLabel: "取消",
+    });
+    if (!confirmed) return;
     lock(true);
     update("正在检查本机环境");
     warn("");
@@ -263,6 +264,7 @@ export function AgentInstall({
         手动完成后请点「重新检测」。
       </small>
       {warning && <div role="alert">{warning}</div>}
+      {confirmModal}
     </div>
   );
 }

@@ -98,7 +98,18 @@ fn manual_codex_reasoning_choices() -> Vec<Value> {
         .collect()
 }
 
+static AGY_CATALOG_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<Option<(std::time::Instant, Vec<discovery::Choice>)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
 fn antigravity_model_catalog() -> Result<Vec<discovery::Choice>, String> {
+    if let Ok(guard) = AGY_CATALOG_CACHE.lock() {
+        if let Some((saved_at, ref rows)) = *guard {
+            if saved_at.elapsed() < std::time::Duration::from_secs(60) {
+                return Ok(rows.clone());
+            }
+        }
+    }
     let program = discovery::resolve("antigravity")
         .ok_or("未检测到 Antigravity CLI，无法读取思考等级目录")?;
     let workspace = process::workspace()?;
@@ -108,7 +119,11 @@ fn antigravity_model_catalog() -> Result<Vec<discovery::Choice>, String> {
     if !output.success {
         return Err("Antigravity 模型目录读取失败，未返回思考等级元数据".into());
     }
-    Ok(catalog::parse_agy(&format!("{}\n{}", output.out, output.err)))
+    let parsed = catalog::parse_agy(&format!("{}\n{}", output.out, output.err));
+    if let Ok(mut guard) = AGY_CATALOG_CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), parsed.clone()));
+    }
+    Ok(parsed)
 }
 
 /// The milestone binary does not include the legacy ACP adapter. Keep this
@@ -174,7 +189,12 @@ pub async fn cli_session_model_options(runtime_kind: String, model: Option<Strin
 }
 #[tauri::command]
 pub async fn inspect_agent(engine: String) -> Result<discovery::Report, String> {
-    static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    if engine == "antigravity" {
+        if let Ok(mut guard) = AGY_CATALOG_CACHE.lock() {
+            *guard = None;
+        }
+    }
+    static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
     let slot = CAPACITY.acquire().await.map_err(|_| "检测队列已关闭")?;
     let result = tauri::async_runtime::spawn_blocking(move || discovery::inspect(&engine)).await;
     drop(slot);

@@ -36,12 +36,19 @@ const titles = [
   "PPT 制作",
   "通用协作",
 ];
-const mainSource = readFileSync("src/agents/main.tsx", "utf8");
+const mainSource = [
+  readFileSync("src/agents/main.tsx", "utf8"),
+  readFileSync("src/agents/SoloChatRow.tsx", "utf8"),
+].join("\n");
 const sessionsSource = readFileSync("src/agents/sessions.ts", "utf8");
 const foldersSource = readFileSync("src/agents/projects/Folders.tsx", "utf8");
 const appSource = readFileSync("src/App.tsx", "utf8");
 const workspaceSource = readFileSync("src/agents/projects/Workspace.tsx", "utf8");
-const runPanelSource = readFileSync("src/agents/projects/RunPanel.tsx", "utf8");
+const runPanelSource = [
+  readFileSync("src/agents/projects/RunPanel.tsx", "utf8"),
+  readFileSync("src/agents/projects/DiffPanel.tsx", "utf8"),
+  readFileSync("src/agents/projects/LiveCollaboration.tsx", "utf8"),
+].join("\n");
 const editorSource = readFileSync("src/agents/projects/Editors.tsx", "utf8");
 const briefSource = readFileSync("src/agents/projects/BriefSheet.tsx", "utf8");
 const reasoningSource = readFileSync("src/agents/projects/reasoning.ts", "utf8");
@@ -187,9 +194,9 @@ assert.match(portraitSource, /label = "用户"/);
 assert.match(mainSource, /agentschat\.user-name\.1/);
 assert.match(runPanelSource, /userName \|\| "用户"/);
 assert.match(runPanelSource, /const showActivity = live && !ended\(v\)/);
-assert.match(runPanelSource, /status: showActivity &&/);
+assert.match(runPanelSource, /status:\s*showActivity &&/);
 assert.match(runPanelSource, /summaryText && ended\(v\) && !bodyTexts\.has\(summaryText\)/);
-assert.match(mainSource, /className=\{[\s\S]*?"shell"[\s\S]*?onContextMenu=\{\(event\) => event\.preventDefault\(\)\}/);
+assert.match(mainSource, /allowNativeContextMenu/);
 assert.match(appSource, /className=\{`app-shell session-desk-shell[\s\S]*onContextMenu=\{\(event\) => event\.preventDefault\(\)\}/);
 const responseRoute = fromMagpie("direct", models[0], "response-limit-test");
 const responseMember = member(responseRoute);
@@ -529,6 +536,14 @@ try {
       );
     });
     assert.equal(contextMenuAllowed, false, "Blank workspace must suppress the native context menu");
+    const textareaMenuAllowed = await p.evaluate(() => {
+      const target = document.querySelector("textarea");
+      if (!target) return false;
+      return target.dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }),
+      );
+    });
+    assert.equal(textareaMenuAllowed, true, "Editable textarea must allow native context menu");
     assert.equal(
       await p.locator(".shell").getAttribute("data-palette"),
       "claude",

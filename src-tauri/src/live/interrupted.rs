@@ -74,7 +74,7 @@ impl Board {
         if project_id.is_empty() || room_id.is_empty() {
             return;
         }
-        let Ok(slots) = self.0.lock() else { return };
+        let Ok(slots) = self.slots.lock() else { return };
         for live in slots.values() {
             if let Some(output) = live.interrupted(&task) {
                 outputs.push((

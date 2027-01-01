@@ -152,12 +152,13 @@ impl Run {
         }
         let mut work = Workspace::new(dir, index);
         work.entry = entry;
+        let run_id = view.id.clone();
         Ok(Arc::new(Self {
             fact_key: Default::default(),
             continuation: Default::default(),
             spec,
             view: Mutex::new(status::TrackedView::new(view)),
-            live: Default::default(),
+            live: crate::live::Board::for_run(run_id),
             work: Mutex::new(work),
             command_gate: Default::default(),
             locks: Mutex::new(locks),

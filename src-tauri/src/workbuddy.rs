@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
+use tauri::Emitter;
+
+static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+pub(crate) fn emit_event<T: Serialize + Clone>(event: &str, payload: T) {
+    if let Some(handle) = APP_HANDLE.get() {
+        let _ = handle.emit(event, payload);
+    }
+}
 
 pub const MODELS: [&str; 2] = ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.3-flash"];
 
@@ -138,7 +147,13 @@ async fn workbuddy_chat(model: String, messages: Vec<Message>) -> Result<Value, 
 // Isolate this milestone from CrewVela's original profile, updater and agent tools.
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            let _ = APP_HANDLE.set(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            crate::rooms_store::rooms_store_load,
+            crate::rooms_store::rooms_store_save,
             crate::collaboration::choose_project,
             crate::collaboration::project_info,
             crate::collaboration::brief::flow_notebook,

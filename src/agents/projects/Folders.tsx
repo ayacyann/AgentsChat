@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -15,6 +15,9 @@ import {
   DotsThree,
   Gear,
   PencilSimple,
+  PushPin,
+  MagnifyingGlass,
+  X,
 } from "@phosphor-icons/react";
 import { Sheet } from "./Theme";
 import { recoveryMode } from "./recovery";
@@ -41,6 +44,9 @@ import {
 } from "../sessions";
 
 const DEFAULT_PROJECT_FOLDED_STORAGE_KEY = "agentschat.default-project-folded.1";
+const PINNED_ROOMS_STORAGE_KEY = "agentschat.pinned-rooms.1";
+
+type RoomFilter = "all" | "running" | "waiting" | "unread";
 
 export function FolderPicker({
   projects,
@@ -209,12 +215,16 @@ function RoomActivityIcon({
 function RoomMenu({
   anchor,
   point,
+  pinned,
+  onTogglePin,
   onRename,
   onDelete,
   onClose,
 }: {
   anchor: HTMLElement | null;
   point: { x: number; y: number } | null;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   onRename: () => void;
   onDelete: () => void;
   onClose: (restoreFocus?: boolean) => void;
@@ -224,6 +234,7 @@ function RoomMenu({
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu || !anchor?.isConnected) return;
+    inheritProjectPalette(menu, anchor);
     const list = anchor.closest("section");
     const place = () => {
       if (!anchor.isConnected) { onClose(); return; }
@@ -283,6 +294,12 @@ function RoomMenu({
 
   return createPortal(
     <div ref={menuRef} className="room-menu" role="menu" aria-label="会话操作" onKeyDown={navigate}>
+      {onTogglePin && (
+        <button type="button" role="menuitem" onClick={() => { onClose(true); onTogglePin(); }}>
+          <PushPin size={13} weight={pinned ? "fill" : "regular"} aria-hidden="true" />
+          {pinned ? "取消置顶" : "置顶会话"}
+        </button>
+      )}
       <button type="button" role="menuitem" onClick={() => { onClose(true); onRename(); }}><PencilSimple size={13} aria-hidden="true" />重命名会话</button>
       <button type="button" role="menuitem" onClick={() => { onClose(true); onDelete(); }}><Trash size={13} aria-hidden="true" />删除会话</button>
     </div>,
@@ -532,7 +549,7 @@ function DefaultProjectMenu({
   );
 }
 
-export function FolderList({
+export const FolderList = memo(function FolderList({
   projects,
   rooms,
   pageSize = 5,
@@ -568,7 +585,7 @@ export function FolderList({
   onFold: (p: Project) => void;
   onConfigureProject?: (project: Project) => void;
   onOpenDirectory?: (project: Project) => void;
-  onRenameRoom: (room: Room) => void;
+  onRenameRoom: (room: Room, title?: string) => void;
   onDeleteRoom: (room: Room) => void;
   onClearDefaultRooms: (rooms: Room[]) => void;
   onClearProjectRooms: (project: Project, rooms: Room[]) => void;
@@ -584,6 +601,40 @@ export function FolderList({
     readStorage<boolean>(DEFAULT_PROJECT_FOLDED_STORAGE_KEY, false) === true,
   );
   const [visibleRoomCounts, setVisibleRoomCounts] = useState<Record<string, number>>({});
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<RoomFilter>("all");
+  const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => {
+    const saved = readStorage<string[]>(PINNED_ROOMS_STORAGE_KEY, []);
+    return new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
+  });
+  const togglePin = (id: string) => {
+    setPinnedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      try {
+        localStorage.setItem(PINNED_ROOMS_STORAGE_KEY, JSON.stringify([...next]));
+      } catch {}
+      return next;
+    });
+  };
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const startRename = (room: Room) => {
+    const current = room.title?.trim() || "";
+    setRenamingId(room.id);
+    setRenameDraft(current);
+  };
+  const cancelRename = () => {
+    setRenamingId(null);
+    setRenameDraft("");
+  };
+  const commitRename = (room: Room) => {
+    const next = renameDraft.trim();
+    setRenamingId(null);
+    setRenameDraft("");
+    if (next && next !== (room.title?.trim() || "")) onRenameRoom(room, next);
+  };
   useEffect(() => { setVisibleRoomCounts({}); }, [pageSize]);
   const selectedRoom = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -660,12 +711,45 @@ export function FolderList({
       [id]: Math.min(total, (current[id] ?? pageSize) + pageSize),
     }));
   };
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filtering = !!normalizedQuery || statusFilter !== "all";
+  const matchesFilter = (room: Room, projectName = "") => {
+    if (statusFilter !== "all") {
+      const runtime = runtimeStates[room.id];
+      const state = runtime?.starting || runtime?.status ? "running" : threadActivity(room).state;
+      if (statusFilter === "running" && state !== "running") return false;
+      if (statusFilter === "waiting" && state !== "waiting" && state !== "failed" && state !== "interrupted") return false;
+      if (statusFilter === "unread" && !completionUnreadIds.has(room.id)) return false;
+    }
+    if (!normalizedQuery) return true;
+    const goalLine = room.job?.spec.goal || "";
+    const haystack = [
+      projectName,
+      room.title || "",
+      room.seed || "",
+      goalLine,
+      room.rows?.[0]?.text || "",
+    ].join(" ").toLowerCase();
+    return normalizedQuery.split(/\s+/).every((term) => haystack.includes(term));
+  };
+  const prioritizePinned = <T extends Room>(list: T[]) => {
+    if (!pinnedIds.size) return list;
+    const pinned: T[] = [];
+    const rest: T[] = [];
+    for (const item of list) {
+      if (pinnedIds.has(item.id)) pinned.push(item);
+      else rest.push(item);
+    }
+    return [...pinned, ...rest];
+  };
   const projectIds = new Set(projects.map((project) => project.id));
-  const defaultRooms = defaultAgentRooms(rooms, projectIds);
+  const defaultRooms = prioritizePinned(
+    defaultAgentRooms(rooms, projectIds).filter((room) => matchesFilter(room, DEFAULT_AGENT_PROJECT_NAME)),
+  );
   const defaultProjectMenu = menu === "default-project:context";
-  const defaultVisibleCount = visibleRoomCounts[DEFAULT_AGENT_PROJECT_ID] ?? pageSize;
-  const visibleDefaultRooms = defaultFolded ? [] : defaultRooms.slice(0, defaultVisibleCount);
-  const defaultHasMore = !defaultFolded && defaultRooms.length > defaultVisibleCount;
+  const defaultVisibleCount = filtering ? defaultRooms.length : (visibleRoomCounts[DEFAULT_AGENT_PROJECT_ID] ?? pageSize);
+  const visibleDefaultRooms = defaultFolded && !filtering ? [] : defaultRooms.slice(0, defaultVisibleCount);
+  const defaultHasMore = !defaultFolded && !filtering && defaultRooms.length > defaultVisibleCount;
   const defaultProjectBusy = defaultRooms.some((room) =>
     runtimeStates[room.id]?.starting ||
     !!runtimeStates[room.id]?.status ||
@@ -699,23 +783,84 @@ export function FolderList({
       <div className={`standalone-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id}
         ref={activeRoom ? selectedRoom : undefined}
         onContextMenu={(event) => onRoomContextMenu(event, room.id)}>
-        <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title={hasDraft ? "打开会话 · 有未发送的草稿" : "打开会话"}>
-          {renderStandaloneIcon?.(room) ?? <PaperPlaneTilt size={14} />}
-          <span>{label}</span>
-        </button>
-        {roomMenu && <RoomMenu anchor={menuAnchor.current} point={menuPoint} onClose={closeRoomMenu} onRename={() => onRenameRoom(room)} onDelete={() => onDeleteRoom(room)} />}
+        {renamingId === room.id ? (
+          <input
+            className="room-rename-input"
+            aria-label="重命名会话"
+            autoFocus
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onBlur={() => commitRename(room)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                commitRename(room);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancelRename();
+              }
+            }}
+          />
+        ) : (
+          <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onDoubleClick={() => startRename(room)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title={hasDraft ? "打开会话 · 有未发送的草稿" : "打开会话"}>
+            {renderStandaloneIcon?.(room) ?? <PaperPlaneTilt size={14} />}
+            {pinnedIds.has(room.id) && <PushPin size={12} weight="fill" className="room-pin-icon" aria-label="已置顶" />}
+            <span>{label}</span>
+          </button>
+        )}
+        {roomMenu && <RoomMenu anchor={menuAnchor.current} point={menuPoint} pinned={pinnedIds.has(room.id)} onTogglePin={() => togglePin(room.id)} onClose={closeRoomMenu} onRename={() => startRename(room)} onDelete={() => onDeleteRoom(room)} />}
       </div>
     );
   };
+  const totalRooms = rooms.length;
   return <>
+    {totalRooms > 2 && (
+      <div className="sidebar-filter-box" role="search" aria-label="筛选会话">
+        <div className="sidebar-search-input">
+          <MagnifyingGlass size={13} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="搜索会话或项目"
+            placeholder="搜索会话…"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+          {searchQuery && (
+            <button type="button" aria-label="清空搜索" onClick={() => setSearchQuery("")}>
+              <X size={12} />
+            </button>
+          )}
+        </div>
+        <div className="sidebar-filter-pills" role="group" aria-label="状态筛选">
+          {([
+            ["all", "全部"],
+            ["running", "运行"],
+            ["waiting", "待处理"],
+            ["unread", "未读"],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={statusFilter === key}
+              onClick={() => setStatusFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+    )}
     {projects.map((project) => {
-      const items = sortProjectThreads(rooms.filter((room) =>
-        threadProjectId(room) === project.id &&
-        (room.id === active || room.projectId || room.job || room.rows?.length || room.seed?.trim() || room.pictureDraft?.ids.length || room.draftError?.trim() || room.title?.trim()),
-      ));
-      const visibleCount = visibleRoomCounts[project.id] ?? pageSize;
-      const visibleItems = project.folded ? [] : items.slice(0, visibleCount);
-      const hasMore = !project.folded && items.length > visibleCount;
+      const items = prioritizePinned(
+        sortProjectThreads(rooms.filter((room) =>
+          threadProjectId(room) === project.id &&
+          (room.id === active || room.projectId || room.job || room.rows?.length || room.seed?.trim() || room.pictureDraft?.ids.length || room.draftError?.trim() || room.title?.trim()),
+        )).filter((room) => matchesFilter(room, project.name)),
+      );
+      if (filtering && items.length === 0) return null;
+      const visibleCount = filtering ? items.length : (visibleRoomCounts[project.id] ?? pageSize);
+      const visibleItems = project.folded && !filtering ? [] : items.slice(0, visibleCount);
+      const hasMore = !project.folded && !filtering && items.length > visibleCount;
       const defaultFlow = projectDefault(project, workflows);
       const ongoing = items.some((room) => room.job && !ended(room.job.view));
       const runtimeOngoing = items.some((room) => runtimeStates[room.id]?.starting || !!runtimeStates[room.id]?.status);
@@ -746,16 +891,37 @@ export function FolderList({
             + (room.job?.view.status === "interrupted" ? " · 已中断" : "")
             + (recover === "plan" ? " · 可恢复" : recover ? " · 可重跑" : "");
           return <div className={`project-entry ${activeRoom ? "active" : ""}`} key={room.id} data-room={room.id} ref={activeRoom ? selectedRoom : undefined} onContextMenu={(event) => onRoomContextMenu(event, room.id)}>
-          <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title={`${label} · ${caption}`}>
+          {renamingId === room.id ? (
+            <input
+              className="room-rename-input"
+              aria-label="重命名会话"
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => commitRename(room)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  commitRename(room);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelRename();
+                }
+              }}
+            />
+          ) : (
+            <button className={`project-room ${activeRoom ? "chosen" : ""}`} onClick={() => onVisit(room.id)} onDoubleClick={() => startRename(room)} onKeyDown={(event) => onRoomKeyDown(event, room.id)} aria-label={label} aria-haspopup="menu" aria-expanded={roomMenu} title={`${label} · ${caption}`}>
               <RoomActivityIcon
                 room={room}
                 runtime={runtimeStates[room.id]}
                 completionUnread={completionUnreadIds.has(room.id)}
               />
+              {pinnedIds.has(room.id) && <PushPin size={12} weight="fill" className="room-pin-icon" aria-label="已置顶" />}
               <span>{label}</span>
             </button>
+          )}
             {activeRoom && !room.job ? <select className="room-flow" aria-label={`会话工作流 ${project.name}`} value={current.id} title="仅切换当前会话的工作流" onChange={(e) => { const flow = workflows.find((item) => item.id === e.target.value); if (flow) onWorkflow(room.id, flow); }}>{current.id.startsWith("saved-") && <option value={current.id}>{current.title} · 会话版本</option>}{workflows.map((flow) => <option key={flow.id} value={flow.id}>{flow.title}</option>)}</select> : <button className="room-flow" title={caption} aria-label={`打开 ${caption} · ${label}`} onClick={() => onVisit(room.id)}>{caption}</button>}
-            {roomMenu && <RoomMenu anchor={menuAnchor.current} point={menuPoint} onClose={closeRoomMenu} onRename={() => onRenameRoom(room)} onDelete={() => onDeleteRoom(room)} />}
+            {roomMenu && <RoomMenu anchor={menuAnchor.current} point={menuPoint} pinned={pinnedIds.has(room.id)} onTogglePin={() => togglePin(room.id)} onClose={closeRoomMenu} onRename={() => startRename(room)} onDelete={() => onDeleteRoom(room)} />}
           </div>;
         })}
         {hasMore && (
@@ -810,4 +976,4 @@ export function FolderList({
       </div>
     )}
   </>;
-}
+});

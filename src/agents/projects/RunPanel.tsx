@@ -1,6 +1,16 @@
 import { memo, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import type { Element, Root } from "hast";
 import { UsagePanel } from "./UsagePanel";
+import { DiffPanel } from "./DiffPanel";
+import {
+  LiveCollaboration,
+  compactAgentReply,
+  shortAgentReply,
+  hasStageReport,
+  findingsLabel,
+  hasFindings,
+  hasReportGaps,
+} from "./LiveCollaboration";
+import { exportProjectMarkdown } from "../exportMarkdown";
 import { DeliveryFileList, DeliverySelect, ImplementationScope, PlanOverview } from "./DeliveryControls";
 import { PlanTaskCard } from "./PlanTaskCard";
 import { canConvert, deliveryOverview, deliveryLabels as modeLabels, prepareDelivery, type DeliveryMode } from "./deliveryMode";
@@ -28,14 +38,17 @@ import {
   Check,
   Lightning,
   Flask,
+  ChatCircle,
+  Columns,
+  DownloadSimple,
 } from "@phosphor-icons/react";
 import { MonitorButton, useFrameSource, useFrame, useDisplayTime, type FrameSlot, type ReadingPosition, OutputHint, TaskOutput, OutputBody } from "../Monitor";
 import { currentTaskFrame, taskOutputs } from "./taskOutputs";
 import { canRecheckWritten } from "./writtenRecheck";
 import { DeliveryChoices, fileOutcome } from "./DeliveryChoices";
-import { Portrait, UserPortrait } from "../Portrait";
+import { Portrait } from "../Portrait";
 import { MarkdownBody as Markdown } from "../../components/MarkdownBody";
-import { labels, routeModelLabel, ORCHESTRATOR_ID, ORCHESTRATOR_TITLE } from "../engines";
+import { labels, ORCHESTRATOR_ID, ORCHESTRATOR_TITLE } from "../engines";
 import { Sheet, mark } from "./Theme";
 import {
   archivedReport, elapsedTime, interrupt, interruptedPlanning, lastRunTime, offlineMessage, recoveryMode,
@@ -72,155 +85,14 @@ const deliveryLabels: Record<PendingUserMessage["status"], string> = {
   failed: "失败", stopped: "已停止", queued: "已入队，等待主控", archived: "已归档",
 };
 
-type LiveChatItem = {
-  imageIds?: string[];
-  deliveryNote?: string;
-  time: number;
-  side: "left" | "right";
-  label: string;
-  model?: string;
-  stage?: string;
-  text: string;
-  route?: Job["spec"]["members"][number]["route"];
-  user?: boolean;
-  status?: boolean;
-  outcome?: string;
-  final?: boolean;
-};
-
 import { guidanceLabel, incrementalDraft, noticeExpanded, sameTarget, type PendingUserMessage } from "./delivery";
-import { PictureStrip, usePictureComposer, type PictureProps } from "../PictureComposer";
+import { usePictureComposer, type PictureProps } from "../PictureComposer";
+import { withImagePrompt } from "../pictures";
 import type { Outbox } from "./useDeliveryQueue";
 import { ContinueExecution, Issues, Resolution, reviewOutcome } from "./Resolution";
 import { Acceptance, CaseOptions, reviewWarning } from "./Acceptance";
 import { caseCoverage, casePlan, previewRisk, riskReason, type CaseTest } from "./acceptancePlan";
 
-const sourcePathLine = /^\s*(?:#{1,6}\s*)?(?:[\w.@~-]+[\\/])+[\w.@~-]+\.(?:html?|css|js|jsx|ts|tsx|json|py|rs|md|mjs|cjs)\s*$/i;
-const structuredLabels: Record<string, string> = {
-  summary: "摘要",
-  message: "说明",
-  result: "结果",
-  actual: "实际完成",
-  tests: "检查",
-  files: "文件",
-  changes: "变更",
-  status: "状态",
-  tasks: "任务",
-  plan: "计划",
-  steps: "步骤",
-  artifacts: "产物",
-  responses: "答复",
-  reads: "读取",
-  writes: "写入",
-  permissions: "权限",
-};
-function readableStructuredValue(label: string, value: unknown): string[] {
-  if (value == null || value === "") return [];
-  if (!Array.isArray(value) && typeof value === "object") {
-    return Object.entries(value as Record<string, unknown>)
-      .slice(0, 12)
-      .flatMap(([key, entry]) => readableStructuredValue(key, entry).map((line) => `- ${key}：${line}`));
-  }
-  if (Array.isArray(value)) {
-    if (value.every((entry) => ["string", "number", "boolean"].includes(typeof entry))) {
-      return [`${label}：${value.map(String).join("、")}`];
-    }
-    return value.slice(0, 20).flatMap((entry, index) => {
-      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-        const fields = Object.entries(entry as Record<string, unknown>)
-          .filter(([, field]) => field != null && field !== "")
-          .slice(0, 6)
-          .map(([key, field]) => `${key}：${Array.isArray(field) ? field.map(String).join("、") : String(field)}`)
-          .join(" · ");
-        return [`${label} ${index + 1}：${fields}`];
-      }
-      return [`${label} ${index + 1}：${String(entry)}`];
-    });
-  }
-  return [`${label}：${String(value)}`];
-}
-function structuredReply(text: string) {
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim();
-  for (const candidate of [text, fenced || ""]) {
-    if (!candidate) continue;
-    try {
-      const parsed = JSON.parse(candidate) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const fields = Object.keys(parsed).filter((key) => key in structuredLabels);
-        const lines = fields.flatMap((key) =>
-          readableStructuredValue(structuredLabels[key] || key, parsed[key]),
-        );
-        if (lines.length) return lines.join("\n");
-      }
-    } catch {
-      // Public agent replies are often Markdown rather than JSON.
-    }
-  }
-}
-function compactAgentReply(raw: string) {
-  const text = raw.replace(/\r\n/g, "\n").trim();
-  const structured = structuredReply(text);
-  if (structured) return structured;
-  const lines = text
-    .replace(/```[\s\S]*?```/g, "")
-    .split("\n")
-    .filter((line) => !sourcePathLine.test(line))
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const withoutCode = [...new Set(lines)].join("\n");
-  return withoutCode || "已完成本阶段工作，结果已写入任务产物。";
-}
-function shortAgentReply(raw: string, limit = 240) {
-  const text = compactAgentReply(raw);
-  if (text.length <= limit) return text;
-  return text.slice(0, limit).trimEnd() + "…";
-}
-
-// Preserve the Markdown block boundaries. Removing blank lines before a
-// horizontal rule turns the preceding paragraph into a Setext heading.
-// Take the excerpt from parsed text nodes, never from half an inline token.
-function replyPreview() {
-  return (tree: Root) => {
-    let remaining = 240;
-    function trim(parent: Root | Element) {
-      for (let i = 0; i < parent.children.length; i++) {
-        const node = parent.children[i];
-        if (!remaining || (node.type === "element" && node.tagName === "hr" && remaining < 240)) {
-          parent.children.length = i;
-          break;
-        }
-        if (node.type === "element") {
-          // Never offer a copy button for a truncated code block.
-          if (node.tagName === "pre" || node.tagName === "table") {
-            const label = node.tagName === "pre" ? "展开查看代码" : "展开查看表格";
-            parent.children.splice(i, Infinity, { type: "text", value: label });
-            break;
-          }
-          trim(node);
-        } else if (node.type === "text" && node.value.trim()) {
-          const chars = Array.from(node.value);
-          if (chars.length > remaining) node.value = chars.slice(0, remaining).join("").trimEnd() + "…";
-          remaining = Math.max(0, remaining - chars.length);
-        }
-      }
-    }
-    trim(tree);
-  };
-}
-
-const LiveReply = memo(function LiveReply({ id, text, folded }: {
-  id: string; text: string; folded: boolean;
-}) {
-  // Avoid parsing a multi-megabyte report on every status refresh. A generous
-  // lookahead keeps the first blocks intact for the short preview.
-  const source = folded ? (structuredReply(text.trim()) ?? text).slice(0, 4096) : text;
-  return <MarkdownBody
-    id={id}
-    className={folded ? "rendered-markdown reply-preview" : "rendered-markdown"}
-    rehypePlugins={folded ? [replyPreview] : undefined}
-    components={{ img: () => null, a: ({ children }) => <span>{children}</span> }}
-  >{source}</MarkdownBody>;
-});
 // The most recent task result belongs to the scrollable output. Only earlier
 // replies appear below the task. Runtime notes and read/checkpoint requests
 // are audit events, so they live behind the execution log.
@@ -247,7 +119,7 @@ const ResponseRecord = memo(function ResponseRecord({ entry, history }: { entry:
           onClick={() => void navigator.clipboard?.writeText(entry.text)}>复制原文</button>
       </div>
       <MarkdownBody className="rendered-markdown" components={{
-        img: () => null, a: ({ children }) => <span>{children}</span>,
+        img: () => null,
       }}>{entry.text}</MarkdownBody>
     </>}
   </details>;
@@ -288,31 +160,6 @@ function SavedTaskOutput({ result, events, outcome, reading }: {
   </section>;
 }
 
-function cleanRuntimeText(raw: string) {
-  const normalized = raw
-    .replace(/\r/g, "")
-    // Streaming providers sometimes join event separators as `****` or `__`.
-    // Keep ordinary Markdown in replies, while making public progress text
-    // readable and line-oriented.
-    .replace(/\*{3,}|_{3,}/g, "\n")
-    .replace(/\*{2}|_{2}/g, "")
-    .trim();
-  const parts = normalized
-    .split(/\n+|(?<=[。！？.!?])\s+(?=[A-Z\u4e00-\u9fff])/u)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  return [...new Set(parts)].join("\n\n");
-}
-
-function hasStageReport(v: View) {
-  return !!v.summary && (v.status === "partial" || v.status === "reporting" || v.status === "needsAction" ||
-    (ended(v) && v.status !== "done" && v.summary.startsWith("## 阶段交付报告")));
-}
-
-const findingsLabel = "已交付 · 有缺口";
-const hasFindings = (cell: Cell) => cell.enabled !== false && cell.state === "done" && !!cell.gaps?.length;
-const hasReportGaps = (view: View) => view.status === "done" && view.cells.some(hasFindings);
-
 function StageReport({ report, fileStatus, recordOnly }: {
   report: string; fileStatus: string; recordOnly: boolean;
 }) {
@@ -349,280 +196,6 @@ function StageReport({ report, fileStatus, recordOnly }: {
     </section>
   );
 }
-
-const LiveCollaboration = memo(function LiveCollaboration({
-  job,
-  userAvatar,
-  userName,
-  pendingUserMessages = [],
-  heading = "实时协作对话",
-  subheading = "主控与用户在右侧，执行成员在左侧",
-  live = true,
-}: {
-  job: Job;
-  userAvatar?: string;
-  userName?: string;
-  pendingUserMessages?: PendingUserMessage[];
-  heading?: string;
-  subheading?: string;
-  live?: boolean;
-}) {
-  const { spec, view: v } = job;
-  const conversationId = useId();
-  const expansionKey = `agentschat.live-expanded.${v.id}`;
-  const collapseKey = `agentschat.live-collapsed.${v.id}`;
-  const [expandedReplies, setExpandedReplies] = useState<Set<string>>(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(expansionKey) || "[]");
-      return new Set(Array.isArray(saved) ? saved.filter((item) => typeof item === "string") : []);
-    } catch {
-      return new Set();
-    }
-  });
-  const [collapsedReplies, setCollapsedReplies] = useState<Set<string>>(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(collapseKey) || "[]");
-      return new Set(Array.isArray(saved) ? saved.filter((item) => typeof item === "string") : []);
-    } catch {
-      return new Set();
-    }
-  });
-  useEffect(() => {
-    try {
-      localStorage.setItem(expansionKey, JSON.stringify([...expandedReplies]));
-    } catch {
-      // A private browsing context may disable storage. The control still works in memory.
-    }
-  }, [expandedReplies, expansionKey]);
-  useEffect(() => {
-    try {
-      localStorage.setItem(collapseKey, JSON.stringify([...collapsedReplies]));
-    } catch {
-      // A private browsing context may disable storage. The control still works in memory.
-    }
-  }, [collapsedReplies, collapseKey]);
-  const bodyTexts = useMemo(() => new Set(
-    v.cells.flatMap(cell => (cell.responses || []).map(response => cleanRuntimeText(response.text))),
-  ), [v.cells]);
-  const latestEvent = useMemo(() => {
-    for (let i = v.events.length - 1; i >= 0; i--) {
-      if (/规划|派发|阶段|检查|回退|完成|修订/.test(v.events[i].text)) return v.events[i];
-    }
-  }, [v.events]);
-  const lead = spec.members[spec.main - 1];
-  if (!lead) return null;
-  const showActivity = live && !ended(v);
-  const items: LiveChatItem[] = [];
-  const addConversation = (turn: ConversationTurn) => {
-    const isUser = turn.role === "user";
-    const isMember = turn.role === "member";
-    items.push({
-      time: turn.time,
-      side: isUser || !isMember ? "right" : "left",
-      label: isUser ? userName || "用户" : turn.agent || lead.label || "主控",
-      model: isUser ? undefined : turn.model || lead.route.model,
-      text: turn.text,
-      imageIds: isUser ? turn.imageIds : undefined,
-      deliveryNote: isUser && v.appendMessages?.some(r => r.id === turn.messageId && r.imageNotSent)
-        ? "图片未发送" : undefined,
-      route: isUser ? undefined : isMember ? spec.members.find((m) => m.label === turn.agent)?.route || lead.route : lead.route,
-      user: isUser,
-    });
-  };
-  for (const turn of v.conversation || []) addConversation(turn);
-
-  // Render the user's message immediately while the lead processes it. The
-  // backend also persists the turn, so consume an optimistic entry as soon
-  // as the persisted conversation contains the same message. This keeps a
-  // single send from appearing twice while still preserving queued repeats.
-  const persisted = new Set((v.conversation || []).map(t => t.messageId).filter(Boolean));
-  for (const pending of pendingUserMessages) {
-    if (!persisted.has(pending.id)) {
-      items.push({
-        time: pending.time,
-        side: "right",
-        label: userName || "用户",
-        text: pending.text,
-        imageIds: pending.imageIds,
-        deliveryNote: pending.status === "queued" ? "已排队" : pending.status === "unsent" ? "未发送" : undefined,
-        user: true,
-        status: pending.status !== "archived",
-      });
-    }
-    if (pending.status !== "processing") continue;
-    const planningText =
-      v.status === "plan" || v.status === "planning"
-        ? "主控正在根据追加要求重新规划当前计划…"
-        : "主控正在接收追加消息并思考下一步…";
-    items.push({
-      time: pending.time + 1,
-      side: "right",
-      label: lead.label || "主控",
-      model: lead.route.model,
-      text: planningText,
-      route: lead.route,
-      status: true,
-    });
-  }
-
-  for (const cell of v.cells) {
-    const member = spec.members[cell.model - 1];
-    if (!member) continue;
-    for (const response of cell.responses || []) {
-      if (response.kind !== "reply") continue;
-      const author = response.model && response.model !== member.route.model
-        ? spec.members.find(m => m.route.model === response.model) : member;
-      items.push({
-        time: response.time,
-        side: author === lead ? "right" : "left",
-        label: author?.label || response.model || member.label,
-        model: response.model || member.route.model,
-        stage: cell.title,
-        text: response.text,
-        route: author?.route,
-        outcome: response.attempt !== cell.attempt || (response.evidence?.runId && response.evidence.runId !== v.id)
-          ? "历史答复"
-          : response.accepted === false || ["unverified", "failed", "rejected"].includes(cell.state)
-            ? reviewOutcome(cell) : hasFindings(cell) ? findingsLabel : undefined,
-        final: /定稿|交付/.test(cell.title),
-      });
-    }
-    if (showActivity && ["busy", "queued"].includes(cell.state)) {
-      items.push({
-        time: cell.started || v.started,
-        side: cell.model === spec.main ? "right" : "left",
-        label: member.label,
-        model: member.route.model,
-        stage: cell.title,
-        text: cell.note ||
-          (cell.state === "busy" ? "正在执行已派发任务…" : "等待执行空位…"),
-        route: member.route,
-        status: true,
-      });
-    }
-  }
-  // An old dispatch is still in the event log, not a current chat status.
-  const statusParts = (v.status === "interrupted" ? ["原执行进程已结束。"] : [v.message, latestEvent?.text])
-    .map((text) => text ? cleanRuntimeText(text) : "")
-    .filter((text): text is string => !!text)
-    .filter((text, i, all) => all.indexOf(text) === i)
-    .filter((text) => !bodyTexts.has(text))
-    // The final summary is rendered as its own final item below. Avoid
-    // echoing it in the runtime status when the backend used the same text.
-    .filter((text) => !ended(v) || text !== cleanRuntimeText(v.summary));
-  const statusText = statusParts.join("\n\n");
-  if (statusText) {
-    items.push({
-      time: (v.status === "interrupted" ? v.ended : latestEvent?.time) || v.ended || v.started,
-      side: "right",
-      label: lead.label || "主控",
-      model: lead.route.model,
-      text: statusText,
-      route: lead.route,
-      status: showActivity && !["paused", "plan", "needsAction", "implementationApproval", "testApproval", "preview"].includes(v.status),
-      outcome: hasReportGaps(v) ? findingsLabel : v.status === "done" ? undefined : phases[v.status],
-    });
-  }
-  // The active panel presents a local report separately from model replies.
-  const summaryText = v.summary && !(live && hasStageReport(v)) ? cleanRuntimeText(v.summary) : "";
-  if (summaryText && ended(v) && !bodyTexts.has(summaryText)) {
-    items.push({
-      time: v.ended || Date.now(),
-      side: "right",
-      label: hasStageReport(v) ? "阶段交付报告" : lead.label || "主控",
-      model: hasStageReport(v) ? undefined : lead.route.model,
-      text: v.summary,
-      route: lead.route,
-      status: false,
-      outcome: hasReportGaps(v) ? findingsLabel : v.status === "done" ? undefined : phases[v.status],
-      final: true,
-    });
-  }
-  const sorted = items
-    .filter((item) => item.text.trim() || item.imageIds?.length)
-    .map((item, order) => ({ item, order }))
-    .sort((a, b) => a.item.time - b.item.time || a.order - b.order)
-    .map(({ item }) => item);
-  return (
-    <section
-      className={`live-collaboration ${live ? "" : "historical-live-collaboration"}`}
-      aria-label={heading}
-      aria-live={live ? "polite" : undefined}
-    >
-      <div className="conversation-heading">
-        <strong>{heading}</strong>
-        <small>{subheading}</small>
-      </div>
-      <div className="live-chat-feed" data-long={sorted.length >= 24 || undefined}>
-        {sorted.map((item, index) => {
-          const key = `${item.time}-${item.label}-${item.model || ""}-${item.text}`;
-          const collapsible = !item.user && item.text.length > 240;
-          const expanded = item.final
-            ? !collapsedReplies.has(key)
-            : expandedReplies.has(key);
-          const contentId = `${conversationId}-reply-${index}`;
-          return (
-            <article
-              key={key}
-              className={["live-chat-message", item.side, item.status && "status", collapsible && "long-reply"].filter(Boolean).join(" ")}
-            >
-              {item.user ? (
-                <UserPortrait src={userAvatar} size={42} label={userName} />
-              ) : item.route ? (
-                <Portrait route={item.route} size={42} />
-              ) : null}
-              <div className={`live-chat-body ${item.user ? "user-message" : ""}`}>
-                {!item.user && (
-                  <header>
-                    <span className="live-chat-author">
-                      <b title={item.label}>{item.label}</b>
-                      {item.model && <small title={item.model}>{item.route && item.route.model === item.model
-                        ? routeModelLabel(item.route) : item.model}</small>}
-                    </span>
-                    <span className={"live-chat-state " + (item.status || item.outcome ? "active" : "complete")}>
-                      {item.outcome || (item.status ? "进行中" : collapsible && !expanded ? "已收起" : "已完成")}
-                    </span>
-                    {collapsible && (
-                      <button
-                        type="button"
-                        className="live-chat-toggle"
-                        aria-expanded={expanded}
-                        aria-controls={contentId}
-                        onClick={() => {
-                          if (item.final) {
-                            setCollapsedReplies((current) => {
-                              const next = new Set(current);
-                              if (next.has(key)) next.delete(key); else next.add(key);
-                              return next;
-                            });
-                          } else {
-                            setExpandedReplies((current) => {
-                              const next = new Set(current);
-                              if (next.has(key)) next.delete(key); else next.add(key);
-                              return next;
-                            });
-                          }
-                        }}
-                      >
-                        {expanded ? "收起" : "展开答复"}<CaretRight size={12} aria-hidden="true" />
-                      </button>
-                    )}
-                  </header>
-                )}
-              <PictureStrip ids={item.imageIds} />
-              <LiveReply id={contentId} text={item.text} folded={collapsible && !expanded} />
-              {item.deliveryNote && <small className="caption">{item.deliveryNote}</small>}
-              </div>
-            </article>
-          );
-        })}
-        {!sorted.length && (
-          <p className="caption">主控会在这里解释目标并显示后续派发。</p>
-        )}
-      </div>
-    </section>
-  );
-});
 
 // Keep native summary keyboard/scroll behavior. Only the visible body parses
 // Markdown or subscribes to live output. Editing controls in a plan are kept
@@ -842,97 +415,6 @@ const TraceEvent = memo(function TraceEvent({ at, text }: { at: number; text: st
     <span>{text}</span>
   </div>;
 });
-function DiffPanel({
-  data,
-  close,
-  nature,
-  applied,
-  state,
-}: {
-  data: Diff;
-  close: () => void;
-  nature?: string;
-  applied?: boolean;
-  state?: string;
-}) {
-  const a = data.before.split("\n"),
-    b = data.after.split("\n");
-  let start = 0,
-    last = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  while (
-    last < a.length - start &&
-    last < b.length - start &&
-    a[a.length - last - 1] === b[b.length - last - 1]
-  )
-    last++;
-  const [whole, all] = useState(false);
-  const full = whole || !data.before;
-  return (
-    <Sheet
-      wide
-      title={data.path}
-      hint={
-        data.binary
-          ? "幻灯片 • 页面内容预览"
-          : data.before
-            ? "原始内容和候选版本 · 红色删除，绿色新增"
-            : "新增文件 · 候选内容"
-      }
-      onClose={close}
-      footer={
-        <>
-          {!!data.before && (
-            <button className="soft" onClick={() => all(!whole)}>
-              {whole ? "只看变更范围" : "显示完整文件"}
-            </button>
-          )}
-          <button className="strong" onClick={close}>
-            返回
-          </button>
-        </>
-      }
-    >
-      <div className="diff-meta" role="status">
-        <span className={applied ? "diff-state applied" : "diff-state candidate"}>
-          {state || (applied ? "已应用" : "候选 · 尚未应用")}
-        </span>
-        <span>{nature === "add" ? "新增文件" : nature === "delete" ? "删除文件" : "原始快照与候选"} · 不含当前磁盘内容</span>
-        <span className="mono-path" title={data.path}>{data.path}</span>
-      </div>
-      <div className="diff-view">
-        {start > 0 && (
-          <pre>
-            {a.slice(full ? 0 : Math.max(0, start - 3), start).join("\n")}
-          </pre>
-        )}
-        {data.before && a.length - last > start && (
-          <pre className="deleted">
-            {a
-              .slice(start, a.length - last)
-              .map((l) => "− " + l)
-              .join("\n")}
-          </pre>
-        )}
-        {b.length - last > start && (
-          <pre className="added">
-            {b
-              .slice(start, b.length - last)
-              .map((l) => (data.binary ? l : "+ " + l))
-              .join("\n")}
-          </pre>
-        )}
-        {last > 0 && (
-          <pre>
-            {b
-              .slice(b.length - last, full ? undefined : b.length - last + 3)
-              .join("\n")}
-          </pre>
-        )}
-      </div>
-    </Sheet>
-  );
-}
 function PreconditionPanel({ items, preview, previewWritten }: {
   items: PreconditionEvidence[];
   preview: boolean;
@@ -1067,7 +549,21 @@ export function RunPanel({
   const stageReport = hasStageReport(v) ? v.summary : archivedReport(v);
   const restartWithReview = !!v.reusableTaskIds?.length || v.status === "partial" ||
     v.status === "failed" || !!v.failures?.length || v.offlineFrom === "needsAction";
-  const [tab, pick] = useState<"tasks" | "files" | "events">("tasks");
+  const [tab, pick] = useState<"tasks" | "files" | "events" | "chat">("tasks");
+  const [splitView, setSplitView] = useState(() => {
+    try {
+      return localStorage.getItem("agentschat.run-split.1") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const toggleSplit = () => {
+    setSplitView((cur) => {
+      const next = !cur;
+      try { localStorage.setItem("agentschat.run-split.1", String(next)); } catch {}
+      return next;
+    });
+  };
   const [expandedTasks, setExpandedTasks] = useState<Set<number>>(() => new Set());
   const expandedRun = useRef(v.id);
   function expandTask(index: number, open: boolean) {
@@ -1116,9 +612,16 @@ export function RunPanel({
   const [fileReview, setFileReview] = useState<FileReview | null>(null);
   const [scopeRevision, refreshScope] = useState(0);
 
+  const followupExternalDraft = pictureDraft?.caption ?? conversationInput;
+  const followupDraft = {
+    value: followupExternalDraft,
+    update: setConversationInput,
+    flush: () => followupExternalDraft,
+    syncNow: setConversationInput,
+  };
   const pictures = usePictureComposer({
     pictureDraft, onPictures, preparation, route: pictureRoute, room: queueKey ?? v.id,
-    text: conversationInput, setText: setConversationInput, locked: savingReasoning,
+    text: followupExternalDraft, setText: setConversationInput, locked: savingReasoning,
   });
   const { items: storedMessages, target: deliveryTarget, change: updatePendingMessages, busy: appendActive } = outbox;
   const pendingUserMessages = useMemo(() => storedMessages.filter(item => item.status !== "archived"), [storedMessages]);
@@ -1212,9 +715,17 @@ export function RunPanel({
   useEffect(() => {
     if (finished || loading) return;
     let stop = false;
+    let receivedPush = false;
+    let unlisten: (() => void) | undefined;
     const read = statusPoll(v.id);
     let seen = v;
     let timer = 0;
+    const idleInterval = () =>
+      receivedPush
+        ? 2500
+        : plan || testing || awaitingImplementation || preview || v.status === "needsAction"
+          ? 2000
+          : 650;
     async function poll() {
       try {
         const next = await read();
@@ -1233,16 +744,33 @@ export function RunPanel({
         }
         error("无法刷新进度 · " + String(e));
       }
-      if (!stop)
-        timer = window.setTimeout(
-          poll,
-          plan || testing || awaitingImplementation || preview || v.status === "needsAction" ? 2000 : 650,
-        );
+      if (!stop) timer = window.setTimeout(poll, idleInterval());
     }
+    const scheduleImmediate = () => {
+      if (stop) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(poll, 80);
+    };
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ id: string }>("agentschat:flow-changed", (event) => {
+          if (stop || event.payload?.id !== v.id) return;
+          receivedPush = true;
+          scheduleImmediate();
+        }),
+      )
+      .then((fn) => {
+        if (stop) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        /* Mocked environments may omit Tauri event internals. */
+      });
     timer = window.setTimeout(poll, 400);
     return () => {
       stop = true;
       clearTimeout(timer);
+      unlisten?.();
     };
   }, [v.id, finished, loading, v.version]);
   async function act(action: string, deliverySnapshot?: string) {
@@ -1389,19 +917,22 @@ export function RunPanel({
   }
   function restoreUnsent(item: PendingUserMessage) {
     if (item.status !== "unsent" || !pictures.canRestore) return;
-    setConversationInput(item.text);
+    followupDraft.syncNow(item.text);
     if (item.imageIds?.length) onPictures(item.imageIds);
     cancelQueuedConversation(item.id);
     error("");
   }
   function sendConversation() {
+    const latestText = followupDraft.flush();
+    const latestMessage = withImagePrompt(latestText, pictures.ids);
     if (pictures.disabled || next?.problem || v.status === "reporting") return;
-    if (!outbox.enqueue(pictures.message, pictures.ids.length ? pictures.ids : undefined, pictures.allowPlanner(), deliveryMode)) {
+    if (!outbox.enqueue(latestMessage, pictures.ids.length ? pictures.ids : undefined, pictures.allowPlanner(), deliveryMode)) {
       error("本地存储空间不足，消息还在输入框中，未发送。");
       return;
     }
     error("");
-    pictures.clear();
+    followupDraft.syncNow("");
+    if (pictures.ids.length) onPictures(undefined, "");
   }
   function locate(i: number, access: "reads" | "writes", path: string) {
     pick("tasks");
@@ -1449,9 +980,10 @@ export function RunPanel({
     const next = data.map((t, n) => (i === n ? { ...t, ...patch } : t));
     edit(next);
   }
+  const chatCount = (v.conversation?.length ?? 0) + v.cells.reduce((sum, c) => sum + (c.responses?.filter((r) => r.kind === "reply").length ?? 0), 0);
   return (
     <>
-      <div ref={board} className="project-scroll board" data-phase={v.status}>
+      <div ref={board} className="project-scroll board" data-phase={v.status} data-split={splitView && tab !== "chat" ? "true" : undefined}>
         <HistoricalRounds history={history} userName={userName} archived={archivedMessages}
           onConvert={finished ? onConvert : undefined} nextBase={nextBase} conversionLocked={conversionLocked} />
         <div className="run-top">
@@ -1530,6 +1062,7 @@ export function RunPanel({
                 ? (["files", "测试记录", Flask, v.tests.length] as const)
                 : (["files", "改动与测试", Files, v.changes.length] as const),
               ["events", "调度记录", Clock, v.events.length],
+              ["chat", "实时对话", ChatCircle, chatCount],
             ] as const
           ).map(([key, label, Icon, n]) => (
             <button
@@ -1541,7 +1074,33 @@ export function RunPanel({
               {label} <span>{n}</span>
             </button>
           ))}
+          <div className="run-tabs-tools">
+            <button
+              type="button"
+              className="run-tab-tool"
+              aria-pressed={splitView}
+              title="宽屏下将任务与实时对话左右分栏"
+              onClick={toggleSplit}
+            >
+              <Columns size={15} />
+              <span>分栏</span>
+            </button>
+            {finished && (
+              <button
+                type="button"
+                className="run-tab-tool"
+                title="导出本次任务记录为 Markdown"
+                onClick={() => {
+                  exportProjectMarkdown({ id: spec.projectId || "", name: spec.title, path: spec.root, config: { members: spec.members, main: spec.main, parallel: spec.parallel, accountLimit: spec.accountLimit, permission: spec.permission, test: spec.test, flowId: "", bindings: {}, rules: spec.rules, repair: spec.repair, maxRollback: spec.maxRollback } }, job, history);
+                }}
+              >
+                <DownloadSimple size={15} />
+                <span>导出</span>
+              </button>
+            )}
+          </div>
         </div>
+        <div className="run-tab-content" hidden={tab === "chat"}>
         {tab === "tasks" && (
           <>
             {v.status === "planning" && (
@@ -1573,16 +1132,27 @@ export function RunPanel({
               </details>
             ) : <p className="caption">未能从静态导入确认界面入口，请核对任务中的实际文件路径。</p>)}
             {plan && (
-              <p className="callout">
-                <ShieldCheck />
-                {spec.reportOnFailure
-                  ? "请核对读取清单和负责检查的模型。本轮只做诊断，不改项目文件。"
-                  : "批准后按分工提供文件正文、相关上游消息和变更。可改派模型或收窄读写范围。"}
-                {externalWrites && "本轮含项目外写入，将先生成候选，验收时单独确认写入。"}
-                {spec.permission === "full" && "完全权限成员可按需补读本机外部文件，申请的本机命令须另行确认。"}
-                超过通道或自定义上限的长输入将分段核对后汇总，可能增加模型调用和费用。
-                {spec.repair && `可修复问题最多返工 ${spec.maxRollback ?? 2} 次，达到上限后由主控在已授权范围内接管剩余任务。`}
-              </p>
+              <details className="callout callout-compact">
+                <summary>
+                  <ShieldCheck />
+                  <span className="callout-pills">
+                    <em className="callout-pill">{spec.reportOnFailure ? "仅诊断不改文件" : "批准后执行"}</em>
+                    <em className="callout-pill">并发 {spec.parallel}</em>
+                    {externalWrites && <em className="callout-pill warn">含项目外写入</em>}
+                    {spec.repair && <em className="callout-pill">自动返工 ≤{spec.maxRollback ?? 2}</em>}
+                  </span>
+                  <small>规则详情</small>
+                </summary>
+                <p>
+                  {spec.reportOnFailure
+                    ? "请核对读取清单和负责检查的模型。本轮只做诊断，不改项目文件。"
+                    : "批准后按分工提供文件正文、相关上游消息和变更。可改派模型或收窄读写范围。"}
+                  {externalWrites && "本轮含项目外写入，将先生成候选，验收时单独确认写入。"}
+                  {spec.permission === "full" && "完全权限成员可按需补读本机外部文件，申请的本机命令须另行确认。"}
+                  超过通道或自定义上限的长输入将分段核对后汇总，可能增加模型调用和费用。
+                  {spec.repair && `可修复问题最多返工 ${spec.maxRollback ?? 2} 次，达到上限后由主控在已授权范围内接管剩余任务。`}
+                </p>
+              </details>
             )}
             {finished && !stageReport && (v.summary || v.changes.length > 0) && (
               <div className="deliverable">
@@ -1958,6 +1528,7 @@ export function RunPanel({
           </div>
         )}
         <AgentMemory history={history.length ? history : noHistory} context={v.agentContext} />
+        </div>
         <LiveCollaboration
           job={job}
           userAvatar={userAvatar}
@@ -2081,7 +1652,7 @@ export function RunPanel({
                       disabled={conversionLocked || !pictures.canRestore}
                       title="仅放入输入框，检查后再发送，不会自动调用模型"
                       onClick={() => {
-                        setConversationInput(draft.text);
+                        followupDraft.syncNow(draft.text);
                         if (draft.ids?.length) onPictures(draft.ids);
                         onDeliveryMode("implement");
                       }}>带入增量计划</button>}
@@ -2422,6 +1993,8 @@ export function RunPanel({
         nature={diff.nature || v.changes.find((item) => item.path === diff.path)?.nature}
         applied={!!(v.filesApplied && v.acceptedSnapshot)}
         state={diffState}
+        files={v.changes.map((c) => ({ path: c.path, nature: c.nature, bytes: c.bytes }))}
+        onSelectFile={(path) => void inspect(path)}
         close={() => show(null)}
       />}
     </>

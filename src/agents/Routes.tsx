@@ -10,6 +10,7 @@ import {
 import { families, familyIds, defaultName, type Family } from "./catalog";
 import { ChannelChoices, type ModelCard } from "./ChannelChoices";
 import { AgentInstall } from "./AgentInstall";
+import { useConfirm } from "./ConfirmSheet";
 import { RouteAppearance } from "./RouteAppearance";
 import { clientIcons } from "./clientIcons";
 import { type Inventory } from "./inventory";
@@ -135,6 +136,7 @@ export function Routes({
   const [copied, copy] = useState(false);
   const [filter, search] = useState("");
   const [missingOnly, showMissing] = useState(false);
+  const { confirm: confirmDialog, modal: confirmModal } = useConfirm();
   const missingClients = clientIds.filter(
     (id) => reports[id]?.status === "missing",
   );
@@ -207,8 +209,14 @@ export function Routes({
   const compatible = clientProtocol[engine];
   const fail = (text: string) => say({ text, error: true });
   const note = (text = "") => say({ text, error: false });
-  function finish(r?: Route, preview = false) {
-    if (dirty && !confirm("手填通道尚未保存。继续并放弃这些输入吗？")) return;
+  async function finish(r?: Route, preview = false) {
+    if (dirty && !(await confirmDialog({
+      title: "放弃未保存输入",
+      message: "手填通道尚未保存。继续并放弃这些输入吗？",
+      confirmLabel: "放弃并继续",
+      cancelLabel: "返回编辑",
+      danger: true,
+    }))) return;
     try {
       savePrefs(draft);
       if (r) onUse(r, preview);
@@ -217,8 +225,14 @@ export function Routes({
       fail("无法保存设置，请先检查本机存储空间。");
     }
   }
-  function reset(next: Engine, mode: Source | null, family?: Family) {
-    if (dirty && !confirm("切换会清空正在编辑的新通道，继续吗？")) return;
+  async function reset(next: Engine, mode: Source | null, family?: Family) {
+    if (dirty && !(await confirmDialog({
+      title: "放弃未保存输入",
+      message: "切换会清空正在编辑的新通道，继续吗？",
+      confirmLabel: "清空并切换",
+      cancelLabel: "返回编辑",
+      danger: true,
+    }))) return;
     if (next === "direct" || !missingClients.includes(next)) showMissing(false);
     set({ ...initial(next), family });
     setSource(mode);
@@ -1014,6 +1028,7 @@ export function Routes({
           </div>
         )}
       </div>
+      {confirmModal}
     </div>
   );
 }

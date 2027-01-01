@@ -93,8 +93,35 @@ struct State {
     body: String,
     summary: String,
     summary_clipped: bool,
+    target: Option<(String, bool)>,
+    last_emit: Option<Instant>,
 }
+
+#[derive(Clone, Serialize)]
+struct LivePush {
+    id: String,
+    chat: bool,
+    frame: Frame,
+}
+
 impl State {
+    fn push_event(&mut self, force: bool) {
+        let Some((ref id, chat)) = self.target else { return };
+        if !force
+            && self
+                .last_emit
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(60))
+        {
+            return;
+        }
+        self.last_emit = Some(Instant::now());
+        let payload = LivePush {
+            id: id.clone(),
+            chat,
+            frame: self.preview(),
+        };
+        crate::workbuddy::emit_event("agentschat:live", payload);
+    }
     fn note(&mut self, label: &'static str) {
         let f = &mut self.frame;
         if f.steps.last().is_some_and(|(_, s)| *s == label) {
@@ -105,6 +132,7 @@ impl State {
         }
         f.steps.push((now(), label));
         f.revision += 1;
+        self.push_event(false);
     }
     // Keep private/diagnostic fields out of IPC even when a provider puts
     // tagged reasoning in the assistant's content across multiple chunks.
@@ -173,6 +201,10 @@ pub fn public_text(s: &str) -> String {
 #[derive(Clone, Default)]
 pub struct Live(Arc<Mutex<State>>, Option<Arc<Mutex<crate::inference_usage::Meter>>>, Option<u64>);
 impl Live {
+    pub fn bind(&self, id: String, chat: bool) {
+        let mut s = self.0.lock().unwrap();
+        s.target = Some((id, chat));
+    }
     pub fn measured(&self, meter: Arc<Mutex<crate::inference_usage::Meter>>) -> Self {
         Self(self.0.clone(), Some(meter), self.2)
     }
@@ -203,6 +235,7 @@ impl Live {
             if self.2 == Some(progress.token) {
                 progress.settled = true;
                 s.frame.revision += 1;
+                s.push_event(false);
             }
         }
     }
@@ -222,9 +255,11 @@ impl Live {
     }
     pub fn begin(&self, slot: usize) {
         let mut s = self.0.lock().unwrap();
+        let target = s.target.clone();
         let mut previous = std::mem::take(&mut s.frame);
         let steps = std::mem::take(&mut previous.steps);
         *s = State::default();
+        s.target = target;
         s.frame = Frame {
             slot,
             revision: previous.revision + 1,
@@ -239,6 +274,7 @@ impl Live {
         } else {
             "开始下一次请求"
         });
+        s.push_event(true);
     }
     pub fn note(&self, label: &'static str) {
         if let Some(mut s) = self.current() { s.note(label); }
@@ -253,6 +289,7 @@ impl Live {
         } else {
             "已发起直连请求"
         });
+        s.push_event(true);
     }
     /// A probe observes the *local* process/request, never remote model health.
     /// It cannot change the last activity timestamp or initiate a second POST.
@@ -265,12 +302,14 @@ impl Live {
             s.frame.checked = now();
             s.frame.checks += 1;
             s.frame.revision += 1;
+            s.push_event(false);
         }
     }
     pub fn activity(&self) {
         let Some(mut s) = self.current() else { return };
         s.frame.activity = now();
         s.frame.revision += 1;
+        s.push_event(false);
     }
     pub fn delta(&self, part: &str) {
         self.emit(part, false, false);
@@ -326,6 +365,7 @@ impl Live {
             "收到模型正文"
         });
         s.frame.revision += 1;
+        s.push_event(false);
     }
     pub fn finish(&self, result: &Result<String, String>) {
         if self.2.is_some() { return; }
@@ -347,6 +387,7 @@ impl Live {
         s.frame.mode = "finished";
         s.body = String::new();
         s.summary = String::new();
+        s.push_event(true);
     }
     fn changed(&self, known: u64) -> Option<Frame> {
         let s = self.0.lock().unwrap();
@@ -355,13 +396,31 @@ impl Live {
 }
 
 #[derive(Default)]
-pub struct Board(Mutex<BTreeMap<usize, Live>>);
+pub struct Board {
+    run_id: Option<String>,
+    slots: Mutex<BTreeMap<usize, Live>>,
+}
 impl Board {
+    pub fn for_run(id: String) -> Self {
+        Self {
+            run_id: Some(id),
+            slots: Default::default(),
+        }
+    }
     pub fn slot(&self, slot: usize) -> Live {
-        self.0.lock().unwrap().entry(slot).or_default().clone()
+        let mut map = self.slots.lock().unwrap();
+        map.entry(slot)
+            .or_insert_with(|| {
+                let live = Live::default();
+                if let Some(ref run_id) = self.run_id {
+                    live.bind(run_id.clone(), false);
+                }
+                live
+            })
+            .clone()
     }
     pub fn frames(&self, known: &[u64]) -> Vec<Frame> {
-        self.0
+        self.slots
             .lock()
             .unwrap()
             .iter()
@@ -450,6 +509,7 @@ impl Chat {
             return Err("请求编号无效或重复".into());
         }
         let live = Live::default();
+        live.bind(id.clone(), true);
         live.begin(0);
         let stop = Arc::new(AtomicBool::new(false));
         chats.active.insert(

@@ -25,19 +25,33 @@ export function SidebarResize({
   function begin(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0) return;
     event.preventDefault();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const handle = event.currentTarget;
+    handle.setPointerCapture?.(event.pointerId);
+    const shell = handle.closest<HTMLElement>(".shell");
+    const cssVar = side === "left" ? "--nav-width" : "--pool-width";
+    let latestWidth = width;
     start.current = { x: event.clientX, width };
     document.body.classList.add("resizing-sidebar");
     const move = (next: PointerEvent) => {
       if (!start.current) return;
       const delta = next.clientX - start.current.x;
-      onResize(clamp(start.current.width + (side === "left" ? delta : -delta)));
+      latestWidth = clamp(start.current.width + (side === "left" ? delta : -delta));
+      if (shell) {
+        const value =
+          side === "left"
+            ? shell.classList.contains("open")
+              ? `min(${latestWidth}px, max(180px, 100vw - 640px))`
+              : `${latestWidth}px`
+            : `min(${latestWidth}px, max(260px, 100vw - var(--nav-width) - 330px))`;
+        shell.style.setProperty(cssVar, value);
+      }
     };
     const cancel = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", cancel);
       window.removeEventListener("pointercancel", cancel);
       finish();
+      if (latestWidth !== width) onResize(latestWidth);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", cancel, { once: true });

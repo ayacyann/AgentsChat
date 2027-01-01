@@ -1,0 +1,52 @@
+.markdown-code-block .tok-comment {
+  color: #6f7c91;
+  font-style: italic;
+}
+.markdown-code-block .tok-string {
+  color: #2f855a;
+}
+.markdown-code-block .tok-number {
+  color: #b7791f;
+}
+.markdown-code-block .tok-keyword {
+  color: #6b46c1;
+  font-weight: 500;
+}
+.markdown-code-block .tok-type {
+  color: #2b6cb0;
+}
+:root[data-mode="dark"] .markdown-code-block .tok-comment,
+.shell[data-mode="dark"] .markdown-code-block .tok-comment {
+  color: #7f8ca3;
+}
+:root[data-mode="dark"] .markdown-code-block .tok-string,
+.shell[data-mode="dark"] .markdown-code-block .tok-string {
+  color: #84d5a7;
+}
+:root[data-mode="dark"] .markdown-code-block .tok-number,
+.shell[data-mode="dark"] .markdown-code-block .tok-number {
+  color: #e6b873;
+}
+:root[data-mode="dark"] .markdown-code-block .tok-keyword,
+.shell[data-mode="dark"] .markdown-code-block .tok-keyword {
+  color: #c2a6ff;
+}
+:root[data-mode="dark"] .markdown-code-block .tok-type,
+.shell[data-mode="dark"] .markdown-code-block .tok-type {
+  color: #7ec0ff;
+}
+.markdown-safe-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  display: inline;
+}
+.markdown-safe-link:hover {
+  text-decoration-style: solid;
+}

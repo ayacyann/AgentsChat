@@ -195,6 +195,12 @@ export function Workspace({
   userName = "用户",
 }: Props) {
   const goal = seed || "";
+  const goalDraft = {
+    value: goal,
+    update: setGoal,
+    flush: () => goal,
+    syncNow: setGoal,
+  };
   const [busy, wait] = useState(false);
   const [runBusy, setRunBusy] = useState(false);
   const [savingReasoning, setSavingReasoning] = useState(false);
@@ -413,7 +419,10 @@ export function Workspace({
     }
   }
   async function begin() {
-    if (busy || starting.current || !current.goal || pictures.disabled || why || job) return;
+    const flushedGoal = goalDraft.flush();
+    const effectiveGoal = withImagePrompt(flushedGoal, !job ? pictureDraft?.ids : undefined);
+    const effectiveCurrent = effectiveGoal === current.goal ? current : { ...current, goal: effectiveGoal };
+    if (busy || starting.current || !effectiveCurrent.goal || pictures.disabled || why || job) return;
     starting.current = true;
     wait(true);
     lock(true);
@@ -421,10 +430,10 @@ export function Workspace({
     show(null);
     try {
       const uploads = await imageArgs(pictures.ids, lead?.route, pictures.allowPlanner());
-      const runtimeSpec = withReport(current, history);
-      onSubmit?.(current.goal);
+      const runtimeSpec = withReport(effectiveCurrent, history);
+      onSubmit?.(effectiveCurrent.goal);
       const view = await invoke<View>("flow_plan", { spec: runtimeSpec, ...uploads });
-      onJob({ spec: current, view });
+      onJob({ spec: effectiveCurrent, view });
       onDraftError?.("");
     } catch (e) {
       const message = String(e);
@@ -460,6 +469,9 @@ export function Workspace({
               {project.path}
             </small>
           </div>
+          <button title="在系统文件管理器中打开项目目录" aria-label="打开项目目录" onClick={() => void invoke("open_local_project_directory", { path: project.path }).catch((e) => report(String(e)))}>
+            <FolderOpen size={18} />
+          </button>
           <button title="决定与交接" aria-label="决定与交接" disabled={busy}
             className="brief-open" onClick={() => show("brief")}>
             交接{(spec.brief?.refs.length || 0) > 0 && " · " + spec.brief?.refs.length}
@@ -700,12 +712,12 @@ export function Workspace({
                   maxLength={4000}
                   disabled={busy}
                   aria-label="项目目标"
-                  value={goal}
+                  value={goalDraft.value}
                   placeholder="描述目标、涉及的文件和验收标准。Enter 生成计划，Shift / Ctrl + Enter 换行"
                   aria-keyshortcuts="Enter Shift+Enter Control+Enter"
-                  onChange={(e) => setGoal(e.target.value)}
+                  onChange={(e) => goalDraft.update(e.target.value)}
                   onKeyDown={(e) =>
-                    composerKey(e, setGoal, () => {
+                    composerKey(e, goalDraft.update, () => {
                       if (!pictures.disabled && !why) void begin();
                     })
                   }
@@ -726,7 +738,7 @@ export function Workspace({
                     <button
                       title="填入示例任务"
                       onClick={() =>
-                        setGoal(samples[flow.id] || samples.general)
+                        goalDraft.syncNow(samples[flow.id] || samples.general)
                       }
                     >
                       <Flask />
@@ -864,7 +876,8 @@ export function Workspace({
           <div className="seat-stack" data-order-list>
             {seatOrder.map((i) => {
               const m = spec.members[i];
-              const effective = limitedAccess(spec.permission, m.access);
+              const configuredAccess = canEditPool ? (cfg.members[i]?.access ?? m.access) : m.access;
+              const effective = limitedAccess(spec.permission, configuredAccess);
               const active = live.find((c) => c.model === i + 1);
               const main = i + 1 === spec.main;
               return (
@@ -965,14 +978,14 @@ export function Workspace({
                         className="seat-access"
                         title={
                           "成员权限上限 · " +
-                          levels[m.access] +
+                          levels[configuredAccess] +
                           "，当前项目内最高可用" +
                           levels[effective]
                         }
                       >
                         <Level
                           label={"快速权限 " + m.label}
-                          value={m.access}
+                          value={configuredAccess}
                         ceiling={cfg.permission}
                           change={(access: Access) =>
                             save({
@@ -982,7 +995,7 @@ export function Workspace({
                             })
                           }
                         />
-                        {effective !== m.access && (
+                        {effective !== configuredAccess && (
                           <small>当前{levels[effective]}</small>
                         )}
                       </div>
@@ -1062,15 +1075,17 @@ export function Workspace({
             <small>输入上下文 · {spec.contextTokenLimit
               ? "每次最多约 " + spec.contextTokenLimit.toLocaleString() + " Token"
               : "不设 Token 上限"} · 超出通道或所设上限时分段</small>
-            <small>
-              {orderModes[spec.orderMode ?? "parallel"]}
-              。同一文件的读写冲突会排队。
-              {spec.reportOnFailure
-                ? "测试未通过时仍汇总缺陷，不改文件。"
-                : spec.repair
-                  ? `可修复问题最多自动返工 ${spec.maxRollback ?? 2} 次。达到上限后，主控接管授权范围内的剩余任务。返工和接管可能增加费用。`
-                  : "自动返工与接管已关闭。遇到问题将保留阶段报告，等待你处理。"}
-            </small>
+            <details className="policy-details">
+              <summary>{orderModes[spec.orderMode ?? "parallel"]} · {spec.reportOnFailure ? "失败保留报告" : spec.repair ? `返工 ≤${spec.maxRollback ?? 2} 次` : "自动返工已关闭"}</summary>
+              <small>
+                同一文件的读写冲突会排队。
+                {spec.reportOnFailure
+                  ? "测试未通过时仍汇总缺陷，不改文件。"
+                  : spec.repair
+                    ? `可修复问题最多自动返工 ${spec.maxRollback ?? 2} 次。达到上限后，主控接管授权范围内的剩余任务。返工和接管可能增加费用。`
+                    : "自动返工与接管已关闭。遇到问题将保留阶段报告，等待你处理。"}
+              </small>
+            </details>
           </div>
           {inUse && (
             <small>运行中可随时停止。更换模型和权限请使用新任务。</small>

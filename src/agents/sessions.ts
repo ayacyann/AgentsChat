@@ -301,6 +301,50 @@ export function retainProjectThreads(threads: Thread[], activeId?: string, prepa
   );
 }
 
+/** Delete orphaned per-run/per-room UI state keys after rooms are removed. */
+export function pruneOrphanRunStorage(retained: readonly Thread[]) {
+  try {
+    const validRuns = new Set<string>();
+    const validRooms = new Set<string>();
+    for (const room of retained) {
+      validRooms.add(room.id);
+      if (room.job?.view.id) validRuns.add(room.job.view.id);
+      for (const past of room.jobHistory || []) {
+        if (past.view.id) validRuns.add(past.view.id);
+      }
+    }
+    const staleKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (key.startsWith("agentschat.live-expanded.")) {
+        const id = key.slice("agentschat.live-expanded.".length);
+        if (!validRuns.has(id)) staleKeys.push(key);
+      } else if (key.startsWith("agentschat.live-collapsed.")) {
+        const id = key.slice("agentschat.live-collapsed.".length);
+        if (!validRuns.has(id)) staleKeys.push(key);
+      }
+    }
+    for (const key of staleKeys) localStorage.removeItem(key);
+    const replyRaw = localStorage.getItem("agentschat.reply-expansion.1");
+    if (replyRaw) {
+      const parsed = JSON.parse(replyRaw) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") {
+        let changed = false;
+        for (const id of Object.keys(parsed)) {
+          if (!validRooms.has(id)) {
+            delete parsed[id];
+            changed = true;
+          }
+        }
+        if (changed) localStorage.setItem("agentschat.reply-expansion.1", JSON.stringify(parsed));
+      }
+    }
+  } catch {
+    // Best-effort cleanup; ignore storage errors.
+  }
+}
+
 // Room updates replace immutable Thread objects. Reuse the JSON of other
 // rooms but keep the exact, complete array format and synchronous commit.
 export function createSessionWriter() {
@@ -312,9 +356,9 @@ export function createSessionWriter() {
       localStorage.setItem(key, JSON.stringify(value));
       written.set(key, value);
     },
-    rooms(key: string, rooms: Thread[], force: boolean) {
+    rooms(key: string, rooms: Thread[], force: boolean): string | null {
       const old = written.get(key) as Thread[] | undefined;
-      if (!force && old?.length === rooms.length && rooms.every((t, i) => t === old[i])) return;
+      if (!force && old?.length === rooms.length && rooms.every((t, i) => t === old[i])) return null;
       const parts = rooms.map(thread => {
         let json = encoded.get(thread);
         if (json === undefined) {
@@ -323,9 +367,16 @@ export function createSessionWriter() {
         }
         return json;
       });
-      localStorage.setItem(key, "[" + parts.join(",") + "]");
-      // Do not skip a retry after quota failures or acknowledge unsaved replies.
-      written.set(key, rooms);
+      const payload = "[" + parts.join(",") + "]";
+      try {
+        localStorage.setItem(key, payload);
+        // Do not skip a retry after quota failures or acknowledge unsaved replies.
+        written.set(key, rooms);
+      } catch (error) {
+        // Re-throw so the caller can fall back to the native SQLite store.
+        throw Object.assign(new Error("localStorage quota exceeded"), { payload, cause: error });
+      }
+      return payload;
     },
   };
 }
@@ -343,14 +394,14 @@ export function editMessageDraft(room: Thread, field: MessageField, text: string
     : { ...room, [field]: text || undefined };
 }
 
-export function changeDraftPictures(room: Thread, origin: Thread, ids?: string[]): Thread {
+export function changeDraftPictures(room: Thread, origin: Thread, ids?: string[], captionOverride?: string): Thread {
   // Decoding can finish after switching rooms or opening a different composer.
   if (!!room.job !== !!origin.job || room.pictureDraft?.ids !== origin.pictureDraft?.ids) return room;
   if (threadProjectId(room) && !room.job) {
     return { ...room, pictureDraft: ids ? { ids, caption: "" } : undefined };
   }
   const field: MessageField = threadProjectId(room) ? "followupDraft" : "chatDraft";
-  const caption = room.pictureDraft?.caption ?? room[field] ?? "";
+  const caption = captionOverride ?? room.pictureDraft?.caption ?? room[field] ?? "";
   return { ...room, [field]: ids ? undefined : caption || undefined, pictureDraft: ids ? { ids, caption } : undefined };
 }
 

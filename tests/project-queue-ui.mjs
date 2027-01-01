@@ -419,6 +419,7 @@ async function chatDrafts(p) {
   await input.fill("第一行");
   await input.press("Shift+Enter");
   await input.pressSequentially("abc");
+  await p.waitForFunction(() => document.querySelector('[data-room="solo"] .project-room > span:last-child')?.textContent === "单聊历史 · 草稿");
   assert.equal(await soloLabel.innerText(), "单聊历史 · 草稿");
   await choose(p, "setup");
   assert.equal(await input.inputValue(), "");

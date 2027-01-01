@@ -8,6 +8,7 @@ export default defineConfig({
   plugins: [react()],
   clearScreen: false,
   build: {
+    emptyOutDir: true,
     rollupOptions: {
       output: {
         // Keep the markdown parser stable across changes to the project UI.

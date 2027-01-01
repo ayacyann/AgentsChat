@@ -33,7 +33,52 @@ impl DerefMut for TrackedView {
     fn deref_mut(&mut self) -> &mut View {
         // A no-op write can cost one extra refresh. Never miss a mutation.
         self.revision = self.revision.wrapping_add(1);
+        emit_flow_changed(&self.value.id, self.value.version, &self.value.status);
         &mut self.value
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct FlowChangedEvent {
+    id: String,
+    version: u32,
+    status: String,
+}
+
+fn emit_flow_changed(id: &str, version: u32, status: &str) {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+        time::{Duration, Instant},
+    };
+    static LAST: LazyLock<Mutex<HashMap<String, (Instant, u32, String)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let should_emit = if let Ok(mut map) = LAST.lock() {
+        let now = Instant::now();
+        let emit = match map.get(id) {
+            None => true,
+            Some((at, prev_ver, prev_status)) => {
+                *prev_ver != version
+                    || prev_status != status
+                    || now.duration_since(*at) >= Duration::from_millis(120)
+            }
+        };
+        if emit {
+            map.insert(id.to_owned(), (now, version, status.to_owned()));
+        }
+        emit
+    } else {
+        true
+    };
+    if should_emit {
+        crate::workbuddy::emit_event(
+            "agentschat:flow-changed",
+            FlowChangedEvent {
+                id: id.to_owned(),
+                version,
+                status: status.to_owned(),
+            },
+        );
     }
 }
 

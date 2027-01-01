@@ -162,7 +162,7 @@ try {
             await img.decode();
             if (
               img.naturalWidth !== img.naturalHeight ||
-              img.naturalWidth < 800
+              img.naturalWidth < 256
             )
               throw Error("Invalid square artwork: " + img.alt);
             return img.currentSrc;

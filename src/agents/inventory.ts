@@ -18,19 +18,75 @@ import {
   type Route,
 } from "./engines";
 
+const INVENTORY_CACHE_KEY = "agentschat.inventory-cache.1";
+const INVENTORY_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+type CachedInventory = {
+  reports: Reports;
+  proxy: Gateway;
+  checkedAt: string;
+  savedAt: number;
+};
+
+function readInventoryCache(): CachedInventory | null {
+  try {
+    const raw = localStorage.getItem(INVENTORY_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedInventory>;
+    if (
+      !parsed ||
+      typeof parsed.savedAt !== "number" ||
+      Date.now() - parsed.savedAt > INVENTORY_CACHE_TTL_MS ||
+      !parsed.reports ||
+      typeof parsed.reports !== "object" ||
+      !parsed.proxy ||
+      typeof parsed.proxy !== "object"
+    ) {
+      return null;
+    }
+    return {
+      reports: parsed.reports as Reports,
+      proxy: { ...emptyGateway, ...parsed.proxy } as Gateway,
+      checkedAt: typeof parsed.checkedAt === "string" ? parsed.checkedAt : "",
+      savedAt: parsed.savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeInventoryCache(reports: Reports, proxy: Gateway, checkedAt: string) {
+  try {
+    const payload: CachedInventory = {
+      reports,
+      proxy: { ...proxy, status: proxy.status === "loading" ? "offline" : proxy.status },
+      checkedAt,
+      savedAt: Date.now(),
+    };
+    localStorage.setItem(INVENTORY_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors for optional cache.
+  }
+}
+
 export function useInventory(
   native: boolean,
   webModels: () => Promise<string[]>,
   custom: Route[],
 ) {
-  const [reports, setReports] = useState<Reports>({});
-  const [proxy, setProxy] = useState<Gateway>(emptyGateway);
+  const initialCache = native ? readInventoryCache() : null;
+  const [reports, setReports] = useState<Reports>(() => initialCache?.reports ?? {});
+  const [proxy, setProxy] = useState<Gateway>(() => initialCache?.proxy ?? emptyGateway);
   const [credentials, setCredentials] = useState<Credentials>({});
   const [checking, setChecking] = useState(true);
   const [scanError, setScanError] = useState("");
   const [tick, advance] = useState(0);
-  const [checkedAt, stamp] = useState("");
+  const [checkedAt, stamp] = useState(() => initialCache?.checkedAt ?? "");
   const inProgress = useRef(false);
+  const latestReports = useRef<Reports>(reports);
+  const latestProxy = useRef<Gateway>(proxy);
+  latestReports.current = reports;
+  latestProxy.current = proxy;
 
   function markLogin(engine: Engine) {
     if (engine !== "direct")
@@ -47,7 +103,7 @@ export function useInventory(
     if (inProgress.current) return;
     inProgress.current = true;
     setChecking(true);
-    setProxy((prev) => ({ ...prev, status: "loading" }));
+    setProxy((prev) => (prev.status === "online" ? prev : { ...prev, status: "loading" }));
     setScanError("");
     advance((n) => n + 1);
     async function inspect(engine: Client) {
@@ -60,7 +116,11 @@ export function useInventory(
           hint: "无法读取客户端信息，请检查安装或重新检测。",
         };
       }
-      setReports((prev) => ({ ...prev, [engine]: report }));
+      setReports((prev) => {
+        const next = { ...prev, [engine]: report };
+        latestReports.current = next;
+        return next;
+      });
       return report;
     }
     async function discoverClients() {
@@ -80,12 +140,18 @@ export function useInventory(
             clientIds.map((e) => [
               e,
               present[e]
-                ? { ...prev[e], status: "scanning" }
+                ? prev[e]?.status && prev[e]?.status !== "missing" && prev[e]?.status !== "scanning"
+                  ? prev[e]
+                  : { ...prev[e], status: "scanning" }
                 : { status: "missing" },
             ]),
           ),
         );
-        await Promise.all(clientIds.filter((e) => present[e]).map(inspect));
+        const preferred = new Set(custom.map((r) => r.engine));
+        const ordered = clientIds
+          .filter((e) => present[e])
+          .sort((a, b) => Number(preferred.has(b)) - Number(preferred.has(a)));
+        await Promise.all(ordered.map(inspect));
       } catch {
         setReports(
           Object.fromEntries(clientIds.map((e) => [e, { status: "error" }])),
@@ -95,13 +161,15 @@ export function useInventory(
     }
     async function discoverModels() {
       try {
-        setProxy(
-          native
-            ? await invoke<Gateway>("inspect_magpie")
-            : { ...emptyGateway, status: "online", models: await webModels() },
-        );
+        const nextProxy: Gateway = native
+          ? await invoke<Gateway>("inspect_magpie")
+          : { ...emptyGateway, status: "online", models: await webModels() };
+        latestProxy.current = nextProxy;
+        setProxy(nextProxy);
       } catch {
-        setProxy({ ...emptyGateway, status: "offline" });
+        const offline = { ...emptyGateway, status: "offline" as const };
+        latestProxy.current = offline;
+        setProxy(offline);
       }
     }
     async function checkKeys() {
@@ -127,7 +195,9 @@ export function useInventory(
       ]);
       return report;
     } finally {
-      stamp(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+      const doneAt = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      stamp(doneAt);
+      if (native) writeInventoryCache(latestReports.current, latestProxy.current, doneAt);
       setChecking(false);
       inProgress.current = false;
     }

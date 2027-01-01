@@ -1,7 +1,9 @@
-import { Children, isValidElement, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useMemo, useState, type ReactNode } from "react";
 import Markdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { supportsHighlight, tokenizeCode } from "./codeHighlight";
 import "./MarkdownBody.css";
+import "./codeHighlight.css";
 
 type MarkdownBodyProps = Omit<Options, "remarkPlugins" | "skipHtml"> & {
   className?: string;
@@ -23,6 +25,10 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const match = /language-([^\s]+)/.exec(className);
   const language = match?.[1] || "代码";
   const code = textContent(children).replace(/\n$/, "");
+  const highlighted = useMemo(
+    () => (supportsHighlight(language) ? tokenizeCode(code, language) : null),
+    [code, language],
+  );
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(code);
@@ -40,19 +46,64 @@ function CodeBlock({ children }: { children?: ReactNode }) {
           {copied ? "已复制" : "复制代码"}
         </button>
       </div>
-      <pre>{children}</pre>
+      <pre>
+        {highlighted ? (
+          <code className={`language-${language}`}>
+            {highlighted.map((tok, idx) =>
+              tok.kind === "plain" ? tok.value : (
+                <span key={idx} className={`tok-${tok.kind}`}>{tok.value}</span>
+              ),
+            )}
+          </code>
+        ) : (
+          children
+        )}
+      </pre>
     </div>
   );
 }
 
-export function MarkdownBody({ className, id, "aria-live": ariaLive, components, ...props }: MarkdownBodyProps) {
+function SafeLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const [copied, setCopied] = useState(false);
+  const safeHref = href && /^https?:\/\//i.test(href) ? href : undefined;
+  if (!safeHref) return <span>{children}</span>;
+  const onClick = async () => {
+    try {
+      await navigator.clipboard.writeText(safeHref);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      setCopied(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      className="markdown-safe-link"
+      title={copied ? "已复制链接" : `点击复制链接：${safeHref}`}
+      onClick={() => void onClick()}
+    >
+      {children}
+      {copied ? "（已复制）" : ""}
+    </button>
+  );
+}
+
+const BASE_COMPONENTS: Components = { pre: CodeBlock, a: SafeLink };
+const BASE_REMARK_PLUGINS = [remarkGfm];
+
+export const MarkdownBody = memo(function MarkdownBody({ className, id, "aria-live": ariaLive, components, ...props }: MarkdownBodyProps) {
+  const mergedComponents = useMemo(
+    () => (components ? { ...BASE_COMPONENTS, ...(components as Components) } : BASE_COMPONENTS),
+    [components],
+  );
   const markdown = (
     <Markdown
       {...props}
-      components={{ pre: CodeBlock, ...(components as Components) }}
-      remarkPlugins={[remarkGfm]}
+      components={mergedComponents}
+      remarkPlugins={BASE_REMARK_PLUGINS}
       skipHtml
     />
   );
   return className ? <div id={id} className={className} aria-live={ariaLive}>{/* markdown is intentionally wrapped for stable styling */}{markdown}</div> : markdown;
-}
+});

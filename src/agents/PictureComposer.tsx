@@ -26,7 +26,7 @@ export function usePicturePreparation() {
 export type PictureProps = {
   pictureDraft?: PictureDraft;
   preparation: ReturnType<typeof usePicturePreparation>;
-  onPictures: (ids?: string[]) => void;
+  onPictures: (ids?: string[], captionOverride?: string) => void;
 };
 
 function usePhoto(id: string, original: boolean) {
@@ -155,7 +155,7 @@ export function usePictureComposer({
   const orchestrated = !!ids.length && !!route && isAntigravityOrchestrator(route);
   const attachmentKey = ids.join();
   const trayRef = useRef<HTMLElement>(null);
-  const value = initial ? text : pictureDraft?.caption ?? text;
+  const value = text;
   const loading = state && "busy" in state;
   const disabled = locked || loading;
   const unsupported = isTauri() ? imageIssue(route) : "请使用桌面版发送图片";
